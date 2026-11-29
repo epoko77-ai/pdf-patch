@@ -173,12 +173,9 @@ pdf-patch edit 서식.pdf --page 1 --rect 451 55 463 70 --text "11." -o 정정�
    - **고딕/돋움 계열(`sans`) 후보**: `malgun.ttf` → `gulim.ttc` → `HANDotum.ttf` → `HDOTUM.TTF` → `H2GTRM.TTF` → `NanumGothic.(ttc|ttf)` / `NanumGothic-Regular.ttf` → `NotoSansKR-Regular.(otf|ttf)` → `AppleSDGothicNeo.ttc` → `AppleGothic.ttf`
 3. **최종 대체**: 같은 계열 폰트도 하나도 없으면 반대 계열의 한글 폰트를 사용합니다. (UI 상태표시줄과 CLI 보고서에 `(대체 서체)` / `(fallback)`으로 표시됩니다.)
 
-### 오픈 폰트 번들링 TODO
+### 내장 오픈 폰트
 
-> 현재 패키지에는 오픈소스 한글 폰트 파일이 아직 내장되어 있지 않습니다(상세 배경과 절차는 [`src/pdf_patch/assets/fonts/README.md`](../src/pdf_patch/assets/fonts/README.md) 참고).
-> 시스템 한글 폰트가 없는 환경이거나 macOS에서 관공서 명조/고딕 서식을 더 자연스럽게 채우고 싶다면, 네이버 나눔글꼴(SIL OFL 1.1)의 **나눔명조(`NanumMyeongjo`)** 와 **나눔고딕(`NanumGothic`)** 을 시스템에 설치하거나 `src/pdf_patch/assets/fonts/`에 넣어 두면 자동으로 사용됩니다.
-
----
+패키지에 나눔명조·나눔고딕(SIL OFL 1.1)이 들어 있습니다. 서식 글꼴이 설치돼 있지 않을 때 같은 계열(명조/고딕)의 나눔 글꼴로 대체합니다. 출처와 라이선스는 `src/pdf_patch/assets/fonts/README.md`에 있습니다.
 
 ## 5. macOS vs Windows 차이점 및 팁
 
