@@ -16,7 +16,9 @@ import pytest
 from pdf_patch import cli, fonts, i18n, inspector, ocr, ocr_review, overlay, policy
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCALE_FILE = ROOT / "out" / "agy" / "taskMR.locale.json"
+def _review_catalog() -> dict:
+    """The review strings as shipped in src/pdf_patch/locales (KeyError if one is missing)."""
+    return {lang: {k: i18n.catalog(lang)[k] for k in ocr_review._FALLBACK_LOCALE[lang]} for lang in ("ko", "en")}
 A4 = (595.28, 841.89)
 
 
@@ -508,7 +510,7 @@ def test_apply_pixel_exact_on_ccitt_under_image_and_mixed(tmp_path, scans_dir):
 
 # ------------------------------------------------------------------ 7. CLI + i18n catalog integration
 def test_locale_file_matches_catalog_contract():
-    data = json.loads(LOCALE_FILE.read_text(encoding="utf-8"))
+    data = _review_catalog()
     assert set(data.keys()) == {"ko", "en"}
     ko, en = data["ko"], data["en"]
     assert ko.keys() == en.keys()
@@ -525,8 +527,8 @@ def test_locale_file_matches_catalog_contract():
 
 
 def test_cli_review_scan_apply_export_both_languages(tmp_path, monkeypatch, capsys):
-    # Monkeypatch i18n.catalog to include out/agy/taskMR.locale.json + verify dynamic lookup!
-    extra = json.loads(LOCALE_FILE.read_text(encoding="utf-8"))
+    # Monkeypatch i18n.catalog with the shipped review strings + verify dynamic lookup.
+    extra = _review_catalog()
     orig_catalog = i18n.catalog
     merged = {lang: {**orig_catalog(lang), **extra[lang]} for lang in i18n.LANGUAGES}
     monkeypatch.setattr(i18n, "catalog", lambda lang: merged[lang])
