@@ -1,150 +1,167 @@
-const $ = selector => document.querySelector(selector);
-const file = $('#file'), drop = $('#drop'), status = $('#status');
-let ready = false, busy = true, current, sourceName, imageURL, worker, sequence = 0;
-let values = new Map();
+// The only browser-specific UI is the boot/status panel and the in-memory transport.
+const base = new URL('./', import.meta.url);
+const scope = new URL('../../', base);
+const version = base.pathname.split('/').at(-2);
+const el = id => document.getElementById(id);
+const catalogs = JSON.parse(el('catalogs').textContent);
+const words = () => catalogs[document.documentElement.lang] || catalogs.ko;
+const meter = el('load-meter'), caption = el('load-caption'), progress = el('load-progress');
 const pending = new Map();
+let worker, sequence = 0, failed;
 
-function call(op, args = {}, transfer = []) {
+function loading(key, done, total) {
+  meter.hidden = false;
+  caption.textContent = words()[key] + (total ? ' · ' + (done / 1e6).toFixed(1) + ' / ' +
+    (total / 1e6).toFixed(1) + ' MB' : '…');
+  if (total) {
+    progress.max = total;
+    progress.value = done;
+  } else progress.removeAttribute('value');
+}
+
+async function offlineCache() {
+  if (!navigator.serviceWorker) return null;
+  const service = navigator.serviceWorker;
+  function update({ data }) {
+    if (data?.version === version && data.total) loading('web.loading', data.done, data.total);
+  }
+  service.addEventListener('message', update);
+  try {
+    const reg = await service.register(new URL('sw.js', scope));
+    const sw = reg.active || reg.installing || reg.waiting;
+    if (!sw) return null;
+    if (sw.state !== 'activated') await new Promise((resolve, reject) => {
+      function changed() {
+        if (sw.state === 'activated') resolve();
+        if (sw.state === 'redundant') reject(Error('Offline installation failed'));
+      }
+      sw.addEventListener('statechange', changed);
+      changed();
+    });
+    const { port1, port2 } = new MessageChannel();
+    let timer;
+    try {
+      const identity = new Promise((resolve, reject) => {
+        port1.onmessage = e => resolve(e.data);
+        timer = setTimeout(() => reject(Error('Offline cache did not respond')), 5000);
+      });
+      sw.postMessage('version', [port2]);
+      const reply = await identity;
+      return reply.version === version ? reply.cacheName : null;
+    } finally {
+      clearTimeout(timer);
+      port1.close();
+    }
+  } catch {
+    return null;
+  } finally {
+    service.removeEventListener('message', update);
+  }
+}
+
+function stop(error) {
+  failed = error;
+  for (const { reject } of pending.values()) reject(error);
+  pending.clear();
+  worker?.terminate();
+  meter.hidden = false;
+  progress.hidden = true;
+  caption.textContent = words()['web.failed'] + ' ' + error.message;
+  document.documentElement.dataset.ready = 'false';
+}
+
+function call(data, transfer = []) {
+  if (failed) return Promise.reject(failed);
   return new Promise((resolve, reject) => {
     const id = ++sequence;
     pending.set(id, { resolve, reject });
-    worker.postMessage({ op, id, ...args }, transfer);
+    worker.postMessage({ id, ...data }, transfer);
   });
 }
-function controls(working) {
-  busy = working;
-  file.disabled = !ready || busy;
-  $('#save').disabled = busy || !values.size;
-  $('#prev').disabled = busy || !current?.page;
-  $('#next').disabled = busy || !current || current.page + 1 >= current.pages;
-  $('#fields').inert = busy;
+
+async function request(path, { method = 'GET', headers = {}, body } = {}) {
+  const bytes = body == null ? new ArrayBuffer(0) : await new Response(body).arrayBuffer();
+  const { status, headers: responseHeaders, bytes: result } = await call(
+    { op: 'request', path, method, headers, bytes }, [bytes]);
+  return new Response(result, { status, headers: responseHeaders });
 }
-async function boot() {
-  const base = new URL('./', location.href);
-  async function read(name) {
-    const address = new URL(name, base);
-    if (address.origin !== location.origin) throw Error('외부 리소스 요청을 거부했습니다.');
-    const response = await fetch(address, { mode: 'same-origin', redirect: 'error' });
-    if (!response.ok) throw Error(name + ' (' + response.status + ')');
-    return response;
-  }
-  const { preloads, pymupdf } = await (await read('manifest.json')).json();
-  const buffers = Object.fromEntries(await Promise.all(Object.entries(preloads).map(async ([name, digest]) => {
-    const bytes = await (await read(name)).arrayBuffer();
-    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-    if (Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('') !== digest) throw Error('파일 무결성 검사 실패 · ' + name);
-    return [name, bytes];
-  })));
-  const csp = document.createElement('meta');
-  csp.httpEquiv = 'Content-Security-Policy';
-  csp.content = "connect-src 'none'";
-  document.head.append(csp);
-  // Blob workers inherit the creating document's CSP. A same-origin URL worker
-  // would require a separate CSP response header, which static hosts may omit.
-  const url = URL.createObjectURL(new Blob([buffers['worker.js']], { type: 'text/javascript' }));
-  delete buffers['worker.js'];
+
+const images = new WeakMap();
+async function setImage(img, path) {
+  const generation = {};
+  images.set(img, generation);
+  if (!path.startsWith('/api/')) { img.src = path; return; }
   try {
-    worker = new Worker(url, { name: 'pdf-patch' });
-    worker.onmessage = ({ data }) => {
-      const request = pending.get(data.id);
-      if (!request) return;
-      pending.delete(data.id);
-      if (data.error) request.reject(Error(data.error)); else request.resolve(data);
-    };
-    worker.onerror = e => {
-      ready = false;
-      controls(true);
-      status.textContent = e.message || 'PDF 작업자가 중단되었습니다. 페이지를 다시 여세요.';
-      for (const request of pending.values()) request.reject(Error(status.textContent));
-      pending.clear();
-    };
-    const { bytes } = await call('boot', { base: base.href, buffers, wheel: pymupdf }, Object.values(buffers));
-    const uiFont = await new FontFace('Nanum Gothic', bytes).load();
-    document.fonts.add(uiFont);
-  } finally {
-    URL.revokeObjectURL(url);
+    const response = await request(path);
+    if (!response.ok) throw Error(String(response.status));
+    const blob = await response.blob();
+    if (images.get(img) !== generation || !img.isConnected) return;
+    const url = URL.createObjectURL(blob);
+    img.src = url;
+    try { await img.decode(); } finally { URL.revokeObjectURL(url); }
+  } catch {
+    if (images.get(img) === generation) img.removeAttribute('src');
   }
-  ready = true;
-  controls(false);
-  status.textContent = '파일을 선택하거나 위에 놓으세요.';
+}
+
+async function boot() {
+  const cacheName = await offlineCache();
+  const cache = cacheName && await caches.open(cacheName);
+  async function read(name) {
+    const url = new URL(name, base);
+    if (url.origin !== location.origin || !url.href.startsWith(base.href)) throw Error('Invalid asset path');
+    const res = cache ? await cache.match(url) : await fetch(url, { mode: 'same-origin', redirect: 'error' });
+    if (!res?.ok) throw Error('Missing asset: ' + name);
+    return res;
+  }
+  const manifest = await (await read('manifest.json')).json();
+  const buffers = {}, ocr = {};
+  const binaries = Object.entries(manifest.assets).filter(([name]) =>
+    name === 'python.zip' || name.startsWith('models/') ||
+    (name.startsWith('runtime/') && !/\.m?js$/.test(name)));
+  let done = 0;
+  const total = binaries.reduce((n, [, item]) => n + item.size, 0);
+  for (const [name, item] of binaries) {
+    const lazy = name.startsWith('models/') || name.endsWith('threaded.wasm');
+    if (lazy) ocr[name] = { size: item.size };
+    if (!cache || !lazy) {
+      const bytes = await (await read(name)).arrayBuffer();
+      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      if (Array.from(hash, b => b.toString(16).padStart(2, '0')).join('') !== item.sha256) throw Error(name);
+      if (lazy) ocr[name].blob = new Blob([bytes]);
+      else buffers[name] = bytes;
+    }
+    done += item.size;
+    if (!cache) loading('web.loading', done, total);
+  }
+  worker = new Worker(new URL('worker.js', base), { name: 'pdf-patch' });
+  worker.onerror = e => stop(Error(e.message || 'Worker stopped'));
+  worker.onmessageerror = () => stop(Error('Unreadable worker message'));
+  worker.onmessage = ({ data }) => {
+    if (data.ocr) {
+      if (data.ocr === 'ready' || data.ocr === 'error') meter.hidden = true;
+      else loading('web.ocr', data.done, data.total);
+      return;
+    }
+    const job = pending.get(data.id);
+    if (!job) return;
+    pending.delete(data.id);
+    if (data.error) job.reject(Error(data.error)); else job.resolve(data);
+  };
+  await call({ op: 'boot', buffers, ocr, cacheName, wheel: manifest.pymupdf }, Object.values(buffers));
+  window.pdfPatchTransport = Object.freeze({ request, setImage });
+  // Load the shared module before accepting input. Image URLs and uploads now use messages.
+  const tightened = document.createElement('meta');
+  tightened.httpEquiv = 'Content-Security-Policy';
+  tightened.content = "connect-src 'none'";
+  document.head.append(tightened);
+  await import('./ui/app.js');
+  meter.hidden = true;
+  const state = el('offline-state');
+  state.dataset.i18n = cache ? 'web.offline' : 'web.temporary';
+  state.textContent = words()[state.dataset.i18n];
   performance.mark('pdf-patch-ready');
   document.documentElement.dataset.ready = 'true';
 }
-
-async function show(message) {
-  const { info, bytes } = message;
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
-  const preview = $('#preview');
-  preview.src = url;
-  if (imageURL) URL.revokeObjectURL(imageURL);
-  imageURL = url;
-  await preview.decode();
-  current = info;
-  const [width, height] = info.size;
-  $('#fields').replaceChildren(...info.fields.map(field => {
-    const input = document.createElement('input');
-    if (field.kind === 'checkbox') input.type = 'checkbox';
-    input.dataset.id = field.id;
-    input.setAttribute('aria-label', field.label || field.id);
-    input.title = field.label || field.id;
-    input.autocomplete = 'off';
-    input.spellcheck = false;
-    const [x0, y0, x1, y1] = field.rect;
-    Object.assign(input.style, { left: x0 / width * 100 + '%', top: y0 / height * 100 + '%',
-      width: (x1 - x0) / width * 100 + '%', height: (y1 - y0) / height * 100 + '%' });
-    input.value = values.get(field.id) ?? '';
-    input.checked = values.has(field.id);
-    input.oninput = () => {
-      const text = input.type === 'checkbox' ? (input.checked ? 'yes' : '') : input.value;
-      if (text) values.set(field.id, text); else values.delete(field.id);
-      controls(false);
-    };
-    return input;
-  }));
-  $('#editor').hidden = false;
-  $('#filename').textContent = sourceName;
-  $('#counter').textContent = (info.page + 1) + ' / ' + info.pages;
-  document.body.classList.add('open');
-  status.textContent = info.fields.length ? '입력할 칸을 선택하세요.' : '이 쪽에서 입력 칸을 찾지 못했습니다.';
-}
-async function work(label, action) {
-  if (!ready || busy) return;
-  status.textContent = label;
-  controls(true);
-  try { await action(); }
-  catch (e) { status.textContent = String(e.message ?? e); }
-  finally { controls(false); }
-}
-function open(selected) {
-  if (!selected) return;
-  return work('입력 칸을 찾는 중…', async () => {
-    current = null;
-    values = new Map();
-    $('#editor').hidden = true;
-    sourceName = selected.name;
-    const pdf = await selected.arrayBuffer();
-    await show(await call('open', { pdf }, [pdf]));
-  });
-}
-file.onchange = () => { open(file.files[0]); file.value = ''; };
-drop.ondragover = e => { e.preventDefault(); if (ready && !busy) drop.classList.add('over'); };
-drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); open(e.dataTransfer.files[0]); };
-for (const [id, delta] of [['prev', -1], ['next', 1]]) {
-  $('#' + id).onclick = () => work('쪽을 여는 중…', async () => {
-    await show(await call('page', { page: current.page + delta }));
-  });
-}
-$('#save').onclick = () => work('작성본을 저장하는 중…', async () => {
-  const { bytes } = await call('export', { values: Object.fromEntries(values) });
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = sourceName.replace(/\.pdf$/i, '') + '-작성본.pdf';
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
-  status.textContent = '작성본을 다운로드했습니다.';
-});
-boot().catch(e => { status.textContent = '편집기를 열 수 없습니다. ' + e.message; });
+el('privacy-badge').onclick = () => { el('network-help').open = true; };
+boot().catch(stop);

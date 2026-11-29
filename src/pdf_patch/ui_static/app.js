@@ -21,9 +21,15 @@ function t(key, values = {}) {
   return catalogs[lang][key].replace(/\{(\w+)\}/g, (_, name) => values[name]);
 }
 function request(path, opts = {}) {
-  return fetch(path, { ...opts, headers: { ...opts.headers, "Accept-Language": lang } }).catch(() => {
+  const send = window.pdfPatchTransport?.request || fetch;
+  return send(path, { ...opts, headers: { ...opts.headers, "Accept-Language": lang } }).catch(() => {
     throw new Error(t("ui.connection"));
   });
+}
+
+function setImage(img, path) {
+  if (window.pdfPatchTransport) window.pdfPatchTransport.setImage(img, path);
+  else img.src = path;
 }
 
 let mode = 0;
@@ -353,7 +359,7 @@ function renderDocument() {
       tb.dataset.p = p;
       const timg = document.createElement("img");
       timg.style.aspectRatio = info.sizes[p - 1].join(" / ");
-      timg.src = thumbImgUrl(p);
+      setImage(timg, thumbImgUrl(p));
       timg.loading = "lazy";
       const meta = document.createElement("span");
       meta.className = "thumb-meta";
@@ -379,7 +385,7 @@ function renderDocument() {
     d.className = "page";
     d.dataset.p = p;
     const img = document.createElement("img");
-    img.src = pageImgUrl(p);
+    setImage(img, pageImgUrl(p));
     img.draggable = false;
     const [pw, ph] = info.sizes[p - 1];
     img.style.aspectRatio = `${pw} / ${ph}`;
@@ -459,15 +465,15 @@ async function recognizePages() {
 function refreshImages(onlyPage = null) {
   if (onlyPage != null) {
     const pimg = document.querySelector(`.page[data-p="${onlyPage}"] img`);
-    if (pimg) pimg.src = pageImgUrl(onlyPage);
+    if (pimg) setImage(pimg, pageImgUrl(onlyPage));
     const timg = document.querySelector(`#thumbs .thumb[data-p="${onlyPage}"] img`);
-    if (timg) timg.src = thumbImgUrl(onlyPage);
+    if (timg) setImage(timg, thumbImgUrl(onlyPage));
   } else {
     document.querySelectorAll(".page img").forEach((img, i) => {
-      img.src = pageImgUrl(i + 1);
+      setImage(img, pageImgUrl(i + 1));
     });
     document.querySelectorAll("#thumbs .thumb img").forEach((img, i) => {
-      img.src = thumbImgUrl(i + 1);
+      setImage(img, thumbImgUrl(i + 1));
     });
   }
   for (const f of info.fields) fieldElement(f.id)?.classList.toggle("filled", filled(f));
@@ -516,7 +522,7 @@ function cancelPreview() {
 function clearPreview() {
   cancelPreview();
   if (previewUrl) {
-    if (editor) pageEl(editor.page).querySelector("img").src = pageImgUrl(editor.page);
+    if (editor) setImage(pageEl(editor.page).querySelector("img"), pageImgUrl(editor.page));
     URL.revokeObjectURL(previewUrl);
     previewUrl = null;
   }
@@ -552,7 +558,7 @@ async function renderDraft() {
     if (revision !== draftRevision) return;
     const previous = previewUrl;
     previewUrl = URL.createObjectURL(blob);
-    pageEl(page).querySelector("img").src = previewUrl;
+    setImage(pageEl(page).querySelector("img"), previewUrl);
     if (previous) URL.revokeObjectURL(previous);
     setStatus(t("ui.preview"));
   } catch (e) {
@@ -1563,8 +1569,8 @@ $("compare").onclick = () =>
   action(async () => {
     const page = editor?.page || selectedField()?.page || currentPage;
     await commitEditor();
-    $("after").src = pageImgUrl(page);
-    $("before").src = pageImgUrl(page) + "&original=1";
+    setImage($("after"), pageImgUrl(page));
+    setImage($("before"), pageImgUrl(page) + "&original=1");
     openDialog("compare");
   });
 $("wipe").oninput = () => {
@@ -1714,7 +1720,7 @@ function startPlacement(src, ratio, payload) {
   };
   $("placement").hidden = false;
   $("placement-art").src = src;
-  $("placement-page").src = pageImgUrl(f.page);
+  setImage($("placement-page"), pageImgUrl(f.page));
   $("placement-view").style.aspectRatio = view[2] + "/" + view[3];
   Object.assign($("placement-page").style, {
     width: pct(w, view[2]),
@@ -2073,7 +2079,7 @@ function renderReceiptPage() {
   const img = document.createElement("img");
   img.alt = t("ui.pageN", { p: page });
   img.style.aspectRatio = w + "/" + h;
-  img.src = "/api/submission-page/" + page + "?t=" + encToken + "&id=" + submission.submission;
+  setImage(img, "/api/submission-page/" + page + "?t=" + encToken + "&id=" + submission.submission);
   sheet.append(img);
   for (const r of receipt?.regions || []) {
     if (r.page !== page) continue;
@@ -2232,7 +2238,7 @@ function translateExtra() {
   positionEditor();
 }
 applyTheme();
-$("sample-cover").src = "/api/sample-cover?t=" + encToken;
+setImage($("sample-cover"), "/api/sample-cover?t=" + encToken);
 
 translate();
 api("/api/info")

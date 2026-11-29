@@ -1,58 +1,86 @@
-// Started as a blob after the document adds connect-src 'none'. The worker inherits it.
-// Only pre-fetched, digest-checked bytes may satisfy Pyodide's binary loader.
-let py;
-async function boot({ base, buffers, wheel }) {
-  const url = name => new URL(name, base).href;
-  const runtime = url('runtime/');
-  const assets = new Map(Object.entries(buffers).map(([name, value]) => [url(name), value]));
-  function data(name) {
-    const value = assets.get(url(name));
-    if (!value) throw Error('Missing boot asset: ' + name);
-    return new Uint8Array(value);
+'use strict';
+let dispatch, started = false;
+const base = new URL('./', self.location.href);
+const assetURL = name => new URL(name, base).href;
+
+function sealNetwork() {
+  function closed() { throw Error('Network closed'); }
+  Object.freeze(closed);
+  for (const name of ['fetch', 'XMLHttpRequest', 'importScripts', 'WebSocket', 'EventSource', 'Worker']) {
+    for (let target = self; target && target !== Object.prototype; target = Object.getPrototypeOf(target)) {
+      if (target === self || Object.hasOwn(target, name)) {
+        Object.defineProperty(target, name, { value: closed, writable: false, configurable: false });
+      }
+    }
   }
+}
+
+async function boot({ buffers, ocr, cacheName, wheel }) {
+  if (started) throw Error('Worker already started');
+  started = true;
+  const runtime = assetURL('runtime/');
+  const assets = new Map(Object.entries(buffers).map(([name, value]) => [assetURL(name), value]));
   self.fetch = async (input, options) => {
-    const address = input instanceof Request ? input.url : String(input);
-    const bytes = assets.get(address);
-    if (!bytes || (options?.method ?? 'GET') !== 'GET') throw Error('Unexpected runtime request');
-    return new Response(bytes, { headers: { 'Content-Type': address.endsWith('.wasm')
+    const url = input instanceof Request ? input.url : String(input);
+    const bytes = assets.get(url);
+    if (!bytes || (options?.method ?? 'GET') !== 'GET') throw Error('Unexpected boot request');
+    return new Response(bytes, { headers: { 'Content-Type': url.endsWith('.wasm')
       ? 'application/wasm' : 'application/octet-stream' } });
   };
-  importScripts(url('runtime/pyodide.js'));
-  py = await loadPyodide({ indexURL: runtime, env: { PDF_PATCH_FONT_DIRS: '/app/pdf_patch/assets/fonts' } });
+  importScripts(assetURL('runtime/pyodide.js'));
+  const py = await loadPyodide({ indexURL: runtime, env: { PDF_PATCH_FONT_DIRS: '/app/pdf_patch/assets/fonts' } });
   await py.loadPackage(['numpy', 'opencv-python', 'fonttools', 'pillow', 'micropip', runtime + wheel]);
   py.FS.mkdir('/app');
-  py.unpackArchive(data('python.zip'), 'zip', { extractDir: '/app' });
-  const ort = await import(url('runtime/ort.wasm.min.mjs'));
-  const { createOCR } = await import(url('ocr.mjs'));
-  const engine = await createOCR(ort, runtime, data('runtime/ort-wasm-simd-threaded.wasm'),
-    data('models/PP-OCRv6_det_small.onnx'), data('models/korean_PP-OCRv5_rec_mobile.onnx'));
-  self.run_ocr_model = engine.run;
-  py.runPython("import sys; sys.path.insert(0, '/app'); import editor");
+  py.unpackArchive(new Uint8Array(buffers['python.zip']), 'zip', { extractDir: '/app' });
   assets.clear();
-  self.fetch = async () => { throw Error('Network closed'); };
+  // Warm the same-origin JS module map before lockdown. No model bytes or ORT sessions yet.
+  const ort = await import(assetURL('runtime/ort.wasm.min.mjs'));
+  await import(assetURL('runtime/ort-wasm-simd-threaded.mjs'));
+  const { createOCR } = await import(assetURL('ocr.mjs'));
+  let engine;
+  async function startOCR() {
+    const names = ['runtime/ort-wasm-simd-threaded.wasm', 'models/PP-OCRv6_det_small.onnx',
+      'models/korean_PP-OCRv5_rec_mobile.onnx'];
+    const total = names.reduce((sum, name) => sum + ocr[name].size, 0);
+    let done = 0;
+    self.postMessage({ ocr: 'loading', done, total });
+    const cache = cacheName && await caches.open(cacheName);
+    const bytes = [];
+    for (const name of names) {
+      const response = cache ? await cache.match(assetURL(name)) : ocr[name].blob;
+      if (!response) throw Error('Missing offline OCR asset');
+      const data = new Uint8Array(await response.arrayBuffer());
+      if (data.length !== ocr[name].size) throw Error('Incomplete offline OCR asset');
+      bytes.push(data);
+      done += data.length;
+      self.postMessage({ ocr: 'loading', done, total });
+    }
+    const result = await createOCR(ort, runtime, ...bytes);
+    for (const name of names) delete ocr[name].blob;
+    self.postMessage({ ocr: 'ready' });
+    return result;
+  }
+  self.run_ocr_model = async (name, array) => {
+    if (!engine) engine = startOCR().catch(e => {
+      engine = undefined;
+      self.postMessage({ ocr: 'error' });
+      throw e;
+    });
+    return (await engine).run(name, array);
+  };
+  dispatch = py.runPython("import sys; sys.path.insert(0, '/app'); import editor; editor.request");
+  sealNetwork();
 }
 
 async function handle(message) {
-  const { op } = message;
-  if (op === 'boot') {
+  if (message.op === 'boot') {
     await boot(message);
-    return { bytes: py.FS.readFile('/app/pdf_patch/assets/fonts/NanumGothic-Regular.ttf').buffer };
+    return {};
   }
-  if (op === 'open') {
-    py.runPython('editor.reset()');
-    py.FS.writeFile('/tmp/input.pdf', new Uint8Array(message.pdf));
-  }
-  if (op === 'open' || op === 'page') {
-    py.globals.set('page_number', op === 'open' ? 0 : message.page);
-    const info = JSON.parse(await py.runPythonAsync('await editor.inspect_page(page_number)'));
-    return { info, bytes: py.FS.readFile('/tmp/preview.png').buffer };
-  }
-  if (op === 'export') {
-    py.globals.set('values_json', JSON.stringify(message.values));
-    py.runPython('editor.export(values_json)');
-    return { bytes: py.FS.readFile('/tmp/filled.pdf').buffer };
-  }
-  throw Error('Unknown editor operation');
+  if (message.op !== 'request' || !dispatch) throw Error('Invalid worker operation');
+  const { status, headers, body } = await dispatch(message.method, message.path,
+    JSON.stringify(message.headers), new Uint8Array(message.bytes));
+  return { status, headers, bytes: body.buffer };
 }
 
 let queue = Promise.resolve();

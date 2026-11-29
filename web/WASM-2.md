@@ -1,5 +1,7 @@
 # WASM-2 browser spike
 
+This records the original prototype. For the current shared UI, same-origin worker, offline build and checks, see the [browser edition](README.md).
+
 **Path A passed the PDF and Korean OCR comparisons in Node. Browser acceptance is still open.** On the two bundled mandate forms, Pyodide reproduced all 20 field rectangles exactly. Both filled pages matched their native reference pixel for pixel at 144 dpi. Both policy checks passed once the scan verifier had OCR from the rendered submission. Neither Playwright browser reached navigation in this sandbox.
 
 ## PDF results

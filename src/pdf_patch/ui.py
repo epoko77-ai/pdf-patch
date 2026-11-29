@@ -11,7 +11,6 @@ import base64
 import hashlib
 import io
 import json
-import multiprocessing
 import os
 import re
 import secrets
@@ -20,7 +19,7 @@ import sys
 import tempfile
 import threading
 import webbrowser
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Executor, Future
 from contextlib import contextmanager
 from dataclasses import replace
 from importlib.resources import files
@@ -303,12 +302,13 @@ class Session:
         max_upload_bytes: int = MAX_UPLOAD_BYTES,
         allow_ocr: bool = True,
         defer_ocr: bool = False,
+        ocr_executor: Executor | None = None,
     ):
         self.ocr = bool(ocr)
         self.allow_ocr = allow_ocr
         self._eager_ocr = allow_ocr and ocr and not defer_ocr
         self.ocr_pages: list[int] = []
-        self._ocr_pool: ProcessPoolExecutor | None = None
+        self._ocr_pool = ocr_executor
         self._ocr_jobs: dict[int, Future] = {}
         self.max_upload_bytes = int(max_upload_bytes)
         self.tmpdir = tempfile.mkdtemp(prefix="pdfpatch-")
@@ -478,6 +478,9 @@ class Session:
                 raise UIError(tr("err.ocr"))
             if page not in self._ocr_jobs:
                 if self._ocr_pool is None:
+                    import multiprocessing
+                    from concurrent.futures import ProcessPoolExecutor
+
                     self._ocr_pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
                 fields = [f for f in self.detected if f.page == page and not f.label]
                 self._ocr_jobs[page] = self._ocr_pool.submit(_recognize_labels, self.src, page, fields)

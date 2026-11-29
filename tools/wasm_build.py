@@ -1,10 +1,16 @@
-"""Stage the static browser spike from checked-in sources and pre-fetched artifacts."""
+"""Build a self-contained GitHub Pages edition from pinned WASM artifacts."""
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
+import lzma
+import re
 import shutil
+import tarfile
+import tempfile
+import urllib.request
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -12,49 +18,142 @@ ROOT = Path(__file__).resolve().parents[1]
 DL = ROOT / "out/wasm-dl"
 WEB = ROOT / "web"
 PACKAGE = ROOT / "src/pdf_patch"
+CORE = "pyodide-core-0.29.3.tar.bz2"
+CORE_FILES = ("pyodide.js", "pyodide.asm.js", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json")
+CSP = ("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; "
+       "connect-src 'self'; style-src 'self'; img-src blob: data:; form-action 'none'; base-uri 'none'")
 
 
-def build(dest: Path) -> None:
-    dest.mkdir(parents=True, exist_ok=True)
-    preloads = {}
-    def stage(src, relative, preload=True):
-        target = dest / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, target)
-        if preload:
-            preloads[relative] = hashlib.sha256(target.read_bytes()).hexdigest()
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
-    for name in ("index.html", "app.mjs", "style.css", "worker.js", "ocr.mjs"):
-        stage(WEB / name, name, preload=(name == "worker.js"))
-    for name in ("pyodide.js", "pyodide.asm.js", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json"):
-        stage(DL / "pyodide" / name, "runtime/" + name, preload=not name.endswith(".js"))
-    wheels = sorted((DL / "pyodide").glob("*.whl")) + list(DL.glob("pymupdf-*.whl"))
-    assert len(wheels) == 6
-    for src in wheels:
-        stage(src, "runtime/" + src.name)
-    for name in ("ort.wasm.min.mjs", "ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"):
-        stage(DL / name, "runtime/" + name, preload=name.endswith(".wasm"))
-    for src in sorted((DL / "models").glob("*.onnx")):
-        stage(src, "models/" + src.name)
-    modules = ("__init__", "fields", "fill", "fonts", "geometry", "inspector", "ocr",
-               "overlay", "provenance", "erase")
-    sources = [*(PACKAGE / (name + ".py") for name in modules),
-               *sorted((PACKAGE / "assets/fonts").glob("*"))]
-    archive = dest / "python.zip"
-    with ZipFile(archive, "w") as z:
-        def add(src, name):
-            z.writestr(ZipInfo(str(name)), src.read_bytes(), compress_type=ZIP_DEFLATED)
+
+def pinned_url(name: str) -> str:
+    if name == CORE:
+        return "https://github.com/pyodide/pyodide/releases/download/0.29.3/" + name
+    if name.startswith("pyodide/"):
+        return "https://cdn.jsdelivr.net/pyodide/v0.29.3/full/" + Path(name).name
+    if name.startswith("pymupdf-"):
+        return "https://ghostscript.com/~julian/pyodide/" + name
+    if name.startswith("ort"):
+        return "https://unpkg.com/onnxruntime-web@1.22.0/dist/" + name
+    models = {"models/PP-OCRv6_det_small.onnx": "PP-OCRv6/det",
+              "models/korean_PP-OCRv5_rec_mobile.onnx": "PP-OCRv5/rec"}
+    return ("https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/"
+            + models[name] + "/" + Path(name).name)
+
+
+def artifacts(download: bool) -> dict[str, Path]:
+    pins = re.findall(r"^([0-9a-f]{64})  (\S+)$", (WEB / "MANIFEST.txt").read_text(encoding="utf-8"), re.M)
+    paths = {}
+    for sha, name in pins:
+        path = DL / name
+        if not path.exists() and download:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with urllib.request.urlopen(pinned_url(name), timeout=180) as source:
+                data = source.read()
+            if digest(data) != sha:
+                raise ValueError(f"Download hash mismatch: {name}")
+            path.write_bytes(data)
+        if digest(path.read_bytes()) != sha:
+            raise ValueError(f"Artifact hash mismatch: {name}")
+        paths[name] = path
+    return paths
+
+
+def pack_python(path: Path) -> None:
+    samples = PACKAGE / "assets/samples"
+    sources = [*sorted(PACKAGE.glob("*.py")), *sorted((PACKAGE / "locales").glob("*.json")),
+               *(samples / name for name in ("__init__.py", "mandate.pdf", "mandate-scan.pdf", "sample-seal.jpg")),
+               *sorted(p for p in (PACKAGE / "assets/fonts").iterdir()
+                       if p.suffix in (".ttf", ".otf", ".xz", ".md", ".txt"))]
+    with ZipFile(path, "w") as archive:
+        def add(name: str, data: bytes) -> None:
+            archive.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
         for src in sources:
-            add(src, src.relative_to(PACKAGE.parent))
-        for src in ("editor.py", "ocr_bridge.py", "observations.py"):
-            add(WEB / src, src)
-        add(ROOT / "LICENSE", "LICENSE")
-    preloads[archive.name] = hashlib.sha256(archive.read_bytes()).hexdigest()
-    manifest = {"preloads": preloads, "pymupdf": wheels[-1].name}
-    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            name = src.relative_to(PACKAGE.parent).as_posix()
+            if src.name.endswith(".ttf.xz"):
+                add(name.removesuffix(".xz"), lzma.decompress(src.read_bytes()))
+            else:
+                add(name, src.read_bytes())
+        for name in ("editor.py", "observations.py", "ocr_bridge.py"):
+            add(name, (WEB / name).read_bytes())
+        add("LICENSE", (ROOT / "LICENSE").read_bytes())
+
+
+def build(dest: Path, download: bool = False) -> None:
+    paths = artifacts(download)
+    # A Pages upload includes the whole directory, so only reuse our own site root.
+    if dest.exists() and any(p.name not in {"v", "index.html", "sw.js"} for p in dest.iterdir()):
+        raise ValueError("Choose a directory dedicated to the generated Pages site")
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest) as temp:
+        stage = Path(temp) / "assets"
+        runtime = stage / "runtime"
+        runtime.mkdir(parents=True)
+        with tarfile.open(paths.pop(CORE), "r:bz2") as archive:
+            for name in CORE_FILES:
+                (runtime / name).write_bytes(archive.extractfile("pyodide/" + name).read())
+        wheel = next(name for name in paths if name.startswith("pymupdf-"))
+        for name, src in paths.items():
+            target = stage / name if name.startswith("models/") else runtime / src.name
+            target.parent.mkdir(exist_ok=True)
+            shutil.copyfile(src, target)
+        for name in ("app.mjs", "worker.js", "ocr.mjs", "style.css"):
+            shutil.copyfile(WEB / name, stage / name)
+        shutil.copytree(PACKAGE / "ui_static", stage / "ui")
+        pack_python(stage / "python.zip")
+
+        assets = {p.relative_to(stage).as_posix(): {"size": p.stat().st_size, "sha256": digest(p.read_bytes())}
+                  for p in sorted(stage.rglob("*")) if p.is_file()}
+        manifest = {"assets": assets, "pymupdf": wheel}
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+        catalogs = {}
+        for lang, extra in json.loads((WEB / "messages.json").read_text(encoding="utf-8")).items():
+            catalog = json.loads((PACKAGE / f"locales/{lang}.json").read_text(encoding="utf-8"))
+            catalogs[lang] = {k: v for k, v in catalog.items() if k.startswith(("ui.", "err.", "vcode."))} | extra
+        payload = json.dumps(catalogs, ensure_ascii=False).replace("<", "\\u003c")
+        html = (PACKAGE / "ui.html").read_text(encoding="utf-8")
+        replacements = {
+            "/* CATALOGS */ {}": payload,
+            '<meta charset="utf-8" />': '<meta charset="utf-8" />\n'
+                f'    <meta http-equiv="Content-Security-Policy" content="{CSP}" />',
+            'href="/ui/app.css"': 'href="./v/RELEASE/ui/app.css"',
+            '</head>': '<link rel="icon" href="data:," />\n'
+                '    <link rel="stylesheet" href="./v/RELEASE/style.css" />\n  </head>',
+            'src="/ui/app.js"': 'src="./v/RELEASE/app.mjs"',
+            '<div id="feedback">': '<div id="feedback">\n' + (WEB / "status.html").read_text(encoding="utf-8"),
+        }
+        for anchor, replacement in replacements.items():
+            if html.count(anchor) != 1:
+                raise ValueError(f"Cannot locate browser integration point in ui.html: {anchor}")
+            html = html.replace(anchor, replacement)
+        worker = (WEB / "sw.js").read_text(encoding="utf-8")
+        version = digest((json.dumps(manifest) + html + worker).encode())[:24]
+        prefix = "v/" + version + "/"
+        (dest / "v").mkdir(exist_ok=True)
+        target = dest / prefix
+        if target.exists():
+            shutil.copytree(stage, target, dirs_exist_ok=True)
+        else:
+            stage.rename(target)
+    shell = html.replace("v/RELEASE/", prefix)
+    (dest / "index.html").write_text(shell, encoding="utf-8", newline="\n")
+    files = {prefix + name: data for name, data in assets.items()}
+    for name in ("index.html", prefix + "manifest.json"):
+        data = (dest / name).read_bytes()
+        files[name] = {"size": len(data), "sha256": digest(data)}
+    # Native Fetch integrity checks the decoded response, including on Pages with gzip.
+    inventory = {name: [data["size"], "sha256-" + base64.b64encode(bytes.fromhex(data["sha256"])).decode()]
+                 for name, data in files.items()}
+    (dest / "sw.js").write_text(worker.replace('"BUILD_VERSION"', json.dumps(version))
+                                 .replace("/* BUILD_FILES */ {}", json.dumps(inventory)), encoding="utf-8", newline="\n")
+    print(f"{version}: {sum(p.stat().st_size for p in dest.rglob('*') if p.is_file()):,} bytes")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="static site output directory")
-    build(parser.parse_args().directory)
+    parser.add_argument("directory", type=Path, help="dedicated static site output directory")
+    parser.add_argument("--download", action="store_true", help="fetch missing pinned inputs (CI only)")
+    args = parser.parse_args()
+    build(args.directory, args.download)

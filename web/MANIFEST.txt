@@ -1,0 +1,14 @@
+# Browser-edition spike artifacts (downloaded 2026-11-29, verified)
+83b764fe1a0ab6a2d76dba035fbef7284e06dac945a958be2d6447eced592f5a  pyodide-core-0.29.3.tar.bz2
+24a4b204f1aaeb6733321e431879940e4c321c784539baa71695c9b922d168a8  pymupdf-1.27.2.3-cp313-abi3-pyodide_2025_0_wasm32.whl
+30dd851d9c00622940500f71ddd2ff8820c5cb65270816080175b958705385a8  ort-wasm-simd-threaded.mjs
+6ef726f355b791129f7ddf3f62e7877a16b9b777abe87004b8ab306e6b9cf265  ort.wasm.min.mjs
+71aef04959c5c1b6de461b6538e2058e306610034a85aad2742d0c7fd4533fe4  ort-wasm-simd-threaded.wasm
+cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b  models/korean_PP-OCRv5_rec_mobile.onnx
+090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f  models/PP-OCRv6_det_small.onnx
+9d6518c8ad4d88019bc72045108eca154301014215222408aa047cf4955c726d  pyodide/fonttools-4.56.0-py3-none-any.whl
+0ae422514e45d068b8159eb8ec3b2c3f4cbce2e664e26cb81735dbe4af2377a1  pyodide/micropip-0.11.0-py3-none-any.whl
+6eaab6a7bb658d71ebe702911a3deab715323642462eb41b65565ca6a7cc23f1  pyodide/numpy-2.2.5-cp313-cp313-pyodide_2025_0_wasm32.whl
+a8b116def8c74b3ccf389b856b3ccb5cec5a2efc295ec17a15ea9cda1f88aa1e  pyodide/opencv_python-4.11.0.86-cp313-cp313-pyodide_2025_0_wasm32.whl
+7e1168616481f685f277d7fad1d197f3a625540542a2cd292cdc8958ab083d6e  pyodide/pillow-11.3.0-cp313-cp313-pyodide_2025_0_wasm32.whl
+pyodide-core: matches GitHub release digest; wheels: match pyodide-lock.json; ORT: match unpkg SRI; models: match RapidOCR registry; PyMuPDF wheel: no published hash (pinned on first download)

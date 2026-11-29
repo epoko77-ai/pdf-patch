@@ -1,28 +1,7 @@
-:root { color-scheme: light; font: 16px/1.5 "Nanum Gothic", sans-serif; color: #172f38; background: #f4f6f5; }
-* { box-sizing: border-box; }
-body { margin: 0; }
-header { display: flex; gap: 1.2rem; align-items: baseline; background: #183c43; color: white; padding: 1rem max(1rem, calc((100vw - 58rem)/2)); }
-header strong { font-size: 1.6rem; line-height: 1.2; letter-spacing: -.06em; white-space: nowrap; }
-header span { font-size: .94rem; }
-main { max-width: 60rem; margin: auto; padding: 2rem 1rem 5rem; }
-#drop { background: white; padding: 2.1rem; border: 1px dashed #77908f; border-radius: .6rem; }
-#drop.over { background: #e4f6f0; }
-h1 { font-size: clamp(1.5rem, 4vw, 2rem); margin: 0; letter-spacing: -.045em; }
-#drop p { color: #466264; margin: .4rem 0 1.3rem; }
-button, #choose { font: inherit; border: 1px solid #adc2bf; border-radius: .35rem; padding: .45rem .85rem; background: white; color: #21474c; cursor: pointer; }
-#choose, #save { display: inline-block; position: relative; background: #096458; color: white; border-color: transparent; }
-#choose input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
-#choose:focus-within { outline: 3px solid #409cb8; outline-offset: 2px; }
-button:disabled, #choose:has(input:disabled) { opacity: .5; cursor: wait; }
-#status { color: #415e60; overflow-wrap: anywhere; white-space: pre-line; }
-nav, #pager { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
-nav { margin: 1rem 0; }
-#filename { overflow-wrap: anywhere; margin-right: auto; }
-#sheet { position: relative; box-shadow: 0 .25rem 1.25rem #223e4320; background: white; }
-#preview { display: block; width: 100%; height: auto; }
-#fields { position: absolute; inset: 0; }
-#fields input { position: absolute; border: 1px solid #22776e; background: #30a48e18; border-radius: 2px; font-family: inherit; color: #13403e; min-width: 0; padding: 0 .2em; }
-#fields input:focus { outline: 2px solid #097969; z-index: 1; background: #e4f6f4; }
-body.open #drop { display: flex; align-items: center; gap: 1rem; padding: .8rem 1rem; }
-body.open h1 { font-size: 1rem; margin-right: auto; }
-body.open #drop p { display: none; }
+#personal, #save, body > header .badge { display: none !important }
+#network-help { display: inline-block; margin-inline: .5rem }
+#network-help summary { padding: .2rem .4rem; min-height: 0; color: var(--muted) }
+#network-help p { max-width: 55ch; padding-block: .4rem }
+#offline-state { color: var(--good) }
+#load-meter { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem }
+#load-progress { accent-color: var(--action); max-width: 100% }
