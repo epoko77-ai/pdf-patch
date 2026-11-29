@@ -938,33 +938,42 @@ def _fit_word_to_ink(
     *,
     neighbor_rects_an: list[pymupdf.Rect] | None = None,
 ) -> pymupdf.Rect | None:
-    """Measure the tight printed-ink bounding box for a word, returned in unrotated page space."""
+    """Measure the tight printed-ink bounding box for a word, returned in unrotated page space.
+
+    Clamps the search window against both horizontal and vertical neighbors and filters out
+    connected components bleeding in from adjacent lines or neighboring words.
+    """
     S = fields_mod.S
     H, W = analysis.text_ink.shape
     w_an = word_rect_unrot * analysis.to_analysis
     if w_an.is_empty:
         return None
-    pad_x = max(2.0, min(6.0, 0.30 * w_an.height))
-    pad_y = max(2.0, min(5.0, 0.30 * w_an.height))
+    pad_x = max(2.0, min(5.0, 0.28 * w_an.height))
+    pad_y = max(1.5, min(4.0, 0.28 * w_an.height))
     sx0, sy0, sx1, sy1 = w_an.x0 - pad_x, w_an.y0 - pad_y, w_an.x1 + pad_x, w_an.y1 + pad_y
 
-    # Clamp search window against immediate horizontal neighbors on the same line
-    # (including when a bloated box spills across a neighbor's edge).
+    # Clamp search window against immediate horizontal AND vertical neighbors
+    # (prevents grabbing ink from adjacent words or tightly leaded lines above/below).
     if neighbor_rects_an:
         w_cx = (w_an.x0 + w_an.x1) / 2.0
         for nr in neighbor_rects_an:
             v_ov = min(w_an.y1, nr.y1) - max(w_an.y0, nr.y0)
-            if v_ov < 0.3 * min(w_an.height, nr.height):
-                continue
-            n_cx = (nr.x0 + nr.x1) / 2.0
-            if nr.x1 <= w_an.x0 + 1.5 and nr.x1 > sx0:
-                sx0 = max(sx0, (nr.x1 + w_an.x0) / 2.0)
-            elif n_cx < w_cx and nr.x1 < w_an.x1 - 2.0 and nr.x1 > sx0:
-                sx0 = max(sx0, nr.x1 + 0.5)
-            elif nr.x0 >= w_an.x1 - 1.5 and nr.x0 < sx1:
-                sx1 = min(sx1, (w_an.x1 + nr.x0) / 2.0)
-            elif n_cx > w_cx and nr.x0 > w_an.x0 + 2.0 and nr.x0 < sx1:
-                sx1 = min(sx1, nr.x0 - 0.5)
+            h_ov = min(w_an.x1, nr.x1) - max(w_an.x0, nr.x0)
+            if v_ov >= 0.30 * min(w_an.height, nr.height):
+                n_cx = (nr.x0 + nr.x1) / 2.0
+                if nr.x1 <= w_an.x0 + 1.5 and nr.x1 > sx0:
+                    sx0 = max(sx0, (nr.x1 + w_an.x0) / 2.0)
+                elif n_cx < w_cx and nr.x1 < w_an.x1 - 2.0 and nr.x1 > sx0:
+                    sx0 = max(sx0, nr.x1 + 0.5)
+                elif nr.x0 >= w_an.x1 - 1.5 and nr.x0 < sx1:
+                    sx1 = min(sx1, (w_an.x1 + nr.x0) / 2.0)
+                elif n_cx > w_cx and nr.x0 > w_an.x0 + 2.0 and nr.x0 < sx1:
+                    sx1 = min(sx1, nr.x0 - 0.5)
+            elif h_ov >= -2.0:
+                if nr.y1 <= w_an.y0 + 1.5 and nr.y1 > sy0:
+                    sy0 = max(sy0, (nr.y1 + w_an.y0) / 2.0)
+                elif nr.y0 >= w_an.y1 - 1.5 and nr.y0 < sy1:
+                    sy1 = min(sy1, (w_an.y1 + nr.y0) / 2.0)
 
     # First try measuring ink inside the word's own clamped window.
     ix0, iy0 = max(0, int(np.floor(sx0 * S))), max(0, int(np.floor(sy0 * S)))
@@ -990,11 +999,52 @@ def _fit_word_to_ink(
             return None
         tight_an = best_blob
     else:
-        # Remove isolated tiny noise pixels along the window perimeter via 1-px projection check.
-        rx0 = (ix0 + int(xs.min())) / S
-        ry0 = (iy0 + int(ys.min())) / S
-        rx1 = (ix0 + int(xs.max()) + 1) / S
-        ry1 = (iy0 + int(ys.max()) + 1) / S
+        # Filter connected components to reject ascenders/descenders or strokes bleeding
+        # in across the padded window perimeter from neighboring lines/words.
+        sub_h, sub_w = sub.shape
+        wx0 = w_an.x0 * S - ix0
+        wy0 = w_an.y0 * S - iy0
+        wx1 = w_an.x1 * S - ix0
+        wy1 = w_an.y1 * S - iy0
+        n_cc, _, stats, centroids = cv2.connectedComponentsWithStats(sub.astype(np.uint8), connectivity=8)
+        kept_boxes: list[tuple[int, int, int, int]] = []
+        for k in range(1, n_cc):
+            cx0, cy0, cw, ch, area = (int(stats[k, j]) for j in range(5))
+            cx1, cy1 = cx0 + cw, cy0 + ch
+            ccx, ccy = float(centroids[k][0]), float(centroids[k][1])
+            ov_x = max(0.0, min(cx1, wx1) - max(cx0, wx0))
+            ov_y = max(0.0, min(cy1, wy1) - max(cy0, wy0))
+            in_w = (ov_x * ov_y) / max(1.0, float(cw * ch))
+            if area <= 2 and in_w == 0.0:
+                continue
+            # Reject components entering through the top/bottom pad margin from adjacent lines.
+            if cy0 == 0 and (ccy < wy0 or ov_y < 0.25 * ch):
+                continue
+            if cy1 >= sub_h and (ccy > wy1 or ov_y < 0.25 * ch):
+                continue
+            # Reject components entering through the left/right pad margin from adjacent words.
+            if cx0 == 0 and (ccx < wx0 or ov_x < 0.25 * cw):
+                continue
+            if cx1 >= sub_w and (ccx > wx1 or ov_x < 0.25 * cw):
+                continue
+            # Reject stray marks strictly outside w_an in the vertical pad band unless horizontally inside.
+            if (cy1 <= wy0 - 1.0 or cy0 >= wy1 + 1.0) and ov_x <= 0.0:
+                continue
+            # Reject components strictly outside w_an vertically when clearly from another line.
+            if (cy1 <= wy0 - 0.5 or cy0 >= wy1 + 0.5) and area >= 4 and (cy0 == 0 or cy1 >= sub_h):
+                continue
+            kept_boxes.append((cx0, cy0, cx1, cy1))
+
+        if kept_boxes:
+            rx0 = (ix0 + min(b[0] for b in kept_boxes)) / S
+            ry0 = (iy0 + min(b[1] for b in kept_boxes)) / S
+            rx1 = (ix0 + max(b[2] for b in kept_boxes)) / S
+            ry1 = (iy0 + max(b[3] for b in kept_boxes)) / S
+        else:
+            rx0 = (ix0 + int(xs.min())) / S
+            ry0 = (iy0 + int(ys.min())) / S
+            rx1 = (ix0 + int(xs.max()) + 1) / S
+            ry1 = (iy0 + int(ys.max()) + 1) / S
         tight_an = pymupdf.Rect(rx0, ry0, rx1, ry1)
         # If tight ink touches an edge of w_an and is part of a single larger ink blob not claimed
         # by any neighbor, include the rest of that blob (clamped to neighbor midpoints).
@@ -1004,8 +1054,8 @@ def _fit_word_to_ink(
                     if not neighbor_rects_an or not any(
                         _overlap_over_min(b, nr) >= 0.25 or nr.intersects(b) for nr in neighbor_rects_an
                     ):
-                        if b.width <= max(w_an.width * 2.2, 80.0) and b.height <= max(w_an.height * 2.0, 28.0):
-                            clipped_b = pymupdf.Rect(max(sx0, b.x0), b.y0, min(sx1, b.x1), b.y1)
+                        if b.width <= max(w_an.width * 2.2, 80.0) and b.height <= max(w_an.height * 1.6, 24.0):
+                            clipped_b = pymupdf.Rect(max(sx0, b.x0), max(sy0, b.y0), min(sx1, b.x1), min(sy1, b.y1))
                             if not clipped_b.is_empty:
                                 tight_an = tight_an | clipped_b
                             break
@@ -1401,35 +1451,856 @@ def _render_plain_text(words: list[WordBox], page: pymupdf.Page) -> str:
     return "\n".join(" ".join(ln) for ln in lines)
 
 
+# ------------------------------------------------------------------ suggestion calibration & alignment
+_CLEAN_EDGE_PUNCT = "()[]{}「」『』.,;:!?\"'~·-—–%％¡¿"
+_GARBAGE_SYMBOLS = set("^|\\_~■•□★☆°π↓↑<>@#$`")
+_EMBEDDED_BAD_PUNCT = set("?&;:!^|\\_~■•□★☆°π↓↑<>\"`")
+_LATIN_VOWELS = set("aeiouyAEIOUYáéíóúýàèìòùâêîôûäëïöüãõåæœÁÉÍÓÚÝÀÈÌÒÙÂÊÎÔÛÄËÏÖÜÃÕÅÆŒ")
+_VALID_LATIN_ONSETS_2 = frozenset({
+    "bl", "br", "ch", "cl", "cr", "cz", "dr", "dw", "dz", "fl", "fr", "gh", "gl", "gn", "gr",
+    "gw", "kh", "kl", "kn", "kr", "kw", "mc", "ph", "pl", "pn", "pr", "ps", "pt", "qu", "rh",
+    "sc", "sh", "sk", "sl", "sm", "sn", "sp", "sq", "st", "sv", "sw", "sz", "th", "tr", "ts",
+    "tw", "vl", "vr", "wh", "wr", "zh", "zl",
+})
+_VALID_LATIN_ONSETS_3 = frozenset({
+    "chr", "phr", "sch", "scr", "shr", "sph", "spl", "spr", "squ", "str", "thr",
+})
+_BAD_LATIN_CODAS_2 = frozenset({
+    "cb", "fb", "gb", "jb", "kb", "pb", "tb", "vb", "wb", "zb",
+    "bc", "dc", "fc", "gc", "hc", "jc", "kc", "mc", "pc", "vc", "wc",
+    "cd", "fd", "hd", "kd", "pd", "td",
+    "sl", "jl", "kl", "vl", "zl", "jr", "kr", "vr", "zr",
+})
+_BAD_LATIN_SUBSTRS = (
+    "tlon", "flca", "ssifled", "elpt", "blne", "shlp", "blll", "bll", "mll", "fll",
+    "rll", "clng", "mbcr", "cdnd", "stlng", "iiy", "iil", "iuy", "iua", "aiu",
+    "dln", "tln", "tsl", "lll", "iii", "vvv", "uuu", "hhh", "kkk", "jjj", "qqq",
+    "www", "xxx", "zzz", "lmport", "lngot", "slmill", "slrail", "nr0", "b1l",
+)
+
+# Compact Korean administrative & core vocabulary stems for Hangul plausibility.
+_KOREAN_ADMIN_VOCAB = frozenset({
+    "정보", "보조금", "보조", "신청", "신청서", "행정", "행정안전부", "안전", "시행", "시행일자",
+    "규칙", "시행규칙", "조례", "법률", "법령", "규정", "기준", "서식", "별지", "별표", "목적",
+    "대상", "자격", "기간", "금액", "지원", "지원금", "지원금액", "사업", "사업비", "기관", "단체",
+    "법인", "주민", "등록", "번호", "등록번호", "주소", "성명", "대표", "대표자", "전화", "전화번호",
+    "일자", "날짜", "합계", "수량", "단가", "항목", "비고", "결과", "양호", "확인", "제출", "접수",
+    "교부", "환수", "공고", "모집", "안내", "안내문", "문의", "창업", "청년", "서울특별시", "특별시",
+    "광역시", "자치시", "자치도", "시장", "구청장", "도지사", "주지사", "장관", "국장", "과장", "팀장",
+    "검찰", "검찰청장", "소비자", "사기", "방지", "피해", "예방", "주의", "건강", "관리", "종류",
+    "확률", "다른", "만큼", "위한", "대한", "관한", "따른", "이상", "이하", "이내", "미만", "초과",
+    "경우", "때문", "모든", "어떤", "정말", "명예", "존경", "연장자", "노년기", "학대", "가족", "가정",
+    "지역", "사회", "국가", "공공", "민원", "서류", "증명", "허가", "신고", "승인", "통지", "결정",
+    "취소", "변경", "수정", "정정", "발급", "열람", "사본", "원본", "첨부", "별첨", "참조", "참고",
+    "유의", "사항", "내용", "개요", "방법", "절차", "일정", "장소", "시간", "비용", "예산", "결산",
+    "정산", "보고", "평가", "심사", "선정", "지정", "위임", "위임장", "동의", "서명", "날인", "직인",
+    "인감", "계좌", "은행", "입금", "지급", "납부", "면제", "감면", "환급", "공제", "세액", "소득",
+    "재산", "임대", "계약", "물품", "구매", "용역", "공사", "입찰", "낙찰", "견적", "명세", "명세표",
+    "내역", "목록", "현황", "통계", "자료", "문서", "공문", "시행문", "기안", "결재", "담당", "부서",
+    "위원", "위원회", "회의", "의결", "출석", "작성", "기재", "표시", "선택", "해당", "없음", "있음",
+    "가능", "불가", "필요", "중요", "기본", "일반", "특별", "임시", "정기", "수시", "상시", "전액",
+    "일부", "전체", "개별", "공동", "단독", "직접", "간접", "방문", "우편", "팩스", "이메일", "대한민국",
+    "정부", "센터", "협회", "재단", "조합", "회사", "기업", "연구소", "대학교", "학교", "병원", "복지",
+    "보험", "연금", "수당", "급여", "교육", "훈련", "취업", "고용", "근로", "임금", "노인", "장애인",
+    "여성", "아동", "청소년", "주거", "주택", "보증금", "대출", "이자", "원금", "상환", "보증", "담보",
+    "신용", "카드", "현금", "영수증", "계산서", "세금", "과태료", "수수료", "사용료", "이용료", "임대료",
+    "관리비", "운영비", "국비", "시비", "구비", "도비", "기부", "자선", "자선단체", "복권", "당첨",
+    "제품", "서비스", "비용", "부분", "대부분", "완전히", "빨리", "시간", "눈물", "값진", "관해서",
+    "말하는", "숨겨져", "안에서", "받을", "천대", "당치", "그러나", "사람", "인종", "커뮤니티",
+    "일리노이", "일리노이주", "노인국", "관내", "거주", "임용", "실적", "허위", "환수",
+})
+
+_KOREAN_PARTICLES = (
+    "에서는", "에게서", "으로부터", "로부터", "까지는", "부터는", "에게는", "으로는", "에는",
+    "에서", "에게", "까지", "부터", "으로", "보다", "처럼", "같이", "마다", "조차", "마저",
+    "밖에", "이나", "이며", "이고", "들은", "들이", "들을", "들의", "들에",
+    "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만", "뿐", "나", "들",
+)
+
+# Korean Hangul decomposition tables (Unicode U+AC00..U+D7A3)
+_CHOSEONG = (
+    "ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ", "ㅅ",
+    "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+)
+_JUNGSEONG = (
+    "ㅏ", "ㅐ", "ㅑ", "ㅒ", "ㅓ", "ㅔ", "ㅕ", "ㅖ", "ㅗ", "ㅘ",
+    "ㅙ", "ㅚ", "ㅛ", "ㅜ", "ㅝ", "ㅞ", "ㅟ", "ㅠ", "ㅡ", "ㅢ", "ㅣ",
+)
+_JONGSEONG = (
+    "", "ㄱ", "ㄲ", "ㄳ", "ㄴ", "ㄵ", "ㄶ", "ㄷ", "ㄹ", "ㄺ", "ㄻ", "ㄼ",
+    "ㄽ", "ㄾ", "ㄿ", "ㅀ", "ㅁ", "ㅂ", "ㅄ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+)
+
+# Visual character-confusion equivalence classes / pairs for OCR edits.
+_CHAR_CONFUSION_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("0", "O"), ("0", "o"), ("0", "D"), ("0", "Q"), ("0", "ㅇ"),
+    ("1", "l"), ("1", "I"), ("1", "|"), ("1", "i"), ("1", "ㅣ"), ("1", "!"),
+    ("2", "Z"), ("2", "z"), ("2", "?"),
+    ("5", "S"), ("5", "s"),
+    ("6", "G"), ("6", "b"),
+    ("8", "B"),
+    ("9", "g"), ("9", "q"),
+    ("I", "l"), ("l", "i"), ("I", "i"), ("I", ")"), ("I", "("), ("|", ")"), ("|", "("),
+    ("{", "("), ("[", "("), ("}", ")"), ("]", ")"),
+    (".", ","), (":", ";"), ("-", "_"),
+    ("C", "E"), ("C", "G"), ("C", "O"), ("c", "e"), ("c", "o"),
+    ("b", "h"), ("h", "n"), ("n", "u"), ("u", "v"), ("a", "o"), ("e", "o"),
+    ("r", "t"), ("t", "f"), ("f", "l"), ("J", "t"), ("J", "I"), ("L", "I"),
+})
+_MULTI_CHAR_CONFUSIONS: tuple[tuple[str, str], ...] = (
+    ("rn", "m"), ("m", "rn"),
+    ("cl", "d"), ("d", "cl"),
+    ("vv", "w"), ("w", "vv"),
+    ("li", "H"), ("H", "li"), ("li", "h"), ("h", "li"),
+    ("ii", "n"), ("ii", "u"), ("ii", "m"),
+    ("ri", "n"), ("nn", "m"), ("fl", "fi"), ("fi", "fl"),
+    ("Et", "D"), ("El", "D"), ("!)", "O"), ("n", "13"),
+)
+
+
+def _strip_clean_edge_punct(token: str) -> str:
+    return token.strip(_CLEAN_EDGE_PUNCT)
+
+
+def _has_hangul_jamo(s: str) -> bool:
+    return any(("\u3130" <= ch <= "\u318F") or ("\u1100" <= ch <= "\u11FF") for ch in s)
+
+
+def _is_hangul_syllable(ch: str) -> bool:
+    return "\uAC00" <= ch <= "\uD7A3"
+
+
+def _is_hanja(ch: str) -> bool:
+    return ("\u4E00" <= ch <= "\u9FFF") or ("\u3400" <= ch <= "\u4DBF")
+
+
+def _is_latin_letter(ch: str) -> bool:
+    return ch.isalpha() and ("LATIN" in unicodedata.name(ch, ""))
+
+
+def _is_ascii_letter(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+
+
+def _has_latin_diacritic(s: str) -> bool:
+    for ch in s:
+        if ch in ("¡", "¿"):
+            return True
+        if ord(ch) > 127 and _is_latin_letter(ch):
+            return True
+    return False
+
+
+def _strip_diacritics_ascii(s: str) -> str:
+    out: list[str] = []
+    for ch in s:
+        if ch == "¡":
+            out.append("i")
+            continue
+        if ch == "¿":
+            out.append("?")
+            continue
+        decomp = unicodedata.normalize("NFKD", ch)
+        out.append("".join(c for c in decomp if unicodedata.category(c) != "Mn"))
+    return "".join(out)
+
+
+def _str_edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + (0 if ca == cb else 1)))
+        prev = curr
+    return prev[-1]
+
+
+def hangul_jamo_distance(a: str, b: str) -> int:
+    """Decompose Hangul strings into `(choseong, jungseong, jongseong)` and return jamo edit distance."""
+    def decompose(s: str) -> list[str]:
+        out: list[str] = []
+        for ch in s:
+            code = ord(ch)
+            if 0xAC00 <= code <= 0xD7A3:
+                idx = code - 0xAC00
+                cho = idx // 588
+                jung = (idx % 588) // 28
+                jong = idx % 28
+                out.append(_CHOSEONG[cho])
+                out.append(_JUNGSEONG[jung])
+                if jong:
+                    out.append(_JONGSEONG[jong])
+            else:
+                out.append(ch)
+        return out
+
+    ja, jb = decompose(a), decompose(b)
+    if ja == jb:
+        return 0
+    if not ja:
+        return len(jb)
+    if not jb:
+        return len(ja)
+    prev = list(range(len(jb) + 1))
+    for i, ca in enumerate(ja, 1):
+        curr = [i]
+        for j, cb in enumerate(jb, 1):
+            curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + (0 if ca == cb else 1)))
+        prev = curr
+    return prev[-1]
+
+
+def is_korean_admin_word(token: str) -> bool:
+    """True when `token` (after stripping edge punctuation/particles) matches Korean admin/core vocab."""
+    core = _strip_clean_edge_punct(_norm_text(token))
+    if not core or not all(_is_hangul_syllable(ch) for ch in core):
+        return False
+    if core in _KOREAN_ADMIN_VOCAB:
+        return True
+    for part in _KOREAN_PARTICLES:
+        if len(core) > len(part) and core.endswith(part):
+            stem = core[:-len(part)]
+            if stem in _KOREAN_ADMIN_VOCAB:
+                return True
+            if len(stem) > 1 and stem.endswith("들") and stem[:-1] in _KOREAN_ADMIN_VOCAB:
+                return True
+    # Common compound check: prefix + suffix both in vocab (e.g. 행정안전부, 지방보조금).
+    if len(core) >= 4:
+        for cut in range(2, len(core) - 1):
+            if core[:cut] in _KOREAN_ADMIN_VOCAB and core[cut:] in _KOREAN_ADMIN_VOCAB:
+                return True
+    return False
+
+
+def token_script(token: str) -> str:
+    """Classify a token's primary script (`hangul`, `latin`, `digit`, `alnum_latin`, `alnum_hangul`, `hanja`, `mixed`, `symbol`, `empty`)."""
+    t = _norm_text(token)
+    if not t:
+        return "empty"
+    if _has_hangul_jamo(t):
+        return "symbol"
+    core = _strip_clean_edge_punct(t)
+    if not core:
+        return "empty"
+    if any(ch in _GARBAGE_SYMBOLS for ch in core):
+        return "symbol"
+
+    has_hangul = has_latin = has_digit = has_hanja = has_other = False
+    for ch in core:
+        if _is_hangul_syllable(ch):
+            has_hangul = True
+        elif _is_latin_letter(ch):
+            has_latin = True
+        elif ch.isdigit():
+            has_digit = True
+        elif _is_hanja(ch):
+            has_hanja = True
+        elif ch in ",.-/:()[]%％'\"":
+            continue
+        else:
+            has_other = True
+
+    if has_other:
+        return "symbol"
+    if has_hangul and (has_latin or has_hanja):
+        return "mixed"
+    if has_hanja and has_latin:
+        return "mixed"
+    if has_hangul:
+        return "alnum_hangul" if has_digit else "hangul"
+    if has_latin:
+        return "alnum_latin" if has_digit else "latin"
+    if has_hanja:
+        return "hanja"
+    if has_digit:
+        return "digit"
+    return "empty"
+
+
+def _has_mismatched_brackets(token: str) -> bool:
+    """True for mismatched bracket pairs like `991[85)-2`, `ITA991{88)-1,`, `{2)` or `):` tail."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    closing = {")": "(", "]": "[", "}": "{"}
+    stack: list[str] = []
+    for ch in token:
+        if ch in pairs:
+            stack.append(ch)
+        elif ch in closing:
+            if stack and stack[-1] != closing[ch]:
+                return True
+            if stack:
+                stack.pop()
+    # Unmatched internal opening bracket (e.g. `a(b` or `991(85` without closing).
+    if stack:
+        # Allow a single leading `(` on a prose token like `(See`, `(other`, `(ACCESSION`,
+        # except when the token also ends in a lookalike `I`/`l`/`|` like `(THRUI`.
+        if len(stack) == 1 and token.startswith("("):
+            if len(token) >= 4 and token[-1] in ("I", "|") and token[1:-1].isupper():
+                return True
+            return False
+        return True
+    # Trailing `):` or `):.` after non-matching word like `위한):`
+    if "):" in token and "(" not in token:
+        return True
+    return False
+
+
+def _latin_orthography_penalty(core: str) -> float:
+    """Compute orthographic penalty in [0.0, 0.6] for a pure-Latin word core (no digits)."""
+    # Strip internal hyphens/apostrophes/dots (e.g. `URBANA-CHAMPAIGN`, `U.S.`, `turers'`).
+    parts = [p for p in re.split(r"[-'.]", core) if p]
+    if not parts:
+        return 0.0
+    worst = 0.0
+    for p in parts:
+        if len(p) <= 1:
+            continue
+        # Mixed internal case: allow all-lower, all-upper, Title-case, or `McXxx`/`pH`.
+        is_lower = p.islower()
+        is_upper = p.isupper()
+        is_title = len(p) >= 2 and p[0].isupper() and p[1:].islower()
+        is_mc = len(p) >= 4 and p[:2] == "Mc" and p[2].isupper() and p[3:].islower()
+        if not (is_lower or is_upper or is_title or is_mc):
+            worst = max(worst, 0.50)
+
+        low = p.lower()
+        # All-consonant tokens of length >= 4 (e.g. `VSVN`, `PCGC`, `KRTN`).
+        if len(low) >= 4 and not any(ch in _LATIN_VOWELS for ch in low):
+            worst = max(worst, 0.50)
+
+        # Short ALL-CAPS acronyms (<= 5 chars like `NASA`, `TSUSA`, `U.S.`, `TIPS`, `AFB`) skip onset/coda checks.
+        if is_upper and len(p) <= 5:
+            continue
+
+        # Leading consonant clusters (English/European phonotactics).
+        if len(low) >= 4:
+            c_run = 0
+            while c_run < len(low) and low[c_run] not in _LATIN_VOWELS:
+                c_run += 1
+            if c_run == 2 and low[:2] not in _VALID_LATIN_ONSETS_2:
+                worst = max(worst, 0.45)
+            elif c_run == 3 and low[:3] not in _VALID_LATIN_ONSETS_3:
+                worst = max(worst, 0.45)
+            elif c_run >= 4:
+                worst = max(worst, 0.50)
+
+        # Trailing impossible 2-consonant codas (e.g. `Researcb`, `mentsl`).
+        if len(low) >= 4 and low[-2:] in _BAD_LATIN_CODAS_2:
+            worst = max(worst, 0.40)
+
+        # Impossible internal OCR letter sequences (`tlon`, `flca`, `elpt`, `blne`, `bll`, ...).
+        if len(low) >= 4:
+            for bad in _BAD_LATIN_SUBSTRS:
+                if bad in low:
+                    worst = max(worst, 0.45)
+                    break
+    return worst
+
+
+def token_plausibility(token: str) -> float:
+    """Score a token's structural & linguistic plausibility in `[0.0, 1.0]`.
+
+    High (>= 0.85): clean Korean/Latin word, valid number, date, or structured code.
+    Low  (<= 0.55): OCR noise, mixed case, digit-in-word, mixed script, broken brackets,
+                    impossible consonant clusters, or trailing dot-leaders.
+    """
+    t = _norm_text(token)
+    if not t:
+        return 0.0
+    if any(unicodedata.category(ch)[0] == "C" for ch in t):
+        return 0.0
+    if _has_hangul_jamo(t):
+        return 0.15
+
+    score = 1.0
+    core = _strip_clean_edge_punct(t)
+    if not core:
+        # Pure punctuation token (e.g. `.`, `-`, `,`)
+        if any(ch in _GARBAGE_SYMBOLS for ch in t):
+            return 0.15
+        return max(0.0, min(1.0, 0.70 if len(t) == 1 and t in ".,;:!?-()[]" else 0.25))
+
+    # Count distinct OCR garbage characters ONCE (avoid double-counting a single stray symbol).
+    n_garbage = sum(
+        1 for i, ch in enumerate(t)
+        if ch in _GARBAGE_SYMBOLS or (ch in _EMBEDDED_BAD_PUNCT and 0 < i < len(t) - 1)
+    )
+    if n_garbage == 1:
+        score -= 0.50
+    elif n_garbage >= 2:
+        score -= 0.85
+
+    # Mismatched / corrupted brackets
+    if _has_mismatched_brackets(t):
+        score -= 0.45
+
+    # Trailing multiple dots (table dot-leaders: `strip...`, `wire..`, `products.....`)
+    if re.search(r"\.{2,}$", t):
+        score -= 0.40
+
+    # Stray doubled apostrophe (`tion''`, `''21,503`), doubled question/punct (`statio??.`),
+    # leading colon (`:4S163`), or trailing apostrophe on ALL-CAPS (`BUENA'`)
+    if "''" in t or "??" in t or "?." in t or "?," in t or t.startswith((":", "'")) or (t.startswith('"') and not t.endswith('"')):
+        score -= 0.45
+    if t.endswith("'") and len(t) >= 2 and t[:-1].isupper():
+        score -= 0.35
+
+    # Embedded sentence punctuation inside an alphabetic word (e.g. `No.24._`, `a,b`)
+    if re.search(r"[A-Za-z가-힣][,;:!?\.\^]+[A-Za-z가-힣]", core):
+        # Allow legitimate dotted abbreviations (`U.S.`, `U.S.A.`, `D.C.`, `c.3`, `No.24`, `p.m.`, `e.g.`, `이.슈라이버`)
+        if not re.fullmatch(r"(?:[A-Za-z]\.)+[A-Za-z]?|[A-Za-z]{1,3}\.\d+", core):
+            if n_garbage == 0:
+                score -= 0.35
+
+    script = token_script(t)
+    if script == "symbol":
+        if n_garbage == 0:
+            score -= 0.55
+    elif script == "mixed":
+        score -= 0.55
+    elif script == "hangul":
+        if score >= 0.85 and is_korean_admin_word(t):
+            score = min(1.0, score + 0.05)
+    elif script == "latin":
+        # Check for `U.s.` style mixed case in dotted abbreviations (`U.S.` OK, `U.s.` bad).
+        if re.fullmatch(r"[A-Z]\.[a-z]\.?", t.strip(",")):
+            score -= 0.45
+        score -= _latin_orthography_penalty(core)
+    elif script == "digit":
+        # Check clean numeric formats: integer, thousands comma, decimal, year, hyphenated range/phone, date.
+        if re.fullmatch(r"\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+){1,2}|\d+(?:[-/:~]\d+)+", core):
+            # Invalid comma grouping like `25,00000` or `12,34,000`
+            if "," in core:
+                int_p = core.partition(".")[0]
+                groups = int_p.split(",")
+                if not (1 <= len(groups[0]) <= 3) or any(len(g) != 3 for g in groups[1:]):
+                    score -= 0.45
+        elif "," in core or "." in core:
+            # Leading comma like `,026` or `,915` or weird punctuation in number
+            score -= 0.45
+    elif script == "alnum_latin":
+        # Distinguish clean structured codes (`X-991`, `D-1363`, `145-X`, `ITA991(88)-1`, `ISO9001`,
+        # `10-foot`, `c.3`, `pH8.5`, `1987`) from digit-in-word OCR corruptions (`1NGOT`, `198S`,
+        # `2Inventories`, `b1llet5`, `domest1s`, `1ngot`, `fo5`, `i4s-x`, `1Ta99l`, `072M3`, `N65-3.0189`).
+        clean_code = bool(
+            re.fullmatch(r"[A-Z]{1,4}\d{0,4}-\d{1,5}[A-Z]?", core)  # X-991, D-1363, F3-1955, N65-30189
+            or re.fullmatch(r"\d{1,5}-[A-Z]{1,3}", core)           # 145-X
+            or re.fullmatch(r"[A-Z]{2,5}\d{2,5}(?:\(\d{2,4}\)-\d{1,3})?", core)  # ISO9001, ITA991(88)-1
+            or re.fullmatch(r"\d{1,4}-[a-z]{2,10}", core)          # 10-foot
+            or re.fullmatch(r"[a-z]\.\d+", core)                   # c.3
+            or re.fullmatch(r"\d+(?:st|nd|rd|th|ml|mg|kg|km|cm|mm|px|pt|dpi|Hz|kHz|MHz)", core)
+            or re.fullmatch(r"pH\d+(?:\.\d+)?", core)
+        )
+        if not clean_code:
+            # Penalize digit glued into a word or letter glued into digits.
+            has_low = any("a" <= ch <= "z" for ch in core)
+            has_up = any("A" <= ch <= "Z" for ch in core)
+            if has_low and has_up:
+                score -= 0.50  # e.g. `2Inventories`, `1Ta99l`, `NAsl`, `FlgH7`, `2Source`
+            elif re.search(r"[0-9][A-Za-z]{2,}|[A-Za-z]{2,}[0-9]|[0-9]{2,}[A-Za-z]|[A-Za-z][0-9]{2,}", core):
+                # Allow short 2-char codes like `1Y`? Still lower than clean prose so never auto-inserted blindly.
+                score -= 0.45
+            else:
+                score -= 0.30
+    elif script == "alnum_hangul":
+        # Clean Korean numeric phrase (`제1조`, `2026년`, `12,340,000원`, `50개팀`, `제2026-105호`)
+        if not re.fullmatch(r"[제별지표]*\d+(?:[.,\-]\d+)*[가-힣()]*", core):
+            score -= 0.30
+
+    # Extra check for leading comma/dot in edge punct (`t` starts with `,` like `,026`, `,915`)
+    if t.startswith(",") or t.startswith("'") or t.endswith("'") and not t.endswith("s'"):
+        score -= 0.35
+
+    return round(max(0.0, min(1.0, score)), 4)
+
+
+def is_diacritic_regression(current: str, suggested: str) -> bool:
+    """True when `suggested` strips/corrupts Latin diacritics present in `current` or adds bogus accents."""
+    cur = _norm_text(current)
+    sug = _norm_text(suggested)
+    if not cur or not sug or cur == sug:
+        return False
+    cur_dia = _has_latin_diacritic(cur)
+    sug_dia = _has_latin_diacritic(sug)
+    if cur_dia:
+        # Korean PP-OCRv5 does not model Spanish/European diacritics reliably:
+        # if ASCII skeletons are identical or within 1 edit, stripping/changing accents is a regression.
+        if _str_edit_distance(_strip_diacritics_ascii(cur).lower(), _strip_diacritics_ascii(sug).lower()) <= 1:
+            return True
+    if not cur_dia and sug_dia and cur.isascii():
+        # Introducing a stray accented Latin char onto an ASCII/digit token (`546,` -> `s4é,`, `10` -> `1ó`)
+        return True
+    return False
+
+
+def _is_leader_or_punct_noise_addition(current: str, suggested: str) -> bool:
+    """True when `suggested` merely appends table dot-leaders or stray punctuation to a clean word."""
+    cur = _norm_text(current)
+    sug = _norm_text(suggested)
+    if not cur or not sug or cur == sug:
+        return False
+    # Appending multiple dots (`strip` -> `strip...`, `quarter.` -> `quarter..`, `wire` -> `wire..`)
+    if re.search(r"\.{2,}$", sug) and sug.rstrip(".") == cur.rstrip("."):
+        return True
+    # Appending stray apostrophe or single period onto an already-clean Latin word (`BUENA` -> `BUENA'`,
+    # `shipments` -> `shipments'`, `products` -> `products.`, `Other` -> `Other.`).
+    # Keep Korean sentence-ending period (`한다` -> `한다.`) for human review!
+    if token_script(cur) == "latin":
+        if sug == cur + "'" or sug == cur + ".":
+            return True
+        # Changing trailing hyphenation `-` into `,` or `.` (`ship-` -> `ship,`, `consump-` -> `consump,`)
+        if cur.endswith("-") and len(cur) >= 3 and sug[:-1] == cur[:-1] and sug[-1] in (",", "."):
+            return True
+    return False
+
+
+def is_confusion_edit(current: str, suggested: str) -> bool:
+    """True when `current` -> `suggested` is explained by known OCR visual character confusions."""
+    cur = _norm_text(current)
+    sug = _norm_text(suggested)
+    if not cur or not sug or cur == sug:
+        return False
+
+    # Same-length character-by-character confusion check (all differing positions are confusable).
+    if len(cur) == len(sug):
+        diffs = [(a, b) for a, b in zip(cur, sug) if a != b]
+        if 1 <= len(diffs) <= 3:
+            if all((a, b) in _CHAR_CONFUSION_PAIRS or (b, a) in _CHAR_CONFUSION_PAIRS or a.lower() == b.lower()
+                   for a, b in diffs):
+                return True
+
+    # Hangul jamo confusion (1-2 jamo difference on equal-length Hangul words).
+    if token_script(cur) == "hangul" and token_script(sug) == "hangul" and len(cur) == len(sug):
+        if 1 <= hangul_jamo_distance(cur, sug) <= 2:
+            return True
+
+    # Multi-character visual substitutions (`rn`<->`m`, `cl`<->`d`, `li`<->`H`, `Et`<->`D`, etc.),
+    # testing every occurrence of `src` in `cur` (e.g. second `H` in `HolHnger` -> `Hollinger`).
+    for src, dst in _MULTI_CHAR_CONFUSIONS:
+        start = 0
+        while True:
+            pos = cur.find(src, start)
+            if pos < 0:
+                break
+            if cur[:pos] + dst + cur[pos + len(src):] == sug:
+                return True
+            start = pos + 1
+
+    # Stripping stray leading/trailing OCR noise symbols (`|En` -> `En`, `위한):` -> `위한`, `REPORTS>^` -> `REPORTS`).
+    if sug == cur.strip("|\\^>~):;•■") and len(sug) >= 2:
+        return True
+
+    return False
+
+
+def evaluate_disagree_suggestion(
+    current: str,
+    suggested: str,
+    *,
+    conf: float,
+    min_char_conf: float | None,
+    one_to_one: bool,
+) -> tuple[str, bool]:
+    """Calibrate a re-OCR disagreement item.
+
+    Returns `(action, auto_acceptable)` where `action` is `"keep"` or `"drop"`.
+    Items that are clearly worse than `current` are dropped; uncertain items are kept
+    for human review (`auto_acceptable=False`); only high-confidence, plausible,
+    token-aligned improvements pass `auto_acceptable=True`.
+    """
+    cur = _norm_text(current)
+    sug = _norm_text(suggested)
+    if not cur or not sug or cur == sug:
+        return "drop", False
+
+    # 1. Drop clear regressions (diacritic stripping, dot-leaders, stray punct additions).
+    if is_diacritic_regression(cur, sug):
+        return "drop", False
+    if _is_leader_or_punct_noise_addition(cur, sug):
+        return "drop", False
+
+    p_cur = token_plausibility(cur)
+    p_sug = token_plausibility(sug)
+    s_cur = token_script(cur)
+    s_sug = token_script(sug)
+    len_cur = max(1, len(cur))
+    len_sug = len(sug)
+    len_ratio = len_sug / len_cur
+
+    # 2. Drop merged-neighbor explosions on clean tokens / punctuation (e.g. `.` -> `않습니다.있습니다.`).
+    if not one_to_one and (len_sug > max(2 * len_cur, len_cur + 4) or len_ratio > 2.2):
+        if p_cur >= 0.65 or _is_punct_only(cur):
+            return "drop", False
+        return "keep", False
+
+    # 3. Never "improve" a token into a clearly lower-plausibility one.
+    if p_cur >= 0.80 and p_sug <= p_cur - 0.15:
+        return "drop", False
+    if p_sug < 0.45 and p_sug < p_cur - 0.05:
+        return "drop", False
+    # Never turn a pure digit token into a letter/mixed token (`1985` -> `198S`, `1.` -> `l.`).
+    if s_cur == "digit" and s_sug != "digit":
+        return "drop", False
+    # Never turn a clean Latin word into digit-prefixed/mixed garble (`Inventories` -> `2Inventories`).
+    if s_cur == "latin" and p_cur >= 0.80 and s_sug in ("alnum_latin", "digit", "mixed", "symbol"):
+        return "drop", False
+    # Never degrade balanced clean Latin word by changing case to mixed/lowercase on acronyms (`U.S.` -> `U.s.`).
+    if p_cur >= 0.85 and p_sug < 0.60:
+        return "drop", False
+
+    # --- Beyond this point, item is at least kept for human review; check auto_acceptable bar ---
+    if not one_to_one:
+        return "keep", False
+
+    # Length ratio bounds (strict token-level alignment).
+    len_ok = (0.65 <= len_ratio <= 1.55) or (p_cur <= 0.55 and abs(len_sug - len_cur) <= 2)
+    if not len_ok:
+        return "keep", False
+
+    # High re-OCR confidence with strict minimum character score.
+    mc = conf if min_char_conf is None else min_char_conf
+    if conf < 0.94 or mc < 0.82:
+        return "keep", False
+
+    # Suggested token must itself be genuinely high-plausibility (never auto-accept flawed suggestions).
+    if p_sug < 0.85:
+        return "keep", False
+
+    # Anti-pattern: never turn a footnote caret/quote artifact (`billet^`, `ments^`, `merchandise'`) into a letter.
+    if cur.endswith(("^", "'")) and not sug.endswith(("^", "'")) and len(sug) == len(cur) and sug[-1].isalpha():
+        return "keep", False
+    # Anti-pattern: never auto-accept pure case-only flip on an already-clean Latin word (`Ingot`->`ingot`, `(See`->`(see`).
+    if p_cur >= 0.80 and cur.lower() == sug.lower():
+        return "keep", False
+    # Anti-pattern: never auto-accept standalone single-letter <-> digit (`B` -> `8`).
+    if len(cur) == 1 and len(sug) == 1 and cur.isalpha() and sug.isdigit():
+        return "keep", False
+
+    # Path A: Structured thousands-separator dot -> comma fix (`12.100` -> `12,100`, `16.611` -> `16,611`).
+    if re.fullmatch(r"\d{1,3}\.\d{3}", cur) and sug == cur.replace(".", ",") and conf >= 0.95 and mc >= 0.90:
+        return "keep", True
+
+    # Path B: Corrupted / low-plausibility layer token -> clean high-plausibility token (plausibility margin).
+    if p_cur <= 0.55 and (p_sug - p_cur) >= 0.32:
+        same_script = (s_cur == s_sug) or (s_cur in ("latin", "alnum_latin", "symbol") and s_sug in ("latin", "alnum_latin")) or (
+            s_cur in ("digit", "alnum_latin", "symbol") and s_sug == "digit"
+        )
+        if same_script:
+            # Require character-confusion edit justification unless `cur` is severe multi-symbol noise.
+            if is_confusion_edit(cur, sug) or (p_cur <= 0.20 and conf >= 0.99 and mc >= 0.95):
+                return "keep", True
+        elif p_cur <= 0.35 and conf >= 0.98 and mc >= 0.95 and s_sug in ("hangul", "latin", "digit"):
+            # Layer token was unreadable cross-script noise (`:4S163` -> `TIPS`, `위한):` -> `위한`).
+            return "keep", True
+
+    # Path C: Korean Hangul-to-Hangul visual confusion fix (`정호`->`정보`, `다론`->`다른`, `행정안진부`->`행정안전부`).
+    if s_cur == "hangul" and s_sug == "hangul" and len(cur) == len(sug) and len(cur) >= 2:
+        jdist = hangul_jamo_distance(cur, sug)
+        if 1 <= jdist <= 2:
+            cur_known = is_korean_admin_word(cur)
+            sug_known = is_korean_admin_word(sug)
+            if sug_known and not cur_known and conf >= 0.94 and mc >= 0.85:
+                return "keep", True
+            if not cur_known and jdist == 1 and conf >= 0.99 and mc >= 0.95:
+                return "keep", True
+
+    return "keep", False
+
+
+def _internal_ink_gap_ratio(rect_an: pymupdf.Rect, analysis: PageAnalysis) -> float:
+    """Return widest internal blank vertical column inside `rect_an` divided by its height.
+
+    Detects when OCR glued two visually space-separated words into one spaceless token
+    (e.g. `집 수리` read as `집수리`, or `KOREAN 자선단체` read as `KOREAN자선단체`).
+    """
+    S = fields_mod.S
+    H, W = analysis.text_ink.shape
+    x0 = max(0, int(np.floor(rect_an.x0 * S)))
+    y0 = max(0, int(np.floor(rect_an.y0 * S)))
+    x1 = min(W, int(np.ceil(rect_an.x1 * S)))
+    y1 = min(H, int(np.ceil(rect_an.y1 * S)))
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    sub = analysis.text_ink[y0:y1, x0:x1]
+    col_has = sub.any(axis=0)
+    nz = np.flatnonzero(col_has)
+    if nz.size < 2:
+        return 0.0
+    col_has = col_has[nz[0]:nz[-1] + 1]
+    max_run = cur_run = 0
+    for has_ink in col_has:
+        if not has_ink:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    return (max_run / S) / max(1.0, rect_an.height)
+
+
+def evaluate_missing_text_suggestion(
+    suggested: str,
+    bbox_disp: pymupdf.Rect,
+    reocr_bbox_disp: pymupdf.Rect,
+    *,
+    conf: float,
+    min_char_conf: float | None,
+    internal_gap_ratio: float | None = None,
+) -> tuple[str, bool]:
+    """Calibrate an unmatched re-OCR `missing_text` item -> `(action, auto_acceptable)`."""
+    sug = _norm_text(suggested)
+    if not sug or _is_punct_only(sug):
+        return "drop", False
+
+    p_sug = token_plausibility(sug)
+    s_sug = token_script(sug)
+    mc = conf if min_char_conf is None else min_char_conf
+
+    # Drop obvious low-confidence symbol garbage (`**_3`, `1↓`, `.sçp`).
+    if conf < 0.60 and p_sug < 0.40:
+        return "drop", False
+
+    # Auto-accept requires clean script, high plausibility, high char confidence, and horizontal geometry.
+    if conf < 0.96 or mc < 0.90:
+        return "keep", False
+    if p_sug < 0.88:
+        return "keep", False
+    if s_sug not in ("hangul", "latin", "digit", "alnum_latin", "alnum_hangul"):
+        return "keep", False
+    # Reject ambiguous Dewey/LC-style 4+ digit decimals (`1364.163` vs `I364.163`) from auto-accept.
+    if re.fullmatch(r"\d{4,}\.\d{3,}", sug):
+        return "keep", False
+    # Reject spaceless Hangul tokens spanning a wide visible word space (RapidOCR merged two words,
+    # e.g. `집 수리` -> `집수리`; ignores uniformly letter-spaced Latin display headers like `N A S A`).
+    if s_sug == "hangul" and len(sug) >= 3 and " " not in sug and internal_gap_ratio is not None and internal_gap_ratio >= 0.36:
+        return "keep", False
+
+    # Guard against 90-degree rotated/vertical text (RapidOCR runs horizontal-only with use_cls=False).
+    for r in (bbox_disp, reocr_bbox_disp):
+        aspect = r.height / max(1.0, r.width)
+        if len(sug) >= 2 and aspect > 1.25:
+            return "keep", False
+        if len(sug) == 1 and not sug.isdigit() and aspect > 1.9:
+            return "keep", False
+
+    return "keep", True
+
+
+def _has_clean_vertical_ink_margin(rect_an: pymupdf.Rect, analysis: PageAnalysis, margin_pt: float = 1.2) -> bool:
+    """True when the band just above and below `rect_an` is not bleeding directly into adjacent-line ink."""
+    S = fields_mod.S
+    H, W = analysis.text_ink.shape
+    x0 = max(0, int(np.floor((rect_an.x0 + 0.5) * S)))
+    x1 = min(W, int(np.ceil((rect_an.x1 - 0.5) * S)))
+    if x1 <= x0:
+        return True
+    m_px = max(2, int(round(margin_pt * S)))
+    y_top = max(0, int(np.floor(rect_an.y0 * S)))
+    y_bot = min(H, int(np.ceil(rect_an.y1 * S)))
+    # Check 1-px outer boundary just beyond the 0.4 pt breathing margin.
+    top_band = analysis.text_ink[max(0, y_top - m_px):y_top, x0:x1]
+    bot_band = analysis.text_ink[y_bot:min(H, y_bot + m_px), x0:x1]
+    if top_band.size and float(top_band.mean()) > 0.08:
+        return False
+    if bot_band.size and float(bot_band.mean()) > 0.08:
+        return False
+    return True
+
+
+def is_box_mismatch_auto_safe(
+    lw_text: str,
+    lw_rect_an: pymupdf.Rect,
+    ink_rect_an: pymupdf.Rect,
+    *,
+    analysis: PageAnalysis,
+    neighbors_an: list[pymupdf.Rect],
+    matched_ocr: list[WordBox],
+    one_to_one: bool,
+    split_agreed: bool,
+    lw_bbox: list[float],
+    ink_bbox: pymupdf.Rect,
+) -> bool:
+    """True only when a `box_mismatch` ink refit is verified safe for `auto_acceptable=True`."""
+    if abs(ink_bbox.width * ink_bbox.height) < 12.0:
+        return False
+    if token_plausibility(lw_text) < 0.70:
+        return False
+    # Require re-OCR confirmation of the text (blocks speckles, punch dots, and vertical debris).
+    if not matched_ocr:
+        return False
+    ocr_joined = _norm_text("".join(w.text for w in matched_ocr))
+    if not (split_agreed or ocr_joined == _norm_text(lw_text)):
+        return False
+    # Never overlap a neighbor word or expand vertically onto adjacent lines.
+    if any(_overlap_over_min(ink_rect_an, nr) >= 0.15 for nr in neighbors_an):
+        return False
+    if ink_rect_an.height > max(1.38 * lw_rect_an.height, lw_rect_an.height + 3.5):
+        return False
+    if not _has_clean_vertical_ink_margin(ink_rect_an, analysis):
+        return False
+
+    lw_area = max(1.0, abs(lw_rect_an.width * lw_rect_an.height))
+    ink_area = abs(ink_rect_an.width * ink_rect_an.height)
+    # Case 1: Bloated layer box cleanly shrinking onto its own ink (e.g. table cells, padded boxes).
+    if _overlap_over_min(ink_rect_an, lw_rect_an) >= 0.80 and ink_area <= 0.88 * lw_area:
+        return True
+    # Case 2: Severely disjoint layer box verified by tight 1-to-1 re-OCR alignment.
+    # Minor 2-3 pt font-baseline shifts common in third-party OCR layers stay in human review.
+    if one_to_one and len(matched_ocr) == 1 and rect_iou(lw_bbox, ink_bbox) < 0.20:
+        r_box = matched_ocr[0].bbox
+        if rect_iou(ink_bbox, r_box) >= max(0.65, rect_iou(lw_bbox, r_box) + 0.25):
+            return True
+    return False
+
+
 # ------------------------------------------------------------------ word alignment & scan()
 def _align_words(
     layer: list[WordBox],
     reocr: list[WordBox],
     page: pymupdf.Page,
-) -> tuple[dict[int, list[int]], set[int], set[int]]:
-    """Align existing layer words with re-OCR words using same-line connected components.
+) -> tuple[dict[int, list[int]], set[int], set[int], set[int]]:
+    """Align existing layer words with re-OCR words using strict same-line token matching.
 
-    Returns `(layer_to_reocr, matched_reocr, split_agreed_layer)` where
-    `split_agreed_layer` contains layer indices whose characters agree with
-    re-OCR once tokenization splits/merges along the same line are reconciled.
+    Returns `(layer_to_reocr, matched_reocr, split_agreed_layer, one_to_one_layer)` where:
+    - `split_agreed_layer` contains layer indices whose characters agree with re-OCR once
+      same-line tokenization splits/merges are reconciled.
+    - `one_to_one_layer` contains layer indices with a clean, mutual 1-to-1 geometric match
+      to a single re-OCR token (never merging neighboring words or adjacent lines).
     """
     rot = page.rotation_matrix
     ldisp = [pymupdf.Rect(w.bbox) * rot for w in layer]
     rdisp = [pymupdf.Rect(w.bbox) * rot for w in reocr]
 
+    def _h_iou(a: pymupdf.Rect, b: pymupdf.Rect) -> float:
+        ov = max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0))
+        un = max(a.x1, b.x1) - min(a.x0, b.x0)
+        return ov / un if un > 1e-6 else 0.0
+
     l_adj: dict[int, list[int]] = {li: [] for li in range(len(layer))}
     r_adj: dict[int, list[int]] = {ri: [] for ri in range(len(reocr))}
     for li, lr in enumerate(ldisp):
+        lcy = (lr.y0 + lr.y1) / 2.0
         for ri, rr in enumerate(rdisp):
             v_ov = min(lr.y1, rr.y1) - max(lr.y0, rr.y0)
             min_h = max(1.0, min(lr.height, rr.height))
-            if v_ov < 0.30 * min_h:
+            max_h = max(1.0, max(lr.height, rr.height))
+            rcy = (rr.y0 + rr.y1) / 2.0
+            if v_ov < 0.42 * min_h:
+                continue
+            if abs(lcy - rcy) > 0.50 * max_h:
                 continue
             h_ov = min(lr.x1, rr.x1) - max(lr.x0, rr.x0)
             iou = rect_iou(lr, rr)
             ovm = _overlap_over_min(lr, rr)
-            # Link tokens sharing even a single-character boundary (~2 pt) on the same line
-            # so word-split shifts between layer and re-OCR merge into one component.
+            # Link tokens sharing a genuine horizontal overlap on the same visual line.
             if h_ov >= min(2.0, 0.25 * min(lr.width, rr.width)) or iou >= 0.20 or ovm >= 0.45:
                 l_adj[li].append(ri)
                 r_adj[ri].append(li)
@@ -1437,6 +2308,7 @@ def _align_words(
     l2r: dict[int, list[int]] = {}
     matched_r: set[int] = set()
     split_agreed: set[int] = set()
+    one_to_one: set[int] = set()
     seen_l: set[int] = set()
     seen_r: set[int] = set()
 
@@ -1469,44 +2341,132 @@ def _align_words(
         l_joined = _norm_text("".join(layer[li].text for li in comp_l)).replace(" ", "")
         r_joined = _norm_text("".join(reocr[ri].text for ri in comp_r)).replace(" ", "")
 
-        if len(comp_l) == 1:
-            li = comp_l[0]
-            l2r[li] = comp_r
+        # Single layer token <-> single re-OCR token component.
+        if len(comp_l) == 1 and len(comp_r) == 1:
+            li, ri = comp_l[0], comp_r[0]
+            lr, rr = ldisp[li], rdisp[ri]
+            l2r[li] = [ri]
+            w_ratio = rr.width / max(1.0, lr.width)
+            h_ratio = rr.height / max(1.0, lr.height)
+            hiou = _h_iou(lr, rr)
+            iou = rect_iou(lr, rr)
+            ovm = _overlap_over_min(lr, rr)
+            if ((0.52 <= w_ratio <= 1.95 or abs(rr.width - lr.width) <= 7.0)
+                    and h_ratio <= 2.2
+                    and (iou >= 0.28 or (hiou >= 0.55 and ovm >= 0.50))):
+                one_to_one.add(li)
             if l_joined == r_joined:
                 split_agreed.add(li)
             continue
 
+        # Exact same-line agreement once word-split differences are reconciled.
         if l_joined == r_joined:
             for li in comp_l:
                 l2r[li] = sorted(l_adj[li], key=lambda ri: rdisp[ri].x0)
                 split_agreed.add(li)
             continue
 
-        # Multi-word component with a real textual difference: match clean 1-to-1 spans
-        # where geometry aligns, and avoid flagging tokens that are intact substrings.
+        # 1 layer word vs multiple re-OCR words (never concatenate unrelated neighbors into a 1-to-1 match).
+        if len(comp_l) == 1:
+            li = comp_l[0]
+            lr = ldisp[li]
+            best_ri = max(comp_r, key=lambda ri: _h_iou(lr, rdisp[ri]) + 0.5 * rect_iou(lr, rdisp[ri]))
+            rr = rdisp[best_ri]
+            # Check if a single dominant re-OCR token covers this word (others are tiny edge overlaps).
+            second_substantial = any(
+                ri != best_ri
+                and max(0.0, min(lr.x1, rdisp[ri].x1) - max(lr.x0, rdisp[ri].x0)) >= 0.25 * lr.width
+                and rdisp[ri].width >= 0.25 * lr.width
+                for ri in comp_r
+            )
+            w_ratio = rr.width / max(1.0, lr.width)
+            if (not second_substantial
+                    and (0.55 <= w_ratio <= 1.85 or abs(rr.width - lr.width) <= 6.0)
+                    and rr.height / max(1.0, lr.height) <= 2.2
+                    and (rect_iou(lr, rr) >= 0.32 or _h_iou(lr, rr) >= 0.60)):
+                l2r[li] = [best_ri]
+                one_to_one.add(li)
+                if _norm_text(layer[li].text).replace(" ", "") == _norm_text(reocr[best_ri].text).replace(" ", ""):
+                    split_agreed.add(li)
+            else:
+                # Only keep re-OCR tokens genuinely within lr's horizontal span.
+                kept = [
+                    ri for ri in comp_r
+                    if max(0.0, min(lr.x1, rdisp[ri].x1) - max(lr.x0, rdisp[ri].x0)) >= 0.35 * min(lr.width, rdisp[ri].width)
+                ]
+                l2r[li] = kept or [best_ri]
+            continue
+
+        # Multi-word component with textual disagreement: identify strict mutual 1-to-1 matches first.
+        best_r_for_l: dict[int, int] = {}
         for li in comp_l:
-            cand = sorted(l_adj[li], key=lambda ri: rdisp[ri].x0)
-            l2r[li] = cand
+            lr = ldisp[li]
+            best_r_for_l[li] = max(l_adj[li], key=lambda ri: _h_iou(lr, rdisp[ri]) + 0.5 * rect_iou(lr, rdisp[ri]))
+        best_l_for_r: dict[int, int] = {}
+        for ri in comp_r:
+            rr = rdisp[ri]
+            best_l_for_r[ri] = max(r_adj[ri], key=lambda li: _h_iou(ldisp[li], rr) + 0.5 * rect_iou(ldisp[li], rr))
+
+        claimed_r: set[int] = set()
+        for li in comp_l:
+            ri = best_r_for_l[li]
+            if best_l_for_r.get(ri) != li:
+                continue
+            lr, rr = ldisp[li], rdisp[ri]
+            w_ratio = rr.width / max(1.0, lr.width)
+            h_ratio = rr.height / max(1.0, lr.height)
+            hiou = _h_iou(lr, rr)
+            iou = rect_iou(lr, rr)
+            ovm = _overlap_over_min(lr, rr)
+            if not ((0.55 <= w_ratio <= 1.80 or abs(rr.width - lr.width) <= 6.0)
+                    and h_ratio <= 2.2
+                    and (iou >= 0.35 or (hiou >= 0.60 and ovm >= 0.55))):
+                continue
+            # Ensure no substantial second layer/re-OCR token shares this match (never merge neighbors).
+            other_l_big = any(
+                li2 != li
+                and max(0.0, min(ldisp[li2].x1, rr.x1) - max(ldisp[li2].x0, rr.x0)) >= 0.25 * rr.width
+                and ldisp[li2].width >= 0.25 * rr.width
+                for li2 in r_adj[ri]
+            )
+            other_r_big = any(
+                ri2 != ri
+                and max(0.0, min(lr.x1, rdisp[ri2].x1) - max(lr.x0, rdisp[ri2].x0)) >= 0.25 * lr.width
+                and rdisp[ri2].width >= 0.25 * lr.width
+                for ri2 in l_adj[li]
+            )
+            if other_l_big or other_r_big:
+                continue
+            l2r[li] = [ri]
+            one_to_one.add(li)
+            claimed_r.add(ri)
+            if _norm_text(layer[li].text).replace(" ", "") == _norm_text(reocr[ri].text).replace(" ", ""):
+                split_agreed.add(li)
+
+        # Remaining layer tokens in this multi-word component (non-1-to-1).
+        for li in comp_l:
+            if li in one_to_one:
+                continue
             lr = ldisp[li]
             lt = _norm_text(layer[li].text).replace(" ", "")
-            # Check for a clean 1-to-1 geometric match first.
-            best_ri = max(cand, key=lambda ri: rect_iou(lr, rdisp[ri]))
-            rr = rdisp[best_ri]
-            w_ratio = rr.width / max(1.0, lr.width)
-            if rect_iou(lr, rr) >= 0.45 and 0.70 <= w_ratio <= 1.45:
-                l2r[li] = [best_ri]
-                if lt == _norm_text(reocr[best_ri].text).replace(" ", ""):
-                    split_agreed.add(li)
-            elif lt and lt in r_joined:
-                # Token itself is intact inside the re-OCR component (boundary shift only).
+            cand = sorted(l_adj[li], key=lambda ri: rdisp[ri].x0)
+            if lt and lt in r_joined:
+                l2r[li] = cand
                 split_agreed.add(li)
-            else:
-                # Check if all overlapping re-OCR tokens covering this word have the exact same text.
-                sub_r = _norm_text("".join(reocr[ri].text for ri in cand)).replace(" ", "")
-                if sub_r == lt or (lt and lt in sub_r):
-                    split_agreed.add(li)
+                continue
+            sub_r = _norm_text("".join(reocr[ri].text for ri in cand)).replace(" ", "")
+            if sub_r == lt or (lt and lt in sub_r):
+                l2r[li] = cand
+                split_agreed.add(li)
+                continue
+            # Exclude re-OCR tokens already cleanly claimed by another layer word or wildly wider than `lr`.
+            unclaimed = [
+                ri for ri in cand
+                if ri not in claimed_r and rdisp[ri].width <= max(2.2 * lr.width, lr.width + 18.0)
+            ]
+            l2r[li] = unclaimed
 
-    return l2r, matched_r, split_agreed
+    return l2r, matched_r, split_agreed, one_to_one
 
 
 def _pattern_normalized(text: str, *, prev_token: str = "", next_token: str = "", line_context: str = "") -> str:
@@ -1594,7 +2554,7 @@ def scan(
             layer_words = extract_layer_words(page, visibility="hidden", spans=spans)
             analysis = _analyze_page_raster(page, spans=spans)
             reocr_words = _ocr_words(page, dpi=dpi) if ocr_ready else []
-            l2r, matched_r, split_agreed = _align_words(layer_words, reocr_words, page)
+            l2r, matched_r, split_agreed, one_to_one = _align_words(layer_words, reocr_words, page)
 
             rot = page.rotation_matrix
             ldisp = [pymupdf.Rect(w.bbox) * rot for w in layer_words]
@@ -1617,6 +2577,7 @@ def scan(
                 prev_t, next_t, line_str = ctx_by_idx.get(li, ("", "", ""))
                 ris = l2r.get(li, [])
                 matched_ocr = [reocr_words[ri] for ri in ris]
+                is_1to1 = li in one_to_one
                 ocr_text = "".join(w.text for w in matched_ocr) if matched_ocr else ""
                 ocr_conf = (min(w.conf for w in matched_ocr if w.conf is not None)
                             if matched_ocr and any(w.conf is not None for w in matched_ocr) else None)
@@ -1627,17 +2588,18 @@ def scan(
                 # the layer box was shifted off its ink; never expand onto a merged multi-word re-OCR token).
                 neighbors = [lan[j] for j in range(len(lan)) if j != li]
                 ink_box = _fit_word_to_ink(pymupdf.Rect(lw.bbox), analysis, page, neighbor_rects_an=neighbors)
-                if matched_ocr and len(matched_ocr) == 1 and li not in split_agreed:
+                if matched_ocr and len(matched_ocr) == 1 and is_1to1:
                     r_rect_u = pymupdf.Rect(matched_ocr[0].bbox)
                     r_an_w = (r_rect_u * analysis.to_analysis).width
                     l_an_w = max(1.0, lan[li].width)
                     if 0.50 <= r_an_w / l_an_w <= 2.0:
                         r_ink = _fit_word_to_ink(r_rect_u, analysis, page, neighbor_rects_an=neighbors)
-                        if r_ink is not None and not any(_overlap_over_min(r_ink * analysis.to_analysis, nr) >= 0.30 for nr in neighbors):
+                        if r_ink is not None and not any(_overlap_over_min(r_ink * analysis.to_analysis, nr) >= 0.25 for nr in neighbors):
                             if ink_box is None or rect_iou(lw.bbox, ink_box) < rect_iou(matched_ocr[0].bbox, r_ink) - 0.15:
                                 if rect_iou(lw.bbox, r_ink) < box_iou_threshold:
                                     ink_box = r_ink
                 box_iou = rect_iou(lw.bbox, ink_box) if ink_box is not None else 1.0
+                ink_an = (ink_box * analysis.to_analysis) if ink_box is not None else None
 
                 # Evaluate reasons on this word.
                 pat = check_korean_admin_pattern(lw.text, prev_token=prev_t, next_token=next_t, line_context=line_str)
@@ -1646,20 +2608,34 @@ def scan(
 
                 disagree = False
                 disagree_suggested = ""
+                disagree_auto = False
                 if matched_ocr and li not in split_agreed:
                     r_norm = _pattern_normalized(ocr_text, prev_token=prev_t, next_token=next_t, line_context=line_str)
                     l_norm = _norm_text(lw.text)
                     if r_norm and r_norm != l_norm:
-                        disagree = True
-                        disagree_suggested = r_norm
+                        d_conf = float(ocr_conf) if ocr_conf is not None else 0.85
+                        action, d_auto = evaluate_disagree_suggestion(
+                            lw.text, r_norm, conf=d_conf, min_char_conf=ocr_min_char, one_to_one=is_1to1,
+                        )
+                        if action == "keep":
+                            disagree = True
+                            disagree_suggested = r_norm
+                            disagree_auto = d_auto
 
                 low_conf = False
                 if ocr_conf is not None and not _is_punct_only(lw.text):
                     if ocr_conf < conf_threshold or (ocr_min_char is not None and ocr_min_char < min_char_conf_threshold):
                         low_conf = True
 
+                # Ignore spurious box_mismatch caused solely by ink_box expanding onto an adjacent line.
+                box_bleeding = (
+                    ink_an is not None
+                    and ink_an.height > max(1.22 * lan[li].height, lan[li].height + 2.5)
+                    and not _has_clean_vertical_ink_margin(ink_an, analysis)
+                )
                 box_bad = (
                     ink_box is not None
+                    and not box_bleeding
                     and not _is_punct_only(lw.text)
                     and box_iou < box_iou_threshold
                 )
@@ -1688,25 +2664,17 @@ def scan(
                     conf = pat["confidence"]
                     auto_ok = bool(pat["auto_acceptable"])
                     rule_name = pat["rule"]
-                    # If pattern rule had no deterministic suggestion, fall back to high-conf re-OCR disagreement.
-                    if not suggested and disagree and disagree_suggested and (ocr_conf is None or ocr_conf >= 0.88):
-                        suggested = disagree_suggested
-                        conf = float(ocr_conf) if ocr_conf is not None else 0.90
-                        auto_ok = True
+                    # If pattern rule had no deterministic suggestion, fall back to clean 1-to-1 re-OCR fix.
+                    if not suggested and disagree and disagree_suggested:
+                        r_c = float(ocr_conf) if ocr_conf is not None else 0.90
+                        if is_1to1 and r_c >= 0.90 and token_plausibility(disagree_suggested) >= 0.85:
+                            suggested = disagree_suggested
+                            conf = r_c
+                            auto_ok = True
                 elif primary == REASON_DISAGREE:
                     suggested = disagree_suggested
                     conf = float(ocr_conf) if ocr_conf is not None else 0.85
-                    # Auto-accept disagreement only when re-OCR is high-confidence and
-                    # span lengths are comparable (guards against partial-box truncation).
-                    len_cur = max(1, len(lw.text))
-                    len_sug = len(suggested)
-                    len_ok = 0.65 * len_cur <= len_sug <= 1.65 * len_cur or abs(len_sug - len_cur) <= 2
-                    auto_ok = bool(
-                        suggested
-                        and len_ok
-                        and conf >= 0.88
-                        and (ocr_min_char is None or ocr_min_char >= 0.65)
-                    )
+                    auto_ok = disagree_auto
                 elif primary == REASON_LOW_CONFIDENCE:
                     suggested = disagree_suggested if disagree else lw.text
                     conf = float(min(ocr_conf, ocr_min_char)) if (ocr_conf is not None and ocr_min_char is not None) else float(ocr_conf or 0.5)
@@ -1714,8 +2682,22 @@ def scan(
                 elif primary == REASON_BOX_MISMATCH:
                     suggested = lw.text
                     conf = round(max(0.5, 1.0 - box_iou), 4)
-                    # Safe to refit box automatically when ink bbox is clearly measured.
-                    auto_ok = ink_box is not None and abs(ink_box.width * ink_box.height) >= 12.0
+                    auto_ok = (
+                        ink_box is not None
+                        and ink_an is not None
+                        and is_box_mismatch_auto_safe(
+                            lw.text,
+                            lan[li],
+                            ink_an,
+                            analysis=analysis,
+                            neighbors_an=neighbors,
+                            matched_ocr=matched_ocr,
+                            one_to_one=is_1to1,
+                            split_agreed=(li in split_agreed),
+                            lw_bbox=lw.bbox,
+                            ink_bbox=ink_box,
+                        )
+                    )
 
                 item: dict[str, Any] = {
                     "page": pno + 1,
@@ -1739,21 +2721,41 @@ def scan(
             med_h = float(np.median([max(6.0, r.height) for r in lan])) if lan else 10.5
             vis_an = [pymupdf.Rect(s.bbox) * analysis.to_analysis for s in spans if s.visibility == "visible" and s.text.strip()]
             covered_an = lan + vis_an
+            reocr_an = [pymupdf.Rect(w.bbox) * analysis.to_analysis for w in reocr_words]
             added_missing_an: list[pymupdf.Rect] = []
 
             for ri, rw in enumerate(reocr_words):
                 if ri in matched_r:
                     continue
-                r_an = pymupdf.Rect(rw.bbox) * analysis.to_analysis
+                r_an = reocr_an[ri]
                 rc = (r_an.tl + r_an.br) / 2.0
                 if any(_overlap_frac(r_an, c) >= 0.25 or (c + (-1.5, -1.5, 1.5, 1.5)).contains(rc) for c in covered_an):
                     continue
                 if _is_punct_only(rw.text):
                     continue
-                r_ink = _fit_word_to_ink(pymupdf.Rect(rw.bbox), analysis, page)
+                r_ink = _fit_word_to_ink(pymupdf.Rect(rw.bbox), analysis, page, neighbor_rects_an=covered_an)
                 sug = _pattern_normalized(rw.text)
                 rconf = float(rw.conf) if rw.conf is not None else 0.85
-                bbox_out = _rect_list(r_ink) if r_ink is not None else list(rw.bbox)
+                use_ink = False
+                if r_ink is not None:
+                    ri_an = r_ink * analysis.to_analysis
+                    if ri_an.width >= 0.50 * r_an.width and ri_an.height <= max(1.35 * r_an.height, r_an.height + 4.0):
+                        use_ink = True
+                bbox_out = _rect_list(r_ink) if use_ink else list(rw.bbox)
+                gap_ratio = max(
+                    _internal_ink_gap_ratio(r_an, analysis),
+                    _internal_ink_gap_ratio(pymupdf.Rect(bbox_out) * analysis.to_analysis, analysis),
+                )
+                action, m_auto = evaluate_missing_text_suggestion(
+                    sug,
+                    pymupdf.Rect(bbox_out) * rot,
+                    pymupdf.Rect(rw.bbox) * rot,
+                    conf=rconf,
+                    min_char_conf=rw.min_char_conf,
+                    internal_gap_ratio=gap_ratio,
+                )
+                if action == "drop":
+                    continue
                 page_items.append({
                     "page": pno + 1,
                     "bbox": bbox_out,
@@ -1761,7 +2763,7 @@ def scan(
                     "suggested": sug,
                     "confidence": round(rconf, 4),
                     "reason": REASON_MISSING_TEXT,
-                    "auto_acceptable": bool(sug and rconf >= 0.85),
+                    "auto_acceptable": m_auto,
                     "ink_bbox": bbox_out,
                 })
                 added_missing_an.append(pymupdf.Rect(bbox_out) * analysis.to_analysis)
@@ -1978,15 +2980,24 @@ def _normalize_corrections_input(
         if accept == "high":
             auto = it.get("auto_acceptable")
             if auto is None:
-                # Infer auto-acceptability if caller passed a minimal scan item dict.
+                # Infer auto-acceptability conservatively if caller passed a minimal scan item dict.
                 reason = it.get("reason", "")
                 conf = float(it.get("confidence", 0.0))
                 sug = str(it.get("suggested", ""))
+                cur = str(it.get("current", ""))
                 auto = (
-                    (reason == REASON_PATTERN and bool(sug) and conf >= 0.85)
-                    or (reason == REASON_DISAGREE and bool(sug) and conf >= 0.88)
-                    or (reason == REASON_MISSING_TEXT and bool(sug) and conf >= 0.85)
-                    or (reason == REASON_BOX_MISMATCH and bool(it.get("ink_bbox")))
+                    (reason == REASON_PATTERN and bool(sug) and conf >= 0.90)
+                    or (
+                        reason == REASON_DISAGREE
+                        and bool(sug)
+                        and evaluate_disagree_suggestion(cur, sug, conf=conf, min_char_conf=None, one_to_one=True)[1]
+                    )
+                    or (
+                        reason == REASON_MISSING_TEXT
+                        and bool(sug)
+                        and conf >= 0.96
+                        and token_plausibility(sug) >= 0.88
+                    )
                 )
             if auto:
                 selected.append(it)
@@ -2339,7 +3350,7 @@ def export(
 
             if include_conf and info.route == inspector.SCAN_WITH_TEXT_LAYER and raw_words:
                 reocr = _ocr_words(page, dpi=dpi)
-                l2r, _, _ = _align_words(raw_words, reocr, page)
+                l2r, _, _, _ = _align_words(raw_words, reocr, page)
                 for li, w in enumerate(raw_words):
                     ris = l2r.get(li, [])
                     confs = [reocr[ri].conf for ri in ris if reocr[ri].conf is not None]

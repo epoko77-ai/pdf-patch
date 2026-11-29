@@ -677,3 +677,300 @@ def test_real_ocr_end_to_end_smoke(tmp_path):
     exp = ocr_review.export(layer_pdf)
     joined = "".join(w["text"] for w in exp["pages"][0]["words"])
     assert "서울특별시" in joined and "10,000,000원" in joined
+
+
+# ------------------------------------------------------------------ 9. Calibration rules for real third-party OCR layers
+def test_token_script_and_plausibility_scoring():
+    assert ocr_review.token_script("행정안전부") == "hangul"
+    assert ocr_review.token_script("NUMBER)") == "latin"
+    assert ocr_review.token_script("12,100") == "digit"
+    assert ocr_review.token_script("ITA991(88)-1,") == "alnum_latin"
+    assert ocr_review.token_script("제1조") == "alnum_hangul"
+    assert ocr_review.token_script("KOREAN자선단체") == "mixed"
+    assert ocr_review.token_script("ct^l") == "symbol"
+    assert ocr_review.token_script("1ㅇ") == "symbol"
+    assert ocr_review.token_script("...") == "empty"
+
+    clean_tokens = ["정보", "행정안전부", "NUMBER)", "(THRU)", "URBANA-CHAMPAIGN", "12,100", "ITA991(88)-1,", "X-991", "U.S.", "1985"]
+    for tok in clean_tokens:
+        assert ocr_review.token_plausibility(tok) >= 0.85, tok
+
+    corrupt_tokens = [
+        "descriptlon", "198S", "ILLiNUiS", "PRODUcTS,", "Researcb", "U.s.",
+        "strip...", "BUENA'", "2Inventories", "991[85)-2", "statio??.",
+        "rect^ipts.", ":4S163", "KOREAN자선단체", ",026", "위한):",
+    ]
+    for tok in corrupt_tokens:
+        assert ocr_review.token_plausibility(tok) <= 0.65, (tok, ocr_review.token_plausibility(tok))
+
+
+@pytest.mark.parametrize(("current", "suggested"), [
+    # Diacritic regressions
+    ("últimos", "ültimos"),
+    ("agonía", "agonia"),
+    ("Jesús", "Jesüs"),
+    ("¡Corazón", "iCorazón"),
+    ("Líbrame", "Librame"),
+    ("546,", "s4é,"),
+    ("10", "1ó"),
+    # Trailing dot-leaders & stray punctuation noise
+    ("strip", "strip..."),
+    ("wire", "wire.."),
+    ("quarter.", "quarter.."),
+    ("BUENA", "BUENA'"),
+    ("products", "products."),
+    ("ship-", "ship,"),
+    # Lower-plausibility regressions (never "improve" into worse token)
+    ("description", "descriptlon"),
+    ("1985", "198S"),
+    ("PRODUCTS,", "PRODUcTS,"),
+    ("Research", "Researcb"),
+    ("U.S.", "U.s."),
+    ("Inventories", "2Inventories"),
+    ("B", "8"),
+    ("1.", "l."),
+    ("10-foot", "l0-foot"),
+])
+def test_disagree_drops_clear_regressions(current, suggested):
+    action, auto = ocr_review.evaluate_disagree_suggestion(
+        current, suggested, conf=0.995, min_char_conf=0.99, one_to_one=True,
+    )
+    assert (action, auto) == ("drop", False), (current, suggested)
+
+
+def test_diacritic_regression_helper():
+    assert ocr_review.is_diacritic_regression("últimos", "ültimos") is True
+    assert ocr_review.is_diacritic_regression("¡Corazón", "iCorazón") is True
+    assert ocr_review.is_diacritic_regression("546,", "s4é,") is True
+    assert ocr_review.is_diacritic_regression("Ete", "De") is False
+    assert ocr_review.is_diacritic_regression("정호", "정보") is False
+
+
+@pytest.mark.parametrize(("current", "suggested"), [
+    ("1O0", "100"),
+    ("l985", "1985"),
+    ("rnill", "mill"),
+    ("clata", "data"),
+    ("HolHnger", "Hollinger"),
+    ("제ㅣ조", "제1조"),
+    ("(THRUI", "(THRU)"),
+    ("NUMBCRI", "NUMBER)"),
+    ("12.100", "12,100"),
+    ("|En", "En"),
+    ("위한):", "위한"),
+    ("REPORTS>^", "REPORTS"),
+    ("정호", "정보"),
+    ("다론", "다른"),
+    ("ITA991{88)-1,", "ITA991(88)-1,"),
+    ("n,330", "13,330"),
+])
+def test_character_confusion_edit_model(current, suggested):
+    assert ocr_review.is_confusion_edit(current, suggested) is True
+
+
+def test_korean_jamo_distance_and_admin_vocabulary():
+    assert ocr_review.hangul_jamo_distance("정호", "정보") == 1
+    assert ocr_review.hangul_jamo_distance("다론", "다른") == 1
+    assert ocr_review.hangul_jamo_distance("행정안진부", "행정안전부") == 1
+    assert ocr_review.hangul_jamo_distance("보조금", "신청서") >= 5
+
+    for good in ("정보", "다른", "행정안전부", "보조금을", "확률이", "종류의", "연장자들은"):
+        assert ocr_review.is_korean_admin_word(good) is True, good
+    for bad in ("정호", "다론", "행정안진부", "총류의", "학률이", "만몸"):
+        assert ocr_review.is_korean_admin_word(bad) is False, bad
+
+
+def test_evaluate_disagree_auto_accept_vs_human_review():
+    # High-confidence, token-aligned, plausible improvements -> auto_acceptable=True
+    auto_wins = [
+        ("HolHnger", "Hollinger", 0.999, 0.99),
+        ("(THRUI", "(THRU)", 0.995, 0.98),
+        ("NUMBCRI", "NUMBER)", 0.981, 0.94),
+        ("12.100", "12,100", 0.994, 0.96),
+        ("statio??.", "Station,", 0.999, 0.98),
+        (":4S163", "TIPS", 0.999, 0.99),
+        ("위한):", "위한", 0.996, 0.98),
+        ("정호", "정보", 0.944, 0.91),
+        ("다론", "다른", 0.999, 0.99),
+        ("행정안진부", "행정안전부", 0.96, 0.94),
+        ("ITA991{88)-1,", "ITA991(88)-1,", 0.998, 0.99),
+        ("|En", "En", 0.980, 0.95),
+        ("REPORTS>^", "REPORTS", 0.965, 0.92),
+        ("compaiiy", "company", 0.993, 0.96),
+        ("ClassiflcaJlon", "Classification", 0.957, 0.90),
+        ("-H&i?iltnn", "Hampton,", 0.999, 0.99),
+    ]
+    for cur, sug, conf, mc in auto_wins:
+        action, auto = ocr_review.evaluate_disagree_suggestion(cur, sug, conf=conf, min_char_conf=mc, one_to_one=True)
+        assert (action, auto) == ("keep", True), (cur, sug)
+
+    # Uncertain / ambiguous edits -> kept for human review (auto_acceptable=False), NOT dropped
+    human_review = [
+        ("ILLINOiS", "ILLiNUiS", 0.952, 0.92, True),      # both flawed (truth is ILLINOIS) -> human review, never auto
+        ("Ete", "De", 0.999, 0.99, True),                 # current is structurally plausible Latin word -> human review
+        ("rect^ipts.", "recsipts.", 0.999, 0.99, True),   # suggested itself is implausible
+        ("종류의", "총류의", 0.96, 0.92, True),            # current is already known Korean word
+        ("Ingot", "ingot", 0.98, 0.96, True),             # pure case flip on clean Latin word
+        ("billet^", "billets", 0.991, 0.98, True),        # footnote caret -> letter
+        ("r", "C", 0.64, 0.64, True),                     # low confidence
+        ("ct^l", "991[85)-2", 0.97, 0.95, False),         # merged neighbors, non-1-to-1
+        ("HolHnger", "Hollinger", 0.99, 0.70, True),      # low min_char_conf
+        ("HolHnger", "Hollinger", 0.99, 0.99, False),     # not 1-to-1 aligned
+    ]
+    for cur, sug, conf, mc, oto in human_review:
+        action, auto = ocr_review.evaluate_disagree_suggestion(cur, sug, conf=conf, min_char_conf=mc, one_to_one=oto)
+        assert (action, auto) == ("keep", False), (cur, sug)
+
+    # Neighbor-merged explosion on punctuation is dropped outright
+    assert ocr_review.evaluate_disagree_suggestion(
+        ".", "않습니다.있습니다.", conf=0.98, min_char_conf=0.95, one_to_one=False,
+    ) == ("drop", False)
+
+
+def test_token_level_alignment_never_merges_neighbors_or_adjacent_lines():
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=200)
+        layer = [
+            ocr_review.WordBox("ct^l", [100, 10, 126, 20], 0),
+            ocr_review.WordBox("(\"i^syz", [130, 10, 182, 20], 1),
+            ocr_review.WordBox(".", [190, 40, 193, 44], 2),
+            ocr_review.WordBox("NUMBCRI", [100, 70, 140, 80], 3),
+            ocr_review.WordBox("LineOne", [100, 100, 145, 110], 4),
+            ocr_review.WordBox("LineTwo", [100, 111, 145, 121], 5),
+        ]
+        reocr = [
+            ocr_review.WordBox("991[85)-2", [100, 10, 182, 20], 0, conf=0.97),
+            ocr_review.WordBox("않습니다.있습니다.", [140, 38, 220, 50], 1, conf=0.98),
+            ocr_review.WordBox("NUMBER)", [100, 70, 141, 80], 2, conf=0.98),
+            ocr_review.WordBox("LineOne", [100, 100, 145, 110], 3, conf=0.99),
+            ocr_review.WordBox("LineTwo", [100, 111, 145, 121], 4, conf=0.99),
+        ]
+        l2r, _, split_agreed, one_to_one = ocr_review._align_words(layer, reocr, page)
+
+        # Merged re-OCR token spanning two layer words must NOT be 1-to-1 for either.
+        assert 0 not in one_to_one and 1 not in one_to_one
+        # Tiny period overlapping a wide merged re-OCR token is not 1-to-1.
+        assert 2 not in one_to_one
+        # Clean 1-to-1 token match IS marked 1-to-1.
+        assert 3 in one_to_one and l2r[3] == [2]
+        # Adjacent tightly-leaded lines stay strictly separate and agree 1-to-1.
+        assert 4 in one_to_one and 5 in one_to_one
+        assert 4 in split_agreed and 5 in split_agreed
+        assert l2r[4] == [3] and l2r[5] == [4]
+
+
+def test_fit_word_to_ink_clamps_tightly_leaded_lines_and_box_mismatch_gate(tmp_path, monkeypatch):
+    pdf = tmp_path / "tight_lines.pdf"
+
+    def draw(d, f_ser, f_san, W, H, dpi):
+        words: list[dict] = []
+        # Three tightly-leaded lines (only ~6 px vertical gap at 200 dpi)
+        _put_tokens(d, 160, 180, ["gyppy", "baseline", "upper"], f_ser, words)
+        _put_tokens(d, 160, 214, ["middle", "shifted", "bloated"], f_ser, words)
+        _put_tokens(d, 160, 248, ["lower", "tightly", "spaced"], f_ser, words)
+        return {"words": words}
+
+    probe = _make_scan_pdf(tmp_path / "tight_probe.pdf", draw, layer_words=[])
+    gt = {w["text"]: w["bbox"] for w in probe["words"]}
+
+    # Craft layer:
+    # - "middle": exact box (must NOT bleed into upper/lower lines -> no box_mismatch!)
+    # - "shifted": minor 3.5 pt downward baseline shift (typical 3rd-party OCR -> human review, auto=False)
+    # - "bloated": hugely bloated box around its ink (clean shrink -> auto_acceptable=True)
+    b_sh = gt["shifted"]
+    b_bl = gt["bloated"]
+    layer = []
+    for w in probe["words"]:
+        if w["text"] == "shifted":
+            layer.append(([b_sh[0], b_sh[1] + 3.5, b_sh[2], b_sh[3] + 3.5], "shifted"))
+        elif w["text"] == "bloated":
+            layer.append(([b_bl[0] - 8.0, b_bl[1] - 4.0, b_bl[2] + 38.0, b_bl[3] + 5.0], "bloated"))
+        else:
+            layer.append((w["bbox"], w["text"]))
+    _make_scan_pdf(pdf, draw, layer_words=layer)
+
+    monkeypatch.setattr(
+        ocr,
+        "page_words",
+        lambda page, dpi=200: [(*w["bbox"], w["text"], 0, i, 0, 0.98, 0.96) for i, w in enumerate(probe["words"])],
+    )
+
+    rep = ocr_review.scan(pdf)
+    by_cur = {it["current"]: it for it in rep["items"]}
+    # Tightly-leaded clean word must not falsely trigger box_mismatch
+    assert "middle" not in by_cur
+    # Bloated box cleanly shrinking onto confirmed ink IS auto_acceptable
+    assert "bloated" in by_cur
+    assert by_cur["bloated"]["reason"] == ocr_review.REASON_BOX_MISMATCH
+    assert by_cur["bloated"]["auto_acceptable"] is True
+    # Minor baseline shift stays in human review (not auto-accepted)
+    if "shifted" in by_cur:
+        assert by_cur["shifted"]["auto_acceptable"] is False
+
+
+def test_missing_text_calibration_vertical_mixed_and_glued_hangul(tmp_path, monkeypatch):
+    # Direct rule unit checks
+    h_box = pymupdf.Rect(50, 50, 110, 66)
+    v_box = pymupdf.Rect(10, 100, 24, 150)  # rotated spine (h/w > 3.5)
+
+    assert ocr_review.evaluate_missing_text_suggestion("연장자들은", h_box, h_box, conf=0.999, min_char_conf=0.99, internal_gap_ratio=0.18) == ("keep", True)
+    assert ocr_review.evaluate_missing_text_suggestion("VSVN", v_box, v_box, conf=0.98, min_char_conf=0.95) == ("keep", False)
+    assert ocr_review.evaluate_missing_text_suggestion("WI", pymupdf.Rect(18, 212, 31, 231), pymupdf.Rect(18, 212, 31, 231), conf=0.98, min_char_conf=0.97) == ("keep", False)
+    assert ocr_review.evaluate_missing_text_suggestion("KOREAN자선단체", h_box, h_box, conf=0.99, min_char_conf=0.98) == ("keep", False)
+    assert ocr_review.evaluate_missing_text_suggestion("1364.163", h_box, h_box, conf=0.994, min_char_conf=0.99) == ("keep", False)
+    assert ocr_review.evaluate_missing_text_suggestion("^^_3", h_box, h_box, conf=0.52, min_char_conf=0.50) == ("drop", False)
+    assert ocr_review.evaluate_missing_text_suggestion("**_3", h_box, h_box, conf=0.52, min_char_conf=0.50) == ("keep", False)
+    assert ocr_review.evaluate_missing_text_suggestion(".sçp", h_box, h_box, conf=0.52, min_char_conf=0.50) == ("keep", False)
+    # Spaceless Hangul spanning a wide visual word space -> human review; letterspaced Latin header -> still auto
+    assert ocr_review.evaluate_missing_text_suggestion("집수리", h_box, h_box, conf=0.999, min_char_conf=0.99, internal_gap_ratio=0.39) == ("keep", False)
+    assert ocr_review.evaluate_missing_text_suggestion("NASA", h_box, h_box, conf=0.995, min_char_conf=0.99, internal_gap_ratio=0.42) == ("keep", True)
+
+    # End-to-end synthetic crop check for `_internal_ink_gap_ratio` in `scan()`:
+    # Render "집   수리" (wide space) and "보조금" (tight single word), omit both from layer,
+    # and have fake OCR return spaceless "집수리" and "보조금" at conf=0.999.
+    pdf = tmp_path / "glued_hangul.pdf"
+
+    def draw(d, f_ser, f_san, W, H, dpi):
+        words: list[dict] = []
+        _put_tokens(d, 160, 180, ["안내문"], f_san, words)
+        # Render "집" and "수리" with a clear word space (~0.55 * char height)
+        b1 = draw_box_1 = d.textbbox((160, 280), "집", font=f_san)
+        d.text((160, 280), "집", font=f_san, fill=20)
+        gap_px = round((b1[3] - b1[1]) * 0.55)
+        b2 = d.textbbox((b1[2] + gap_px, 280), "수리", font=f_san)
+        d.text((b1[2] + gap_px, 280), "수리", font=f_san, fill=20)
+        words.append({"text": "집수리", "bbox_px": [float(b1[0]), float(min(b1[1], b2[1])), float(b2[2]), float(max(b1[3], b2[3]))]})
+        _put_tokens(d, 160, 380, ["보조금"], f_san, words)
+        return {"words": words}
+
+    probe = _make_scan_pdf(tmp_path / "glued_probe.pdf", draw, layer_words=[])
+    gt = {w["text"]: w["bbox"] for w in probe["words"]}
+    # Layer contains only "안내문"; both "집수리" and "보조금" are missing_text.
+    _make_scan_pdf(pdf, draw, layer_words=[(gt["안내문"], "안내문")])
+
+    monkeypatch.setattr(
+        ocr,
+        "page_words",
+        lambda page, dpi=200: [(*w["bbox"], w["text"], 0, i, 0, 0.999, 0.995) for i, w in enumerate(probe["words"])],
+    )
+    rep = ocr_review.scan(pdf)
+    missing = {it["suggested"]: it for it in rep["items"] if it["reason"] == ocr_review.REASON_MISSING_TEXT}
+    assert "집수리" in missing and missing["집수리"]["auto_acceptable"] is False
+    assert "보조금" in missing and missing["보조금"]["auto_acceptable"] is True
+
+
+def test_minimal_corrections_dict_fallback_uses_calibration():
+    # Minimal scan dicts omitting `auto_acceptable` must still respect calibrated rules under accept="high".
+    minimal = [
+        {"page": 1, "bbox": [10, 10, 50, 20], "reason": ocr_review.REASON_DISAGREE, "current": "ILLINOiS", "suggested": "ILLiNUiS", "confidence": 0.98},
+        {"page": 1, "bbox": [10, 30, 50, 40], "reason": ocr_review.REASON_DISAGREE, "current": "NUMBCRI", "suggested": "NUMBER)", "confidence": 0.98},
+        {"page": 1, "bbox": [10, 50, 50, 60], "reason": ocr_review.REASON_MISSING_TEXT, "current": "", "suggested": "KOREAN자선단체", "confidence": 0.99},
+        {"page": 1, "bbox": [10, 70, 50, 80], "reason": ocr_review.REASON_MISSING_TEXT, "current": "", "suggested": "연장자들은", "confidence": 0.99},
+        {"page": 1, "bbox": [10, 90, 50, 100], "reason": ocr_review.REASON_BOX_MISMATCH, "current": "of", "suggested": "of", "confidence": 0.55, "ink_bbox": [10, 89, 50, 99]},
+    ]
+    selected, _ = ocr_review._normalize_corrections_input("dummy.pdf", minimal, accept="high", pages=None, dpi=200)
+    picked = {(it["reason"], it["suggested"]) for it in selected}
+    assert picked == {
+        (ocr_review.REASON_DISAGREE, "NUMBER)"),
+        (ocr_review.REASON_MISSING_TEXT, "연장자들은"),
+    }
