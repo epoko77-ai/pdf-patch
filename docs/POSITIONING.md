@@ -55,3 +55,15 @@ Avoid "undetectable"/"티 안 나게" wording (reads as a forgery tool). Avoid "
 - Honest competition note: ABBYY FineReader's OCR editor and Acrobat's "correct recognized text" already do confidence-guided correction
   of the text layer. Differentiate on Korean admin documents, local/free/OSS, batch + API for RAG pipelines, agency-form closed loop.
 - Proof metrics: CER, reading-order accuracy, table-cell accuracy, bbox IoU before/after on a Korean admin scan test set with ground truth.
+
+## Korean landscape check (2026-11-29, out/codex/taskKR.result.md; 자유PDF claims re-read by a second agent)
+
+- **Not unique in Korea.** 자유소프트 자유PDF (installed, Korean language pack) already highlights suspected OCR words for correction,
+  batch-OCRs folders, and edits reading order / table and header-cell tags (Touch Up reading order). Whether corrections land in the hidden
+  text layer of a scanned page was not confirmed from its docs. 로민 Textscope highlights low-confidence items for review (extraction).
+- Most Korean document AI (Upstage, CLOVA, 한컴 데이터 로더, 사이냅, KT, LG CNS, 올거나이즈) **extracts out of the PDF** (JSON/HTML/Markdown);
+  they do not write corrections back into the PDF.
+- Do **not** claim "국내 유일/최초". Safe: "국내 문서 AI는 PDF에서 뽑아냅니다. pdf-patch는 PDF 자체를 고칩니다." +
+  free/open-source/local, form filling + agency closed loop + machine-readable repair in one tool.
+- Import candidates for "bring your own OCR": Upstage Document OCR (`words[].boundingBox` + `confidence`), Hancom OCR SDK (`words[].bbox` +
+  `score`); CLOVA General OCR groups several words per box (needs splitting).
