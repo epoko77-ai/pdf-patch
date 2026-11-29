@@ -30,6 +30,7 @@ build-backend = "hatchling.build"
 packages = ["src/pdf_patch"]
 artifacts = [
   "src/pdf_patch/ui.html",
+  "src/pdf_patch/ui_static/**",
   "src/pdf_patch/assets/fonts/**",
   "src/pdf_patch/assets/samples/**",
   "src/pdf_patch/locales/**",
@@ -38,6 +39,7 @@ artifacts = [
 [tool.hatch.build.targets.sdist]
 artifacts = [
   "src/pdf_patch/ui.html",
+  "src/pdf_patch/ui_static/**",
   "src/pdf_patch/assets/fonts/**",
   "src/pdf_patch/assets/samples/**",
   "src/pdf_patch/locales/**",

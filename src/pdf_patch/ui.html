@@ -1,1235 +1,378 @@
 <!doctype html>
 <html lang="ko">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pdf-patch</title>
-<style>
-  :root {
-    --bg:#f4f4f2; --panel:#fff; --ink:#1d1d1f; --muted:#5f6368; --border:#d8d8dc;
-    --accent:#2563eb; --accent-hover:#1d4ed8; --danger:#b91c1c; --danger-bg:#fef2f2;
-    --cell:#16a34a; --gap:#2563eb; --line:#a21caf; --box:#ea580c;
-  }
-  * { box-sizing: border-box; }
-  [hidden] { display: none !important; }
-  body {
-    margin:0; min-height:100vh; display:flex; flex-direction:column;
-    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "NanumGothic", sans-serif;
-    background:var(--bg); color:var(--ink); line-height:1.45;
-  }
-  header {
-    position:sticky; top:0; z-index:10; display:flex; flex-wrap:wrap; gap:8px 10px;
-    align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--border);
-  }
-  header h1 { font-size:15px; margin:0; letter-spacing:-0.01em; }
-  .badge {
-    font-size:11px; padding:2px 7px; border-radius:999px;
-    background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; font-weight:600;
-  }
-  #doc-name {
-    font-size:13px; font-weight:600; color:var(--ink);
-    max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-  }
-  .page-nav { display:inline-flex; align-items:center; gap:4px; margin-left:4px; }
-  .page-nav button { padding:4px 8px; font-size:12px; }
-  #page-indicator { font-size:12px; color:var(--muted); min-width:52px; text-align:center; font-variant-numeric:tabular-nums; }
-  header .sp { flex:1; min-width:8px; }
-  button {
-    font:inherit; font-size:13px; padding:6px 12px; border:1px solid #c7c7cc;
-    border-radius:6px; background:#fff; color:var(--ink); cursor:pointer;
-  }
-  button:hover:not(:disabled) { background:#f5f5f7; }
-  button:focus-visible, .f:focus-visible, .drop-zone:focus-visible, .thumb:focus-visible {
-    outline:2px solid var(--accent); outline-offset:2px;
-  }
-  button:disabled { opacity:.5; cursor:not-allowed; }
-  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; }
-  button.primary:hover:not(:disabled) { background:var(--accent-hover); }
-  button.sm { font-size:12px; padding:4px 9px; }
-  button.big { font-size:15px; padding:10px 22px; }
-  html { overflow-y:scroll; scrollbar-gutter:stable; overflow-anchor:none; scroll-padding-top:var(--header-height,56px); }
-  #feedback {
-    display:grid; gap:4px; justify-items:center; position:fixed; z-index:25; left:50%; bottom:16px; transform:translateX(-50%);
-    max-width:min(38rem, 92vw); width:max-content; overflow-wrap:anywhere; pointer-events:none;
-  }
-  #status, #ocr-progress {
-    padding:9px 16px; margin:0; border-radius:6px; background:#203247; color:white;
-    box-shadow:0 2px 10px #0003; font-size:14px;
-  }
-  #status:empty { padding:0; box-shadow:none; }
-  #status.error { background:#8b1c1c; }
-  #ocr-progress { background:#174a8e; font-weight:600; }
-  #tools { min-width:0; }
-  #ocr-option { font-size:13px; }
-
-  /* Start view (no PDF loaded yet) */
-  #start-view {
-    flex:1; display:flex; align-items:center; justify-content:center; padding:32px 16px;
-  }
-  .start-card {
-    width:min(560px, 100%); background:var(--panel); border:1px solid var(--border);
-    border-radius:14px; padding:28px; box-shadow:0 4px 18px rgba(0,0,0,.06);
-  }
-  .drop-zone {
-    border:2px dashed #93c5fd; border-radius:12px; padding:36px 20px; text-align:center;
-    background:#f8fbff; cursor:pointer; transition:background .15s, border-color .15s;
-  }
-  .drop-zone:hover, .drop-zone.dragover { background:#eff6ff; border-color:var(--accent); }
-  .drop-zone svg { color:var(--accent); margin-bottom:10px; }
-  .drop-zone h2 { margin:0 0 8px; font-size:19px; }
-  .drop-zone p { margin:0 0 18px; color:var(--muted); font-size:14px; }
-  .drop-meta { margin-top:12px; font-size:12px; color:var(--muted); }
-  .alert-error {
-    margin-top:14px; padding:10px 12px; border-radius:8px;
-    background:var(--danger-bg); border:1px solid #fecaca; color:var(--danger); font-size:13px;
-  }
-  .privacy-box {
-    margin-top:18px; padding:12px 14px; border-radius:10px;
-    background:#f8fafc; border:1px solid #e2e8f0; font-size:12.5px; color:#334155;
-  }
-  .privacy-box strong { display:block; margin-bottom:4px; color:#0f172a; }
-
-  /* Workspace (PDF loaded) */
-  #workspace { flex:1; display:flex; flex-direction:column; }
-  .subbar {
-    display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 16px;
-    padding:7px 16px; background:#fafaf9; border-bottom:1px solid #e5e5ea; font-size:12px; color:var(--muted);
-  }
-  .legend { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
-  .legend span { display:inline-flex; align-items:center; gap:4px; }
-  .dot { width:9px; height:9px; border-radius:2px; border:1.5px solid; display:inline-block; }
-  .dot.cell { border-color:var(--cell); }
-  .dot.gap { border-color:var(--gap); }
-  .dot.line { border-color:var(--line); }
-  .dot.box { border-color:var(--box); }
-
-  .workspace-body { flex:1; display:flex; align-items:flex-start; }
-  #thumbs {
-    position:sticky; top:var(--header-height,56px); width:156px; flex-shrink:0;
-    max-height:calc(100vh - var(--header-height,56px)); overflow-y:auto;
-    padding:12px 10px 24px; background:#ecece9; border-right:1px solid var(--border);
-    display:flex; flex-direction:column; gap:10px;
-  }
-  .thumb {
-    width:100%; padding:6px; border:2px solid transparent; border-radius:8px;
-    background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.08); text-align:center;
-    display:flex; flex-direction:column; align-items:center; gap:4px;
-  }
-  .thumb:hover { border-color:#93c5fd; background:#fff; }
-  .thumb.active { border-color:var(--accent); box-shadow:0 0 0 2px rgba(37,99,235,.18); }
-  .thumb img { width:100%; height:auto; display:block; border:1px solid #eee; user-select:none; }
-  .thumb-meta {
-    width:100%; display:flex; justify-content:space-between; align-items:center;
-    font-size:11.5px; color:var(--muted); padding:0 2px;
-  }
-  .thumb-badge {
-    font-size:10.5px; background:#dbeafe; color:#1e40af; padding:0 5px; border-radius:999px; font-weight:600;
-  }
-
-  main#pages {
-    flex:1; min-width:0; display:flex; flex-direction:column; align-items:center;
-    gap:20px; padding:18px 16px 72px;
-  }
-  .page-wrap { width:min(900px, 100%); }
-  .page-label { font-size:12px; color:var(--muted); margin:0 0 4px 2px; }
-  .page { position:relative; background:#fff; box-shadow:0 1px 5px rgba(0,0,0,.15); width:100%; }
-  .page img { display:block; width:100%; height:auto; user-select:none; }
-  .f { position:absolute; border:1.5px solid; border-radius:2px; cursor:text; background:rgba(37,99,235,.04); }
-  .f.cell { border-color:var(--cell); }
-  .f.gap { border-color:var(--gap); }
-  .f.underline, .f.free { border-color:var(--line); }
-  .f.checkbox { border-color:var(--box); cursor:pointer; }
-  .f.filled { background:transparent; border-style:dashed; opacity:.55; }
-  .hide-fields .f { border-color:transparent !important; background:transparent; }
-
-  #tools {
-    position:sticky; top:var(--header-height,56px); flex:0 0 252px; max-height:calc(100vh - var(--header-height,56px)); overflow:auto;
-    background:var(--panel); border-left:1px solid var(--border); padding:14px; font-size:13px;
-  }
-  #tools h2 { font-size:15px; margin:0 0 8px; }
-  #tools h3 { font-size:13px; margin:12px 0 4px; }
-  #tools select, #tools input:not([type=checkbox]) { width:100%; font:inherit; }
-  #tools select, #tools input[type=text], #tools input[type=number] {
-    padding:5px; border:1px solid var(--border); border-radius:4px; background:#fff; color:var(--ink);
-  }
-  #tools label { display:block; margin:8px 0; }
-  #tools fieldset { margin:10px 0; padding:8px; border:1px solid var(--border); border-radius:5px; }
-  #tools legend { font-weight:600; }
-  #tools output { float:right; color:var(--muted); font-variant-numeric:tabular-nums; }
-  #tools details { margin:10px 0; }
-  #tools summary { cursor:pointer; }
-  .tool-actions { display:flex; gap:4px; flex-wrap:wrap; margin:6px 0; }
-  .coords { display:grid; grid-template-columns:1fr 1fr; gap:0 8px; }
-  .hint { color:var(--muted); font-size:12px; }
-  .page.drawing, .draw-mode .page { touch-action:none; cursor:crosshair; }
-  .draw-mode .f { pointer-events:none; }
-  .selection { position:absolute; border:2px dashed var(--line); background:#a21caf18; pointer-events:none; }
-  .f.selected { outline:2px solid var(--accent); outline-offset:2px; opacity:1; }
-  @media (max-width:760px) {
-    #editor { position:fixed; z-index:20; left:0; right:0; bottom:0; max-height:50dvh; overflow:auto;
-      background:var(--panel); border-top:1px solid var(--border); padding:8px 16px 48px; }
-    #tools #entry { font-size:16px; }
-    #tools { position:static; order:-1; width:100%; flex-basis:auto; max-height:none; border-bottom:1px solid var(--border); }
-    main#pages { width:100%; }
-  }
-  /* Full-window drop overlay when dragging a file */
-  #drop-overlay {
-    position:fixed; inset:0; z-index:30; background:rgba(37,99,235,.14);
-    backdrop-filter:blur(2px); display:flex; align-items:center; justify-content:center;
-    pointer-events:none;
-  }
-  .drop-overlay-box {
-    background:#fff; border:2.5px dashed var(--accent); border-radius:14px;
-    padding:28px 40px; text-align:center; box-shadow:0 10px 30px rgba(0,0,0,.15);
-  }
-  .drop-overlay-box strong { display:block; font-size:18px; color:var(--accent); margin-bottom:4px; }
-  .drop-overlay-box span { font-size:13px; color:var(--muted); }
-
-  @media (max-width: 760px) {
-    .workspace-body { flex-direction:column; }
-    #thumbs {
-      position:static; width:100%; max-height:none; flex-direction:row; overflow-x:auto;
-      border-right:none; border-bottom:1px solid var(--border);
-    }
-    .thumb { width:92px; flex-shrink:0; }
-  }
-</style>
-</head>
-<body>
-<header>
-  <h1>pdf-patch</h1>
-  <span class="badge" data-i18n-title="ui.privacyTip" data-i18n="ui.local"></span>
-  <span id="doc-name" hidden></span>
-  <nav id="page-nav" class="page-nav" data-i18n-aria-label="ui.nav" hidden>
-    <button id="prev-page" type="button" data-i18n-aria-label="ui.previous" data-i18n-title="ui.previous">◀</button>
-    <span id="page-indicator">1 / 1</span>
-    <button id="next-page" type="button" data-i18n-aria-label="ui.next" data-i18n-title="ui.next">▶</button>
-  </nav>
-  <span class="sp"></span>
-  <label id="ocr-option"><input type="checkbox" id="auto-ocr" checked> <span data-i18n="ui.autoOcr"></span></label>
-  <select id="language" data-i18n-aria-label="ui.language">
-    <option value="ko" lang="ko" data-i18n="ui.ko"></option>
-    <option value="en" lang="en" data-i18n="ui.en"></option>
-  </select>
-  <button id="switch-pdf" type="button" hidden data-i18n="ui.switch"></button>
-  <button id="toggle" type="button" aria-pressed="false" hidden data-i18n="ui.hide"></button>
-  <button id="download" type="button" hidden data-i18n="ui.download"></button>
-  <button id="save" type="button" class="primary" hidden data-i18n="ui.save"></button>
-</header>
-<div id="feedback">
-  <p id="ocr-progress" role="status" hidden data-i18n="ui.ocrBusy"></p>
-  <div id="status" role="status" aria-live="polite" aria-atomic="true"></div>
-</div>
-
-<input id="file-input" type="file" accept="application/pdf,.pdf" hidden data-i18n-aria-label="ui.choose">
-
-<section id="start-view" data-i18n-aria-label="ui.open" hidden>
-  <div class="start-card">
-    <div id="drop-zone" class="drop-zone" role="button" tabindex="0" data-i18n-aria-label="ui.dropAction">
-      <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-        <polyline points="14 2 14 8 20 8"/>
-        <path d="M12 18v-6"/>
-        <polyline points="9 15 12 12 15 15"/>
-      </svg>
-      <h2 data-i18n="ui.openTitle"></h2>
-      <p data-i18n="ui.openHint"></p>
-      <button id="open-pdf" type="button" class="primary big" data-i18n="ui.open"></button>
-      <div class="drop-meta" id="upload-limit-note"></div>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>pdf-patch</title>
+    <link rel="stylesheet" href="/ui/app.css" />
+  </head>
+  <body>
+    <header>
+      <button data-mode="0" class="brand">pdf-patch</button>
+      <span class="badge" data-i18n-title="ui.privacyTip" data-i18n="ui.local"></span>
+      <span class="sp"></span>
+      <label id="ocr-option"
+        ><input type="checkbox" id="auto-ocr" checked /> <span data-i18n="ui.autoOcr"></span
+      ></label>
+      <select id="language" data-i18n-aria-label="ui.language">
+        <option value="ko" lang="ko" data-i18n="ui.ko"></option>
+        <option value="en" lang="en" data-i18n="ui.en"></option>
+      </select>
+      <button type="button" id="theme" data-i18n="ui.theme"></button
+      ><button type="button" id="commands" data-i18n="ui.commands"></button>
+    </header>
+    <nav class="modes" data-i18n-aria-label="ui.modes">
+      <button data-mode="0" data-i18n="ui.home"></button><button data-mode="1" data-i18n="ui.fillMode"></button
+      ><button data-mode="2" data-i18n="ui.designMode"></button
+      ><button data-mode="3" data-i18n="ui.verifyMode"></button
+      ><button data-mode="4" data-i18n="ui.machineMode"></button>
+    </nav>
+    <div id="feedback">
+      <p id="ocr-progress" role="status" hidden data-i18n="ui.ocrBusy"></p>
+      <div id="status" role="status" aria-live="polite" aria-atomic="true"></div>
     </div>
-    <div id="start-error" class="alert-error" role="alert" hidden></div>
-    <div class="privacy-box">
-      <strong data-i18n="ui.privateTitle"></strong>
-      <span data-i18n="ui.privateBody"></span>
-    </div>
-  </div>
-</section>
 
-<div id="workspace" hidden>
-  <div class="subbar">
-    <span data-i18n="ui.placeHint"></span>
-    <span class="legend" data-i18n-aria-label="ui.legend">
-      <span><i class="dot cell"></i><span data-i18n="ui.cell"></span></span>
-      <span><i class="dot gap"></i><span data-i18n="ui.gap"></span></span>
-      <span><i class="dot line"></i><span data-i18n="ui.lineFree"></span></span>
-      <span><i class="dot box"></i><span data-i18n="ui.checkbox"></span></span>
-    </span>
-  </div>
-  <div class="workspace-body">
-    <aside id="thumbs" data-i18n-aria-label="ui.thumbs" hidden></aside>
-    <main id="pages" data-i18n-aria-label="ui.pages"></main>
-    <aside id="tools" data-i18n-aria-label="ui.tools">
-      <h2><label for="field-list" data-i18n="ui.fields"></label></h2>
-      <select id="field-list"></select>
-      <div class="tool-actions">
-        <button id="open-field" type="button" data-i18n="ui.edit"></button>
-        <button id="delete-field" type="button" data-i18n="ui.delete"></button>
+    <input id="file-input" type="file" accept="application/pdf,.pdf" hidden data-i18n-aria-label="ui.choose" />
+
+    <section id="start-view" class="wrap" hidden>
+      <figure class="hero-paper">
+        <img id="sample-cover" alt="" />
+        <figcaption data-i18n="ui.sampleCaption"></figcaption>
+      </figure>
+      <div class="hero-copy">
+        <p id="role-intro" hidden></p>
+        <h1 data-i18n="ui.hero"></h1>
+        <p data-i18n="ui.subtitle"></p>
+        <div id="drop-zone" class="drop-zone">
+          <strong data-i18n="ui.openHint"></strong
+          ><button type="button" id="open-pdf" class="primary" data-i18n="ui.open"></button
+          ><small id="upload-limit-note"></small>
+        </div>
+        <div class="actions">
+          <button type="button" id="sample" data-i18n="ui.sample"></button
+          ><button type="button" id="scan-sample" data-i18n="ui.scanSample"></button>
+        </div>
+        <p data-i18n="ui.localFile"></p>
+        <div id="start-error" role="alert" hidden></div>
+        <div class="cards">
+          <button class="card" data-mode="1">
+            <strong data-i18n="ui.fillMode"></strong><small data-i18n="ui.fillModeHelp"></small></button
+          ><button class="card" data-mode="2">
+            <strong data-i18n="ui.designMode"></strong><small data-i18n="ui.designModeHelp"></small></button
+          ><button class="card" data-mode="3">
+            <strong data-i18n="ui.verifyMode"></strong><small data-i18n="ui.verifyModeHelp"></small></button
+          ><button class="card" data-mode="4">
+            <strong data-i18n="ui.machineMode"></strong><small data-i18n="ui.machineModeHelp"></small>
+          </button>
+        </div>
       </div>
-      <form id="editor" hidden>
-        <h3 id="editor-title"></h3>
-        <label id="text-label"><span data-i18n="ui.value"></span> <input id="entry" type="text" enterkeyhint="next" autocomplete="off" aria-describedby="entry-keys"></label>
-        <label id="check-label"><input id="check-entry" type="checkbox"> <span data-i18n="ui.check"></span></label>
-        <label id="erase-label"><input id="erase-entry" type="checkbox"> <span data-i18n="ui.erase"></span></label>
+    </section>
+    <div id="workspace" hidden>
+      <div class="agency-heading" id="agency-heading" hidden>
+        <h1 data-i18n="ui.designMode"></h1>
+        <ol class="steps" id="design-steps">
+          <li><span data-i18n="ui.openForm"></span></li>
+          <li><span data-i18n="ui.reviewFields"></span></li>
+          <li><span data-i18n="ui.rules"></span></li>
+          <li><span data-i18n="ui.distribute"></span></li>
+        </ol>
+      </div>
+      <div class="doc-bar">
+        <span id="doc-name" hidden></span>
+        <nav id="page-nav" class="page-nav" data-i18n-aria-label="ui.nav" hidden>
+          <button id="prev-page" type="button" data-i18n-aria-label="ui.previous" data-i18n-title="ui.previous">
+            ◀
+          </button>
+          <span id="page-indicator">1 / 1</span>
+          <button id="next-page" type="button" data-i18n-aria-label="ui.next" data-i18n-title="ui.next">▶</button>
+        </nav>
+        <button id="switch-pdf" type="button" hidden data-i18n="ui.switch"></button>
+        <button id="to-tools" type="button" data-i18n="ui.tools"></button>
+        <button id="toggle" type="button" aria-pressed="false" hidden data-i18n="ui.hide"></button>
+        <button id="download" type="button" hidden data-i18n="ui.download"></button>
+        <button id="save" type="button" class="primary" hidden data-i18n="ui.save"></button>
+      </div>
+      <div class="subbar">
+        <span data-i18n="ui.placeHint"></span>
+        <span class="legend" data-i18n-aria-label="ui.legend">
+          <span><i class="dot cell"></i><span data-i18n="ui.cell"></span></span>
+          <span><i class="dot gap"></i><span data-i18n="ui.gap"></span></span>
+          <span><i class="dot line"></i><span data-i18n="ui.lineFree"></span></span>
+          <span><i class="dot box"></i><span data-i18n="ui.checkbox"></span></span>
+        </span>
+      </div>
+      <div class="workspace-body">
+        <aside id="thumbs" data-i18n-aria-label="ui.thumbs" hidden></aside>
+        <main id="pages" data-i18n-aria-label="ui.pages"></main>
+        <aside id="tools" data-i18n-aria-label="ui.tools">
+          <div id="fill-summary">
+            <h2 data-i18n="ui.currentField"></h2>
+            <p id="progress"></p>
+            <div class="actions">
+              <button type="button" id="review" class="primary" data-i18n="ui.precheck"></button
+              ><button type="button" id="compare" data-i18n="ui.compare"></button>
+            </div>
+          </div>
+          <h2><label for="field-list" data-i18n="ui.fields"></label></h2>
+          <select id="field-list"></select>
+          <div class="tool-actions">
+            <button id="open-field" type="button" data-i18n="ui.edit"></button>
+            <button id="delete-field" type="button" data-i18n="ui.delete"></button>
+          </div>
+          <section id="issuer" hidden>
+            <div class="actions">
+              <button type="button" id="accept" data-i18n="ui.acceptAll"></button
+              ><button type="button" id="applicant" data-i18n="ui.applicantPreview"></button>
+            </div>
+            <p id="suggestions"></p>
+            <form id="properties">
+              <label><input id="accepted" type="checkbox" /><span data-i18n="ui.accepted"></span></label
+              ><label><span data-i18n="ui.fieldLabel"></span><input id="rule-name" maxlength="120" required /></label
+              ><label
+                ><span data-i18n="ui.preset"></span
+                ><select id="rule-kind" data-i18n-aria-label="ui.preset">
+                  <option value="text" data-i18n="ui.kindText"></option>
+                  <option value="number" data-i18n="ui.kindNumber"></option>
+                  <option value="date" data-i18n="ui.kindDate"></option>
+                  <option value="rrn" data-i18n="ui.kindRrn"></option>
+                  <option value="checkbox" data-i18n="ui.kindCheckbox"></option></select></label
+              ><label
+                ><span data-i18n="ui.role"></span
+                ><select id="role" data-i18n-aria-label="ui.role">
+                  <option value="applicant" data-i18n="ui.applicantRole"></option>
+                  <option value="office" data-i18n="ui.officeRole"></option></select></label
+              ><label><input type="checkbox" id="required" /><span data-i18n="ui.required"></span></label
+              ><label><span data-i18n="ui.group"></span><input id="group" maxlength="80" /></label
+              ><button type="submit" data-i18n="ui.applyRule"></button>
+            </form>
+            <label><span data-i18n="ui.issuerName"></span><input id="issuer-name" maxlength="200" /></label
+            ><button type="button" id="publish" class="primary" data-i18n="ui.publish"></button>
+            <div class="actions">
+              <button type="button" id="issued-download" hidden data-i18n="ui.issuedPdf"></button
+              ><button type="button" id="template-download" hidden data-i18n="ui.templateJson"></button>
+            </div>
+          </section>
+          <div class="actions">
+            <button type="button" id="style-btn" data-i18n="ui.style"></button
+            ><button type="button" id="mark" data-i18n="ui.mark"></button
+            ><button type="button" id="personal" data-i18n="ui.personal"></button>
+          </div>
+          <div class="actions" id="helpers">
+            <button type="button" id="today" data-i18n="ui.today"></button
+            ><button type="button" id="amount" aria-pressed="false" data-i18n="ui.amountWords"></button>
+          </div>
+          <div class="tool-actions">
+            <button id="undo" type="button" data-i18n="ui.undo"></button>
+            <button id="redo" type="button" data-i18n="ui.redo"></button>
+          </div>
+          <button id="draw" type="button" aria-pressed="false" data-i18n="ui.draw"></button>
+          <details id="manual">
+            <summary data-i18n="ui.coords"></summary>
+            <form id="manual-form">
+              <label
+                ><span data-i18n="ui.page"></span> <input id="mp" type="number" min="1" value="1" required
+              /></label>
+              <div class="coords">
+                <label
+                  ><span data-i18n="ui.x"></span><input id="mx" type="number" min="0" step="any" value="10" required
+                /></label>
+                <label
+                  ><span data-i18n="ui.y"></span><input id="my" type="number" min="0" step="any" value="10" required
+                /></label>
+                <label
+                  ><span data-i18n="ui.w"></span><input id="mw" type="number" min="1" step="any" value="100" required
+                /></label>
+                <label
+                  ><span data-i18n="ui.h"></span><input id="mh" type="number" min="1" step="any" value="20" required
+                /></label>
+              </div>
+              <button type="submit" data-i18n="ui.add"></button>
+              <button type="button" id="resize" data-i18n="ui.resize"></button>
+            </form>
+          </details>
+          <details>
+            <summary data-i18n="ui.recipe"></summary>
+            <div class="tool-actions">
+              <button id="save-recipe" type="button" data-i18n="ui.saveRecipe"></button
+              ><button id="load-recipe" type="button" data-i18n="ui.loadRecipe"></button>
+            </div>
+            <input id="recipe-file" type="file" accept=".json,application/json" hidden />
+          </details>
+        </aside>
+      </div>
+    </div>
+
+    <form id="editor" class="on-paper" hidden>
+      <label id="text-label"
+        ><span id="editor-title"></span
+        ><input id="entry" type="text" autocomplete="off" enterkeyhint="next" aria-describedby="entry-prompt entry-keys entry-error"
+      /></label>
+      <label id="check-label"><input type="checkbox" id="check-entry" /><span data-i18n="ui.check"></span></label>
+      <p id="entry-prompt"></p>
+      <p id="entry-error" role="alert" hidden></p>
+      <p id="entry-keys" data-i18n="ui.inlinePrompt"></p>
+      <div class="actions">
+        <button type="submit" class="primary" data-i18n="ui.apply"></button
+        ><button type="button" id="cancel" data-i18n="ui.cancel"></button>
+      </div>
+    </form>
+    <section id="receipt" class="wrap" hidden>
+      <h1 data-i18n="ui.verifyMode"></h1>
+      <ol class="steps" id="verify-steps">
+        <li><span data-i18n="ui.submission"></span></li>
+        <li><span data-i18n="ui.reference"></span></li>
+        <li><span data-i18n="ui.verifyRun"></span></li>
+      </ol>
+      <div class="receipt-layout">
+        <div>
+          <div class="drop-zone">
+            <strong data-i18n="ui.dropSubmission"></strong
+            ><label
+              ><span data-i18n="ui.submission"></span
+              ><input id="submission-file" type="file" accept=".pdf,application/pdf"
+            /></label>
+          </div>
+          <label
+            ><span data-i18n="ui.reference"></span
+            ><input id="reference-file" type="file" accept=".json,application/json"
+          /></label>
+          <div class="actions">
+            <button type="button" id="verify-run" class="primary" data-i18n="ui.verifyRun"></button
+            ><button type="button" id="clear-reference" data-i18n="ui.clearRef"></button>
+          </div>
+          <h2 id="verdict" role="status"></h2>
+          <ul id="violations"></ul>
+          <ul id="field-results"></ul>
+          <button type="button" id="report-download" hidden data-i18n="ui.reportJson"></button>
+        </div>
+        <div>
+          <label id="receipt-page-label" hidden
+            ><span data-i18n="ui.page"></span
+            ><select id="receipt-page"></select
+          ></label>
+          <div class="sheet" id="receipt-sheet"></div>
+        </div>
+      </div>
+    </section>
+    <section id="machine" class="wrap" hidden>
+      <h1 data-i18n="ui.machineMode"></h1>
+      <h2 data-i18n="ui.coming"></h2>
+      <p data-i18n="ui.machineDescription"></p>
+    </section>
+    <dialog id="dialog" aria-labelledby="dialog-title">
+      <div class="dialog-head">
+        <h2 id="dialog-title"></h2>
+        <button type="button" id="dialog-lang" data-i18n="ui.language"></button
+        ><button type="button" id="dialog-close" data-i18n="ui.close"></button>
+      </div>
+      <p id="dialog-status" role="status"></p>
+      <section id="dialog-style" hidden>
+        <label id="erase-label"><input id="erase-entry" type="checkbox" /> <span data-i18n="ui.erase"></span></label>
         <fieldset>
           <legend data-i18n="ui.style"></legend>
-          <label id="size-label" for="size_delta"><span data-i18n="ui.size"></span> <output for="size_delta"></output><input id="size_delta" type="range" min="-72" max="72" step="0.5"></label>
-          <label for="dx"><span data-i18n="ui.dx"></span> <output for="dx"></output><input id="dx" type="range" min="-72" max="72" step="0.5"></label>
-          <label for="dy"><span data-i18n="ui.dy"></span> <output for="dy"></output><input id="dy" type="range" min="-72" max="72" step="0.5"></label>
-          <label id="align-label"><span data-i18n="ui.align"></span> <select id="align"><option value="" data-i18n="ui.auto"></option><option value="left" data-i18n="ui.left"></option><option value="center" data-i18n="ui.center"></option><option value="right" data-i18n="ui.right"></option></select></label>
-          <label id="font-label"><span data-i18n="ui.font"></span> <select id="font_class"><option value="" data-i18n="ui.auto"></option><option value="serif" data-i18n="ui.serif"></option><option value="sans" data-i18n="ui.sans"></option></select></label>
-          <label id="ink-label" for="ink_darkness"><span data-i18n="ui.ink"></span> <output for="ink_darkness"></output><input id="ink_darkness" type="range" min="0" max="100" step="1"></label>
+          <label id="size-label" for="size_delta"
+            ><span data-i18n="ui.size"></span> <output for="size_delta"></output
+            ><input id="size_delta" type="range" min="-72" max="72" step="0.5"
+          /></label>
+          <label for="dx"
+            ><span data-i18n="ui.dx"></span> <output for="dx"></output
+            ><input id="dx" type="range" min="-72" max="72" step="0.5"
+          /></label>
+          <label for="dy"
+            ><span data-i18n="ui.dy"></span> <output for="dy"></output
+            ><input id="dy" type="range" min="-72" max="72" step="0.5"
+          /></label>
+          <label id="align-label"
+            ><span data-i18n="ui.align"></span>
+            <select id="align">
+              <option value="" data-i18n="ui.auto"></option>
+              <option value="left" data-i18n="ui.left"></option>
+              <option value="center" data-i18n="ui.center"></option>
+              <option value="right" data-i18n="ui.right"></option></select
+          ></label>
+          <label id="font-label"
+            ><span data-i18n="ui.font"></span>
+            <select id="font_class">
+              <option value="" data-i18n="ui.auto"></option>
+              <option value="serif" data-i18n="ui.serif"></option>
+              <option value="sans" data-i18n="ui.sans"></option></select
+          ></label>
+          <label id="ink-label" for="ink_darkness"
+            ><span data-i18n="ui.ink"></span> <output for="ink_darkness"></output
+            ><input id="ink_darkness" type="range" min="0" max="100" step="1"
+          /></label>
           <button id="reset-style" type="button" class="sm" data-i18n="ui.reset"></button>
         </fieldset>
-        <div class="tool-actions"><button type="submit" class="primary" data-i18n="ui.apply"></button><button id="cancel" type="button" data-i18n="ui.cancel"></button></div>
-        <p id="entry-keys" class="hint" data-i18n="ui.keys"></p>
-      </form>
-      <div class="tool-actions">
-        <button id="undo" type="button" data-i18n="ui.undo"></button>
-        <button id="redo" type="button" data-i18n="ui.redo"></button>
-      </div>
-      <button id="draw" type="button" aria-pressed="false" data-i18n="ui.draw"></button>
-      <details id="manual"><summary data-i18n="ui.coords"></summary>
-        <form id="manual-form">
-          <label><span data-i18n="ui.page"></span> <input id="mp" type="number" min="1" value="1" required></label>
-          <div class="coords">
-            <label><span data-i18n="ui.x"></span><input id="mx" type="number" min="0" step="any" value="10" required></label>
-            <label><span data-i18n="ui.y"></span><input id="my" type="number" min="0" step="any" value="10" required></label>
-            <label><span data-i18n="ui.w"></span><input id="mw" type="number" min="1" step="any" value="100" required></label>
-            <label><span data-i18n="ui.h"></span><input id="mh" type="number" min="1" step="any" value="20" required></label>
-          </div>
-          <button type="submit" data-i18n="ui.add"></button>
+        <button type="button" id="apply-style" data-i18n="ui.apply"></button>
+      </section>
+      <section id="dialog-mark" hidden>
+        <label
+          ><span data-i18n="ui.sealPhoto"></span
+          ><input type="file" id="seal-file" accept="image/png,image/jpeg" /></label
+        ><img id="seal-image" data-i18n-alt="ui.sealPreview" hidden /><button
+          type="button"
+          id="place-seal"
+          disabled
+          data-i18n="ui.placeSeal"
+        ></button>
+        <h3 data-i18n="ui.signature"></h3>
+        <p data-i18n="ui.penKeys"></p>
+        <canvas
+          tabindex="0"
+          id="signature"
+          width="600"
+          height="200"
+          data-i18n-aria-label="ui.signature"
+          aria-describedby="pen-feedback"
+        ></canvas
+        ><span id="pen-feedback" aria-live="polite"></span>
+        <div class="actions">
+          <button type="button" id="clear-pen" data-i18n="ui.clearPen"></button
+          ><button type="button" id="place-pen" data-i18n="ui.placePen"></button>
+        </div>
+      </section>
+      <section id="dialog-profile" hidden>
+        <p data-i18n="ui.profileHelp"></p>
+        <div id="matches"></div>
+        <button type="button" id="apply-profile" data-i18n="ui.applyProfile"></button>
+        <hr />
+        <form id="profile-form">
+          <label
+            ><span data-i18n="ui.profileKey"></span
+            ><select id="profile-key"></select></label
+          ><label><span data-i18n="ui.value"></span><input id="profile-value" required autocomplete="off" /></label
+          ><label><input type="checkbox" id="consent" required /><span data-i18n="ui.consent"></span></label
+          ><button type="submit" data-i18n="ui.store"></button>
         </form>
-      </details>
-      <details><summary data-i18n="ui.recipe"></summary>
-        <div class="tool-actions"><button id="save-recipe" type="button" data-i18n="ui.saveRecipe"></button><button id="load-recipe" type="button" data-i18n="ui.loadRecipe"></button></div>
-        <input id="recipe-file" type="file" accept=".json,application/json" hidden>
-      </details>
-    </aside>
-  </div>
-</div>
-
-<div id="drop-overlay" hidden aria-hidden="true">
-  <div class="drop-overlay-box">
-    <strong data-i18n="ui.dropTitle"></strong>
-    <span id="drop-overlay-sub" data-i18n="ui.dropLocal"></span>
-  </div>
-</div>
-
-<script>
-const token = new URLSearchParams(location.search).get("t") || "";
-const encToken = encodeURIComponent(token);
-const JSON_HEADERS = { "X-Token": token, "Content-Type": "application/json" };
-const catalogs = /* CATALOGS */ {};
-function preference(key, fallback) {
-  try { return localStorage.getItem(key) ?? fallback; } catch (_) { return fallback; }
-}
-function remember(key, value) {
-  try { localStorage.setItem(key, value); } catch (_) {}
-}
-let lang = preference("pdf-patch.lang", navigator.language).toLowerCase().split("-")[0];
-if (!Object.hasOwn(catalogs, lang)) lang = "en";
-
-function t(key, values = {}) {
-  return catalogs[lang][key].replace(/\{(\w+)\}/g, (_, name) => values[name]);
-}
-function request(path, opts = {}) {
-  return fetch(path, {...opts, headers: {...opts.headers, "Accept-Language": lang}})
-    .catch(() => { throw new Error(t("ui.connection")); });
-}
-
-let recognition = null;
-let positions = new Map();
-let statusTimer;
-
-let info = null;
-let editor = null;
-let editorReturnFocus = null;
-let draftStyle = {};
-let previewTimer, previewUrl;
-let draftRevision = 0, previewPending = false, previewRendering = false;
-let busy = false;
-let selection = null;
-let currentPage = 1;
-let pageObserver = null;
-let uploading = false;
-let dragDepth = 0;
-
-const $ = (id) => document.getElementById(id);
-
-function setStatus(text, isError = false) {
-  const el = $("status");
-  el.textContent = text;
-  el.classList.toggle("error", !!isError);
-  clearTimeout(statusTimer);
-  if (!isError) statusTimer = setTimeout(() => { el.textContent = ""; }, 5500);
-}
-
-function showStartError(msg) {
-  const box = $("start-error");
-  if (!msg) { box.hidden = true; box.textContent = ""; return; }
-  box.textContent = msg;
-  box.hidden = false;
-}
-
-async function api(path, body) {
-  const opts = body !== undefined
-    ? { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body) }
-    : { headers: { "X-Token": token } };
-  const r = await request(path, opts);
-  let j = {};
-  try { j = await r.json(); } catch (_) {}
-  if (!r.ok || j.error) throw new Error(j.error || t("ui.http", {status:r.status}));
-  return j;
-}
-
-function pageEl(p) { return document.querySelector(`.page[data-p="${p}"]`); }
-function pct(v, total) { return (100 * v / total) + "%"; }
-
-function pageImgUrl(p) {
-  return `/api/page/${p}?t=${encToken}&d=${info.doc_id}&v=${info.version}`;
-}
-function thumbImgUrl(p) {
-  return `/api/thumb/${p}?t=${encToken}&d=${info.doc_id}&v=${info.version}`;
-}
-
-function downloadFilename(name) {
-  const base = name || "document.pdf";
-  return base.toLowerCase().endsWith(".pdf") ? base.slice(0, -4) + ".filled.pdf" : base + ".filled.pdf";
-}
-
-function updateHeaderControls() {
-  const loaded = !!(info && info.loaded);
-  $("ocr-option").hidden = info?.allow_ocr === false;
-  $("start-view").hidden = loaded;
-  $("workspace").hidden = !loaded;
-  $("doc-name").hidden = !loaded;
-  $("switch-pdf").hidden = !loaded;
-  $("toggle").hidden = !loaded;
-  $("download").hidden = !loaded;
-  const canLocal = loaded && !!info.can_save_local;
-  $("save").hidden = !canLocal;
-  $("download").classList.toggle("primary", loaded && !canLocal);
-  $("page-nav").hidden = !(loaded && info.pages > 1);
-  if (loaded) {
-    $("doc-name").textContent = info.filename || "";
-    $("doc-name").title = info.filename || "";
-  }
-  if (info && info.max_upload_bytes) {
-    const mb = Math.max(1, Math.round(info.max_upload_bytes / (1024 * 1024)));
-    $("upload-limit-note").textContent = t("ui.limit", {mb});
-  }
-}
-
-function updateActivePage(p) {
-  if (!info || !info.loaded) return;
-  currentPage = Math.max(1, Math.min(info.pages, p));
-  $("page-indicator").textContent = `${currentPage} / ${info.pages}`;
-  $("prev-page").disabled = currentPage <= 1;
-  $("next-page").disabled = currentPage >= info.pages;
-  document.querySelectorAll("#thumbs .thumb").forEach((btn) => {
-    const active = Number(btn.dataset.p) === currentPage;
-    btn.classList.toggle("active", active);
-    if (active) btn.setAttribute("aria-current", "page");
-    else btn.removeAttribute("aria-current");
-  });
-}
-
-function scrollToPage(p) {
-  const target = document.querySelector(`.page-wrap[data-p="${p}"]`);
-  if (!target) return;
-  updateActivePage(p);
-  target.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-function updateThumbBadges() {
-  if (!info || !info.loaded || info.pages <= 1) return;
-  const counts = {};
-  for (const f of info.fields) {
-    if (Object.prototype.hasOwnProperty.call(info.values, f.id)) {
-      counts[f.page] = (counts[f.page] || 0) + 1;
-    }
-  }
-  document.querySelectorAll("#thumbs .thumb").forEach((btn) => {
-    const p = Number(btn.dataset.p);
-    const badge = btn.querySelector(".thumb-badge");
-    const c = counts[p] || 0;
-    badge.hidden = c === 0;
-    badge.textContent = c ? t("ui.filledCount", {n:c}) : "";
-  });
-}
-
-function orderedRows() {
-  const middle = f => (f.display_rect[1] + f.display_rect[3]) / 2;
-  const height = f => f.display_rect[3] - f.display_rect[1];
-  const rows = [];
-  for (const f of [...info.fields].sort((a,b) => a.page - b.page || middle(a) - middle(b))) {
-    const row = rows[rows.length - 1];
-    const first = row?.[0];
-    if (first && first.page === f.page &&
-        middle(f) - middle(first) <= Math.max(3, Math.min(height(f), height(first)) / 2)) {
-      row.push(f);
-    } else {
-      rows.push([f]);
-    }
-  }
-  return rows.map(row => row.sort((a,b) => a.display_rect[0] - b.display_rect[0]));
-}
-
-function fieldElement(id) { return document.querySelector(`.f[data-id="${CSS.escape(id)}"]`); }
-
-function fieldName(f) {
-  const label = f.label || ($("auto-ocr").checked && recognition?.labels[f.id]);
-  return label ? t("ui.fieldName", {page:f.page, label}) : t("ui.position", positions.get(f.id));
-}
-
-function refreshFieldNames(selected = $("field-list").value) {
-  const options = [];
-  let page = 0, rowNumber = 0;
-  positions.clear();
-  for (const row of orderedRows()) {
-    if (row[0].page !== page) { page = row[0].page; rowNumber = 0; }
-    rowNumber++;
-    row.forEach((f, index) => {
-      positions.set(f.id, {page, row:rowNumber, column:index + 1});
-      options.push(new Option(t("ui.fieldOption", {name:fieldName(f), id:f.id}), f.id));
-      const el = fieldElement(f.id);
-      if (el) nameOverlay(el, f);
-    });
-  }
-  const list = $("field-list");
-  list.replaceChildren(...options);
-  if (positions.has(selected)) list.value = selected;
-  if (editor) $("editor-title").textContent = fieldName(editor);
-}
-
-function nameOverlay(el, f) {
-  el.title = t("ui.fieldTitle", {name:fieldName(f), kind:t("ui." + f.kind)});
-  el.setAttribute("aria-label", el.title);
-}
-
-function listFields(selected = $("field-list").value) {
-  const fields = orderedRows().flat();
-  refreshFieldNames(selected);
-  const list = $("field-list");
-  list.disabled = $("delete-field").disabled = $("open-field").disabled = !fields.length;
-  $("undo").disabled = !info.can_undo;
-  $("redo").disabled = !info.can_redo;
-  document.querySelectorAll(".f").forEach(el => el.remove());
-  fields.forEach(placeField);
-}
-
-function placeField(f) {
-  const [w, h] = info.sizes[f.page - 1];
-  const [left, top, right, bottom] = f.display_rect;
-  const el = document.createElement("div");
-  const isFilled = Object.prototype.hasOwnProperty.call(info.values, f.id);
-  el.className = `f ${f.kind}` + (isFilled ? " filled" : "");
-  el.dataset.id = f.id;
-  el.tabIndex = 0;
-  el.setAttribute("role", "button");
-  nameOverlay(el, f);
-  Object.assign(el.style, {
-    left: pct(left, w),
-    top: pct(top, h),
-    width: pct(right - left, w),
-    height: pct(bottom - top, h),
-  });
-  const activate = (e) => {
-    e.stopPropagation();
-    if (f.kind === "checkbox") toggleCheck(f);
-    else edit(f, el);
-  };
-  el.addEventListener("click", activate);
-  el.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      activate(e);
-    }
-  });
-  pageEl(f.page).appendChild(el);
-}
-
-function setupObserver() {
-  if (pageObserver) { pageObserver.disconnect(); pageObserver = null; }
-  if (!info || !info.loaded || info.pages <= 1 || typeof IntersectionObserver === "undefined") return;
-  const ratios = new Map();
-  pageObserver = new IntersectionObserver((entries) => {
-    for (const en of entries) ratios.set(Number(en.target.dataset.p), en.intersectionRatio);
-    let bestP = currentPage, bestR = -1;
-    for (const [p, r] of ratios.entries()) {
-      if (r > bestR) { bestR = r; bestP = p; }
-    }
-    if (bestR > 0) updateActivePage(bestP);
-  }, { threshold: [0, 0.25, 0.5, 0.75, 1] });
-  document.querySelectorAll(".page-wrap").forEach((w) => pageObserver.observe(w));
-}
-
-function renderDocument() {
-  closeEditor();
-  stopDrawing();
-  recognition = {doc:info.doc_id, seen:new Set(), labels:{}, running:false};
-  $("ocr-progress").hidden = true;
-  updateHeaderControls();
-  const root = $("pages");
-  const thumbs = $("thumbs");
-  root.innerHTML = "";
-  thumbs.innerHTML = "";
-  if (!info || !info.loaded) {
-    thumbs.hidden = true;
-    setStatus(t("ui.begin"));
-    return;
-  }
-
-  const multi = info.pages > 1;
-  thumbs.hidden = !multi;
-
-  for (let p = 1; p <= info.pages; p++) {
-    if (multi) {
-      const tb = document.createElement("button");
-      tb.type = "button";
-      tb.className = "thumb";
-      tb.dataset.p = p;
-      const timg = document.createElement("img");
-      timg.style.aspectRatio = info.sizes[p - 1].join(" / ");
-      timg.src = thumbImgUrl(p);
-      timg.loading = "lazy";
-      const meta = document.createElement("span");
-      meta.className = "thumb-meta";
-      const num = document.createElement("span");
-      const badge = document.createElement("span");
-      badge.className = "thumb-badge";
-      badge.hidden = true;
-      meta.append(num, badge);
-      tb.append(timg, meta);
-      tb.addEventListener("click", () => scrollToPage(p));
-      thumbs.appendChild(tb);
-    }
-
-    const wrap = document.createElement("div");
-    wrap.className = "page-wrap";
-    wrap.dataset.p = p;
-    if (multi) {
-      const plab = document.createElement("div");
-      plab.className = "page-label";
-      wrap.appendChild(plab);
-    }
-    const d = document.createElement("div");
-    d.className = "page";
-    d.dataset.p = p;
-    const img = document.createElement("img");
-    img.src = pageImgUrl(p);
-    img.draggable = false;
-    const [pw, ph] = info.sizes[p - 1];
-    img.style.aspectRatio = `${pw} / ${ph}`;
-    d.appendChild(img);
-    bindPlacement(d, p);
-    wrap.appendChild(d);
-    root.appendChild(wrap);
-  }
-
-  listFields();
-  $("mp").max = info.pages;
-  updateActivePage(1);
-  updateThumbBadges();
-  setupObserver();
-
-  translatePages();
-  documentStatus();
-  window.scrollTo(0, 0);
-  recognizePages();
-}
-
-function documentStatus() {
-  if (!info?.loaded) { setStatus(t("ui.begin")); return; }
-  const output = info.can_save_local ? t("ui.output", {path:info.out}) : "";
-  setStatus(t("ui.docStatus", {file:info.filename, pages:info.pages, count:info.fields.length, output}));
-}
-
-function translatePages() {
-  document.querySelectorAll(".page-wrap").forEach(wrap => {
-    const p = wrap.dataset.p;
-    wrap.querySelector("img").alt = t("ui.pageN", {p});
-    const label = wrap.querySelector(".page-label");
-    if (label) label.textContent = t("ui.pageOf", {p, total:info.pages});
-  });
-  document.querySelectorAll(".thumb").forEach(btn => {
-    const p = btn.dataset.p;
-    btn.setAttribute("aria-label", t("ui.go", {p}));
-    btn.querySelector("img").alt = t("ui.thumb", {p});
-    btn.querySelector(".thumb-meta span").textContent = t("ui.pageN", {p});
-  });
-  updateThumbBadges();
-}
-
-async function recognizePages() {
-  const job = recognition;
-  if (!job || job.running || !$("auto-ocr").checked) return;
-  job.running = true;
-  try {
-    for (const page of info.ocr_pages) {
-      if (recognition !== job || !$("auto-ocr").checked) break;
-      if (job.seen.has(page)) continue;
-      job.seen.add(page);
-      $("ocr-progress").hidden = false;
-      try {
-        const result = await api("/api/ocr", {doc_id:job.doc, page});
-        if (recognition !== job) break;
-        Object.assign(job.labels, result.labels);
-        refreshFieldNames();
-      } catch (_) {
-        if (recognition === job && $("auto-ocr").checked) setStatus(t("ui.ocrFailed"), true);
-      }
-    }
-  } finally {
-    job.running = false;
-    if (recognition === job) $("ocr-progress").hidden = true;
-  }
-}
-
-function refreshImages(onlyPage = null) {
-  if (onlyPage != null) {
-    const pimg = document.querySelector(`.page[data-p="${onlyPage}"] img`);
-    if (pimg) pimg.src = pageImgUrl(onlyPage);
-    const timg = document.querySelector(`#thumbs .thumb[data-p="${onlyPage}"] img`);
-    if (timg) timg.src = thumbImgUrl(onlyPage);
-  } else {
-    document.querySelectorAll(".page img").forEach((img, i) => { img.src = pageImgUrl(i + 1); });
-    document.querySelectorAll("#thumbs .thumb img").forEach((img, i) => { img.src = thumbImgUrl(i + 1); });
-  }
-  document.querySelectorAll(".f").forEach((el) => {
-    el.classList.toggle("filled", Object.prototype.hasOwnProperty.call(info.values, el.dataset.id));
-  });
-  updateThumbBadges();
-}
-
-function post(path, body = {}) {
-  return api("/api/" + path, { ...body, doc_id: info.doc_id, version: info.version });
-}
-
-async function action(work) {
-  if (busy || uploading) return;
-  busy = true;
-  try { await work(); }
-  catch (e) { setStatus(t("ui.error", {message:e.message}), true); }
-  finally { busy = false; }
-}
-
-function entryData() {
-  const value = editor.kind === "checkbox" ? ($("check-entry").checked ? "v" : "") : $("entry").value;
-  return { id: editor.id, value, erase: $("erase-entry").checked, override: { ...draftStyle } };
-}
-
-function isDirty() {
-  if (!editor) return false;
-  const {id, value, erase, override} = entryData();
-  const saved = info.overrides[id] || {};
-  return value !== (info.values[id] || "") || erase !== info.erase.includes(id) ||
-    Object.keys(saved).length !== Object.keys(override).length ||
-    Object.keys(override).some(key => saved[key] !== override[key]);
-}
-
-function cancelPreview() {
-  clearTimeout(previewTimer);
-  draftRevision++;
-  previewPending = false;
-}
-
-function clearPreview() {
-  cancelPreview();
-  if (previewUrl) {
-    if (editor) pageEl(editor.page).querySelector("img").src = pageImgUrl(editor.page);
-    URL.revokeObjectURL(previewUrl);
-    previewUrl = null;
-  }
-}
-
-function previewDraft() {
-  cancelPreview();
-  if (!isDirty()) { clearPreview(); return; }
-  previewTimer = setTimeout(() => {
-    previewPending = true;
-    renderDraft();
-  }, 180);
-}
-
-async function renderDraft() {
-  // One render in flight. While a scan is rendering, keep only the newest draft.
-  if (previewRendering || !previewPending) return;
-  previewPending = false;
-  previewRendering = true;
-  const revision = draftRevision, page = editor.page;
-  try {
-    const r = await request("/api/preview", {
-      method: "POST", headers: JSON_HEADERS,
-      body: JSON.stringify({ ...entryData(), doc_id:info.doc_id, version:info.version }),
-    });
-    if (!r.ok) throw new Error((await r.json()).error);
-    const blob = await r.blob();
-    if (revision !== draftRevision) return;
-    const previous = previewUrl;
-    previewUrl = URL.createObjectURL(blob);
-    pageEl(page).querySelector("img").src = previewUrl;
-    if (previous) URL.revokeObjectURL(previous);
-    setStatus(t("ui.preview"));
-  } catch (e) {
-    if (revision === draftRevision) setStatus(t("ui.previewError", {message:e.message}), true);
-  } finally {
-    previewRendering = false;
-    if (previewPending) renderDraft();
-  }
-}
-
-const ranges = ["size_delta", "dx", "dy", "ink_darkness"];
-
-function showStyle() {
-  for (const key of ranges) {
-    const ink = key === "ink_darkness";
-    const inferred = ink ? Math.round(100 * (1 - (editor.style.ink_gray ?? 35) / 255)) : 0;
-    const n = draftStyle[key] ?? inferred;
-    const output = document.querySelector(`output[for="${key}"]`);
-    $(key).value = n;
-    output.textContent = ink ? `${n}%` : `${n > 0 ? "+" : ""}${n} pt`;
-    $(key).setAttribute("aria-valuetext", output.textContent);
-  }
-  const align = t(editor.kind === "gap" ? "ui.center" : "ui.left");
-  $("align").options[0].textContent = t("ui.autoSetting", {setting:align});
-  const font = t(editor.style.font_class === "sans" ? "ui.sans" : "ui.serif");
-  $("font_class").options[0].textContent = t("ui.autoSetting", {setting:font});
-  $("align").value = draftStyle.align || "";
-  $("font_class").value = draftStyle.font_class || "";
-}
-
-function closeEditor(restoreFocus = false) {
-  if (!editor) return;
-  clearPreview();
-  fieldElement(editor.id)?.classList.remove("selected");
-  const focus = editorReturnFocus === $("field-list") ? editorReturnFocus : fieldElement(editor.id);
-  editor = null;
-  $("editor").hidden = true;
-  if (restoreFocus) (focus || $("field-list")).focus({preventScroll:true});
-  editorReturnFocus = null;
-}
-
-function openEditor(f, trigger = null) {
-  closeEditor();
-  editor = f;
-  editorReturnFocus = trigger;
-  $("field-list").value = f.id;
-  fieldElement(f.id)?.classList.add("selected");
-  const check = f.kind === "checkbox";
-  const scan = info.scanned_pages.includes(f.page);
-  for (const id of ["text-label", "size-label", "align-label", "font-label"]) $(id).hidden = check;
-  $("check-label").hidden = !check;
-  $("ink-label").hidden = $("erase-label").hidden = !scan;
-  $("editor-title").textContent = fieldName(f);
-  $("entry").value = info.values[f.id] || "";
-  $("check-entry").checked = !!info.values[f.id];
-  $("erase-entry").checked = info.erase.includes(f.id);
-  draftStyle = { ...info.overrides[f.id] };
-  showStyle();
-  $("editor").hidden = false;
-  const input = check ? $("check-entry") : $("entry");
-  input.focus({preventScroll:true});
-  if (!check) input.setSelectionRange(0, input.value.length);
-}
-
-async function commitEditor(restoreFocus = false) {
-  if (!editor) return;
-  if (isDirty()) {
-    cancelPreview();
-    const field = editor;
-    $("editor").inert = true;
-    let updated;
-    try { updated = await post("value", entryData()); }
-    finally { $("editor").inert = false; }
-    closeEditor();
-    info = updated;
-    listFields(field.id);
-    refreshImages(field.page);
-    if (restoreFocus) fieldElement(field.id)?.focus({preventScroll:true});
-    const result = info.report.find(r => r.field === field.id);
-    setStatus(result?.font ? t("ui.appliedFont", {name:fieldName(field), font:result.font, fallback:result.font_exact ? "" : t("ui.fallback")}) : t("ui.applied"));
-  } else {
-    closeEditor(restoreFocus);
-  }
-}
-
-function edit(f, trigger) {
-  return action(async () => { await commitEditor(); openEditor(f, trigger); });
-}
-
-function toggleCheck(f) {
-  return action(async () => {
-    await commitEditor();
-    info = await post("value", {id:f.id, value:info.values[f.id] ? "" : "v", erase:info.erase.includes(f.id)});
-    listFields(f.id);
-    refreshImages(f.page);
-    fieldElement(f.id)?.focus({preventScroll:true});
-    setStatus(info.values[f.id] ? t("ui.checked") : t("ui.unchecked"));
-  });
-}
-
-async function addField(payload) {
-  await commitEditor();
-  const f = await post("free", payload);
-  info = await api("/api/info");
-  listFields(f.id);
-  openEditor(f, fieldElement(f.id));
-  setStatus(t("ui.added"));
-}
-
-function stopDrawing() {
-  if (selection) {
-    selection.box.remove();
-    selection.page.classList.remove("drawing");
-    if (selection.page.hasPointerCapture(selection.pointer)) selection.page.releasePointerCapture(selection.pointer);
-    selection = null;
-  }
-  document.body.classList.remove("draw-mode");
-  $("draw").setAttribute("aria-pressed", "false");
-}
-
-function bindPlacement(page, number) {
-  const [w, h] = info.sizes[number - 1];
-  function point(e) {
-    const b = page.getBoundingClientRect();
-    return [Math.max(0, Math.min(w, (e.clientX-b.left)*w/b.width)),
-            Math.max(0, Math.min(h, (e.clientY-b.top)*h/b.height))];
-  }
-  function bounds(e) {
-    const [x, y] = point(e), [x0, y0] = selection.start;
-    return [Math.min(x0,x), Math.min(y0,y), Math.max(x0,x), Math.max(y0,y)];
-  }
-  page.addEventListener("pointerdown", e => {
-    if (busy || uploading || selection || e.button !== 0 || e.target.tagName !== "IMG") return;
-    const box = document.createElement("div");
-    box.className = "selection";
-    page.appendChild(box);
-    selection = { page, box, start:point(e), clientX:e.clientX, clientY:e.clientY, pointer:e.pointerId };
-    page.classList.add("drawing");
-    page.setPointerCapture(e.pointerId);
-  });
-  page.addEventListener("pointermove", e => {
-    if (selection?.page !== page || selection.pointer !== e.pointerId) return;
-    const [l,t,r,b] = bounds(e);
-    Object.assign(selection.box.style, {left:pct(l,w), top:pct(t,h), width:pct(r-l,w), height:pct(b-t,h)});
-  });
-  page.addEventListener("pointerup", e => {
-    if (selection?.page !== page || selection.pointer !== e.pointerId) return;
-    const rect = bounds(e), [x,y] = selection.start;
-    const drag = Math.hypot(e.clientX-selection.clientX, e.clientY-selection.clientY) >= 4;
-    stopDrawing();
-    action(() => addField(drag ? {page:number, rect} : {page:number, x, y}));
-  });
-  page.addEventListener("pointercancel", stopDrawing);
-  page.addEventListener("lostpointercapture", () => { if (selection?.page === page) stopDrawing(); });
-}
-
-function stepHistory(redo) {
-  return action(async () => {
-    const id = editor?.id || $("field-list").value;
-    if (redo && isDirty()) { setStatus(t("ui.finishDraft")); return; }
-    await commitEditor();
-    if (!(redo ? info.can_redo : info.can_undo)) return;
-    info = await post(redo ? "redo" : "undo");
-    listFields(id);
-    refreshImages();
-    (fieldElement(id) || $("field-list")).focus({preventScroll:true});
-    setStatus(redo ? t("ui.redone") : t("ui.undone"));
-  });
-}
-
-async function uploadFile(file) {
-  if (!file || uploading || busy) return;
-  showStartError("");
-
-  const maxBytes = (info && info.max_upload_bytes) || (100 * 1024 * 1024);
-  if (file.size === 0) {
-    const msg = t("err.empty");
-    setStatus(t("ui.error", {message:msg}), true);
-    if (!info || !info.loaded) showStartError(msg);
-    return;
-  }
-  if (file.size > maxBytes) {
-    const mb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
-    const msg = t("err.large", {mb});
-    setStatus(t("ui.error", {message:msg}), true);
-    if (!info || !info.loaded) showStartError(msg);
-    return;
-  }
-  const hasPdfType = file.type === "application/pdf";
-  const hasPdfExt = (file.name || "").toLowerCase().endsWith(".pdf");
-  if ((file.type && !hasPdfType) || (!file.type && !hasPdfExt)) {
-    const msg = t("ui.pdfOnly");
-    setStatus(t("ui.error", {message:msg}), true);
-    if (!info || !info.loaded) showStartError(msg);
-    return;
-  }
-
-  if (info && info.loaded && (info.can_undo || info.can_redo || isDirty())) {
-    if (!confirm(t("ui.confirmSwitch"))) {
-      return;
-    }
-  }
-
-  uploading = true;
-  $("open-pdf").disabled = true;
-  $("switch-pdf").disabled = true;
-  setStatus(t("ui.analyzing", {file:file.name}));
-
-  try {
-    const r = await request(`/api/upload?name=${encodeURIComponent(file.name || "document.pdf")}`, {
-      method: "POST",
-      headers: { "X-Token": token, "Content-Type": "application/pdf" },
-      body: file,
-    });
-    let j = {};
-    try { j = await r.json(); } catch (_) {}
-    if (!r.ok || j.error) throw new Error(j.error || t("ui.http", {status:r.status}));
-    info = j;
-    showStartError("");
-    renderDocument();
-  } catch (e) {
-    setStatus(t("ui.error", {message:e.message}), true);
-    if (!info || !info.loaded) showStartError(e.message);
-  } finally {
-    uploading = false;
-    $("open-pdf").disabled = false;
-    $("switch-pdf").disabled = false;
-    $("file-input").value = "";
-  }
-}
-
-async function download(recipe) {
-  await commitEditor();
-  const r = await request(recipe ? "/api/recipe" : "/api/download", {headers:{"X-Token":token}});
-  if (!r.ok) throw new Error((await r.json()).error);
-  const url = URL.createObjectURL(await r.blob());
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = downloadFilename(info.filename) + (recipe ? ".pdfpatch.json" : "");
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
-  setStatus(t("ui.downloaded", {file:a.download}));
-}
-
-// Button bindings
-const pickFile = () => { if (!uploading) $("file-input").click(); };
-$("open-pdf").addEventListener("click", (e) => { e.stopPropagation(); pickFile(); });
-$("switch-pdf").addEventListener("click", pickFile);
-$("drop-zone").addEventListener("click", pickFile);
-$("drop-zone").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pickFile(); }
-});
-$("file-input").addEventListener("change", (e) => {
-  const file = e.target.files && e.target.files[0];
-  if (file) uploadFile(file);
-});
-
-$("toggle").addEventListener("click", (e) => {
-  const on = document.body.classList.toggle("hide-fields");
-  e.target.textContent = on ? t("ui.show") : t("ui.hide");
-  e.target.setAttribute("aria-pressed", String(on));
-});
-$("download").addEventListener("click", () => action(() => download(false)));
-$("save-recipe").addEventListener("click", () => action(() => download(true)));
-$("save").addEventListener("click", () => action(async () => {
-  await commitEditor();
-  const r = await post("save");
-  setStatus(t("ui.saved", {file:r.saved}));
-}));
-$("load-recipe").onclick = () => $("recipe-file").click();
-$("recipe-file").onchange = e => action(async () => {
-  const file = e.target.files[0];
-  e.target.value = "";
-  if (!file) return;
-  let recipe;
-  try { recipe = JSON.parse(await file.text()); }
-  catch (_) { throw new Error(t("ui.invalidRecipe")); }
-  await commitEditor();
-  info = await post("recipe", {recipe});
-  listFields();
-  refreshImages();
-  setStatus(t("ui.recipeApplied"));
-});
-$("prev-page").addEventListener("click", () => scrollToPage(currentPage - 1));
-$("next-page").addEventListener("click", () => scrollToPage(currentPage + 1));
-$("open-field").onclick = () => edit(info.fields.find(f => f.id === $("field-list").value), $("field-list"));
-$("delete-field").onclick = () => action(async () => {
-  const id = $("field-list").value;
-  info = await post("delete", {id});
-  closeEditor();
-  listFields();
-  refreshImages();
-  ($("field-list").disabled ? $("draw") : $("field-list")).focus({preventScroll:true});
-  setStatus(t("ui.deleted"));
-});
-$("field-list").onchange = () => action(async () => {
-  const id = $("field-list").value;
-  await commitEditor();
-  $("field-list").value = id;
-});
-$("manual").ontoggle = () => { if ($("manual").open) $("mp").value = currentPage; };
-$("manual-form").onsubmit = e => {
-  e.preventDefault();
-  const x = $("mx").valueAsNumber, y = $("my").valueAsNumber;
-  action(() => addField({page:$("mp").valueAsNumber, rect:[x, y, x + $("mw").valueAsNumber, y + $("mh").valueAsNumber]}));
-};
-$("draw").onclick = () => {
-  const on = document.body.classList.toggle("draw-mode");
-  $("draw").setAttribute("aria-pressed", String(on));
-  setStatus(on ? t("ui.drawHint") : t("ui.drawEnd"));
-};
-$("undo").onclick = () => stepHistory(false);
-$("redo").onclick = () => stepHistory(true);
-$("cancel").onclick = () => { closeEditor(true); setStatus(t("ui.canceled")); };
-$("reset-style").onclick = () => { draftStyle = {}; showStyle(); previewDraft(); };
-$("editor").addEventListener("input", e => {
-  const key = e.target.id;
-  if ([...ranges, "align", "font_class"].includes(key)) {
-    const value = ranges.includes(key) ? e.target.valueAsNumber : e.target.value;
-    if (value || key === "ink_darkness") draftStyle[key] = value;
-    else delete draftStyle[key];
-    showStyle();
-  }
-  previewDraft();
-});
-$("editor").onsubmit = e => { e.preventDefault(); action(() => commitEditor(true)); };
-
-function moveEditor(offset) {
-  const fields = orderedRows().flat();
-  const index = fields.findIndex(f => f.id === editor.id);
-  const next = fields[index + offset];
-  return action(async () => {
-    await commitEditor();
-    if (next) {
-      openEditor(next, fieldElement(next.id));
-      if (offset) fieldElement(next.id)?.scrollIntoView({block:"nearest"});
-    } else {
-      $("field-list").focus({preventScroll:true});
-    }
-  });
-}
-
-document.addEventListener("keydown", e => {
-  if (!info?.loaded || busy || uploading || e.isComposing || e.keyCode === 229) return;
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
-    e.preventDefault();
-    if (!e.repeat) stepHistory(e.shiftKey);
-  } else if (e.key === "Escape") {
-    e.preventDefault();
-    stopDrawing();
-    closeEditor(true);
-    setStatus(t("ui.canceled"));
-  } else if (editor && (e.target === $("entry") || e.target === $("check-entry")) && e.key === "Tab") {
-    e.preventDefault();
-    moveEditor(e.shiftKey ? -1 : 1);
-  } else if (editor && (e.target === $("entry") || e.target === $("check-entry")) && e.key === "ArrowDown") {
-    e.preventDefault();
-    $(editor.kind === "checkbox" ? "dx" : "size_delta").focus({preventScroll:true});
-  } else if (editor && $("editor").contains(e.target) && e.target.tagName !== "BUTTON" && e.key === "Enter") {
-    e.preventDefault();
-    moveEditor(e.shiftKey ? 0 : 1);
-  }
-});
-
-// Window-wide drag & drop (both start page and switching documents)
-function hasFiles(e) {
-  return !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
-}
-window.addEventListener("dragenter", (e) => {
-  if (!hasFiles(e)) return;
-  e.preventDefault();
-  dragDepth++;
-  $("drop-zone").classList.add("dragover");
-  $("drop-overlay-sub").textContent = (info && info.loaded)
-    ? t("ui.dropSwitch")
-    : t("ui.dropLocal");
-  $("drop-overlay").hidden = false;
-});
-window.addEventListener("dragover", (e) => {
-  if (!hasFiles(e)) return;
-  e.preventDefault();
-  e.dataTransfer.dropEffect = "copy";
-});
-window.addEventListener("dragleave", (e) => {
-  if (!hasFiles(e)) return;
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) {
-    $("drop-zone").classList.remove("dragover");
-    $("drop-overlay").hidden = true;
-  }
-});
-window.addEventListener("drop", (e) => {
-  if (!hasFiles(e)) return;
-  e.preventDefault();
-  dragDepth = 0;
-  $("drop-zone").classList.remove("dragover");
-  $("drop-overlay").hidden = true;
-  const file = e.dataTransfer.files && e.dataTransfer.files[0];
-  if (file) uploadFile(file);
-});
-
-function translate() {
-  document.documentElement.lang = lang;
-  $("language").value = lang;
-  document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-  for (const attr of ["aria-label", "title"]) {
-    document.querySelectorAll("[data-i18n-" + attr + "]").forEach(el => {
-      el.setAttribute(attr, t(el.getAttribute("data-i18n-" + attr)));
-    });
-  }
-  $("toggle").textContent = t(document.body.classList.contains("hide-fields") ? "ui.show" : "ui.hide");
-  updateHeaderControls();
-  if (info?.loaded) {
-    translatePages();
-    refreshFieldNames();
-    if (editor) showStyle();
-  }
-  showStartError("");
-  if (info) documentStatus();
-  else setStatus(t("ui.loading"));
-}
-
-$("language").onchange = e => {
-  lang = e.target.value;
-  remember("pdf-patch.lang", lang);
-  translate();
-};
-if (typeof ResizeObserver !== "undefined") {
-  const header = document.querySelector("header");
-  new ResizeObserver(() => {
-    document.documentElement.style.setProperty("--header-height", header.offsetHeight + "px");
-  }).observe(header);
-}
-const launchUrl = new URL(location.href);
-if (launchUrl.searchParams.get("ocr") === "1") {
-  remember("pdf-patch.auto-ocr", "on");
-  launchUrl.searchParams.delete("ocr");
-  history.replaceState(null, "", launchUrl);
-} else {
-  $("auto-ocr").checked = preference("pdf-patch.auto-ocr", "on") !== "off";
-}
-$("auto-ocr").onchange = e => {
-  remember("pdf-patch.auto-ocr", e.target.checked ? "on" : "off");
-  if (!info?.loaded) return;
-  refreshFieldNames();
-  $("ocr-progress").hidden = !e.target.checked || !recognition.running;
-  recognizePages();
-};
-translate();
-api("/api/info")
-  .then((j) => {
-    info = j;
-    renderDocument();
-  })
-  .catch((e) => {
-    setStatus(t("ui.error", {message:e.message}), true);
-    showStartError(t("ui.connection"));
-    $("start-view").hidden = false;
-  });
-</script>
-</body>
+      </section>
+      <section id="dialog-compare" hidden>
+        <label
+          ><span data-i18n="ui.compareRange"></span><input type="range" min="0" max="100" value="50" id="wipe"
+        /></label>
+        <div class="sheet compare-sheet">
+          <img id="after" data-i18n-alt="ui.after" /><img id="before" data-i18n-alt="ui.before" />
+        </div>
+      </section>
+      <section id="dialog-check" hidden>
+        <p id="check-summary"></p>
+        <div id="check-items"></div>
+        <button type="button" id="check-download" class="primary" data-i18n="ui.download"></button>
+      </section>
+      <section id="dialog-palette" hidden>
+        <label><span data-i18n="ui.searchCommand"></span><input id="query" type="search" autocomplete="off" /></label>
+        <div id="command-list"></div>
+      </section>
+    </dialog>
+    <div id="drop-overlay" hidden aria-hidden="true">
+      <div class="drop-overlay-box">
+        <strong data-i18n="ui.dropTitle"></strong>
+        <span id="drop-overlay-sub" data-i18n="ui.dropLocal"></span>
+      </div>
+    </div>
+
+    <script id="catalogs" type="application/json">
+      /* CATALOGS */ {}
+    </script>
+    <script type="module" src="/ui/app.js"></script>
+  </body>
 </html>

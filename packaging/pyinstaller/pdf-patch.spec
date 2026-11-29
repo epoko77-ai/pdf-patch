@@ -210,6 +210,7 @@ datas = [
     *copy_metadata("onnxruntime"),
     (str(PKG_DIR / "locales"), "pdf_patch/locales"),
     (str(PKG_DIR / "ui.html"), "pdf_patch"),
+    (str(PKG_DIR / "ui_static"), "pdf_patch/ui_static"),
     (str(PKG_DIR / "assets" / "fonts"), "pdf_patch/assets/fonts"),
     (str(PKG_DIR / "assets" / "samples"), "pdf_patch/assets/samples"),
     (str(ROOT / "LICENSE"), "."),
