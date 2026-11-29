@@ -19,7 +19,9 @@
 <a href="https://github.com/epoko77-ai/pdf-patch/releases/latest"><kbd> 최신 릴리스 </kbd></a>
 <a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.3.0/pdf-patch-v0.3.0-macos-arm64.zip"><kbd> ↓ macOS · Apple Silicon </kbd></a>
 <a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.3.0/pdf-patch-v0.3.0-windows-x64.zip"><kbd> ↓ Windows · x64 </kbd></a>
-<!-- Pages 공개 후 표시: [설치 없이 브라우저에서](https://epoko77-ai.github.io/pdf-patch/) -->
+<a href="https://epoko77-ai.github.io/pdf-patch/"><kbd> ▶ 설치 없이 브라우저에서 </kbd></a>
+
+**브라우저판**은 PDF를 서버로 보내지 않고 브라우저 안에서 처리합니다(첫 방문 시 편집기 약 90 MB를 내려받아 저장하고, 다음부터는 오프라인으로도 열립니다). 내 정보 저장과 "원본 옆에 저장"은 설치판에서만 됩니다.
 
 **v0.3.0 실행 파일**은 ZIP 전체를 풀고 macOS에서 `pdf-patch.command`, Windows에서 `pdf-patch.exe`를 열면 됩니다. **PDF 열기**에서 신청서를 선택하세요. 연습용 파일도 있습니다. [스캔 위임장 내려받기](src/pdf_patch/assets/samples/mandate-scan.pdf)
 

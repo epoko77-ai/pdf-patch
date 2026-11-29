@@ -19,7 +19,9 @@
 <a href="https://github.com/epoko77-ai/pdf-patch/releases/latest"><kbd> Latest release </kbd></a>
 <a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.3.0/pdf-patch-v0.3.0-macos-arm64.zip"><kbd> ↓ macOS · Apple Silicon </kbd></a>
 <a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.3.0/pdf-patch-v0.3.0-windows-x64.zip"><kbd> ↓ Windows · x64 </kbd></a>
-<!-- Enable when Pages is live: [Try it in your browser without installing](https://epoko77-ai.github.io/pdf-patch/) -->
+<a href="https://epoko77-ai.github.io/pdf-patch/"><kbd> ▶ Try it in your browser, no install </kbd></a>
+
+The **browser edition** processes PDFs inside your browser and never uploads them (the first visit downloads and caches the ~90 MB editor; later visits open offline). Saved profiles and "save beside original" need the desktop app.
 
 **Using the v0.3.0 download?** Extract the entire ZIP, then open `pdf-patch.command` on macOS or `pdf-patch.exe` on Windows. Choose **Open PDF** and select your form. You can practice with the project's own scan. [Download the sample power of attorney](src/pdf_patch/assets/samples/mandate-scan.pdf)
 
