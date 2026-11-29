@@ -372,12 +372,12 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _run(argv: list[str]) -> int:
-    from . import batch, kformat, profile, stamp
+    from . import batch, kformat, ocr_review, profile, stamp
     from .assets import samples
 
     ap = _Parser(prog="pdf-patch")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for feature in (stamp, kformat, profile, batch, samples):
+    for feature in (stamp, kformat, profile, batch, samples, ocr_review):
         feature.add_parser(sub)
     a = sub.add_parser("inspect", help=tr("help.inspect"))
     a.add_argument("pdf", help=tr("help.pdf"))
