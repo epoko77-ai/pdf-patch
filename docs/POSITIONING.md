@@ -6,10 +6,10 @@ Avoid "undetectable"/"티 안 나게" wording (reads as a forgery tool). Avoid "
 ## One-liners (decided 2026-11-29: lead with "모든 PDF")
 
 - KO headline: **모든 PDF, 필요한 칸만 채우고 고친다.**
-- KO sub: 스캔본·OCR본·한글 변환본 — 종류는 알아서 판별합니다.
+- KO sub (Korea-first): **한글 문서와 행정 서식을 아는 PDF 도구.** 스캔본·OCR본·한글 변환본 — 종류는 알아서 판별합니다.
 - KO alt: 출력해서 손으로 쓰고 다시 스캔하는 신청서, 이제 그만. / 서식은 그대로, 칸만 채운다. 고친 기록은 파일이 기억한다.
 - EN headline: *Any PDF. Fill and fix only what matters.*
-- EN sub: *Scanned, OCR'd or HWP-converted — detected automatically. Everything else stays untouched.*
+- EN sub: *Built for Korean documents and government forms. Scanned, OCR'd or HWP-converted — detected automatically.*
 - Fine print (FAQ only, not the headline): encrypted or digitally signed PDFs cannot be changed by design.
 - Product follow-up to back "any": support editing text drawn as vector outlines (remove outline glyph paths inside the region, re-write).
 
@@ -32,3 +32,15 @@ Avoid "undetectable"/"티 안 나게" wording (reads as a forgery tool). Avoid "
 1. Writes in the form's font and the scan's texture instead of floating text boxes (Acrobat Fill & Sign, Preview, etc.).
 2. Korean forms: HWP font-name recovery, `[ ]` boxes, 년/월/일 blanks; an English-trained detector (CommonForms FFDNet-L) reached recall 0.10 on the same scanned forms.
 3. A free, local tool that enforces "only these fields" and verifies it on receipt — not found among the tools surveyed.
+
+## 한국 특화 (Korea-first proof points — lead with these)
+
+| Area | What it does |
+|---|---|
+| 한글(HWP) 변환 PDF | 깨진 글꼴명(EUC-KR, 예: 휴먼명조) 복원, 바탕·돋움·굴림·맑은 고딕·함초롬 매칭, 원본 내장 글꼴 재사용 |
+| 행정 서식 구조 | 칸 안 라벨("성명(법인명)(*)"), 옆 테두리 없는 표, 회색 기관 기재란 자동 제외, `[ ]동의`, "년 월 일", "시 분", "(서명 또는 인)" |
+| 입력 검사 | 주민등록번호 형식·뒷자리 가림, 사업자등록번호 검증, 날짜 "YYYY. M. D." |
+| 한국어 OCR | 오프라인, 스캔본 라벨 인식 (OCR 없을 때 라벨 20% → 켜면 83–90%) |
+| 글꼴 | 나눔명조·나눔고딕 내장 (SIL OFL) |
+| 기관 | 망분리 동작, 입력값 미기록(개인정보보호법 고려), 정해진 칸만 편집·접수 검증 |
+| Evidence | Same Korean scanned forms: pdf-patch recall 0.99 vs English-trained CommonForms 0.10 (0.35 at a lowered threshold) |
