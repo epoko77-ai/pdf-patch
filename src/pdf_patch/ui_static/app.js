@@ -1296,14 +1296,15 @@ function syncProposals() {
       required: false,
       role: "applicant",
       group: "",
-      accepted: false,
+      accepted: null, // Unreviewed suggestions can be tried before choosing what to publish.
     });
   }
 }
 
 function locked(f) {
   const rule = proposals.get(f.id);
-  return info.can_resume || f.locked || (applicantPreview && (!rule?.accepted || rule.role === "office"));
+  return info.can_resume || f.locked ||
+    (applicantPreview && (rule?.role !== "applicant" || (applicantPreview === "rules" && !rule.accepted)));
 }
 
 function filled(f) {
@@ -1346,7 +1347,7 @@ function refreshTools() {
     return rule?.accepted && rule.role === "applicant";
   });
   $("accept").disabled = info.issued || !info.fields.length;
-  $("applicant").disabled = info.issued || (!applicantPreview && !accepted);
+  $("applicant").disabled = info.issued || !info.fields.length;
   $("publish").disabled = info.issued || !accepted;
   $("publish").title = !accepted ? t("ui.noAccepted") : "";
   $("issuer-name").disabled = info.issued;
@@ -1378,7 +1379,7 @@ function refreshTools() {
     done: info.fields.filter((f) => proposals.get(f.id)?.accepted).length,
     total: info.fields.length,
   });
-  setStep("design-steps", publication ? 3 : designDirty ? 2 : 1);
+  setStep("design-steps", applicantPreview ? 4 : publication ? 3 : designDirty ? 2 : 1);
   $("resize").disabled = !f;
   if (design && f && $("properties").dataset.field !== f.id) readProperties(f);
 }
@@ -1404,9 +1405,9 @@ function saveProperties() {
     kind: $("rule-kind").value,
     role: $("role").value,
     required: $("required").checked,
-    accepted: $("accepted").checked,
     group: $("rule-kind").value === "checkbox" ? $("group").value.trim() : "",
   });
+  if ($("accepted").checked !== !!r.accepted) r.accepted = $("accepted").checked;
   publication = null;
   designDirty = true;
   $("group").disabled = r.kind !== "checkbox";
@@ -1702,8 +1703,14 @@ $("accept").onclick = () => {
 };
 $("applicant").onclick = () =>
   action(async () => {
-    await commitEditor();
-    applicantPreview = !applicantPreview;
+    if (applicantPreview) {
+      closeEditor();
+      applicantPreview = false;
+    } else {
+      await commitEditor();
+      const reviewed = info.fields.some(f => proposals.get(f.id).accepted !== null);
+      applicantPreview = reviewed ? "rules" : "suggestions";
+    }
     trial = {};
     listFields();
     updateHeaderControls();

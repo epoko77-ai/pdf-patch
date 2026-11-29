@@ -163,6 +163,8 @@ async function stateAndNavigation(j) {
       await page.keyboard.press('Enter');
       await page.waitForFunction(l => document.documentElement.lang === l, lang);
       assert.equal(await input.inputValue(), value, 'draft lost on language switch');
+      assert.ok(await input.isVisible(), 'open entry closed on language switch');
+      assert.ok(await input.evaluate(el => el === document.activeElement), 'open entry lost keyboard focus');
       assert.equal(await page.locator('#field-list').inputValue(), field.id, 'selected field lost');
       assert.equal(await page.locator('#doc-name').innerText(), filenames[1]);
       const label = await page.locator('#download').innerText();
@@ -202,12 +204,45 @@ async function stateAndNavigation(j) {
     await j.save('redone-combined', [editedTarget, { key: 'mixed-name', page: 1, rect: field.rect, text: value }]);
   });
   // Check the loaded paths too. Follow each action and verify its destination.
-  await j.attempt('Design → applicant preview', async () => {
+  await j.attempt('Review fields → rules → publish → applicant preview', async () => {
     await mode(j, 2);
     await hasAction(j, 'Design with form', '#issuer #applicant');
-    await page.locator('#accept').click();
-    await page.locator('#applicant').click();
+    const preview = page.locator('#applicant'), publish = page.locator('#publish');
+    assert.ok(await publish.isDisabled(), 'publishing requires an accepted applicant field');
+    await preview.click();
     await page.locator('#editor').waitFor();
+    await preview.click();
+    assert.ok(await publish.isDisabled(), 'trying a suggestion implicitly accepted it');
+
+    await page.locator('#field-list').selectOption(field.id);
+    await page.locator('#accepted').check();
+    await page.locator('#required').check();
+    await page.locator('#rule-name').fill('신청인 성명');
+    await page.locator('#properties button[type=submit]').click();
+    await hasAction(j, 'Reviewed applicant rule', '#publish');
+    await publish.click();
+    await page.locator('#issued-download').waitFor();
+    const [download] = await Promise.all([
+      page.waitForEvent('download'), page.locator('#template-download').click(),
+    ]);
+    const file = path.join(j.directory, 'template.json');
+    await download.saveAs(file);
+    const template = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(template.fields_ui.map(f => [f.id, f.name, f.role, f.required]),
+      [[field.id, '신청인 성명', 'applicant', true]]);
+    await preview.click();
+    await input.waitFor();
+    assert.equal(await page.locator('#field-list').inputValue(), field.id);
+    assert.equal(await page.locator('.field-target:enabled').count(), 1);
+    await input.fill('미리보기');
+    await j.crop('applicant-preview', '#entry-guide');
+    await preview.click();
+    await page.locator('#issued-download').waitFor();
+    await page.locator('#accept').click();
+    await preview.click();
+    await input.waitFor();
+    assert.equal(await page.locator('.field-target:enabled').count(), await page.locator('#field-list option').count());
+    await preview.click();
   });
   await j.attempt('Machine review → choose PDF', async () => {
     await mode(j, 4);

@@ -38,7 +38,7 @@ from . import batch, inspector, ocr_review
 from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
-from .fields import Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
+from .fields import VALID_PURPOSES, Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
 from .geometry import page_box
 from .i18n import LANGUAGES, catalog, choose_language, diagnostic, language, tr
 
@@ -612,7 +612,7 @@ class Session:
     def _ui_field(self, f: Field) -> dict:
         rule = self.rules.get(f.id)
         marker = f.style.get("sign_marker")
-        return {**f.to_dict(), "display_marker": list(pymupdf.Rect(marker) * self.rotations[f.page - 1]) if marker else None,
+        return {**f.to_dict(include_purpose=True), "display_marker": list(pymupdf.Rect(marker) * self.rotations[f.page - 1]) if marker else None,
                 "display_rect": list(pymupdf.Rect(f.rect) * self.rotations[f.page - 1]),
                 "locked": self.policy is not None and rule is None, "rule": rule.to_dict() if rule else None,
                 "group": self.groups.get(rule.name, "") if rule else ""}
@@ -1098,8 +1098,8 @@ class Session:
                                for fid, kind in self.ops if kind != "entry" or fid not in self.private],
                 "erase": sorted(self.erase - self.private),
                 "overrides": self.overrides.copy(),
-                "fields": [f.to_dict() for f in self.fields if f.id in self.values],
-                "unfilled_fields": [f.to_dict() for f in self.fields if f.id not in self.values],
+                "fields": [f.to_dict(include_purpose=True) for f in self.fields if f.id in self.values],
+                "unfilled_fields": [f.to_dict(include_purpose=True) for f in self.fields if f.id not in self.values],
             }
 
     def _recipe_field(self, record: dict) -> Field:
@@ -1130,8 +1130,13 @@ class Session:
             style["sign_marker"] = [_number(v, -.02, max(w, h) + .02) for v in marker]
         if "color" in style:
             style["color"] = int(style["color"])
+        purpose = record.get("purpose", {"checkbox": "checkbox", "sign": "signature"}.get(kind, "applicant"))
+        reason = record.get("reason", "")
+        if purpose not in VALID_PURPOSES or not isinstance(reason, str):
+            raise UIError(tr("err.recipeField"))
         return Field(fid, page, kind, list(box), str(record.get("label", "")), str(record.get("context", "")),
-                     style, _number(record.get("confidence", 1), 0, 1))
+                     style, _number(record.get("confidence", 1), 0, 1), purpose,
+                     _number(record.get("purpose_confidence", 1), 0, 1), reason)
 
     def load_recipe(self, recipe: dict) -> dict:
         """Replay on the open PDF. A recipe cannot select a local path."""
@@ -1152,7 +1157,14 @@ class Session:
                         record = {**record, "kind": "sign", "style": dict(record.get("style", {}))}
                         if "sign_marker" in f.style:
                             record["style"]["sign_marker"] = f.style["sign_marker"]
-                    restored[fid] = f if f and record == f.to_dict() else self._recipe_field(record)
+                    if f:
+                        # Older recipes omit purpose even for fields resized by the user.
+                        record = {"purpose": f.purpose, "purpose_confidence": f.purpose_confidence,
+                                  "reason": f.reason, **record}
+                        if record == f.to_dict(include_purpose=True):
+                            restored[fid] = f
+                            continue
+                    restored[fid] = self._recipe_field(record)
                 # Older recipes describe only filled fields. Retain the other detected blanks.
                 if "unfilled_fields" not in recipe:
                     restored = detected | restored

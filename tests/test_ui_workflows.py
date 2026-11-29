@@ -244,7 +244,37 @@ def test_legacy_issued_recipe_with_geometric_signature(client):
     record = next(f for f in recipe["unfilled_fields"] if f["id"] == sign["id"])
     record["kind"] = "underline"
     record["style"].pop("sign_marker")
+    for field in recipe["unfilled_fields"]:
+        for key in ("purpose", "purpose_confidence", "reason"):
+            field.pop(key)
     recipe["marks"] = {sign["id"]: {"strokes": [[[2, 3], [6, 1]]]}}
     restored = client("/api/recipe", {"recipe": recipe})
     assert restored["marked"] == [sign["id"]]
     assert next(f for f in restored["fields"] if f["id"] == sign["id"])["kind"] == "sign"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_resized_recipe_keeps_field_purpose(client, legacy):
+    state = client("/api/sample", {"kind": "native"})
+    sign, = [f for f in state["fields"] if f["kind"] == "sign"]
+    box = list(sign["display_rect"])
+    box[0] += 2
+    resized = client("/api/resize", {"id": sign["id"], "rect": box})
+    recipe = client("/api/recipe")
+    record = next(f for f in recipe["unfilled_fields"] if f["id"] == sign["id"])
+    keys = ("purpose", "purpose_confidence", "reason")
+    expected = {k: sign[k] for k in keys}
+    assert expected["purpose"] == "signature" and expected["reason"]
+    assert {k: record[k] for k in keys} == expected
+    if legacy:
+        for k in keys:
+            record.pop(k)
+    else:
+        # Full records carry the classification from the session that wrote the recipe.
+        record.update(reason="reviewed_signature", purpose_confidence=0.88)
+        expected = {k: record[k] for k in keys}
+    client("/api/sample", {"kind": "native"})
+    restored = client("/api/recipe", {"recipe": recipe})
+    field = next(f for f in restored["fields"] if f["id"] == sign["id"])
+    assert {k: field[k] for k in keys} == expected
+    assert field["display_rect"] == next(f["display_rect"] for f in resized["fields"] if f["id"] == sign["id"])

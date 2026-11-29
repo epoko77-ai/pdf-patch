@@ -2227,6 +2227,29 @@ def _has_sign_marker_right(f: Field, r: pymupdf.Rect, ctx: _PurposeContext) -> b
     return False
 
 
+def _scan_instruction_list(parent: pymupdf.Rect, left: list[int], ctx: _PurposeContext) -> bool:
+    """Recognize a numbered list beside an instruction heading before OCR is available."""
+    rows = _rows_by_overlap([b for b in ctx.ink_boxes if parent.contains((b.tl + b.br) / 2)])
+    if len(rows) < 2:
+        return False
+    first, second = (_union(row) for row in rows[:2])
+    if abs(first.x0 - second.x0) > 2:
+        return False
+    for line, markers in ((first, ("1.", "1)")), (second, ("2.", "2)"))):
+        if line.width < 4 * line.height:
+            return False
+        prefix = pymupdf.Rect(line.x0 - 1, line.y0 - 1, line.x0 + line.height + 1, line.y1 + 1)
+        if not _matches_print(prefix, ctx.text_ink, markers):
+            return False
+    for j in left:
+        header = ctx.regions[j]
+        words = [b for b in ctx.ink_boxes if header.contains((b.tl + b.br) / 2)]
+        for row in _rows_by_overlap(words):
+            if _matches_print(_union(row), ctx.text_ink, _INSTRUCTION_ROW_KWS):
+                return True
+    return False
+
+
 def _classify_single_field(
     f: Field,
     r: pymupdf.Rect,
@@ -2330,6 +2353,9 @@ def _classify_single_field(
         row_hdr_norm = "".join((*left_norms, parent_norm))
         if _has_any_kw(row_hdr_norm, _INSTRUCTION_ROW_KWS):
             return "not_a_field", 0.93, "instruction_cell"
+        if is_free_right and ctx.scan_layout and not parent_raw and nbs["left"]:
+            if _scan_instruction_list(parent, nbs["left"], ctx):
+                return "not_a_field", 0.90, "instruction_cell"
         raw_lstrip = parent_raw.lstrip()
         is_outline_item = bool(re.match(r"^\([A-Za-z0-9가-힣]\)", raw_lstrip))
         is_writing_prompt = (

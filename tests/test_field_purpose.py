@@ -461,6 +461,26 @@ def test_scanned_form_with_ocr_and_without_ocr(monkeypatch):
         scan_doc.close()
 
 
+def test_scan_without_ocr_distinguishes_attachment_list_from_entry_rows():
+    with pymupdf.open() as native:
+        p = _new_kr_page(native)
+        for top, heading, content in [
+            (140, "신청인\n첨부서류", "1. 신분증 사본\n2. 가족관계 증명서"),
+            (200, "신청인", "1. 현재 주소\n2. 이전 주소"),
+            (260, "제출서류", "기타 자료명"),
+        ]:
+            _draw_cell(p, (55, top, 145, top + 36), heading, align="center")
+            _draw_cell(p, (145, top, 500, top + 36), content)
+        scan = _rasterize_doc(native)
+    with scan:
+        fields = fl.detect_fields(scan, 0)
+        for top, expected in [(140, "not_a_field"), (200, "applicant"), (260, "applicant")]:
+            field, = [f for f in fields if f.kind == "cell" and f.rect[0] > 145 and top < f.rect[1] < top + 36]
+            assert field.purpose == expected
+            if expected == "not_a_field":
+                assert field.reason == "instruction_cell"
+
+
 def test_restore_logged_fields_preserves_applicant_purpose(tmp_path):
     from pdf_patch import fill as fill_mod
 
