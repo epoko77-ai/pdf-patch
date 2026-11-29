@@ -9,10 +9,11 @@
 
 from __future__ import annotations
 
+import io
 import math
 import os
 import zlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pymupdf
@@ -94,17 +95,21 @@ def match_values(fields: list[Field], values: dict[str, str]) -> list[tuple[Fiel
 # ------------------------------------------------------------------ layout
 def layout(f: Field, text: str, font: pymupdf.Font, *, page: pymupdf.Page | None = None) -> tuple[float, pymupdf.Point]:
     """Return size and displayed baseline origin. Raster callers already supply a displayed field."""
+    return _layout(f, font.text_length(text, fontsize=1), page)
+
+
+def _layout(f: Field, width_em: float, page: pymupdf.Page | None) -> tuple[float, pymupdf.Point]:
     r = rect_to_displayed(page, f.rect) if page is not None else pymupdf.Rect(f.rect)
     st = f.style
     size = float(st.get("size_pt") or 10.0)
     if f.kind in ("cell", "underline") and r.height > 4:  # gaps are only as tall as the text
         size = min(size, r.height * 0.85)
     pad = 3.0 if f.kind == "cell" else 1.5
-    width = font.text_length(text, fontsize=size)
+    width = width_em * size
     avail = r.width - 2 * pad
     if width > avail and width > 0:
         size = max(size * avail / width, size * 0.6)
-        width = font.text_length(text, fontsize=size)
+        width = width_em * size
     by = st.get("baseline_y")
     if "baseline_offset" in st:
         by = r.y0 + st["baseline_offset"]
@@ -115,7 +120,7 @@ def layout(f: Field, text: str, font: pymupdf.Font, *, page: pymupdf.Page | None
         by = r.y0 + (r.height + 0.72 * size) / 2  # vertically centred cap height
     if st.get("size_delta"):
         size = max(1.0, size + st["size_delta"])
-        width = font.text_length(text, fontsize=size)
+        width = width_em * size
     align = st.get("align", "center" if f.kind == "gap" else "left")
     if align == "center":
         x = r.x0 + (r.width - width) / 2
@@ -134,7 +139,43 @@ def _color(st: dict) -> tuple[float, float, float]:
 
 
 # ------------------------------------------------------------------ native
-def write_vector(page: pymupdf.Page, f: Field, text: str, font_file: str) -> dict:
+@dataclass
+class _Line:
+    runs: list[fonts.FontRun]
+    faces: dict[str, pymupdf.Font]
+
+    @property
+    def width(self) -> float:
+        return sum(run.width for run in self.runs)
+
+    def write(self, page: pymupdf.Page, displayed: pymupdf.Point, size: float, *, color=None,
+              hidden: bool = False) -> None:
+        x, y = displayed
+        for run in self.runs:
+            origin = pymupdf.Point(x, y) * page.derotation_matrix
+            overlay.write_upright_text(page, origin, run.text, self.faces[run.path], size * run.scale,
+                                       color=color, render_mode=3 if hidden else 0)
+            x += size * run.width
+
+
+def _line(f: Field, text: str, font_file: str | fonts.FontChain | _Line) -> _Line:
+    if isinstance(font_file, _Line):
+        return font_file
+    if isinstance(font_file, (str, os.PathLike)):
+        font_file = os.fspath(font_file)
+        try:
+            fallback = fonts.resolve("", f.style.get("font_class", "serif")).paths
+        except FileNotFoundError:
+            fallback = ()
+        font_file = fonts.FontChain(tuple(dict.fromkeys((font_file, *fallback))), False)
+    runs = font_file.runs(text)
+    chars: dict[str, set[str]] = {}
+    for run in runs:
+        chars.setdefault(run.path, set()).update(run.text)
+    return _Line(runs, {path: fonts.subset_font(path, "".join(cs)) for path, cs in chars.items()})
+
+
+def write_vector(page: pymupdf.Page, f: Field, text: str, font_file: str | fonts.FontChain | _Line) -> dict:
     crop = page.cropbox
     if f.kind == "checkbox":
         if text.strip().lower() not in CHECK_VALUES:
@@ -153,17 +194,22 @@ def write_vector(page: pymupdf.Page, f: Field, text: str, font_file: str) -> dic
             pts = [pymupdf.Point(pt) * to_shape for pt in pts]
         page.draw_polyline(pts, color=(0, 0, 0), width=max(0.8, r.height * 0.12))
         return {"mode": "vector-check"}
-    font = fonts.subset_font(font_file, text)
-    size, displayed = layout(f, text, font, page=page)
+    line = _line(f, text, font_file)
+    size, displayed = _layout(f, line.width, page)
     origin = displayed * page.derotation_matrix
-    overlay.write_upright_text(page, origin, text, font, size, color=_color(f.style))
+    line.write(page, displayed, size, color=_color(f.style))
     return {"mode": "vector", "size": round(size, 2), "origin": [round(origin.x, 2), round(origin.y, 2)]}
 
 
 # ------------------------------------------------------------------ scanned
-def _text_coverage(text: str, font_file: str, size_px: float, w: int, h: int, origin_px: tuple[float, float]) -> np.ndarray:
+def _text_coverage(line: _Line, size_px: float, w: int, h: int, origin_px: tuple[float, float]) -> np.ndarray:
     im = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(im).text(origin_px, text, font=ImageFont.truetype(font_file, max(1, round(size_px))), fill=255, anchor="ls")
+    draw = ImageDraw.Draw(im)
+    x, y = origin_px
+    for run in line.runs:
+        face = ImageFont.truetype(io.BytesIO(line.faces[run.path].buffer), max(1, round(size_px * run.scale)))
+        draw.text((x, y), run.text, font=face, fill=255, anchor="ls")
+        x += size_px * run.width
     return np.asarray(im, np.float32) / 255.0
 
 
@@ -344,8 +390,8 @@ def _mrc_mask_info(doc: pymupdf.Document, xref: int) -> tuple[str | None, int | 
     return None, None
 
 
-def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str, font_file: str, cache: dict,
-                 erase: bool = False, *, page_images: list[Placement] | None = None,
+def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
+                 font_file: str | fonts.FontChain | _Line, cache: dict, erase: bool = False, *, page_images: list[Placement] | None = None,
                  hidden_font: pymupdf.Font | None = None) -> dict:
     r = pymupdf.Rect(f.rect)
     if page_images is None:
@@ -455,21 +501,18 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
         and abs(m_d2i.c) < 1e-9
         and m_d2i.a > 0
         and m_d2i.d > 0
+        and math.isclose(sx, sy, rel_tol=0.001)
     )
 
     r_disp = rect_to_displayed(page, r)
     dx, dy = f.style.get("dx", 0), f.style.get("dy", 0)
-    text_rect = None
     if f.kind == "checkbox":
         if text.strip().lower() not in CHECK_VALUES:
             return {"skipped": "unchecked"}
         size, origin_disp = 0.0, r_disp.bl + (dx, dy)
     else:
-        font = pymupdf.Font(fontfile=font_file)
-        size, origin_disp = layout(f, text, font, page=page)
-        width = font.text_length(text, fontsize=size)
-        x, y = origin_disp
-        text_rect = rect_from_displayed(page, pymupdf.Rect(x, y - 0.8 * size, x + width, y + 0.15 * size))
+        line = _line(f, text, font_file)
+        size, origin_disp = _layout(f, line.width, page)
     origin = origin_disp * page.derotation_matrix
     # Move the ink buffer as well as its baseline. Erasure above stays in the original cell.
     if dx or dy or f.style.get("size_delta") or f.style.get("align"):
@@ -489,7 +532,7 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
         else:
             ox = (origin.x - target_p.matrix.e) * sx - pr.x0
             oy = (origin.y - target_p.matrix.f) * sy - pr.y0
-            a = _text_coverage(text, font_file, size * sy, pr.width, pr.height, (ox, oy))
+            a = _text_coverage(line, size * sy, pr.width, pr.height, (ox, oy))
     else:
         import cv2
 
@@ -501,7 +544,7 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
         else:
             ox = (origin_disp.x - r_disp.x0) * s_buf
             oy = (origin_disp.y - r_disp.y0) * s_buf
-            a_disp = _text_coverage(text, font_file, size * s_buf, rw, rh, (ox, oy))
+            a_disp = _text_coverage(line, size * s_buf, rw, rh, (ox, oy))
         m_cont = (
             pymupdf.Matrix(1.0 / s_buf, 0, 0, 1.0 / s_buf, r_disp.x0, r_disp.y0)
             * m_d2i
@@ -611,8 +654,13 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
             np.minimum(plane, blended, out=blended)
             plane[...] = blended.clip(0, 255)
     cache[target_xref]["dirty"] = True
-    if text_rect is not None and text.strip():
-        overlay.insert_hidden_text(page, text_rect, text, font=None if text.isascii() else hidden_font)
+    if f.kind != "checkbox" and text.strip():
+        if text.isascii() or (hidden_font is not None and all(hidden_font.has_glyph(ord(c)) for c in text)):
+            x, y = origin_disp
+            text_rect = rect_from_displayed(page, pymupdf.Rect(x, y - .8 * size, x + line.width * size, y + .15 * size))
+            overlay.insert_hidden_text(page, text_rect, text, font=None if text.isascii() else hidden_font)
+        else:
+            line.write(page, origin_disp, size, hidden=True)
     return {"mode": "raster", "size": round(size, 2), "origin": [round(origin.x, 2), round(origin.y, 2)], "ink": ink}
 
 
@@ -624,8 +672,10 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
     (scanned pages: own entries / guide text are erased, rules and paper grain kept).
     An empty value with erase = erase only. Per-field overrides use displayed points for
     size_delta, dx and dy, plus align, font_class and ink_darkness (0–100 percent)."""
+    with pymupdf.open(src) as original:
+        entries, erase_ids = _prepare_entries(original, values, fields, erase, ocr, overrides)
     with overlay.open_copy(src, dst) as doc:
-        report, log = fill_document(doc, values, fields, erase, ocr=ocr, overrides=overrides)
+        report, log = _paint_entries(doc, entries, erase_ids)
         overlay.write_raster_log(doc, log)
         overlay.save_incremental(doc)
     return report
@@ -635,58 +685,83 @@ def fill_document(doc: pymupdf.Document, values: dict[str, str], fields: list[Fi
                   erase: set[str] | None = None, *, ocr: bool = False,
                   overrides: dict[str, dict] | None = None) -> tuple[list[dict], list[dict]]:
     """Paint ordered entries and return their report and pending provenance entries."""
+    entries, erase_ids = _prepare_entries(doc, values, fields, erase, ocr, overrides)
+    return _paint_entries(doc, entries, erase_ids)
+
+
+@dataclass
+class _Entry:
+    field: Field
+    text: str
+    chain: fonts.FontChain
+    runs: list[fonts.FontRun]
+
+
+def _prepare_entries(doc: pymupdf.Document, values: dict[str, str], fields: list[Field] | None,
+                     erase: set[str] | None, ocr: bool, overrides: dict[str, dict] | None) -> tuple[list[_Entry], set[str]]:
     if fields is None:
         fields = [f for pno in range(doc.page_count) for f in detect_fields(doc, pno, ocr=ocr)]
-    erase = set(erase or ())
-    for k in erase:
+    values = dict(values)
+    for k in erase or ():
         values.setdefault(k, "")
     pairs = match_values(fields, values)
+    erase = set(erase or ())
     erase_ids = {f.id for (f, _), k in zip(pairs, values) if k in erase or f.id in erase}
-    report, log = [], []
-    caches: dict[int, dict] = {}
-    page_images: dict[int, list[Placement]] = {}
-    # Reuse one CJK subset per page across the searchable copies of raster
-    # entries. Only glyphs actually requested on that page go in the subset.
-    cjk_chars: dict[int, set[str]] = {}
+    entries = []
     for f, text in pairs:
-        if f.kind != "checkbox" and not text.isascii():
-            cjk_chars.setdefault(f.page, set()).update(text)
-    hidden_fonts: dict[int, pymupdf.Font] = {}
-    last_on_page = {f.page: i for i, (f, _) in enumerate(pairs)}
-    for i, (f, text) in enumerate(pairs):
-        page = doc[f.page - 1]
         adjust = (overrides or {}).get(f.id, {})
         if adjust:
             st = f.style | adjust
             if st.get("font_class") != f.style.get("font_class"):
                 st["font_name"] = ""
             f = replace(f, style=st)
-        st = f.style
-        font_file, exact = fonts.resolve(st.get("font_name", ""), st.get("font_class", "serif"))
+        chain = fonts.resolve(f.style.get("font_name", ""), f.style.get("font_class", "serif"))
+        runs = [] if f.kind == "checkbox" else chain.runs(text)
+        entries.append(_Entry(f, text, chain, runs))
+    return entries, erase_ids
+
+
+def _paint_entries(doc: pymupdf.Document, entries: list[_Entry], erase_ids: set[str]) -> tuple[list[dict], list[dict]]:
+    report, log = [], []
+    caches: dict[int, dict] = {}
+    page_images: dict[int, list[Placement]] = {}
+    # Embed each face once per page with exactly the characters assigned to it.
+    glyphs: dict[int, dict[str, set[str]]] = {}
+    page_faces: dict[int, dict[str, pymupdf.Font]] = {}
+    for entry in entries:
+        needed = glyphs.setdefault(entry.field.page, {})
+        for run in entry.runs:
+            needed.setdefault(run.path, set()).update(run.text)
+    last_on_page = {entry.field.page: i for i, entry in enumerate(entries)}
+    for i, entry in enumerate(entries):
+        f, text = entry.field, entry.text
+        page, st = doc[f.page - 1], f.style
+        if f.page not in page_faces:
+            page_faces[f.page] = {path: fonts.subset_font(path, "".join(cs)) for path, cs in glyphs.pop(f.page).items()}
+        line = _Line(entry.runs, page_faces[f.page])
         if is_scanned(page):
             if f.page not in page_images:
-                if f.page in cjk_chars:
-                    # Finish fontTools' large temporary allocation before decoding the scan.
-                    hidden_fonts[f.page] = fonts.subset_font("korea", "".join(sorted(cjk_chars.pop(f.page))))
-                page_images[f.page] = placements(page)  # resolves xrefs by hashing decoded images
-            res = write_raster(doc, page, f, text, font_file, caches.setdefault(f.page, {}),
-                               erase=f.id in erase_ids, page_images=page_images[f.page],
-                               hidden_font=hidden_fonts.get(f.page))
+                page_images[f.page] = placements(page)
+            res = write_raster(doc, page, f, text, line, caches.setdefault(f.page, {}),
+                               erase=f.id in erase_ids, page_images=page_images[f.page])
         elif not text.strip():
             res = {"skipped": "erase on born-digital pages: use `pdf-patch edit`"}
         else:
-            res = write_vector(page, f, text, font_file)
-        report.append({"field": f.id, "label": f.label, "kind": f.kind, "font": os.path.basename(font_file), "font_exact": exact, **res})
+            res = write_vector(page, f, text, line)
+        report.append({"field": f.id, "label": f.label, "kind": f.kind, "font": os.path.basename(entry.chain.primary),
+                       "font_exact": entry.chain.exact, **res})
         log.append(provenance.log_entry(page=f.page, rect=f.rect, mode="erase+fill" if f.id in erase_ids else "fill"))
         selections = [pymupdf.Rect(f.rect)]
         if st.get("dx") or st.get("dy"):
             dx, dy = st.get("dx", 0), st.get("dy", 0)
             selections.append(rect_from_displayed(page, rect_to_displayed(page, f.rect) + (dx, dy, dx, dy)))
         log[-1]["selections"] = selections
-        if i == last_on_page[f.page] and f.page in caches:
+        if i != last_on_page[f.page]:
+            continue
+        del page_faces[f.page]
+        if f.page in caches:
             cache = caches.pop(f.page)
             del page_images[f.page]
-            hidden_fonts.pop(f.page, None)
             # Clone shared parents before re-pointing their masks. Drop each
             # decoded image as soon as its last edit has been encoded.
             for xref in sorted(cache, key=lambda x: cache[x]["is_mask"]):

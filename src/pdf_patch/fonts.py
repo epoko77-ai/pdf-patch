@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import io
+import logging
 import os
 import sys
+from dataclasses import dataclass
 from functools import lru_cache
+from itertools import groupby
+from pathlib import Path
+
+from fontTools.ttLib import TTFont
 
 # font name hints -> candidate files, most faithful first (Windows names, Hancom, macOS, OFL)
 SERIF_FILES = ["batang.ttc", "HANBatang.ttf", "HBATANG.TTF", "H2MJRE.TTF", "HMKMMAG.TTF",
@@ -64,7 +71,7 @@ def _index(directories: tuple[str, ...]) -> dict[str, str]:
             continue
         for root, _, files in os.walk(d):
             for f in files:
-                if f.lower().endswith((".ttf", ".ttc", ".otf")):
+                if f.lower().endswith((".ttf", ".ttc", ".otf", ".ttf.xz")):
                     idx.setdefault(f.lower(), os.path.join(root, f))
     return idx
 
@@ -77,21 +84,19 @@ def _first(idx: dict[str, str], names: list[str]) -> str | None:
     return None
 
 
-def resolve(font_name: str, font_class: str) -> tuple[str, bool]:
-    """Return (font file, exact) for a form font name and class ('serif'|'sans')."""
-    idx = _index(tuple(font_dirs()))
+def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str, bool]:
     low = (font_name or "").lower()
     norm = low.replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:
         for fname, path in idx.items():
-            if norm in fname.replace(" ", "").replace("-", ""):
+            if not fname.endswith(".xz") and norm in fname.replace(" ", "").replace("-", ""):
                 return path, True
     for hint, files in NAME_FILES.items():
         if hint in low:
             p = _first(idx, files)
             if p:
                 return p, True
-    p = _first(idx, SERIF_FILES if font_class == "serif" else SANS_FILES)
+    p = nanum_fallback(font_class) or _first(idx, SERIF_FILES if font_class == "serif" else SANS_FILES)
     if p:
         return p, False
     p = _first(idx, SANS_FILES if font_class == "serif" else SERIF_FILES)
@@ -106,38 +111,167 @@ def nanum_fallback(font_class: str) -> str | None:
     return _index(tuple(font_dirs())).get(name.lower())
 
 
-from collections import OrderedDict
+@dataclass(frozen=True)
+class FontRun:
+    path: str
+    text: str
+    scale: float  # point size relative to the primary
+    width: float  # advance at primary size 1
 
-_SUBSETS: "OrderedDict[tuple[str, str], object]" = OrderedDict()
-_SUBSETS_MAX = 64  # bounded: long UI sessions create a new glyph set per preview
+
+@dataclass(frozen=True)
+class FontChain:
+    """Ordered faces. Legacy (path, exact) unpacking still selects the primary."""
+
+    paths: tuple[str, ...]
+    exact: bool
+
+    @property
+    def primary(self) -> str:
+        return self.paths[0]
+
+    def __iter__(self):
+        return iter((self.primary, self.exact))
+
+    def __getitem__(self, index):
+        return (self.primary, self.exact)[index]
+
+    def _choices(self, text: str) -> tuple[dict[str, str], set[str]]:
+        missing = set(text)
+        chosen = {}
+        for path in self.paths:
+            if not missing:
+                break
+            supported = missing.intersection(_metrics(path)[0])
+            chosen.update(dict.fromkeys(supported, path))
+            missing -= supported
+        return chosen, missing
+
+    def runs(self, text: str) -> list[FontRun]:
+        chosen, missing = self._choices(text)
+        if missing:
+            codes = ", ".join(f"U+{ord(char):04X}" for char in sorted(missing))
+            raise ValueError(f"No font glyph for {codes}")
+        primary_height = _metrics(self.primary)[1]
+        runs = []
+        for path, chars in groupby(text, chosen.__getitem__):
+            value = "".join(chars)
+            advances, height = _metrics(path)
+            scale = primary_height / height if height and primary_height else 1.0
+            runs.append(FontRun(path, value, scale, scale * sum(advances[c] for c in value)))
+        return runs
 
 
-def subset_font(source: str, text: str):
-    """A pymupdf.Font holding only the glyphs needed for `text`.
+def resolve(font_name: str, font_class: str) -> FontChain:
+    """Resolve a form face, same-class Nanum and the bundled coverage fallbacks."""
+    idx = _index(tuple(font_dirs()))
+    primary, exact = _primary(idx, font_name, font_class)
+    korean = ["FormSerifKR", "FormSansKR"]
+    if font_class != "serif":
+        korean.reverse()
+    paths = [primary, nanum_fallback(font_class)]
+    paths.extend(_first(idx, [name + ".ttf.xz", name + ".ttf"]) for name in [*korean, "FormLatin", "FormSymbols"])
+    return FontChain(tuple(dict.fromkeys(p for p in paths if p)), exact)
 
-    Embedding a font we add must never touch the document's own fonts, so instead of
-    Document.subset_fonts() (which rewrites every font in the file) we subset our font
-    up front with fontTools. `source` is a font file path or a PyMuPDF builtin name ("korea").
-    """
-    import io
-    import logging
 
+def coverage(text: str, font_class: str) -> set[str]:
+    """Return characters missing from the active class's default writing chain."""
+    try:
+        chain = resolve("", font_class)
+    except FileNotFoundError:
+        return set(text)
+    return chain._choices(text)[1]
+
+
+@lru_cache(maxsize=4)
+def _unpack(path: str) -> bytes:
+    import lzma
+
+    return lzma.decompress(Path(path).read_bytes())
+
+
+def _source(path: str):
+    return io.BytesIO(_unpack(path)) if path.endswith(".ttf.xz") else path
+
+
+@lru_cache(maxsize=32)
+def _metrics(path: str) -> tuple[dict[str, float], float]:
+    with TTFont(_source(path), fontNumber=0, lazy=True) as face:
+        em = face["head"].unitsPerEm
+        widths = face["hmtx"].metrics
+        cmap = face.getBestCmap() or {}
+        # Some cmaps include visibly empty glyphs (e.g. Nanum Gothic's ASCII grave).
+        empty = set()
+        if "loca" in face:
+            offsets = face["loca"].locations
+            empty = {name for gid, name in enumerate(face.getGlyphOrder()) if offsets[gid] == offsets[gid + 1]}
+        advances = {chr(code): widths[name][0] / em for code, name in cmap.items()
+                    if name != ".notdef" and code >= 32 and not 0x7F <= code <= 0x9F
+                    and (name not in empty or chr(code).isspace())}
+        height = getattr(face["OS/2"], "sxHeight", 0) if "OS/2" in face else 0
+        if not height and ord("x") in cmap and "glyf" in face:
+            height = getattr(face["glyf"][cmap[ord("x")]], "yMax", 0)
+        return advances, height / em
+
+
+def subset_font(source: str | os.PathLike[str], text: str):
+    """Subset only a face we add, leaving the original PDF's font objects intact."""
+    return _subset(os.fspath(source), "".join(sorted(set(text) | {" "})))
+
+
+def _distinct_glyph_ids(tt: TTFont) -> None:
+    """PDF ToUnicode maps one CID to one scalar, including compatibility ideographs."""
+    cmap = tt.getBestCmap() or {}
+    if len(set(cmap.values())) == len(cmap):
+        return
+    cff = None
+    for table in ("CFF ", "CFF2"):
+        if table in tt:
+            cff = tt[table].cff.topDictIndex[0]
+            break
+    if "glyf" not in tt and cff is None:
+        return
+    order = list(tt.getGlyphOrder())
+    # CID-keyed CFF glyph names encode the numeric CID. Pick unused CIDs
+    # within the subset, independently of the upstream font's highest CID.
+    used = set(order)
+    free_cids = (i for i in range(1, 65536) if f"cid{i:05}" not in used)
+    seen = set()
+    for code, name in sorted(cmap.items()):
+        if name in seen:
+            alias = f"{name}.u{code:X}"
+            if cff is None:
+                tt["glyf"][alias] = tt["glyf"][name]
+            else:
+                if hasattr(cff, "ROS"):
+                    cid = next(free_cids)
+                    alias = f"cid{cid:05}"
+                    cff.CIDCount = max(cff.CIDCount, cid + 1)
+                strings = cff.CharStrings
+                strings.charStrings[alias] = len(strings.charStringsIndex)
+                strings.charStringsIndex.append(strings[name])
+                if hasattr(cff, "FDSelect"):
+                    cff.FDSelect.append(cff.FDSelect[tt.getGlyphID(name)])
+                cff.charset.append(alias)
+            tt["hmtx"][alias] = tt["hmtx"][name]
+            if "vmtx" in tt:
+                tt["vmtx"][alias] = tt["vmtx"][name]
+            order.append(alias)
+            for table in tt["cmap"].tables:
+                if table.isUnicode() and table.cmap.get(code) == name:
+                    table.cmap[code] = alias
+        seen.add(name)
+    tt.setGlyphOrder(order)
+
+
+@lru_cache(maxsize=64)
+def _subset(source: str, chars: str):
     import pymupdf
-    from fontTools import subset, ttLib
+    from fontTools import subset
 
-    logging.getLogger("fontTools.subset").setLevel(logging.ERROR)  # e.g. "meta NOT subset"
-
-    chars = "".join(sorted(set(text) | {" "}))
-    key = (source, chars)
-    if key in _SUBSETS:
-        _SUBSETS.move_to_end(key)
-        return _SUBSETS[key]
-    if os.path.exists(source):
-        with open(source, "rb") as fh:
-            data = fh.read()
-    else:
-        data = pymupdf.Font(source).buffer
-    with ttLib.TTFont(io.BytesIO(data), fontNumber=0, lazy=False) as tt:
+    logging.getLogger("fontTools.subset").setLevel(logging.ERROR)
+    data = _source(source) if os.path.exists(source) else io.BytesIO(pymupdf.Font(source).buffer)
+    with TTFont(data, fontNumber=0, recalcTimestamp=False) as tt:
         opts = subset.Options()
         opts.layout_features = []
         opts.hinting = False
@@ -147,10 +281,7 @@ def subset_font(source: str, text: str):
         sub = subset.Subsetter(opts)
         sub.populate(unicodes=[ord(c) for c in chars])
         sub.subset(tt)
+        _distinct_glyph_ids(tt)
         buf = io.BytesIO()
         tt.save(buf)
-    font = pymupdf.Font(fontbuffer=buf.getvalue())
-    _SUBSETS[key] = font
-    while len(_SUBSETS) > _SUBSETS_MAX:
-        _SUBSETS.popitem(last=False)
-    return font
+    return pymupdf.Font(fontbuffer=buf.getvalue())
