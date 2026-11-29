@@ -30,6 +30,8 @@ from .inspector import Span, _coverage_union, text_spans
 S = 3.0  # analysis resolution, pixels per point (216 dpi)
 DATE_TOKENS = ("년", "월", "일", "원")
 SIGN_TOKENS = ("(서명", "(인)", "(날인", "(인", "서명", "날인")
+VALID_PURPOSES = ("applicant", "office", "signature", "checkbox", "not_a_field")
+APPLICANT_PURPOSES = frozenset({"applicant", "signature", "checkbox"})
 
 
 def is_unit_token(t: str) -> bool:
@@ -47,9 +49,17 @@ class Field:
     context: str = ""  # row label left of the field, e.g. "신청금액" for "금 ___ 원"
     style: dict = field(default_factory=dict)
     confidence: float = 1.0
+    purpose: str = "applicant"  # applicant | office | signature | checkbox | not_a_field
+    purpose_confidence: float = 1.0
+    reason: str = ""
 
-    def to_dict(self) -> dict:
-        return asdict(self)
+    def to_dict(self, *, include_purpose: bool = False) -> dict:
+        data = asdict(self)
+        if not include_purpose:
+            data.pop("purpose", None)
+            data.pop("purpose_confidence", None)
+            data.pop("reason", None)
+        return data
 
 
 # ------------------------------------------------------------------ helpers
@@ -215,7 +225,11 @@ def _field_to_page(f: Field, page: pymupdf.Page, to_page: pymupdf.Matrix) -> Non
 def _sign_markers(words) -> list[tuple[pymupdf.Rect, pymupdf.Rect]]:
     """Locate the marker next to the blank and the final seal glyph within it."""
     markers = []
-    tokens = ("(서명또는인)", "(서명)", "(날인)", "(인)", "서명", "날인")
+    tokens = (
+        "(서명또는인)", "(서명또는날인)", "(서명,인)", "(서명·인)", "(서명․인)", "(서명/인)",
+        "(서명)", "(날인)", "(인)", "(법인인감)", "서명", "날인",
+    )
+    compound_tokens = ("(서명또는인)", "(서명또는날인)", "(서명,인)", "(서명·인)", "(서명․인)", "(서명/인)")
     for row in _group_rows(words, lambda w: w[1], lambda w: w[3], 3):
         row.sort(key=lambda w: w[0])
         for i, word in enumerate(row):
@@ -230,7 +244,7 @@ def _sign_markers(words) -> list[tuple[pymupdf.Rect, pymupdf.Rect]]:
                 if label in tokens:
                     marker = pymupdf.Rect(word[:4]) | pymupdf.Rect(part[:4])
                     anchor = pymupdf.Rect(part[:4])
-                    if label == "(서명또는인)":
+                    if label in compound_tokens:
                         anchor.x0 = max(anchor.x0, anchor.x1 - 1.4 * anchor.height)
                     markers.append((marker, anchor))
                     break
@@ -239,13 +253,31 @@ def _sign_markers(words) -> list[tuple[pymupdf.Rect, pymupdf.Rect]]:
     return markers
 
 
-def detect_applicant_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list[Field]:
-    """Name signature targets while preserving the geometric detector's public kinds."""
-    return detect_fields(doc, pno, ocr=ocr, signatures=True)
+def detect_applicant_fields(
+    doc: pymupdf.Document,
+    pno: int,
+    *,
+    ocr: bool = False,
+    purpose: str | tuple[str, ...] | set[str] | frozenset[str] | list[str] | None = "applicant",
+) -> list[Field]:
+    """Detect fields intended for the applicant (including signatures and checkboxes)."""
+    return detect_fields(doc, pno, ocr=ocr, signatures=True, purpose=purpose)
 
 
-def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False, signatures: bool = False) -> list[Field]:
-    """Detect geometric blanks. With signatures=True, identify signature targets as well."""
+def detect_fields(
+    doc: pymupdf.Document,
+    pno: int,
+    *,
+    ocr: bool = False,
+    signatures: bool = False,
+    purpose: str | tuple[str, ...] | set[str] | frozenset[str] | list[str] | None = None,
+) -> list[Field]:
+    """Detect geometric blanks and classify who fills each field.
+
+    With signatures=True, identify signature targets (`kind="sign"`) as well.
+    With purpose="applicant", return only applicant/signature/checkbox fields;
+    purpose=None (default) returns all detected geometric blanks with `.purpose` set.
+    """
     page = doc[pno]
     textpage = _displayed_textpage(page)
     words = [w for w in textpage.extractWORDS() if w[4].strip()]
@@ -457,7 +489,7 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False, signatu
     spans, hidden_boxes = _style_spans(textpage, visibility, to_analysis, deskew)
     if recognized:
         words = [w for w in words if w[4].strip("[]［］ ")]
-    sign_markers = _sign_markers(words) if signatures else []
+    sign_markers = _sign_markers(words)
     for i, f in enumerate(out):
         f.id = f"p{pno + 1}-f{i + 1:02d}"
         if not f.label and f.kind == "gap" and words:
@@ -467,13 +499,19 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False, signatu
         f.style = {**infer_style(f, spans, hidden_boxes, gray, ink, lines), **f.style}
         if signatures and f.kind in ("gap", "underline", "cell"):
             r = pymupdf.Rect(f.rect)
-            matches = [(m, anchor) for m, anchor in sign_markers
-                       if m.y0 < r.y1 and m.y1 > r.y0 and -3 <= m.x0 - r.x1 <= 20]
+            is_unit_gap = f.kind == "gap" and is_unit_token(f.label)
+            matches = (
+                [] if is_unit_gap else [
+                    (m, anchor) for m, anchor in sign_markers
+                    if min(m.y1, r.y1) - max(m.y0, r.y0) >= 0.35 * min(m.height, r.height)
+                    and -3 <= m.x0 - r.x1 <= 24
+                ]
+            )
             if matches:
                 _, anchor = min(matches, key=lambda pair: abs(pair[0].x0 - r.x1))
                 f.kind = "sign"
                 f.style["sign_marker"] = list(anchor * to_page)
-            elif re.fullmatch(r"[(（]?(서명|날인|인)[)）]?", f.label.replace(" ", "")):
+            elif re.fullmatch(r"[(（]?(서명|날인|인|서명또는인|서명또는날인)[)）]?", f.label.replace(" ", "")):
                 f.kind = "sign"
             elif scan_layout and not words and f.kind == "underline":
                 # A signature rule below date units, flanked by a signer label and
@@ -484,8 +522,23 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False, signatu
                 if after and before and date_above:
                     f.kind = "sign"
                     f.style["sign_marker"] = list(min(after, key=lambda b: b.x0) * to_page)
+            elif scan_layout and not words and f.kind == "gap" and not f.label:
+                after = [b for b in ink_boxes if -2 <= b.x0 - r.x1 <= 22 and b.y0 < r.y1 and b.y1 > r.y0]
+                before = any(-2 <= r.x0 - b.x1 <= 30 and b.y0 < r.y1 and b.y1 > r.y0 for b in ink_boxes)
+                date_above = any(g.label in ("년", "월", "일") and 2 < r.y0 - g.rect[3] < 55 for g in out[:i])
+                if date_above and before and r.width >= 35 and (after or r.x0 > 0.35 * gray.shape[1] / S):
+                    f.kind = "sign"
+                    if after:
+                        f.style["sign_marker"] = list(min(after, key=lambda b: b.x0) * to_page)
+    purpose_ctx = _build_purpose_context(
+        page, gray, ink, text_ink, shade_limit, scan_layout, words, spans,
+        regions, cells, ink_boxes, sign_markers, to_analysis,
+    )
+    _classify_fields_with_context(out, purpose_ctx)
+    for f in out:
         _field_to_page(f, page, to_page)
-    return restore_logged_fields(doc, pno, out)
+    out = restore_logged_fields(doc, pno, out)
+    return _filter_by_purpose(out, purpose)
 
 
 _LOG_RE = re.compile(r"<pdfpatch:page>(\d+)</pdfpatch:page>\s*<pdfpatch:rect>([-\d. ]+)</pdfpatch:rect>\s*<pdfpatch:mode>([^<]*)</pdfpatch:mode>")
@@ -537,6 +590,10 @@ def restore_logged_fields(doc: pymupdf.Document, pno: int, fields: list[Field]) 
         f.label = guess_label(f, outside) or f.label
         f.context = row_context(f, outside) or f.context
         f.style.pop("baseline_y", None)  # recompute from the restored box at fill time
+        if f.purpose not in APPLICANT_PURPOSES:
+            f.purpose = "signature" if f.kind == "sign" else ("checkbox" if f.kind == "checkbox" else "applicant")
+            f.purpose_confidence = 0.95
+            f.reason = "logged_applicant_field"
     return fields
 
 
@@ -1540,3 +1597,1017 @@ def infer_style_at(doc: pymupdf.Document, pno: int, pt: pymupdf.Point, fid: str)
     f.rect = [round(v, 2) for v in box]
     _field_to_page(f, page, page.derotation_matrix)
     return f
+
+
+# ------------------------------------------------------------------ purpose classification
+_NORM_KR_RE = re.compile(r"[\s·ㆍ․•‧・:：※*()（）\[\]［］\-–—,/\"'‘’“”<>《》「」『』]+")
+
+_OFFICE_FIELD_KWS = (
+    "접수번호", "접수일자", "접수일시", "접수일", "접수부서", "접수자", "접수기관", "접수처",
+    "접수확인", "민원접수",
+    "처리기간", "처리일자", "처리일", "처리번호", "처리부서", "처리담당", "처리결과", "처리의견", "처리기관",
+    "담당공무원", "확인공무원", "접수담당", "담당자확인", "담당자의견", "처리담당자", "기관담당자", "민원담당자",
+    "기관기재", "기관작성", "행정기관기재", "심사위원", "평가점수", "심사결과", "결정내용", "처분내용",
+    "직인", "관인",
+)
+_OFFICE_APPROVAL_SHORT_KWS = ("결재", "기안", "검토자", "확인자", "승인자", "전결", "주무관", "팀장", "과장", "국장")
+_OFFICE_INTAKE_SHORT_KWS = ("접수", "처리기간", "수수료", "결재", "기관기재")
+_OFFICE_APPLICANT_REF_KWS = ("신고접수번호", "기존접수번호", "당초접수번호", "이전접수번호")
+_OFFICE_SECTION_KWS = (
+    "기관기재란", "기관기재", "처리기관기재", "행정기관기재", "접수기관기재", "기관작성란",
+    "담당자확인란", "담당공무원기재", "결재란", "심사평가", "검토의견란", "처리결과기재",
+)
+_APPLICANT_SECTION_KWS = (
+    "신청인", "청구인", "신고인", "대리인", "위임인", "수임인", "대상자", "보호자", "가구원",
+    "신청내용", "청구내용", "참가기업", "업체현황", "단체현황", "인적사항", "기본정보",
+    "소득", "재산", "금융", "동의서", "서약서", "확약서", "경력", "학력",
+)
+_APPLICANT_LABEL_KWS = (
+    "성명", "이름", "생년월일", "주민등록번호", "주민번호", "외국인등록번호", "성별",
+    "주소", "소재지", "우편번호", "연락처", "전화", "휴대폰", "휴대전화", "핸드폰",
+    "이메일", "email", "팩스", "fax", "홈페이지",
+    "사업자", "업체명", "기업명", "단체명", "법인명", "대표자", "관계", "세대주",
+    "신청인", "청구인", "신고인", "대리인", "위임인", "수임인", "보호자", "실무담당자",
+    "계좌", "은행", "예금주", "금액", "단가", "수량", "소계", "총계", "임차료", "장치비", "홍보비",
+    "사업명", "목적", "사유", "내용", "기간", "장소", "행사명", "전시품", "전시품목",
+    "학교", "학과", "학년", "경력", "자격", "지원분야", "부서", "직위", "업력", "종업원", "회원수",
+    "등록기관", "등록번호", "등록일", "주최", "주관", "주관기관", "참가목적",
+    "소득", "재산", "부채", "보증금", "월세", "전세", "차량", "토지", "건축물", "금융", "연금", "보험",
+    "세목", "비고", "기타", "비율", "해당자", "기대효과", "제품특성", "경쟁력",
+)
+_INFO_TABLE_HEADERS = (
+    "수집이용항목", "수집항목", "수집이용목적", "수집목적", "보유기간", "보유및이용기간", "보유이용기간",
+    "제공받는자", "제공받는기관", "제공하는개인정보", "제공항목", "제공목적", "수집이용정보",
+    "처리근거", "법적근거", "제공근거", "개인정보항목", "보유및파기",
+)
+_INTERACTIVE_COL_HEADERS = ("확인", "동의", "부동의", "미동의", "여부", "선택", "체크")
+_INSTRUCTION_ROW_KWS = (
+    "첨부서류", "제출서류", "구비서류", "담당공무원확인사항", "공무원확인사항",
+    "행정정보공동이용", "유의사항", "작성방법", "작성요령", "참고사항", "안내사항", "처리절차",
+)
+_NOTICE_TITLE_KWS = ("통지서", "결정통지", "처분서")
+_APPLICANT_TITLE_KWS = ("신청서", "청구서", "신고서", "동의서", "위임장", "계획서", "지원서", "확약서", "소개서", "서약서", "변경서")
+_OFFICE_ISSUER_KWS = ("귀하의", "통보하여드", "통지합니다", "결정하였음을", "결정되었음을", "직인", "처분취소", "기각", "각하")
+_APPROVAL_ROLE_KWS = ("결재", "기안", "검토", "승인", "전결", "담당", "팀장", "과장", "국장", "협조")
+_UNIT_ONLY_KWS = ("원", "천원", "만원", "억원", "백만원", "만불", "명", "건", "개", "회", "일", "개월", "년", "월", "시", "분", "㎡", "%")
+_SPLIT_WORD_PAIRS = frozenset({
+    ("구", "분"), ("처", "분"), ("신", "분"), ("지", "분"), ("성", "분"), ("부", "분"), ("배", "분"),
+    ("시", "설"), ("시", "기"), ("시", "행"), ("시", "험"), ("시", "청"), ("시", "군"), ("시", "도"),
+    ("일", "자"), ("일", "반"), ("일", "정"), ("일", "련"), ("일", "시"),
+    ("월", "별"), ("년", "도"), ("원", "인"),
+    ("성", "원"), ("회", "원"), ("직", "원"), ("인", "원"), ("재", "원"), ("지", "원"), ("민", "원"),
+    ("신", "원"), ("임", "원"), ("가", "원"), ("의", "원"),
+})
+_CHECKBOX_CONSENT_KWS = (
+    "동의함", "동의하지", "동의합니다", "동의여부", "미동의", "부동의",
+    "확인함", "확인합니다", "해당함", "해당없음", "희망함", "원합니다", "예", "아니오",
+)
+_DISCLOSURE_HEADING_KWS = (
+    "개인정보활용목적", "활용할개인정보", "동의요청범위", "보유및파기", "개인정보보유",
+    "수집이용목적", "수집이용항목", "보유및이용기간", "제3자제공",
+)
+_PROSE_BULLET_KWS = (
+    "귀하", "결정사항", "통보", "행정심판", "행정소송", "청구할수", "유의", "참고",
+    "안내", "바랍니다", "드립니다", "있습니다", "보유및파기", "활용목적", "동의요청범위",
+)
+_SUB_BULLET_PREFIXES = ("-", "·", "ㆍ", "○", "◦", "•", "※", "▪", "▸", "▶", "1.", "2.", "①", "②")
+_CIRCLED_NUMS = "①②③④⑤⑥⑦⑧⑨⑩"
+
+
+def _norm_kr(text: str) -> str:
+    return _NORM_KR_RE.sub("", text or "").lower()
+
+
+def _has_any_kw(norm_text: str, kws: tuple[str, ...]) -> bool:
+    return bool(norm_text) and any(k in norm_text for k in kws)
+
+
+@dataclass
+class _RegionTable:
+    bbox: pymupdf.Rect
+    region_indices: list[int]
+    is_info_table: bool
+    is_office_table: bool
+    header_y1: float
+
+
+@dataclass
+class _PurposeContext:
+    page_w: float
+    page_h: float
+    gray: np.ndarray
+    ink: np.ndarray
+    text_ink: np.ndarray
+    shade_limit: float
+    scan_layout: bool
+    words: list[tuple]
+    spans: list[dict]
+    regions: list[pymupdf.Rect]
+    cells: list[pymupdf.Rect]
+    ink_boxes: list[pymupdf.Rect]
+    sign_markers: list[tuple[pymupdf.Rect, pymupdf.Rect]]
+    median_font_size: float
+    text_rows: list[tuple[float, float, list[tuple], str]]
+    office_notice_page: bool
+    receipt_stub_y: float | None
+    has_shading_note: bool
+    region_tables: list[_RegionTable]
+    region_to_table: dict[int, int]
+    section_bands: list[tuple[float, str, str]]
+    vector_shaded: list[tuple[pymupdf.Rect, bool]]  # (rect, is_neutral_gray)
+    region_words: list[list[tuple]]
+    region_norm_text: list[str]
+    region_empty: list[bool]
+
+
+def _vector_shaded_rects(page: pymupdf.Page, to_analysis: pymupdf.Matrix) -> list[tuple[pymupdf.Rect, bool]]:
+    """Extract filled non-white vector rectangles (e.g. gray office cells, colored headers)."""
+    out: list[tuple[pymupdf.Rect, bool]] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:  # noqa: BLE001
+        return out
+    for d in drawings:
+        fill = d.get("fill")
+        rect = d.get("rect")
+        if not fill or rect is None:
+            continue
+        if isinstance(fill, (int, float)):
+            rgb = (float(fill), float(fill), float(fill))
+        elif len(fill) == 1:
+            rgb = (float(fill[0]), float(fill[0]), float(fill[0]))
+        elif len(fill) >= 3:
+            rgb = (float(fill[0]), float(fill[1]), float(fill[2]))
+        else:
+            continue
+        # Ignore white paper fills and near-black thick rule bars.
+        if min(rgb) >= 0.96 or max(rgb) < 0.30:
+            continue
+        r = pymupdf.Rect(rect) * to_analysis
+        if r.width < 8 or r.height < 6:
+            continue
+        is_neutral = (max(rgb) - min(rgb)) <= 0.08
+        out.append((r, is_neutral))
+    return out
+
+
+def _box_shading(r: pymupdf.Rect, ctx: _PurposeContext) -> tuple[bool, bool]:
+    """Return (is_shaded, is_neutral_gray) combining vector fills and raster paper brightness."""
+    ra = max(1e-6, abs(r))
+    for vr, is_neutral in ctx.vector_shaded:
+        inter = r & vr
+        if not inter.is_empty and abs(inter) >= 0.65 * ra:
+            return True, is_neutral
+    inner = r + (2, 2, -2, -2)
+    if inner.width >= 4 and inner.height >= 4:
+        x0, y0 = max(0, int(inner.x0 * S)), max(0, int(inner.y0 * S))
+        x1, y1 = min(ctx.gray.shape[1], int(inner.x1 * S)), min(ctx.gray.shape[0], int(inner.y1 * S))
+        if x1 > x0 and y1 > y0:
+            sub_ink = ctx.text_ink[y0:y1, x0:x1]
+            paper = ctx.gray[y0:y1, x0:x1][sub_ink == 0]
+            if paper.size >= 16 and float(np.median(paper)) < ctx.shade_limit:
+                return True, True
+    return False, False
+
+
+def _box_ink_mean(r: pymupdf.Rect, text_ink: np.ndarray) -> float:
+    inner = r + (2, 2, -2, -2)
+    if inner.width < 2 or inner.height < 2:
+        return 0.0
+    x0, y0 = max(0, int(inner.x0 * S)), max(0, int(inner.y0 * S))
+    x1, y1 = min(text_ink.shape[1], int(inner.x1 * S)), min(text_ink.shape[0], int(inner.y1 * S))
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    return float(text_ink[y0:y1, x0:x1].mean())
+
+
+def _build_region_tables(
+    regions: list[pymupdf.Rect],
+    region_norm_text: list[str],
+    region_empty: list[bool],
+) -> tuple[list[_RegionTable], dict[int, int]]:
+    """Group bordering regions into connected tables and detect info/office tables."""
+    n = len(regions)
+    adj: list[list[int]] = [[] for _ in range(n)]
+    expanded = [r + (-3, -3, 3, 3) for r in regions]
+    for i in range(n):
+        ei = expanded[i]
+        for j in range(i + 1, n):
+            if ei.intersects(regions[j]):
+                adj[i].append(j)
+                adj[j].append(i)
+    seen = [False] * n
+    tables: list[_RegionTable] = []
+    reg_to_tbl: dict[int, int] = {}
+    for i in range(n):
+        if seen[i]:
+            continue
+        stack = [i]
+        seen[i] = True
+        comp: list[int] = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in adj[u]:
+                if not seen[v]:
+                    seen[v] = True
+                    stack.append(v)
+        bbox = _union([regions[k] for k in comp])
+        top_y = bbox.y0
+        header_idxs = [k for k in comp if regions[k].y0 <= top_y + 6]
+        header_y1 = max((regions[k].y1 for k in header_idxs), default=top_y)
+        # Also include a second header row if row 1 is a single spanning title bar.
+        if len(header_idxs) == 1 and len(comp) >= 3:
+            row2 = [k for k in comp if abs(regions[k].y0 - header_y1) <= 6]
+            if len(row2) >= 2:
+                header_idxs = header_idxs + row2
+                header_y1 = max(regions[k].y1 for k in header_idxs)
+
+        header_texts = [region_norm_text[k] for k in header_idxs if region_norm_text[k]]
+        has_interactive_col = any(
+            t in _INTERACTIVE_COL_HEADERS or any(t.startswith(h) and len(t) <= 6 for h in _INTERACTIVE_COL_HEADERS)
+            for t in header_texts
+        )
+        info_hits = sum(1 for t in header_texts if _has_any_kw(t, _INFO_TABLE_HEADERS))
+        strong_info = any(
+            k in t for t in header_texts for k in ("수집이용목적", "보유기간", "보유및이용기간", "제공받는자", "수집이용정보")
+        )
+        is_info_table = (not has_interactive_col) and (info_hits >= 2 or (strong_info and len(header_idxs) >= 2))
+
+        # Small approval stamp table (결재 / 기안 / 검토 / 승인 / 담당 / 팀장 / 과장)
+        all_texts = [region_norm_text[k] for k in comp if region_norm_text[k]]
+        matched_roles = {
+            k for k in _APPROVAL_ROLE_KWS
+            if any(t == k or (k != "담당" and len(t) <= 4 and k in t) for t in all_texts)
+        }
+        has_contact_labels = any(
+            t in ("성명", "연락처", "전화", "전화번호", "팩스", "핸드폰", "휴대폰", "이메일", "주소", "부서직위")
+            for t in all_texts
+        )
+        office_only_header = bool(header_texts) and all(
+            _has_any_kw(t, _OFFICE_FIELD_KWS) or _has_any_kw(t, ("접수", "처리기간", "수수료", "결재"))
+            for t in header_texts
+        )
+        is_office_table = (len(matched_roles) >= 2 and bbox.height <= 90 and not has_contact_labels) or (
+            office_only_header and len(comp) <= 8 and bbox.height <= 65
+        )
+        t_idx = len(tables)
+        tables.append(_RegionTable(bbox, comp, is_info_table, is_office_table, header_y1))
+        for k in comp:
+            reg_to_tbl[k] = t_idx
+    return tables, reg_to_tbl
+
+
+def _build_purpose_context(
+    page: pymupdf.Page,
+    gray: np.ndarray,
+    ink: np.ndarray,
+    text_ink: np.ndarray,
+    shade_limit: float,
+    scan_layout: bool,
+    words: list[tuple],
+    spans: list[dict],
+    regions: list[pymupdf.Rect],
+    cells: list[pymupdf.Rect],
+    ink_boxes: list[pymupdf.Rect],
+    sign_markers: list[tuple[pymupdf.Rect, pymupdf.Rect]],
+    to_analysis: pymupdf.Matrix,
+) -> _PurposeContext:
+    page_h, page_w = gray.shape[0] / S, gray.shape[1] / S
+    span_sizes = [float(sp["size"]) for sp in spans if sp.get("size")]
+    median_font_size = float(np.median(span_sizes)) if span_sizes else 10.0
+
+    text_rows: list[tuple[float, float, list[tuple], str]] = []
+    for row in _group_rows(words, lambda w: w[1], lambda w: w[3], 3.5):
+        row.sort(key=lambda w: w[0])
+        y0 = min(w[1] for w in row)
+        y1 = max(w[3] for w in row)
+        norm = _norm_kr("".join(w[4] for w in row))
+        text_rows.append((y0, y1, row, norm))
+
+    full_norm = "".join(r[3] for r in text_rows)
+    top_norm = "".join(r[3] for r in text_rows if r[0] < 0.28 * page_h)
+    has_shading_note = any(
+        k in full_norm for k in (
+            "색상이어두운", "어두운난은", "어두운칸은", "음영부분은", "신청인이작성하지않",
+            "신청인이작성하지아니", "작성하지않습니다", "적지않습니다", "적지마십시오",
+        )
+    )
+
+    # Office-issued notice detection (통지서 / 결정통지서 / 처분서 without applicant submission signature).
+    has_notice_title = _has_any_kw(top_norm, _NOTICE_TITLE_KWS) and not _has_any_kw(top_norm, _APPLICANT_TITLE_KWS)
+    has_issuer_body = sum(1 for k in _OFFICE_ISSUER_KWS if k in full_norm) >= 2
+    has_applicant_sig = bool(sign_markers) and any(
+        k in full_norm for k in ("신청인", "청구인", "신고인", "위임인", "보호자")
+    ) and "귀하" in full_norm and "귀하의" not in full_norm
+    office_notice_page = has_notice_title and has_issuer_body and not has_applicant_sig
+
+    # Tear-off receipt stub detection (접수증 / 자르는 선 / 절취선).
+    receipt_stub_y: float | None = None
+    for y0, y1, row, norm in text_rows:
+        if y0 < 0.30 * page_h:
+            continue
+        if ("자르는선" in norm or "절취선" in norm) or (
+            "접수증" in norm and len(norm) <= 18
+            and not any(k in norm for k in ("첨부", "제출", "구비", "발급"))
+        ):
+            below_norm = "".join(r[3] for r in text_rows if r[0] > y0)
+            if any(k in below_norm for k in ("접수번호", "접수부서", "접수자", "접수기관", "접수되었", "직인")):
+                receipt_stub_y = y0 - 4.0
+                break
+
+    # Region-level cached text & emptiness.
+    region_words = [_words_in(words, reg + (1.5, 1.5, -1.5, -1.5)) for reg in regions]
+    region_norm_text = [_norm_kr("".join(w[4] for w in sorted(rw, key=lambda w: (round(w[1] / 5), w[0])))) for rw in region_words]
+    region_empty = [
+        (not rw) and _box_ink_mean(reg, text_ink) < 0.002
+        for reg, rw in zip(regions, region_words)
+    ]
+    region_tables, region_to_table = _build_region_tables(regions, region_norm_text, region_empty)
+
+    # Section bands (top-to-bottom horizontal section headers).
+    section_bands: list[tuple[float, str, str]] = []
+    for y0, y1, row, norm in text_rows:
+        if not norm or len(norm) > 28:
+            continue
+        if _has_any_kw(norm, _OFFICE_SECTION_KWS):
+            section_bands.append((y0, "office", norm))
+        elif any(norm.startswith(k) or norm == k for k in _APPLICANT_SECTION_KWS):
+            section_bands.append((y0, "applicant", norm))
+
+    vector_shaded = _vector_shaded_rects(page, to_analysis)
+    return _PurposeContext(
+        page_w=page_w,
+        page_h=page_h,
+        gray=gray,
+        ink=ink,
+        text_ink=text_ink,
+        shade_limit=shade_limit,
+        scan_layout=scan_layout,
+        words=words,
+        spans=spans,
+        regions=regions,
+        cells=cells,
+        ink_boxes=ink_boxes,
+        sign_markers=sign_markers,
+        median_font_size=median_font_size,
+        text_rows=text_rows,
+        office_notice_page=office_notice_page,
+        receipt_stub_y=receipt_stub_y,
+        has_shading_note=has_shading_note,
+        region_tables=region_tables,
+        region_to_table=region_to_table,
+        section_bands=section_bands,
+        vector_shaded=vector_shaded,
+        region_words=region_words,
+        region_norm_text=region_norm_text,
+        region_empty=region_empty,
+    )
+
+
+def _parent_region_idx(r: pymupdf.Rect, regions: list[pymupdf.Rect]) -> int | None:
+    """Smallest enclosed region mostly containing `r`."""
+    ra = max(1e-6, abs(r))
+    best_idx: int | None = None
+    best_area = float("inf")
+    for idx, reg in enumerate(regions):
+        inter = reg & r
+        if inter.is_empty:
+            continue
+        if abs(inter) >= 0.72 * ra:
+            area = abs(reg)
+            if area < best_area:
+                best_area = area
+                best_idx = idx
+    return best_idx
+
+
+def _region_neighbors(idx: int, regions: list[pymupdf.Rect]) -> dict[str, list[int]]:
+    reg = regions[idx]
+    out: dict[str, list[int]] = {"left": [], "right": [], "above": [], "below": []}
+    for j, nb in enumerate(regions):
+        if j == idx:
+            continue
+        v_ov = min(reg.y1, nb.y1) - max(reg.y0, nb.y0)
+        h_ov = min(reg.x1, nb.x1) - max(reg.x0, nb.x0)
+        if v_ov >= max(4.0, 0.35 * min(reg.height, nb.height)):
+            if -2.0 <= nb.x0 - reg.x1 <= 8.0:
+                out["right"].append(j)
+            elif -2.0 <= reg.x0 - nb.x1 <= 8.0:
+                out["left"].append(j)
+        if h_ov >= max(6.0, 0.45 * min(reg.width, nb.width)):
+            if -2.0 <= nb.y0 - reg.y1 <= 8.0:
+                out["below"].append(j)
+            elif -2.0 <= reg.y0 - nb.y1 <= 8.0:
+                out["above"].append(j)
+    return out
+
+
+def _is_unit_or_value_cell(idx: int, ctx: _PurposeContext) -> bool:
+    """True when region `idx` is an empty value cell or holds only a unit/placeholder."""
+    if ctx.region_empty[idx]:
+        return True
+    norm = ctx.region_norm_text[idx]
+    if not norm:
+        return False
+    if norm in _UNIT_ONLY_KWS:
+        return True
+    # E.g. "( 원)", "( %)", "천원( %)", "금 원"
+    stripped = norm
+    for u in _UNIT_ONLY_KWS:
+        stripped = stripped.replace(u, "")
+    return stripped in ("", "금", "약")
+
+
+def _active_section_at(y: float, ctx: _PurposeContext) -> str | None:
+    kind: str | None = None
+    for by, sk, _ in ctx.section_bands:
+        if by <= y:
+            kind = sk
+        else:
+            break
+    return kind
+
+
+def _classify_checkbox(
+    f: Field,
+    r: pymupdf.Rect,
+    parent_idx: int | None,
+    all_checkboxes: list[pymupdf.Rect],
+    ctx: _PurposeContext,
+) -> tuple[str, float, str]:
+    # Bracket pairs [ ] are explicit interactive choices (unless on an office notice/stub).
+    if f.style.get("box") == "bracket":
+        if ctx.office_notice_page:
+            return "office", 0.94, "office_notice_form"
+        if ctx.receipt_stub_y is not None and (r.y0 + r.y1) / 2 >= ctx.receipt_stub_y:
+            return "office", 0.94, "office_receipt_stub"
+        return "checkbox", 0.94, "checkbox_bracket"
+
+    # Ignore a region that is simply the checkbox square itself (not an enclosing table cell).
+    if parent_idx is not None:
+        pbox = ctx.regions[parent_idx]
+        if pbox.width < 2.2 * r.width and pbox.height < 2.2 * r.height:
+            parent_idx = None
+
+    # Words on the same row to the right of this square, bounded by parent cell if any.
+    parent_box = ctx.regions[parent_idx] if parent_idx is not None else None
+    max_x = parent_box.x1 if parent_box is not None else ctx.page_w
+    right_words = sorted(
+        (w for w in ctx.words if r.y0 - 4 <= (w[1] + w[3]) / 2 <= r.y1 + 4 and w[0] >= r.x1 - 2 and w[2] <= max_x + 4),
+        key=lambda w: w[0],
+    )
+    right_raw = " ".join(w[4] for w in right_words)
+    right_norm = _norm_kr(right_raw)
+    has_row_sibling = any(
+        cb is not r and abs((cb.y0 + cb.y1) / 2 - (r.y0 + r.y1) / 2) <= max(r.height, cb.height) * 0.8
+        and abs(cb.x0 - r.x0) > 10
+        and (parent_box is None or parent_box.contains((cb.tl + cb.br) / 2))
+        for cb in all_checkboxes
+    )
+    has_close_col_sibling = any(
+        cb is not r and abs(cb.x0 - r.x0) <= 6 and 6 <= abs(cb.y0 - r.y0) <= 24
+        for cb in all_checkboxes
+    )
+    has_consent_kw = _has_any_kw(right_norm, _CHECKBOX_CONSENT_KWS)
+
+    if not has_row_sibling and not has_consent_kw:
+        # 1) Prose notice bullet at left margin (e.g. "□ 귀하의 이의신청에 대하여 ...").
+        if (
+            len(right_norm) >= 18
+            and _has_any_kw(right_norm, _PROSE_BULLET_KWS)
+            and "(" not in right_raw[-8:]
+            and not any(u in right_raw[-8:] for u in ("원)", "개)", "회)"))
+        ):
+            return "not_a_field", 0.92, "prose_bullet"
+
+        # 2) Large standalone heading square outside tables (e.g. "□ 사 업 명 :", "□ 사업개요").
+        right_spans = [
+            sp for sp in ctx.spans
+            if r.y0 - 4 <= (sp["bbox"][1] + sp["bbox"][3]) / 2 <= r.y1 + 4
+            and sp["bbox"][0] >= r.x1 - 2 and sp["bbox"][0] <= r.x1 + 120
+        ]
+        right_font = max((float(sp.get("size", 0)) for sp in right_spans), default=0.0)
+        if parent_idx is None and not has_close_col_sibling:
+            is_large_box = max(r.width, r.height) >= 11.5
+            is_heading_font = right_font >= max(12.5, 1.18 * ctx.median_font_size)
+            ends_with_colon = right_raw.rstrip().endswith((":", "："))
+            if is_large_box or is_heading_font or (ends_with_colon and r.x0 < 120):
+                return "not_a_field", 0.93, "section_bullet"
+
+        # 3) Sub-heading bullet inside a disclosure cell followed by indented sub-bullets / prose.
+        if parent_idx is not None:
+            parent = ctx.regions[parent_idx]
+            if parent.width >= 180:
+                is_disclosure_heading = _has_any_kw(right_norm, _DISCLOSURE_HEADING_KWS)
+                if is_disclosure_heading:
+                    return "not_a_field", 0.92, "section_bullet"
+                below_lines = [
+                    row for y0, y1, row, _ in ctx.text_rows
+                    if r.y1 + 1 <= y0 <= min(parent.y1, r.y1 + 26)
+                    and any(parent.x0 <= w[0] <= parent.x1 for w in row)
+                ]
+                if below_lines:
+                    first_below = [w for w in below_lines[0] if parent.x0 <= w[0] <= parent.x1]
+                    if first_below and first_below[0][4].strip().startswith(_SUB_BULLET_PREFIXES):
+                        return "not_a_field", 0.91, "section_bullet"
+
+    # Interactive checkbox: assign office vs applicant checkbox.
+    if ctx.office_notice_page:
+        return "office", 0.94, "office_notice_form"
+    if ctx.receipt_stub_y is not None and (r.y0 + r.y1) / 2 >= ctx.receipt_stub_y:
+        return "office", 0.94, "office_receipt_stub"
+    if parent_idx is not None:
+        t_idx = ctx.region_to_table.get(parent_idx)
+        if t_idx is not None and ctx.region_tables[t_idx].is_office_table:
+            return "office", 0.90, "office_table"
+    return "checkbox", 0.93, "checkbox_option"
+
+
+def _classify_underline(
+    f: Field,
+    r: pymupdf.Rect,
+    has_sig_marker: bool,
+    ctx: _PurposeContext,
+) -> tuple[str, float, str]:
+    cy = (r.y0 + r.y1) / 2
+    ly = r.y1
+    # Check if there is a left field label on the same row.
+    left_words = [
+        w for w in ctx.words
+        if r.y0 - 4 <= (w[1] + w[3]) / 2 <= r.y1 + 4 and w[2] <= r.x0 + 3 and r.x0 - w[2] <= 70
+    ]
+    has_left_label = bool(left_words)
+    if not has_left_label and ctx.scan_layout and not ctx.words:
+        has_left_label = any(
+            b.y0 < r.y1 and b.y1 > r.y0 and -2 <= r.x0 - b.x1 <= 30
+            for b in ctx.ink_boxes
+        )
+
+    if has_sig_marker or f.kind == "sign":
+        if ctx.office_notice_page:
+            return "office", 0.94, "office_notice_form"
+        if ctx.receipt_stub_y is not None and cy >= ctx.receipt_stub_y:
+            return "office", 0.94, "office_receipt_stub"
+        return "signature", 0.95, "sign_marker"
+
+    # Header/footer/edge horizontal rules and wide divider lines without a left label.
+    if not has_left_label:
+        if ly < 0.12 * ctx.page_h or ly > 0.87 * ctx.page_h:
+            return "not_a_field", 0.95, "divider_underline"
+        if r.x0 < 15 or r.x1 > ctx.page_w - 15:
+            return "not_a_field", 0.94, "divider_underline"
+        if r.width >= 0.55 * ctx.page_w:
+            # Allow a wide writing underline only if a prompt/colon sits directly above it
+            # and there is no title/table chrome making it a divider rule.
+            above_rows = [
+                row for y0, y1, row, _ in ctx.text_rows
+                if r.y0 - 18 <= y1 <= r.y0 + 2
+            ]
+            above_text = " ".join(w[4] for row in above_rows for w in row).strip()
+            if not above_text.endswith((":", "：")):
+                return "not_a_field", 0.94, "divider_underline"
+
+    if ctx.office_notice_page:
+        return "office", 0.94, "office_notice_form"
+    if ctx.receipt_stub_y is not None and cy >= ctx.receipt_stub_y:
+        return "office", 0.94, "office_receipt_stub"
+    norm_lbl = _norm_kr(f.label + f.context)
+    if _has_any_kw(norm_lbl, _OFFICE_FIELD_KWS):
+        return "office", 0.92, "office_label"
+    if _has_any_kw(norm_lbl, _APPLICANT_LABEL_KWS):
+        return "applicant", 0.92, "applicant_label"
+    return "applicant", 0.78, "applicant_underline"
+
+
+def _is_split_word_gap(f: Field, r: pymupdf.Rect, parent_idx: int | None, ctx: _PurposeContext) -> bool:
+    """Reject tracked 2-char Korean headers (e.g. '구   분', '시   설') mistaken for time/unit gaps."""
+    if f.kind != "gap" or not is_unit_token(f.label):
+        return False
+    unit = f.label[:1]
+    row_words = sorted(
+        (w for w in ctx.words if r.y0 - 4 <= (w[1] + w[3]) / 2 <= r.y1 + 4),
+        key=lambda w: w[0],
+    )
+    if parent_idx is not None:
+        p = ctx.regions[parent_idx]
+        row_words = [w for w in row_words if p.x0 - 2 <= (w[0] + w[2]) / 2 <= p.x1 + 2]
+    if not row_words:
+        return False
+    # If the row has >= 2 distinct date/time units (e.g. 년/월/일/시/분), it is a genuine date/time row.
+    unit_chars = {w[4][:1] for w in row_words if is_unit_token(w[4])}
+    if len(unit_chars) >= 2 and unit_chars & {"년", "월", "일"}:
+        return False
+    before = [w for w in row_words if w[2] <= r.x0 + 3]
+    after = [w for w in row_words if w[0] >= r.x1 - 3]
+    if before and after:
+        a_txt = before[-1][4].strip()
+        b_txt = after[0][4].strip()
+        if len(a_txt) == 1 and len(b_txt) >= 1 and (a_txt, b_txt[:1]) in _SPLIT_WORD_PAIRS:
+            return True
+    if not before and len(after) >= 2 and parent_idx is not None:
+        a_txt = after[0][4].strip()
+        b_txt = after[1][4].strip()
+        if len(a_txt) == 1 and len(b_txt) == 1 and (a_txt, b_txt) in _SPLIT_WORD_PAIRS:
+            return True
+    return False
+
+
+def _has_sign_marker_right(f: Field, r: pymupdf.Rect, ctx: _PurposeContext) -> bool:
+    if f.kind == "sign":
+        return True
+    if f.kind == "gap" and is_unit_token(f.label):
+        return False
+    for m, _ in ctx.sign_markers:
+        if min(m.y1, r.y1) - max(m.y0, r.y0) >= 0.35 * min(m.height, r.height) and -3 <= m.x0 - r.x1 <= 24:
+            return True
+    norm_lbl = _norm_kr(f.label)
+    if norm_lbl in ("서명", "날인", "서명또는인", "서명또는날인", "인"):
+        return True
+    return False
+
+
+def _classify_single_field(
+    f: Field,
+    r: pymupdf.Rect,
+    parent_idx: int | None,
+    all_checkboxes: list[pymupdf.Rect],
+    lic_value_regions: set[int],
+    ctx: _PurposeContext,
+) -> tuple[str, float, str]:
+    cy = (r.y0 + r.y1) / 2
+
+    # 1. Checkboxes (interactive choice vs section/prose bullet vs office checkbox).
+    if f.kind == "checkbox":
+        return _classify_checkbox(f, r, parent_idx, all_checkboxes, ctx)
+
+    # 2. Underlines (signature rule vs divider rule vs writing underline).
+    has_sig = _has_sign_marker_right(f, r, ctx)
+    if f.kind == "underline":
+        return _classify_underline(f, r, has_sig, ctx)
+
+    # 3. Split-word false unit gaps (e.g. "구   분", "시   설").
+    if _is_split_word_gap(f, r, parent_idx, ctx):
+        return "not_a_field", 0.94, "split_word_gap"
+
+    # Gather parent/neighbor structural signals.
+    parent = ctx.regions[parent_idx] if parent_idx is not None else None
+    nbs = _region_neighbors(parent_idx, ctx.regions) if parent_idx is not None else {"left": [], "right": [], "above": [], "below": []}
+    is_sub_cell = (
+        f.kind == "cell" and parent is not None
+        and abs(r) < 0.88 * abs(parent)
+    )
+    parent_norm = ctx.region_norm_text[parent_idx] if parent_idx is not None else ""
+    parent_raw = " ".join(
+        w[4] for w in sorted(ctx.region_words[parent_idx], key=lambda w: (round(w[1] / 5), w[0]))
+    ) if parent_idx is not None else ""
+    left_norms = [ctx.region_norm_text[j] for j in nbs["left"] if ctx.region_norm_text[j]]
+    above_norms = [ctx.region_norm_text[j] for j in nbs["above"] if ctx.region_norm_text[j]]
+    own_words = _words_in(ctx.words, r + (2, 2, -2, -2))
+    own_norm = _norm_kr("".join(w[4] for w in own_words))
+    # Combine field label + context + immediate left/parent label for keyword matching.
+    label_norm = _norm_kr(f.label)
+    ctx_norm = _norm_kr(f.context)
+    combined_label = " ".join(x for x in (own_norm, label_norm, ctx_norm, *left_norms) if x)
+
+    # 4. Informational disclosure tables (e.g. 개인정보 수집·이용 내역 / 제3자 제공 내역).
+    if parent_idx is not None:
+        t_idx = ctx.region_to_table.get(parent_idx)
+        if t_idx is not None and ctx.region_tables[t_idx].is_info_table:
+            return "not_a_field", 0.95, "info_table"
+
+    # 5. Shaded box check (critical for both visible_box probes and scanned/unfiltered boxes).
+    is_shaded, is_neutral_gray = _box_shading(r, ctx)
+    if is_shaded:
+        # Check if office label inside or directly left/above.
+        office_shade_text = "".join((own_norm, label_norm, ctx_norm, *left_norms, *above_norms))
+        if _has_any_kw(office_shade_text, _OFFICE_FIELD_KWS) or _has_any_kw(office_shade_text, _OFFICE_INTAKE_SHORT_KWS):
+            return "office", 0.96, "office_shaded"
+        # Empty neutral-gray shaded cell in intake band or on a form with shading disclaimer -> office.
+        box_empty = (not own_words) and _box_ink_mean(r, ctx.text_ink) < 0.002
+        if box_empty and is_neutral_gray and (ctx.has_shading_note or r.y0 < 0.25 * ctx.page_h):
+            return "office", 0.90, "office_shaded"
+        # Colored or gray label/header box filled with static label text -> not_a_field.
+        if own_words or not box_empty:
+            return "not_a_field", 0.92, "shaded_label_cell"
+
+    # 6. Full text-filled box check (primarily for arbitrary visible_box probes passed to classify_field_purpose).
+    if f.kind == "cell" and not is_sub_cell and own_words:
+        # Office notice fields that carry printed placeholders like "<별지 작성 가능>" or "직인".
+        if ctx.office_notice_page and (
+            "별지작성" in own_norm or "직인" in own_norm or any(k in "".join(left_norms) for k in ("사유", "내용", "결정", "처분"))
+        ):
+            return "office", 0.94, "office_notice_form"
+        # Explicit office intake / processing-period / seal boxes (e.g. "처리기간", "15일" below "처리기간", "직인").
+        if not _has_any_kw(own_norm, _OFFICE_APPLICANT_REF_KWS):
+            if _has_any_kw(own_norm, ("직인", "관인", "기관기재")):
+                return "office", 0.94, "office_label"
+            if r.y0 < 0.25 * ctx.page_h and _has_any_kw(own_norm, ("접수번호", "접수일자", "접수일", "처리기간", "처리일")):
+                return "office", 0.94, "office_label"
+        if any("처리기간" in a for a in above_norms) and len(own_norm) <= 10:
+            return "office", 0.93, "office_label"
+        if ctx.receipt_stub_y is not None and cy >= ctx.receipt_stub_y and _has_any_kw(own_norm, ("직인", "접수번호", "접수일자")):
+            return "office", 0.94, "office_receipt_stub"
+        # Otherwise, a full box occupied by printed label/header/text is not a blank field.
+        return "not_a_field", 0.93, "filled_label_or_text_cell"
+
+    # 7. label_in_cell sub-rect structural & textual non-field filters.
+    if is_sub_cell and parent is not None and parent_idx is not None:
+        is_free_below = r.y0 > parent.y0 + 6.0 and r.x0 <= parent.x0 + 8.0
+        is_free_right = r.x0 > parent.x0 + 10.0
+
+        # 7a. Title banner trailing space at top of page.
+        if parent.y0 < 0.16 * ctx.page_h:
+            p_spans = [
+                sp for sp in ctx.spans
+                if parent.contains((pymupdf.Rect(sp["bbox"]).tl + pymupdf.Rect(sp["bbox"]).br) / 2)
+            ]
+            max_sz = max((float(sp.get("size", 0)) for sp in p_spans), default=0.0)
+            if (max_sz >= max(14.5, 1.40 * ctx.median_font_size) or _has_any_kw(parent_norm, _APPLICANT_TITLE_KWS + _NOTICE_TITLE_KWS)) and ":" not in parent_raw and "：" not in parent_raw:
+                return "not_a_field", 0.94, "title_banner"
+
+        # 7b. Attachment / officer-verification / instruction rows with printed lists/sentences.
+        row_hdr_norm = "".join((*left_norms, parent_norm))
+        if _has_any_kw(row_hdr_norm, _INSTRUCTION_ROW_KWS):
+            return "not_a_field", 0.93, "instruction_cell"
+        raw_lstrip = parent_raw.lstrip()
+        is_outline_item = bool(re.match(r"^\([A-Za-z0-9가-힣]\)", raw_lstrip))
+        is_writing_prompt = (
+            not is_outline_item
+            and raw_lstrip.startswith(("※", "o ", "o’", "o'", "○", "("))
+            and any(k in parent_norm for k in ("기재", "작성", "특성", "경쟁력", "효과", "금액", "해당자", "창립", "추진"))
+        )
+        if not is_writing_prompt:
+            if re.match(r"^\s*[*※]?\s*1\.\s*\S", parent_raw) and len(parent_norm) >= 12:
+                return "not_a_field", 0.91, "instruction_cell"
+            if len(parent_norm) >= 14 and any(parent_norm.endswith(end) for end in ("취소함", "합니다", "바랍니다", "드립니다", "않습니다", "없습니다")):
+                return "not_a_field", 0.90, "instruction_cell"
+
+        # 7c. Circled multiple-choice option rows (e.g. | ① 재직 | ② 무직 | ③ 은퇴 |).
+        if raw_lstrip[:1] in _CIRCLED_NUMS and len(parent_norm) >= 3:
+            if not any(k in parent_raw for k in (":", "：", "( )", "(  )", "기타")) and not re.search(r"[Oo0○〇]{2,}", parent_raw):
+                row_peers = nbs["left"] + nbs["right"]
+                if any(
+                    ctx.region_words[j] and ctx.region_words[j][0][4].lstrip()[:1] in _CIRCLED_NUMS
+                    for j in row_peers
+                ):
+                    return "not_a_field", 0.93, "circled_choice"
+
+        # 7d. free_below inside a column header, row-label stub, or narrow row-index cell.
+        if is_free_below:
+            # Column header directly above an empty data cell with matching column x-edges.
+            for j in nbs["below"]:
+                nb = ctx.regions[j]
+                if abs(nb.x0 - parent.x0) <= 6 and abs(nb.x1 - parent.x1) <= 6 and ctx.region_empty[j]:
+                    return "not_a_field", 0.94, "column_header"
+            # Narrow row-index cell ("1", "2", "3").
+            if parent.width <= 45 and re.fullmatch(r"[0-9①-⑩]{1,2}\.?", parent_raw.strip()):
+                return "not_a_field", 0.93, "label_cell_artifact"
+            # Left/row label stub with value cell(s) to its right.
+            if nbs["right"]:
+                if len(nbs["right"]) >= 2:
+                    return "not_a_field", 0.94, "label_cell_artifact"
+                if any(_is_unit_or_value_cell(j, ctx) for j in nbs["right"]):
+                    return "not_a_field", 0.94, "label_cell_artifact"
+                if parent.width <= 95 and any(ctx.regions[j].width >= 1.2 * parent.width for j in nbs["right"]):
+                    if not is_writing_prompt:
+                        return "not_a_field", 0.92, "label_cell_artifact"
+
+        # 7e. free_right inside a row-label cell that has a dedicated empty/unit value cell right next to it.
+        if (
+            is_free_right
+            and f.confidence > 0.5
+            and nbs["right"]
+            and ":" not in parent_raw and "：" not in parent_raw
+            and "(*)" not in parent_raw
+            and not is_writing_prompt
+        ):
+            same_row_right = [
+                j for j in nbs["right"]
+                if abs(ctx.regions[j].y0 - parent.y0) <= 5 and abs(ctx.regions[j].y1 - parent.y1) <= 5
+            ]
+            if same_row_right and all(_is_unit_or_value_cell(j, ctx) for j in same_row_right):
+                # Exclude an unused empty spacer on the right (like kr-form-01's label-in-cell grid).
+                right_is_value_col = any(
+                    (not ctx.region_empty[j])  # explicit unit like "원"
+                    or any(
+                        _is_unit_or_value_cell(k, ctx)
+                        for k in (_region_neighbors(j, ctx.regions)["above"] + _region_neighbors(j, ctx.regions)["below"])
+                    )
+                    for j in same_row_right
+                )
+                if right_is_value_col:
+                    return "not_a_field", 0.92, "row_label_trailing_space"
+
+    # 8. Empty spacer rows / unused empty cells in label-in-cell grids.
+    if f.kind == "cell" and not is_sub_cell and parent is not None and parent_idx is not None:
+        t_idx = ctx.region_to_table.get(parent_idx)
+        # 8a. Full-width thin empty spacer band wedged between multi-column rows.
+        if t_idx is not None:
+            tbl = ctx.region_tables[t_idx]
+            if (
+                parent.width >= 0.90 * tbl.bbox.width
+                and parent.width >= 240
+                and parent.height <= 24
+                and not left_norms
+                and (len(nbs["above"]) >= 2 or len(nbs["below"]) >= 2)
+            ):
+                return "not_a_field", 0.92, "empty_spacer"
+        # 8b. Unused empty right-half cell in a label-in-cell layout table (left AND above cells
+        #     already contain their own label_in_cell fields, so neither labels this empty cell).
+        if nbs["left"] and nbs["above"]:
+            if any(j in lic_value_regions for j in nbs["left"]) and any(j in lic_value_regions for j in nbs["above"]):
+                return "not_a_field", 0.92, "empty_spacer"
+
+    # 9. Office rules (document-level, section-level, table-level, and field-level cues).
+    if ctx.office_notice_page:
+        return "office", 0.95, "office_notice_form"
+    if ctx.receipt_stub_y is not None and cy >= ctx.receipt_stub_y:
+        return "office", 0.95, "office_receipt_stub"
+    if parent_idx is not None:
+        t_idx = ctx.region_to_table.get(parent_idx)
+        if t_idx is not None and ctx.region_tables[t_idx].is_office_table:
+            return "office", 0.92, "office_table"
+
+    # Direct office label check (including unshaded "※접수번호" cell next to shaded "※접수번호").
+    if not _has_any_kw(combined_label, _OFFICE_APPLICANT_REF_KWS):
+        if _has_any_kw(combined_label, _OFFICE_FIELD_KWS):
+            return "office", 0.94, "office_label"
+        short_label_parts = [x for x in (own_norm, label_norm, *left_norms) if x and len(x) <= 8]
+        if any(_has_any_kw(part, _OFFICE_APPROVAL_SHORT_KWS) for part in short_label_parts):
+            return "office", 0.92, "office_label"
+    # Column-header office inheritance ONLY when this cell has no applicant label of its own
+    # and shares exact column x-edges with a pure office column header directly above it.
+    has_own_applicant_lbl = _has_any_kw(own_norm + label_norm, _APPLICANT_LABEL_KWS)
+    if parent is not None and not has_own_applicant_lbl:
+        for j in nbs["above"]:
+            nb = ctx.regions[j]
+            if abs(nb.x0 - parent.x0) <= 6 and abs(nb.x1 - parent.x1) <= 6:
+                anorm = ctx.region_norm_text[j]
+                if _has_any_kw(anorm, ("처리기간", "결재", "기관기재", "심사결과", "검토의견")):
+                    return "office", 0.92, "office_label"
+                if len(anorm) <= 8 and _has_any_kw(anorm, _OFFICE_APPROVAL_SHORT_KWS):
+                    return "office", 0.91, "office_label"
+                if nb.width <= 120 and _has_any_kw(anorm, ("접수번호", "접수일자", "접수일")):
+                    return "office", 0.91, "office_label"
+    if r.y0 < 0.22 * ctx.page_h and r.height <= 28:
+        # Top intake strip: shaded left neighbor or scan print match for 접수번호/접수일자/처리기간.
+        for j in nbs["left"]:
+            nb_shaded, nb_gray = _box_shading(ctx.regions[j], ctx)
+            if nb_shaded and nb_gray and (not ctx.words or _has_any_kw(ctx.region_norm_text[j], _OFFICE_FIELD_KWS + _OFFICE_INTAKE_SHORT_KWS)):
+                return "office", 0.90, "office_shaded_neighbor"
+            if ctx.scan_layout and not ctx.words and _matches_print(ctx.regions[j], ctx.text_ink, ("접수번호", "접수일", "접수일자", "처리기간")):
+                return "office", 0.82, "office_intake_print"
+    if _active_section_at(cy, ctx) == "office":
+        return "office", 0.90, "office_section"
+
+    # 10. Signature rules.
+    if has_sig:
+        return "signature", 0.95, "sign_marker"
+
+    # 11. Applicant field rules (with calibrated confidence & reason).
+    if f.kind == "gap" and is_unit_token(f.label):
+        return "applicant", 0.93, "applicant_date_or_unit"
+    if _has_any_kw(combined_label, _APPLICANT_LABEL_KWS) or any(_has_any_kw(a, _APPLICANT_LABEL_KWS) for a in above_norms):
+        return "applicant", 0.95, "applicant_label"
+    if parent_idx is not None and (nbs["left"] or nbs["above"]):
+        return "applicant", 0.88, "applicant_table_cell"
+    return "applicant", 0.78, "applicant_default_blank"
+
+
+def _classify_fields_with_context(fields: list[Field], ctx: _PurposeContext) -> None:
+    """Assign `.purpose`, `.purpose_confidence`, and `.reason` to fields in analysis coordinates."""
+    rects = [pymupdf.Rect(f.rect) for f in fields]
+    parents = [_parent_region_idx(r, ctx.regions) for r in rects]
+    all_checkboxes = [r for f, r in zip(fields, rects) if f.kind == "checkbox"]
+
+    # Track regions that already contain their own wide label_in_cell value area.
+    lic_value_regions: set[int] = set()
+    for f, r, pidx in zip(fields, rects, parents):
+        if f.kind == "cell" and pidx is not None:
+            p = ctx.regions[pidx]
+            if abs(r) < 0.88 * abs(p) and p.width >= 100 and r.x0 > p.x0 + 8:
+                lic_value_regions.add(pidx)
+
+    for f, r, pidx in zip(fields, rects, parents):
+        purpose, conf, reason = _classify_single_field(f, r, pidx, all_checkboxes, lic_value_regions, ctx)
+        f.purpose = purpose
+        f.purpose_confidence = round(conf, 3)
+        f.reason = reason
+
+
+def _filter_by_purpose(
+    fields: list[Field],
+    purpose: str | tuple[str, ...] | set[str] | frozenset[str] | list[str] | None,
+) -> list[Field]:
+    if purpose is None or purpose == "all":
+        return fields
+    if isinstance(purpose, str):
+        if purpose == "applicant":
+            return [f for f in fields if f.purpose in APPLICANT_PURPOSES]
+        if purpose not in VALID_PURPOSES:
+            raise ValueError(f"unknown purpose filter {purpose!r}; expected one of {VALID_PURPOSES} or 'all'")
+        return [f for f in fields if f.purpose == purpose]
+    allowed = set(purpose)
+    bad = allowed - set(VALID_PURPOSES)
+    if bad:
+        raise ValueError(f"unknown purpose values {sorted(bad)}; expected subset of {VALID_PURPOSES}")
+    return [f for f in fields if f.purpose in allowed]
+
+
+def classify_field_purpose(
+    doc: pymupdf.Document,
+    pno: int,
+    fields: list[Field],
+    *,
+    ocr: bool = False,
+) -> list[Field]:
+    """Classify `.purpose`, `.purpose_confidence`, and `.reason` for arbitrary boxes on a page.
+
+    Accepts `Field` objects whose `.rect` is in unrotated page space (matching `detect_fields`
+    output or custom/visible boxes). Updates each `Field` in place and returns the list.
+    """
+    if not fields:
+        return fields
+    page = doc[pno]
+    textpage = _displayed_textpage(page)
+    words = [w for w in textpage.extractWORDS() if w[4].strip()]
+    pr = page_box(page)
+    images = page.get_image_info()
+    image_rects = [pymupdf.Rect(i["bbox"]) for i in images]
+    img_area = sum(abs(r & pr) for r in image_rects)
+    scanned = img_area >= 0.85 * abs(pr)
+    if scanned and len(images) > 1:
+        scanned = _coverage_union(image_rects, pr) >= 0.85
+    gray = render_gray(page)
+    deskew = pymupdf.Identity
+    visibility = text_spans(page)
+    scan_layout = scanned and not any(span.visibility == "visible" for span in visibility)
+    recognized = False
+    if ocr and scan_layout and not words:
+        try:
+            from .ocr import page_words
+        except ImportError:
+            pass
+        else:
+            words = [w for w in page_words(page) if w[4].strip()]
+            recognized = bool(words)
+    bilevel = scan_layout and all(i["bpc"] == 1 for i in images)
+    if scan_layout:
+        angle = _scan_angle(gray) if min(gray.shape) >= 4 else 0
+        if angle:
+            H, W = gray.shape
+            affine = cv2.getRotationMatrix2D((W / 2, H / 2), angle, 1)
+            gray = cv2.warpAffine(gray, affine, (W, H), borderMode=cv2.BORDER_REPLICATE)
+            a, b, tx, c, d, ty = affine.ravel()
+            deskew = pymupdf.Matrix(a, c, b, d, tx / S, ty / S)
+        if bilevel:
+            gray = _despeckle_fax(gray)
+        hmask, vmask = _scan_rules(gray, bilevel)
+    else:
+        paper_level = float(np.median(gray))
+        faint = (gray < paper_level - 25).astype(np.uint8)
+        hmask, vmask = line_masks(faint)
+    to_analysis = page.rotation_matrix * deskew
+    word_matrix = to_analysis if recognized else deskew
+    if word_matrix != pymupdf.Identity:
+        words = [(*tuple(pymupdf.Rect(w[:4]) * word_matrix), *w[4:]) for w in words]
+    ink = _ink(gray)
+    shade_limit = 232
+    if scan_layout:
+        shade_limit = min(shade_limit, np.median(gray[::8, ::8]) - 9)
+        ink = ink | (gray < cv2.subtract(cv2.blur(gray, (25, 25)), 21)).astype(np.uint8)
+    lines = cv2.dilate(hmask | vmask, np.ones((3, 3), np.uint8))
+    text_ink = ink & (1 - lines)
+    ink_boxes = [pymupdf.Rect(_rect_pt(*box)) for box in _ink_words(text_ink)] if scan_layout else []
+    closed = lines | close_table_sides(hmask, vmask)
+    stats = cv2.connectedComponentsWithStats(1 - closed, connectivity=4)[2]
+    H, W = ink.shape
+    regions: list[pymupdf.Rect] = []
+    cells: list[pymupdf.Rect] = []
+    for x, y, w, h, area in stats[1:]:
+        if x <= 1 or y <= 1 or x + w >= W - 1 or y + h >= H - 1 or area < 0.85 * w * h:
+            continue
+        r = pymupdf.Rect(_rect_pt(x - 1, y - 1, w + 2, h + 2))
+        if w >= 6 * S and h >= 5 * S:
+            regions.append(r)
+        if w >= 14 * S and 9 * S <= h <= 160 * S:
+            cells.append(r)
+    spans, _ = _style_spans(textpage, visibility, to_analysis, deskew)
+    if recognized:
+        words = [w for w in words if w[4].strip("[]［］ ")]
+    sign_markers = _sign_markers(words)
+    ctx = _build_purpose_context(
+        page, gray, ink, text_ink, shade_limit, scan_layout, words, spans,
+        regions, cells, ink_boxes, sign_markers, to_analysis,
+    )
+    saved_rects = [list(f.rect) for f in fields]
+    if to_analysis != pymupdf.Identity:
+        for f in fields:
+            f.rect = [round(v, 2) for v in (pymupdf.Rect(f.rect) * to_analysis)]
+    try:
+        _classify_fields_with_context(fields, ctx)
+    finally:
+        for f, orig in zip(fields, saved_rects):
+            f.rect = orig
+    return fields

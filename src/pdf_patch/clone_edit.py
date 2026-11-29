@@ -890,6 +890,7 @@ def _edit_printed_doc(
     align: str = "auto",
     use_ocr: bool = True,
     font_class: str | None = None,
+    layer_rect=None,
 ) -> dict[str, Any]:
     if not 1 <= page_number <= doc.page_count:
         raise ValueError("page number outside document")
@@ -899,6 +900,14 @@ def _edit_printed_doc(
     spans = inspector.text_spans(page, bboxlog)
     info = inspector.classify_region(doc, page, rect, spans=spans, plc=all_placements, bboxlog=bboxlog)
 
+    if layer_rect is not None:
+        # A submitted recipe must not be able to clear unrelated page content.
+        band = pymupdf.Rect(layer_rect)
+        pad = min(12, rect_to_displayed(page, rect).height * .55)
+        nearby = rect + (-pad, -pad, pad, pad)
+        if band.is_empty or not nearby.contains(band) or not any(
+                s.visibility != "visible" and pymupdf.Rect(s.bbox).intersects(band) for s in spans):
+            raise ValueError("hidden text selection does not match the printed run")
     if info.route == inspector.NATIVE_TEXT:
         raise ValueError("selected region contains native visible text; use `pdf-patch edit` instead")
     if info.route not in (inspector.SCAN_WITH_TEXT_LAYER, inspector.SCAN_IMAGE_ONLY):
@@ -1588,7 +1597,13 @@ def _edit_printed_doc(
         s.visibility != "visible" and s.text.strip() and pymupdf.Rect(s.bbox).intersects(rect)
         for s in spans
     )
-    if has_hidden_overlap:
+    if layer_rect is not None:
+        # OCR word bounds describe ink. A coarse hidden line can lay out its
+        # characters at different positions, so remove its matched run separately.
+        overlay.redact_text_only(page, [pymupdf.Rect(layer_rect)])
+        if new_text.strip():
+            overlay.insert_hidden_text(page, rect, new_text.strip())
+    elif has_hidden_overlap:
         inset = min(0.4, rect.width * 0.1, rect.height * 0.1)
         overlay.swap_hidden_text(page, rect, new_text.strip(), inset=inset)
     elif new_text.strip():
@@ -1628,6 +1643,24 @@ def _edit_printed_doc(
     }
 
 
+def edit_printed_document(
+    doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
+    ocr: bool = True, font_class: str | None = None, layer_rect=None,
+) -> dict[str, Any]:
+    """Edit the scan pixels and synchronize the selected hidden run in the current document."""
+    r = pymupdf.Rect(rect)
+    if r.is_empty or r.is_infinite or not all(map(math.isfinite, r)):
+        raise ValueError("a finite nonempty selection is required")
+    if align not in ("auto", "left", "right", "center"):
+        raise ValueError("unknown alignment")
+    if font_class is not None and font_class not in ("serif", "sans"):
+        raise ValueError("font_class must be 'serif' or 'sans'")
+    if any(ord(c) < 32 for c in new_text):
+        raise ValueError("replacement must be a single line")
+    return _edit_printed_doc(doc, page, r, new_text, align=align, use_ocr=ocr,
+                             font_class=font_class, layer_rect=layer_rect)
+
+
 def edit_printed(
     src: str,
     dst: str,
@@ -1663,15 +1696,6 @@ def edit_printed(
     Always logs ``mode="edit-printed"`` in XMP metadata and always writes via incremental
     save so the original PDF revision remains intact as a byte prefix of ``dst``.
     """
-    r = pymupdf.Rect(rect)
-    if r.is_empty or r.is_infinite or not all(map(math.isfinite, r)):
-        raise ValueError("a finite nonempty selection is required")
-    if align not in ("auto", "left", "right", "center"):
-        raise ValueError("unknown alignment")
-    if font_class is not None and font_class not in ("serif", "sans"):
-        raise ValueError("font_class must be 'serif' or 'sans'")
-    if any(ord(c) < 32 for c in new_text):
-        raise ValueError("replacement must be a single line")
     if Path(src).resolve() == Path(dst).resolve() or (os.path.exists(dst) and os.path.samefile(src, dst)):
         raise ValueError("refusing to edit the input file in place")
 
@@ -1680,8 +1704,8 @@ def edit_printed(
     with tempfile.TemporaryDirectory(dir=dst_parent) as tmp:
         staged = os.path.join(tmp, "edit_printed.pdf")
         with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_PRINTED) as doc:
-            report = _edit_printed_doc(
-                doc, page, r, new_text, align=align, use_ocr=ocr, font_class=font_class,
+            report = edit_printed_document(
+                doc, page, rect, new_text, align=align, ocr=ocr, font_class=font_class,
             )
             warns = pdfsec.doc_warnings(doc)
             if warns:

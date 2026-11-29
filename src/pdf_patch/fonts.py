@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import sys
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
@@ -181,6 +182,99 @@ def coverage(text: str, font_class: str) -> set[str]:
     except FileNotFoundError:
         return set(text)
     return chain._choices(text)[1]
+
+
+# Measure at a fixed em, independent of the source point size and screen DPI.
+STYLE_EM = 128
+
+
+@dataclass(frozen=True)
+class Ink:
+    top: float
+    bottom: float
+    vertical: float
+    horizontal: float
+    advance: float
+    gap_y: float
+
+
+def measure_ink(mask, top: int, advance: float) -> Ink | None:
+    """Measure baseline-relative ink edges and parallel-sided stems, in ems."""
+    import numpy as np
+
+    ink = np.pad(mask > 127, 2)
+    rows = np.where(ink.any(axis=1))[0]
+    if not rows.size:
+        return None
+    reach = max(2, round((rows[-1] - rows[0]) * .04))
+
+    def stems(lines):
+        # Pair left and right edges. Reject junctions and runs whose edges move
+        # more than one sample on either side of this cross-section.
+        edges = np.argwhere(lines[:, 1:] != lines[:, :-1])
+        y, start = edges[::2].T
+        end = edges[1::2, 1]
+        lo = (y - reach).clip(0, len(lines) - 1)
+        hi = (y + reach).clip(0, len(lines) - 1)
+        good = end - start < .32 * STYLE_EM
+        for side in (lo, hi):
+            good &= (lines[side, start + 2] & lines[side, end - 1]
+                     & ~lines[side, start - 1] & ~lines[side, end + 2])
+        return float(np.median((end - start)[good])) / STYLE_EM if good.any() else 0.
+
+    # Interior paper runs down each column bound how much a horizontal
+    # stroke can grow before closely stacked Hangul components join.
+    columns, edges = np.nonzero(ink.T[:, 1:] != ink.T[:, :-1])
+    gaps = (edges[2::2] - edges[1:-1:2])[columns[2::2] == columns[1:-1:2]]
+    gap_y = float(np.percentile(gaps, 10)) / STYLE_EM if gaps.size else 1.
+    return Ink((top + int(rows[0]) - 2) / STYLE_EM, (top + int(rows[-1]) - 1) / STYLE_EM,
+               stems(ink), stems(ink.T), advance, gap_y)
+
+
+@lru_cache(maxsize=64)
+def _face_count(path: str) -> int:
+    if path.lower().endswith(".ttc"):
+        from fontTools.ttLib import TTCollection
+        with TTCollection(path, lazy=True) as collection:
+            return len(collection.fonts)
+    return 1
+
+
+def style_faces(path: str) -> Iterator[tuple[str, int]]:
+    """Yield the primary face and available weights of its Korean family."""
+    index = _index(tuple(font_dirs()))
+    stem = Path(path).stem.lower().replace("-regular", "")
+    family = stem.replace("-", "").removesuffix("regular")
+    weights = ("", "regular", "medium", "demibold", "semibold", "bold", "bd", "extrabold", "black")
+    names = {family + weight for weight in weights}
+    candidates = [path]
+    for filename, candidate in index.items():
+        name = Path(filename).stem.replace("-", "")
+        if name in names:
+            candidates.append(candidate)
+    for candidate in dict.fromkeys(candidates):
+        for number in range(_face_count(candidate)):
+            yield candidate, number
+
+
+def face_ink(path: str, number: int, letters: Iterable[str]) -> dict[str, Ink]:
+    """Measure the same reference letters in a candidate installed face."""
+    import numpy as np
+    from PIL import ImageFont
+
+    face = ImageFont.truetype(_source(path), STYLE_EM, index=number)
+    with TTFont(_source(path), fontNumber=number, lazy=True) as tt:
+        cmap = tt.getBestCmap() or {}
+        result = {}
+        for ch in letters:
+            if ord(ch) not in cmap:
+                continue
+            mask, (_, top) = face.getmask2(ch, mode="L", anchor="ls")
+            a = np.asarray(mask, dtype=np.uint8).reshape(mask.size[::-1])
+            ink = measure_ink(a, top, face.getlength(ch) / STYLE_EM)
+            if ink:
+                result[ch] = ink
+    return result
 
 
 @lru_cache(maxsize=4)

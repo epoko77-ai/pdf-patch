@@ -7,3 +7,5 @@ out/
 tools/bin/
 corpus/forms/
 corpus/scanned-forms/
+tools/acceptance/node_modules/
+tools/acceptance/out/

@@ -1,4 +1,5 @@
 const { createBatch } = await import("./batch.js");
+const { createPrinted } = await import("./printed.js");
 const { createReview } = await import("./review.js");
 const token = new URLSearchParams(location.search).get("t") || "";
 const encToken = encodeURIComponent(token);
@@ -70,6 +71,19 @@ let dragDepth = 0;
 
 const $ = (id) => document.getElementById(id);
 
+const printed = createPrinted({
+  state: () => ({ info, mode }), post, t, action, commitEditor, status: setStatus,
+  openField: button => {
+    const field = info.fields.find(f => f.id === button.closest(".f").dataset.id);
+    if (field && !locked(field)) openEditor(field, button);
+  },
+  changed: (updated, page) => {
+    info = updated;
+    listFields();
+    refreshImages(page);
+  },
+});
+
 function setStatus(text, isError = false) {
   const el = $("status");
   el.textContent = text;
@@ -129,7 +143,8 @@ function updateHeaderControls() {
   $("workspace").hidden = !work;
   $("agency-heading").hidden = mode !== 2;
   $("role-intro").hidden = loaded || ![1, 2].includes(mode);
-  $("role-intro").textContent = t(mode === 2 ? "ui.designMode" : "ui.fillMode");
+  $("role-intro").textContent = t(mode === 2 ? "ui.designIntro" : "ui.editHint");
+  $("edit-hint").textContent = t(mode === 2 || info?.issued ? "ui.placeHint" : "ui.editHint");
   $("receipt").hidden = mode !== 3;
   $("machine").hidden = mode !== 4;
   $("batch-panel").hidden = mode !== 5;
@@ -353,6 +368,7 @@ function renderDocument() {
   }
 
   if (mode === 5) {
+    $("batch-add-fields").hidden = !info?.loaded || info.fields.length > 0 || info.issued;
     refreshFieldNames();
     recognizePages();
     documentStatus();
@@ -406,6 +422,7 @@ function renderDocument() {
     img.style.aspectRatio = `${pw} / ${ph}`;
     d.appendChild(img);
     bindPlacement(d, p);
+    printed.bind(d, p);
     wrap.appendChild(d);
     root.appendChild(wrap);
   }
@@ -501,7 +518,7 @@ function refreshImages(onlyPage = null) {
 }
 
 function post(path, body = {}) {
-  return api("/api/" + path, { ...body, doc_id: info.doc_id, version: info.version });
+  return api("/api/" + path, { ...body, doc_id: info?.doc_id, version: info?.version });
 }
 
 async function action(work) {
@@ -522,7 +539,7 @@ function entryData() {
 }
 
 function isDirty() {
-  if (!editor) return false;
+  if (!editor) return printed.dirty();
   const { id, value, erase, override } = entryData();
   const saved = info.overrides[id] || {};
   return (
@@ -610,6 +627,7 @@ function showStyle() {
 }
 
 function closeEditor(restoreFocus = false) {
+  printed.close();
   if (!editor) return;
   clearPreview();
   fieldElement(editor.id)?.classList.remove("selected");
@@ -653,6 +671,7 @@ function openEditor(f, trigger = null) {
 }
 
 async function commitEditor(restoreFocus = false) {
+  await printed.commit();
   if (!editor) return;
   if (applicantPreview) {
     const data = entryData(),
@@ -1138,7 +1157,9 @@ window.addEventListener("drop", (e) => {
 
 function translate() {
   document.documentElement.lang = lang;
-  $("language").value = lang;
+  $("language").textContent = t("ui." + lang);
+  for (const option of languageOptions)
+    option.setAttribute("aria-pressed", String(option.value === lang));
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     el.textContent = t(el.dataset.i18n);
   });
@@ -1177,7 +1198,37 @@ function changeLanguage(value) {
   restore();
   requestAnimationFrame(restore);
 }
-$("language").onchange = (e) => changeLanguage(e.target.value);
+const languagePicker = $("language-picker");
+const languageOptions = [...languagePicker.querySelectorAll("button")];
+for (const option of languageOptions) {
+  option.onclick = () => {
+    languagePicker.open = false;
+    changeLanguage(option.value);
+    const entry = editor ? $(fieldKind(editor) === "checkbox" ? "check-entry" : "entry")
+      : document.querySelector(".printed-entry");
+    (entry || $("language")).focus({ preventScroll: true });
+  };
+}
+languagePicker.onkeydown = (e) => {
+  if (e.key === "Escape" && languagePicker.open) {
+    e.preventDefault();
+    e.stopPropagation();
+    languagePicker.open = false;
+    $("language").focus({ preventScroll: true });
+  } else if (["ArrowDown", "ArrowUp"].includes(e.key)) {
+    e.preventDefault();
+    languagePicker.open = true;
+    const current = languageOptions.findIndex(option => option.value === (e.target.value || lang));
+    const next = Math.max(0, Math.min(languageOptions.length - 1, current + (e.key === "ArrowDown" ? 1 : -1)));
+    languageOptions[next].focus({ preventScroll: true });
+  }
+};
+document.addEventListener("pointerdown", (e) => {
+  if (!languagePicker.contains(e.target)) languagePicker.open = false;
+});
+languagePicker.onfocusout = (e) => {
+  if (!languagePicker.contains(e.relatedTarget)) languagePicker.open = false;
+};
 
 window.addEventListener("resize", positionEditor);
 const launchUrl = new URL(location.href);
@@ -1290,11 +1341,20 @@ function refreshTools() {
   $("fill-summary").hidden = design;
   $("issuer").hidden = mode !== 2;
   $("properties").hidden = !design || !f || info.issued;
-  $("accept").disabled = $("applicant").disabled = $("publish").disabled = info.issued;
+  const accepted = info.fields.some(f => {
+    const rule = proposals.get(f.id);
+    return rule?.accepted && rule.role === "applicant";
+  });
+  $("accept").disabled = info.issued || !info.fields.length;
+  $("applicant").disabled = info.issued || (!applicantPreview && !accepted);
+  $("publish").disabled = info.issued || !accepted;
+  $("publish").title = !accepted ? t("ui.noAccepted") : "";
   $("issuer-name").disabled = info.issued;
+  $("design-empty").hidden = !design || info.fields.length > 0;
+  $("design-issued").hidden = !design || !info.issued;
   $("delete-field").hidden = $("manual").hidden = $("draw").hidden = info.issued || applicantPreview;
   $("delete-field").disabled = !f;
-  $("open-field").disabled = !canEdit && !design;
+  $("open-field").disabled = !f || (!canEdit && !design);
   $("field-list").disabled = !info.fields.length;
   $("review").hidden = $("compare").hidden = applicantPreview;
   $("mark").hidden = $("personal").hidden = $("style-btn").hidden = mode !== 1;
@@ -1307,7 +1367,7 @@ function refreshTools() {
   $("amount").disabled = !!f?.rule && f.rule.kind === "number";
   $("amount").title = $("amount").disabled ? t("ui.numericRule") : "";
   $("amount").setAttribute("aria-pressed", String(!!amountDraft));
-  $("progress").textContent = fieldProgress();
+  $("progress").textContent = !info.fields.length ? t("ui.noBlanks") : fieldProgress();
   $("applicant").textContent = t(applicantPreview ? "ui.backRules" : "ui.applicantPreview");
   for (const id of ["accept", "publish", "issuer-name"]) {
     const el = $(id);
@@ -1461,6 +1521,7 @@ async function goMode(next) {
   updateHeaderControls();
   if (mode === 5) {
     batchPanel.sync();
+    $("batch-add-fields").hidden = !info?.loaded || info.fields.length > 0 || info.issued;
     if (info?.loaded) {
       refreshFieldNames();
       recognizePages();
@@ -1474,7 +1535,7 @@ async function goMode(next) {
     t(
       !info?.loaded && [1, 2].includes(mode)
         ? "ui.chooseOrSample"
-        : "ui." + ["home", "fillMode", "designMode", "verifyMode", "machineMode", "batchMode"][mode],
+        : "ui." + ["home", "editFillTab", "designMode", "verifyMode", "machineMode", "batchMode"][mode],
     ),
   );
   window.scrollTo(0, 0);
@@ -1494,6 +1555,11 @@ $("resume").onclick = () => action(async () => {
   info = await post("resume");
   renderDocument();
 });
+$("batch-add-fields").onclick = () => action(async () => {
+  await goMode(1);
+  $("draw").click();
+});
+$("design-sample").onclick = () => action(() => sample("native"));
 $("sample").onclick = () => action(() => sample("native"));
 $("scan-sample").onclick = () => action(() => sample("scan"));
 
@@ -2082,17 +2148,20 @@ function renderReceipt() {
   $("verify-run").disabled = !submission || invalidReference;
   $("clear-reference").disabled = !reference && !$("reference-file").value;
   $("report-download").hidden = !receipt;
+  const noPolicy = receipt?.violations.some(v => v.code === "no_policy");
+  $("no-policy").hidden = !noPolicy;
   $("verdict").className = receipt?.status || "";
-  $("verdict").textContent = !receipt
+  $("verdict").textContent = !receipt || receipt.status === "no_policy"
     ? ""
     : receipt.ok
       ? "PASS"
       : receipt.status === "failed"
         ? "FAIL"
-        : t("ui.reviewNeeded");
+        : t("ui.verifyUncertain");
   $("violations").replaceChildren();
   $("field-results").replaceChildren();
   for (const v of receipt?.violations || []) {
+    if (noPolicy && v.code === "no_policy") continue;
     const li = document.createElement("li"),
       message = [v.field, codeText(v.code)].filter(Boolean).join(" · ");
     if (v.page && submission.sizes[v.page - 1]) {
@@ -2151,9 +2220,11 @@ async function runVerify() {
   setStatus(t("ui.verifying"));
   receipt = await api("/api/verify", { submission: submission.submission, reference });
   renderReceipt();
-  setStatus($("verdict").textContent);
+  setStatus(receipt.status === "no_policy" ? t("ui.noPolicy") : $("verdict").textContent);
 }
 async function loadSubmission(file) {
+  examples = [];
+  $("verify-examples").hidden = true;
   submission = null;
   receipt = null;
   renderReceipt();
@@ -2164,6 +2235,35 @@ async function loadSubmission(file) {
   $("receipt-page").replaceChildren(...submission.sizes.map((_, i) => new Option(String(i + 1), String(i + 1))));
   await runVerify();
 }
+let examples = [];
+function showExample(index) {
+  submission = examples[index];
+  receipt = submission.receipt;
+  $("receipt-page").replaceChildren(...submission.sizes.map((_, i) => new Option(String(i + 1), String(i + 1))));
+  for (const [i, id] of ["example-filled", "example-changed"].entries()) {
+    $(id).setAttribute("aria-pressed", String(index === i));
+    $(id).textContent = t(i ? "ui.changedCopy" : "ui.filledCopy") + " · " + (examples[i].receipt.ok ? "PASS" : "FAIL");
+  }
+  renderReceipt();
+  setStatus($("verdict").textContent);
+}
+$("verify-sample").onclick = () => action(async () => {
+  setStatus(t("ui.verifying"));
+  examples = (await api("/api/verify-sample", {})).examples;
+  reference = null;
+  invalidReference = false;
+  $("reference-file").value = $("submission-file").value = "";
+  $("verify-examples").hidden = false;
+  showExample(1);
+});
+$("example-filled").onclick = () => showExample(0);
+$("example-changed").onclick = () => showExample(1);
+$("design-submission").onclick = () => action(async () => {
+  if ((info?.can_undo || designDirty || machineReadableReview.dirty() || isDirty()) && !confirm(t("ui.confirmSwitch"))) return;
+  info = await post("design-submission", { submission: submission.submission, filename: submission.filename });
+  mode = 2;
+  renderDocument();
+});
 $("submission-file").onchange = (e) => action(() => loadSubmission(e.target.files[0]));
 $("reference-file").onchange = (e) =>
   action(async () => {

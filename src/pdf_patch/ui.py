@@ -245,6 +245,8 @@ def _format_value(kind: str, value: str) -> str:
 
 def _recognize_labels(src: str, page: int, fields: list[Field]) -> dict[str, str]:
     """Read names in a separate process. Use displayed coordinates for row/left/right tests."""
+    if not fields:
+        return {}
     with pymupdf.open(src) as doc:
         pg = doc[page - 1]
         rotation = pg.rotation_matrix
@@ -293,6 +295,169 @@ def _style_override(style: dict, field: Field, scanned: list[int]) -> dict:
     return out
 
 
+def _ink_words(page: pymupdf.Page) -> list[tuple]:
+    """Locate printed runs in displayed pixels without recognizing the page."""
+    import cv2
+    import numpy as np
+
+    scale = min(3, 2400 / max(page.rect.width, page.rect.height))
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, alpha=False)
+    gray = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width)
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                cv2.THRESH_BINARY_INV, 31, 18)
+    for kernel in ((max(25, pix.width // 18), 1), (1, max(25, pix.height // 18))):
+        rules = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones(kernel[::-1], np.uint8))
+        ink = cv2.subtract(ink, rules)
+    # First join strokes into characters. Then use the local character height
+    # to distinguish letter spacing from the wider space between Korean words.
+    letters = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(letters, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    chars = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if 1.2 * scale <= h <= 72 * scale and w >= 1 and w < pix.width * .8:
+            chars.append(pymupdf.Rect(x / scale, y / scale, (x + w) / scale, (y + h) / scale))
+    rows = []
+    for box in sorted(chars, key=lambda r: (r.y0 + r.y1, r.x0)):
+        cy = (box.y0 + box.y1) / 2
+        row = next((r for r in reversed(rows) if abs(r[0] - cy) <= .45 * max(r[1], box.height)), None)
+        if row is None:
+            rows.append([cy, box.height, [box]])
+        else:
+            row[2].append(box)
+            if box.height > row[1]:
+                row[:2] = [cy, box.height]
+    words = []
+    for line, (_, _, boxes) in enumerate(rows):
+        height = max(b.y1 for b in boxes) - min(b.y0 for b in boxes)
+        runs = []
+        for box in sorted(boxes, key=lambda r: r.x0):
+            if runs and box.x0 - runs[-1].x1 < max(1.5, .45 * height):
+                runs[-1] |= box
+            else:
+                runs.append(box)
+        for n, run in enumerate(runs):
+            if run.height >= 2.2 and run.width >= 1:
+                pad = min(1.6, max(.8, .09 * run.height))
+                disp = (run + (-pad, -pad, pad, pad)) & page.rect
+                words.append((*disp, None, line, 0, n))
+    return words
+
+
+def _hidden_run(spans: list, box: pymupdf.Rect, token: str, rotation: pymupdf.Matrix):
+    """Map a visual OCR word back to characters in a possibly unspaced hidden line."""
+    nearby = [s for s in spans if pymupdf.Rect(s.bbox).intersects(box)]
+    box = box * rotation
+    chars = [(ch, pymupdf.Rect(r) * rotation) for s in nearby for ch, _, r in s.chars if not ch.isspace()]
+    if not chars:
+        return None
+    chars.sort(key=lambda c: c[1].x0)
+    text = "".join(c for c, _ in chars)
+    matches = [chars[m.start():m.end()] for m in re.finditer(re.escape(token), text)] if token else []
+    if matches:
+        run = min(matches, key=lambda group: abs(group[0][1].x0 - box.x0) + abs(group[-1][1].x1 - box.x1))
+    else:
+        run = [(c, r) for c, r in chars if (r.tl + r.br) / 2 in box]
+    if not run:
+        return None
+    # A narrow interior strip avoids consuming the adjacent hidden characters.
+    first, last = run[0][1], run[-1][1]
+    left, right = first.x0 + first.width * .45, last.x1 - last.width * .45
+    middle = (first.y0 + first.y1) / 2
+    return "".join(c for c, _ in run), list(pymupdf.Rect(left, middle - .25, right, middle + .25) * ~rotation)
+
+
+def _native_words(page: pymupdf.Page):
+    """Split on explicit spaces and on Hancom's positioned, unencoded spaces."""
+    flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    for block in page.get_text("rawdict", flags=flags)["blocks"]:
+        for n, line in enumerate(block.get("lines", [])):
+            chars = []
+            box = pymupdf.Rect()
+            for span in line["spans"]:
+                for ch in span["chars"]:
+                    r = pymupdf.Rect(ch["bbox"])
+                    space = ch["c"].isspace()
+                    gap = line["dir"][0] > .99 and r.x0 - box.x1 > .24 * span["size"]
+                    if chars and (space or gap):
+                        yield (*box, "".join(chars), block["number"], n, 0)
+                        chars, box = [], pymupdf.Rect()
+                    if not space:
+                        chars.append(ch["c"])
+                        box |= r
+            if chars:
+                yield (*box, "".join(chars), block["number"], n, 0)
+
+
+def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[dict]:
+    rotation = page.rotation_matrix
+    layer = page.get_text("words")
+    hidden = [s for s in inspector.text_spans(page) if s.visibility != "visible"] if scanned else []
+    ink = _ink_words(page) if scanned else []
+    centers = [pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) for w in ink]
+    def needs_word_boxes(word):
+        if len(word[4]) >= 8:
+            return True
+        box = pymupdf.Rect(word[:4]) * rotation
+        return sum(c in box for c in centers) >= 2
+
+    coarse = hidden and any(needs_word_boxes(w) for w in layer)
+    observed = []
+    if coarse and allow_ocr:
+        try:
+            if local_ocr.available():
+                observed = local_ocr.page_words(page)
+        except (ImportError, OSError, RuntimeError):
+            pass  # A readable PDF layer remains editable if a local OCR backend fails.
+    if coarse and not observed:
+        # Offline installations without recognition models can still use the
+        # ink geometry to address characters that are already in the PDF.
+        observed = [(*(pymupdf.Rect(w[:4]) * page.derotation_matrix), "", *w[5:]) for w in ink]
+    targets = []
+
+    def add(rect, value, line, layer_rect=None):
+        targets.append({"rect": list(rect), "text": value, "line": line, "layer_rect": layer_rect})
+
+    for w in observed:
+        rect = pymupdf.Rect(w[:4])
+        match = _hidden_run(hidden, rect, w[4], rotation)
+        if match:
+            add(rect * rotation, match[0], f"ocr-{w[5]}-{w[6]}", match[1])
+    for w in layer if hidden else _native_words(page):
+        rect = pymupdf.Rect(w[:4])
+        disp = rect * rotation
+        if observed and any(disp.intersects(t["rect"]) for t in targets if t["layer_rect"]):
+            continue
+        match = _hidden_run(hidden, rect, w[4], rotation) if hidden else None
+        add(disp, w[4], f"text-{w[5]}-{w[6]}", match[1] if match else None)
+    if scanned:
+        # Image-only pages may already have hidden words from earlier edits.
+        # Keep the rest of the page interactive as well.
+        covered = [pymupdf.Rect(t["rect"]) for t in targets]
+        for w in ink:
+            rect = pymupdf.Rect(w[:4])
+            if not any(abs(rect & r) > .35 * abs(rect) for r in covered):
+                add(rect, None, f"ink-{w[5]}")
+    return targets
+
+
+def _region_words(page: pymupdf.Page, box: pymupdf.Rect) -> list[dict]:
+    """Run the local reader on the selected pixels with a clean margin for detection."""
+    scale = min(3, 2400 / max(box.width, box.height))
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=box, alpha=False)
+    pad = 12
+    with pymupdf.open() as crop:
+        pg = crop.new_page(width=box.width + 2 * pad, height=box.height + 2 * pad)
+        pg.insert_image(pymupdf.Rect(pad, pad, pad + box.width, pad + box.height), pixmap=pix)
+        # Stable bytes also let the browser bind its asynchronous ORT observations
+        # to precisely this crop when it dispatches the synchronous reader again.
+        data = crop.tobytes(no_new_id=True)
+    with pymupdf.open(stream=data) as crop:
+        result = local_ocr.page_words(crop[0])
+    offset = (box.x0 - pad, box.y0 - pad) * 2
+    return [{"rect": list((pymupdf.Rect(w[:4]) + offset) & box), "text": w[4]} for w in result]
+
+
 class Session:
     """State for one local editor. Direct OCR callers can request eager field detection;
     browsers defer label recognition until the user preference is known.
@@ -313,6 +478,7 @@ class Session:
         self.allow_ocr = allow_ocr
         self._eager_ocr = allow_ocr and ocr and not defer_ocr
         self.ocr_pages: list[int] = []
+        self.image_only: set[int] = set()
         self._ocr_pool = ocr_executor
         self._ocr_jobs: dict[int, Future] = {}
         self.max_upload_bytes = int(max_upload_bytes)
@@ -343,6 +509,7 @@ class Session:
         self.rules: dict[str, policy.PolicyField] = {}
         self.groups: dict[str, str] = {}
         self.prefilled: set[str] = set()
+        self.edits: dict[str, applicant.TextEdit] = {}
         self.marks: dict[tuple[str, str], dict] = {}
         self.ops: list[tuple[str, str]] = []  # (field ID, entry/seal/signature) in paint order
         self.resume_audit: dict | None = None
@@ -351,6 +518,7 @@ class Session:
         self.private: set[str] = set()
         self.seal: dict | None = None
         self.publication: str | None = None
+        self.receipt_examples: dict[str, Path] = {}
         self.submission: str | None = None
 
         if src is not None:
@@ -509,6 +677,7 @@ class Session:
             job.cancel()
         self._ocr_jobs.clear()
         self.ocr_pages = []
+        self.image_only = set(image_only)
         if self.allow_ocr and image_only:
             try:
                 if local_ocr.available():
@@ -522,6 +691,7 @@ class Session:
         self.resume_audit = (audit if audit and audit["revisions"].get("policy_intact")
                              and audit["revisions"]["post_policy_count"] else None)
         self.resumed = False
+        self.edits = {}
         self.ops = []
         self.marks, self.private, self.seal, self.publication = {}, set(), None, None
         self.detected = fields.copy()
@@ -587,10 +757,10 @@ class Session:
     def _snapshot(self) -> tuple:
         # Fields and individual override dictionaries are replaced, never edited in place.
         return (self.fields.copy(), self.values.copy(), self.erase.copy(), self.overrides.copy(),
-                self.marks.copy(), self.private.copy(), self.ops.copy())
+                self.marks.copy(), self.private.copy(), self.ops.copy(), self.edits.copy())
 
     def _restore(self, state: tuple) -> None:
-        self.fields, self.values, self.erase, self.overrides, self.marks, self.private, self.ops = state
+        self.fields, self.values, self.erase, self.overrides, self.marks, self.private, self.ops, self.edits = state
 
     @contextmanager
     def _edit(self):
@@ -789,10 +959,72 @@ class Session:
             finally:
                 self._restore(state)
 
-    def _operations(self, page: int | None = None) -> list[applicant.Entry | applicant.Mark]:
+    def _page_number(self, page: int) -> int:
+        if type(page) is not int or not self.preview or not 1 <= page <= self.pages:
+            raise UIError(tr("err.page"))
+        return page
+
+    def _box(self, page: int, rect, *, displayed: bool) -> pymupdf.Rect:
+        w, h = self.sizes[self._page_number(page) - 1]
+        if not isinstance(rect, list) or len(rect) != 4:
+            raise UIError(tr("err.corners"))
+        box = pymupdf.Rect([_number(v, -.02, max(w, h) + .02) for v in rect])
+        display = box if displayed else box * self.rotations[page - 1]
+        if box.is_empty or not pymupdf.Rect(-.02, -.02, w + .02, h + .02).contains(display):
+            raise UIError(tr("err.inside"))
+        return box
+
+    def word_targets(self, page: int) -> list[dict]:
+        self._allow_design()
+        self._page_number(page)
+        with pymupdf.open(self.preview) as doc:
+            return _word_targets(doc[page - 1], page in self.scanned, self.allow_ocr and page not in self.image_only)
+
+    def read_region(self, page: int, rect: list) -> list[dict]:
+        box = self._box(page, rect, displayed=True)
+        if not self.allow_ocr or not local_ocr.available():
+            return []
+        with pymupdf.open(self.preview) as doc:
+            return _region_words(doc[page - 1], box)
+
+    def _text_record(self, kind, page, rect, value, layer_rect=None) -> applicant.TextEdit:
+        self._allow_design()
+        if kind not in ("edit_text", "edit_printed") or not isinstance(value, str) or len(value) > 4096:
+            raise UIError(tr("err.request"))
+        box = self._box(page, rect, displayed=False)
+        if layer_rect is not None:
+            layer_rect = list(self._box(page, layer_rect, displayed=False))
+        return applicant.TextEdit(page, list(box), value, kind, layer_rect)
+
+    def correct_text(self, body: dict) -> dict:
+        self._allow_design()
+        page = body["page"]
+        display = self._box(page, body["rect"], displayed=True)
+        rect = display * ~self.rotations[page - 1]
+        with pymupdf.open(self.preview) as doc:
+            route = inspector.classify_region(doc, doc[page - 1], rect).route
+        if route == inspector.NATIVE_TEXT:
+            kind = "edit_text"
+        elif route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
+            kind = "edit_printed"
+        else:
+            raise UIError(tr("ui.selectPrinted"))
+        edit = self._text_record(kind, page, list(rect), body["value"], body.get("layer_rect"))
+        with self._edit():
+            key = "edit-" + secrets.token_hex(8)
+            self.edits[key] = edit
+            self.ops.append((key, kind))
+        return self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
+
+    def _operations(self, page: int | None = None) -> list[applicant.Entry | applicant.Mark | applicant.TextEdit]:
         fields = {f.id: f for f in self.fields}
         result = []
         for fid, kind in self.ops:
+            if fid in self.edits:
+                op = self.edits[fid]
+                if page is None or page == op.page:
+                    result.append(op)
+                continue
             field = fields[fid]
             if page and page != field.page:
                 continue
@@ -861,6 +1093,7 @@ class Session:
                 "source": self.filename if self.uploaded or self.resumed else os.path.abspath(self.src),
                 "values": {k: v for k, v in self.values.items() if k not in self.private},
                 "marks": {fid: items[0] if len(items) == 1 else items for fid, items in marks.items()},
+                "edits": {key: vars(edit).copy() for key, edit in self.edits.items()},
                 "operations": [{"id": fid, "kind": kind}
                                for fid, kind in self.ops if kind != "entry" or fid not in self.private],
                 "erase": sorted(self.erase - self.private),
@@ -947,8 +1180,13 @@ class Session:
                         _artwork(rec)
                         self._mark_rect(field, rec.get("rect"))
                         self.marks[fid, kind] = rec
+                self.edits = {}
+                for key, record in recipe.get("edits", {}).items():
+                    if not re.fullmatch(r"edit-[a-f0-9]{16}", key):
+                        raise UIError(tr("err.recipeId"))
+                    self.edits[key] = self._text_record(**record)
                 # Legacy recipes always painted text first, followed by the marks.
-                active = self.ops + list(self.marks)
+                active = self.ops + list(self.marks) + [(k, e.kind) for k, e in self.edits.items()]
                 order = ([(item["id"], item["kind"]) for item in recipe["operations"]]
                          if "operations" in recipe else active)
                 if len(active) != len(order) or set(order) != set(active):
@@ -1101,9 +1339,39 @@ class Session:
         return {"submission": token, "sizes": sizes, "filename": sanitize_filename(filename)}
 
     def check_submission(self, token: str) -> Path:
+        if token in self.receipt_examples:
+            return self.receipt_examples[token]
         if not self.submission or token != self.submission:
             raise UIError(tr("err.stale"))
         return Path(self.tmpdir) / "submission.pdf"
+
+    def receipt_sample(self) -> dict:
+        """Issue the bundled form and verify two real submissions against its rules."""
+        with tempfile.TemporaryDirectory(dir=self.tmpdir) as tmp:
+            directory = Path(tmp)
+            source, issued = directory / "sample.pdf", directory / "issued.pdf"
+            source.write_bytes(files(samples).joinpath(samples.SAMPLES["native"]).read_bytes())
+            with pymupdf.open(source) as doc:
+                field = next(f for f in detect_fields(doc, 0) if f.kind == "cell")
+            rule = policy.PolicyField(field.label or field.id, field.page, field.rect, "text", True)
+            policy.embed(source, issued, policy.create_from_fields(source, [rule]))
+            filled, changed = directory / "filled.pdf", directory / "changed.pdf"
+            applicant.apply(issued, filled, [applicant.Entry(field, "김민수")])
+            with overlay.open_copy(str(filled), str(changed)) as doc:
+                doc[0].draw_rect((60, 90, 122, 104), fill=(0.25, 0.25, 0.25))
+                overlay.save_incremental(doc)
+            examples = []
+            for path in (filled, changed):
+                token = secrets.token_hex(12)
+                target = Path(self.tmpdir) / ("sample-" + path.name)
+                result = self._audit(path)
+                with pymupdf.open(path) as doc:
+                    sizes = [list(p.rect.br) for p in doc]
+                examples.append({"submission": token, "sizes": sizes, "filename": path.name, "receipt": result})
+                path.replace(target)
+            self.receipt_examples = {ex["submission"]: Path(self.tmpdir) / ("sample-" + ex["filename"])
+                                     for ex in examples}
+            return {"examples": examples}
 
     def receipt(self, body: dict) -> dict:
         path = self.check_submission(body["submission"])
@@ -1816,7 +2084,7 @@ def make_handler(session: Session, token: str, port: int):
                     html = fh.read().replace("/* CATALOGS */ {}", payload)
                     return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             assets = {"/ui/app.js": "text/javascript", "/ui/app.css": "text/css", "/ui/review.js": "text/javascript",
-                      "/ui/batch.js": "text/javascript"}
+                      "/ui/batch.js": "text/javascript", "/ui/printed.js": "text/javascript"}
             if u.path in assets:
                 path = Path(HTML).parent / "ui_static" / u.path.rsplit("/", 1)[1]
                 return self._send(200, path.read_bytes(), assets[u.path] + "; charset=utf-8")
@@ -2039,6 +2307,17 @@ def make_handler(session: Session, token: str, port: int):
                     elif u.path == "/api/sample":
                         name = samples.SAMPLES[body["kind"]]
                         result = session.load_upload(files(samples).joinpath(name).read_bytes(), name)
+                    elif u.path == "/api/words":
+                        result = {"words": session.word_targets(body["page"])}
+                    elif u.path == "/api/read-region":
+                        result = {"words": session.read_region(body["page"], body["rect"])}
+                    elif u.path == "/api/edit-text":
+                        result = session.correct_text(body)
+                    elif u.path == "/api/verify-sample":
+                        result = session.receipt_sample()
+                    elif u.path == "/api/design-submission":
+                        path = session.check_submission(body["submission"])
+                        result = session.load_upload(path.read_bytes(), body["filename"])
                     elif u.path == "/api/resume":
                         result = session.resume()
                     elif u.path == "/api/stamp":

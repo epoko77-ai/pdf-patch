@@ -10,6 +10,7 @@ import numpy as np
 import pymupdf as pdf
 import pytest
 from fontTools.ttLib import TTFont
+from PIL import ImageFont
 
 from pdf_patch.cli import main
 from pdf_patch.fonts import subset_font
@@ -74,7 +75,8 @@ def test_subset_form(forms_dir, tmp_path, old, new, strategy):
         if strategy == "installed":
             xref = next(f[0] for f in doc[0].get_fonts() if f[4] == report["resource"])
             with TTFont(io.BytesIO(doc.extract_font(xref)[3])) as embedded:
-                assert set(embedded.getBestCmap()) == set(map(ord, new))
+                missing = "5" if new == "2025년" else new
+                assert set(embedded.getBestCmap()) == set(map(ord, missing))
                 assert embedded["maxp"].numGlyphs < 40
 
 
@@ -117,7 +119,7 @@ def test_unencodable_installed_font_uses_same_class_nanum(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("index,old,new,strategy", [
-    (1, "제8호", "제9호", "installed"), (2, "【별지제13호서식】", "【별지제23호서식】", "installed"),
+    (1, "제8호", "제9호", "installed"), (2, "【별지제13호서식】", "【별지제23호서식】", "reuse"),
     (4, "①신청인1)", "①신청인2)", "reuse"), (8, "2026.", "3026.", "reuse"),
     (15, "1.", "2.", "reuse"), (23, "2021~2023년", "3021~2023년", "reuse"),
 ])
@@ -262,38 +264,94 @@ def test_hancom_inline_date_uses_whitespace_on_both_sides(tmp_path):
             assert gap == pytest.approx(.25 * report["size"], abs=.01)
 
 
-def test_hancom_type3_charproc_paint_is_removed(tmp_path):
-    src = ROOT / "corpus/raw/kr-form-01/kr-form-01.pdf"
-    if not src.is_file():
-        pytest.skip("kr-form-01 missing from local corpus")
-    dst = tmp_path / "type3.pdf"
+@pytest.fixture
+def type3_title(tmp_path):
+    """Anonymous subset with five bold Gothic image-mask CharProcs and no descriptor."""
+    path = tmp_path / "title.pdf"
+    face = ImageFont.truetype(str(ROOT / "src/pdf_patch/assets/fonts/NanumGothic-Regular.ttf"), 128)
+    alphabet = "위임장인서"
+    with pdf.open() as doc:
+        page = doc.new_page(width=180, height=100)
+        procedures = []
+        for code, ch in enumerate(alphabet, 1):
+            mask, (x, y) = face.getmask2(ch, mode="L", anchor="ls", stroke_width=4, stroke_filled=True)
+            w, h = mask.size
+            bitmap = np.asarray(mask).reshape(h, w) > 127
+            bits = np.packbits(bitmap, axis=1).tobytes().hex()
+            stream = (f"128 0 -8 -32 136 144 d1 q {w} 0 0 {h} {x} {-y-h} cm "
+                      f"BI /W {w} /H {h} /IM true /BPC 1 /D [1 0] /F /AHx ID {bits}> EI Q")
+            ref = new_stream_object(doc, "<<>>", stream.encode())
+            procedures.append(f"/g{code} {ref} 0 R")
+        mappings = " ".join(f"<{code:02x}><{ord(ch):04x}>" for code, ch in enumerate(alphabet, 1))
+        cmap = new_stream_object(doc, "<<>>", ("begincmap 1 begincodespacerange <00> <ff> "
+            f"endcodespacerange 5 beginbfchar {mappings} endbfchar endcmap").encode())
+        font = doc.get_new_xref()
+        doc.update_object(font, f"""<< /Type /Font /Subtype /Type3 /Name /T4
+            /FontBBox [-8 -32 136 144] /FontMatrix [.0078125 0 0 .0078125 0 0]
+            /Encoding << /Type /Encoding /Differences [1 /g1 /g2 /g3 /g4 /g5] >>
+            /FirstChar 1 /LastChar 5 /Widths [128 128 128 128 128]
+            /Resources << >> /ToUnicode {cmap} 0 R /CharProcs << {' '.join(procedures)} >> >>""")
+        doc.xref_set_key(page.xref, "Resources", f"<< /Font << /T4 {font} 0 R >> >>")
+        page.set_contents(new_stream_object(doc, "<<>>", b"BT /T4 16 Tf 32 60 Td [<01> -50 <02> -50 <03>] TJ ET"))
+        doc.save(path)
+    return path
+
+
+def test_type3_charproc_paint_is_removed(type3_title, tmp_path):
+    src, dst = type3_title, tmp_path / "type3.pdf"
     with pdf.open(src) as doc:
         pg = doc[0]
-        digit = next(s for s in pg.get_texttrace() if s["font"] == "T1" and s["chars"][0][0] == ord("8"))
-        assert digit["type"] == 3
-        rect = pdf.Rect(digit["bbox"])
+        rect = pg.search_for("위")[0]
         before = _render(pg, 3)
-        # Build an independent reference by emptying just the drawing procedure
-        # for this digit in memory, preserving its metrics and all surrounding ink.
-        font = next(f[0] for f in pg.get_fonts() if f[3] == "T1")
-        proc = int(doc.xref_get_key(font, "CharProcs/HFT2")[1].split()[0])
-        doc.update_stream(proc, doc.xref_stream(proc).splitlines()[0])
+        # Empty just this CharProc to make an independent reference for removal.
+        proc = int(doc.xref_get_key(pg.get_fonts()[0][0], "CharProcs/g1")[1].split()[0])
+        doc.update_stream(proc, b"128 0 -8 -32 136 144 d1")
         with pdf.open(stream=doc.tobytes()) as reference:
             erased = _render(reference[0], 3)
         assert np.any(before != erased)
-    # T1 already contains '3'. It must still use an installed subset.
-    report = edit_text(str(src), str(dst), 1, rect, "3")
-    assert report["strategy"] == "installed" and report["removed"] == 1
+    report = edit_text(str(src), str(dst), 1, rect, "서")
+    assert report["strategy"] == "reuse" and report["removed"] == 1
     assert dst.read_bytes().startswith(src.read_bytes())
     with pdf.open(dst) as doc:
         pg = doc[0]
         new = pg.get_texttrace()[-1]
-        assert new["type"] == 0 and [c[0] for c in new["chars"]] == [ord("3")]
+        assert new["font"] == "T4" and [c[0] for c in new["chars"]] == [ord("서")]
         assert np.any(_render(pg, 3) != erased)
-        # Suppress only the newly appended text. Every pixel left on the page
-        # must match the source rendered without the old CharProc.
         pg.set_contents(pg.get_contents()[0])
         np.testing.assert_array_equal(_render(pg, 3), erased)
+
+
+def test_anonymous_bold_title_reuses_two_glyphs_and_weights_the_missing_one(type3_title, tmp_path, monkeypatch):
+    from acceptance.pdf_oracle import compare_title
+
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", str(ROOT / "src/pdf_patch/assets/fonts"))
+    dst = tmp_path / "mixed.pdf"
+    with pdf.open(type3_title) as doc:
+        rect = doc[0].search_for("위임장")[0]
+    report = edit_text(str(type3_title), str(dst), 1, rect, "확인서")
+    _check(type3_title, dst, rect, "위임장", "확인서")
+    assert set(report["resources"]) == {"T4", "PatchFont1"} and not report["overflow"]
+    with pdf.open(dst) as doc:
+        pg = doc[0]
+        fonts = pg.get_fonts()
+        assert len(fonts) == 2
+        xref = next(f[0] for f in fonts if f[4] == "PatchFont1")
+        with TTFont(io.BytesIO(doc.extract_font(xref)[3])) as subset:
+            assert set(subset.getBestCmap()) == {ord("확")}
+        trace = pg.get_texttrace()
+        assert "".join(chr(c[0]) for s in trace if s["font"] == "T4" for c in s["chars"]) == "인서"
+        assert {s["type"] for s in trace if s["font"] != "T4"} == {0, 1}
+        assert "Gothic" in report["font"] or "Sans" in report["font"]
+        with pdf.open(type3_title) as source:
+            _, failures = compare_title(source[0], pg, rect, "위임장", "확인서")
+            assert not failures
+        mixed = _render(pg, 3)
+        rect = _word(pg, "확인서")
+    again = tmp_path / "reused.pdf"
+    assert edit_text(str(dst), str(again), 1, rect, "확인서")["strategy"] == "reuse"
+    with pdf.open(again) as doc:
+        np.testing.assert_array_equal(_render(doc[0], 3), mixed)
+
 
 
 def _digit_font(page):

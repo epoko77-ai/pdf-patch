@@ -10,7 +10,7 @@ import tempfile
 import pymupdf
 from PIL import Image
 
-from . import fill, overlay, policy, stamp, verify, pdfsec
+from . import clone_edit, fill, native_edit, overlay, policy, stamp, verify, pdfsec
 from .fields import Field
 
 
@@ -29,7 +29,16 @@ class Mark:
     artwork: Image.Image | stamp.SignaturePath
 
 
-def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark]) -> list[dict]:
+@dataclass
+class TextEdit:
+    page: int
+    rect: list[float]
+    value: str
+    kind: str
+    layer_rect: list[float] | None = None
+
+
+def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) -> list[dict]:
     """Replay active operations in paint order and publish one complete revision."""
     src, dst = Path(src), Path(dst)
     if dst.exists() and src.samefile(dst):
@@ -37,7 +46,12 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark]) -> list[dic
     reports, log = [], []
     with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
         staged = Path(tmp) / "applicant.pdf"
-        with overlay.open_copy(str(src), str(staged), operation=pdfsec.OP_FILL) as doc:
+        permission = pdfsec.OP_FILL
+        for op in ops:
+            if isinstance(op, TextEdit):
+                permission = pdfsec.OP_EDIT_PRINTED if op.kind == "edit_printed" else pdfsec.OP_EDIT_TEXT
+                break
+        with overlay.open_copy(str(src), str(staged), operation=permission) as doc:
             stencils: set[int] = set()
             active_entries: set[str] = set()
             for kind, group in groupby(ops, type):
@@ -59,6 +73,19 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark]) -> list[dic
                     report, entries = fill.fill_document(doc, values, fields, erased, overrides=overrides)
                     reports.extend(report)
                     log.extend(entries)
+                elif kind is TextEdit:
+                    if log:
+                        overlay.write_raster_log(doc, log)
+                        log.clear()
+                    for op in group:
+                        if op.kind == "edit_text":
+                            result = native_edit.edit_text_document(doc, op.page, op.rect, op.value)
+                        elif op.kind == "edit_printed":
+                            result = clone_edit.edit_printed_document(
+                                doc, op.page, op.rect, op.value, ocr=False, layer_rect=op.layer_rect)
+                        else:
+                            raise ValueError("unknown text edit")
+                        reports.append(result)
                 elif kind is Mark:
                     for op in group:
                         report, entry = stamp.stamp_document(
@@ -67,7 +94,8 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark]) -> list[dic
                         log.append(entry)
                 else:
                     raise ValueError("unknown applicant operation")
-            overlay.write_raster_log(doc, log)
+            if log or not ops:
+                overlay.write_raster_log(doc, log)
             overlay.save_incremental(doc)
         staged.replace(dst)
     return reports

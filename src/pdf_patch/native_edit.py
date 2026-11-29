@@ -15,6 +15,7 @@ from pathlib import Path
 from statistics import median
 from uuid import uuid4
 
+import numpy as np
 import pymupdf
 from fontTools import subset
 from fontTools.ttLib import TTFont
@@ -119,7 +120,7 @@ class _Font:
                 return blob
         raise ValueError("source code outside the font's codespace")
 
-    def codes(self, text: str, observed: list[tuple[int, int]]) -> list[int] | None:
+    def codes(self, text: str, observed: list[tuple[int, int]]) -> dict[str, int]:
         """Reverse the effective ToUnicode CMap; subset CMaps can list empty glyphs."""
         wanted = set(map(ord, text))
         found = {}
@@ -167,9 +168,7 @@ class _Font:
                 continue
             if u in wanted and u not in found:
                 take(u, code)
-        if wanted != found.keys():
-            return None
-        return [found[ord(c)] for c in text]
+        return {chr(u): code for u, code in found.items()}
 
 
 def _selection(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[list, list, list]:
@@ -218,6 +217,8 @@ class _State:
     spacing: float = 0.
     word_spacing: float = 0.
     render: int = 0
+    line_width: float = 1.
+    line_join: int = 0
     ctm: pymupdf.Matrix | None = None
     fill_alpha: float = 1.
     stroke_alpha: float = 1.
@@ -362,6 +363,10 @@ def _shows(page, data: bytes, resources: dict, selected_gids: set):
             stack.append(replace(state))
         elif op == "Q" and stack:
             state = stack.pop()
+        elif op == "j":
+            state.line_join = int(args[-1][1])
+        elif op == "w":
+            state.line_width = float(args[-1][1])
         elif op == "Tf":
             state.font = _name(args[-2][1])
             state.size = float(args[-1][1])
@@ -369,10 +374,10 @@ def _shows(page, data: bytes, resources: dict, selected_gids: set):
             setattr(state, {"Tc": "spacing", "Tw": "word_spacing", "Tr": "render"}[op], float(args[-1][1]))
         elif op == "gs":
             gs = page_res.pdf_dict_gets("ExtGState").pdf_dict_gets(_name(args[-1][1]))
-            for key, attr in (("ca", "fill_alpha"), ("CA", "stroke_alpha")):
-                alpha = gs.pdf_dict_gets(key)
-                if alpha.m_internal:
-                    setattr(state, attr, alpha.pdf_to_real())
+            for key, attr in (("ca", "fill_alpha"), ("CA", "stroke_alpha"), ("LW", "line_width"), ("LJ", "line_join")):
+                value = gs.pdf_dict_gets(key)
+                if value.m_internal:
+                    setattr(state, attr, value.pdf_to_real())
         elif op == "cm":
             state.ctm = pymupdf.Matrix(*(float(a[1]) for a in args[-6:])) * (state.ctm or pymupdf.Identity)
         elif op in ("TJ", "Tj", "'", '"'):
@@ -406,11 +411,11 @@ def _redact(page: pymupdf.Page, boxes: list[pymupdf.Rect]) -> None:
     overlay.redact_text_only(page, boxes)
 
 
-def _survivors(path: str, page_number: int, tag: str, tagged: bytes, boxes: list) -> set[int]:
+def _survivors(source: bytes, tag: str, tagged: bytes, boxes: list) -> set[int]:
     # Use a disposable page. Whole-page redaction normalizes even untouched TJ
     # adjustments (Hancom Tz != 100), and can consume pre-existing annotations.
-    with pymupdf.open(path) as scratch:
-        pg = scratch[page_number]
+    with pymupdf.open(stream=source) as scratch:
+        pg = scratch[0]
         scratch.xref_set_key(pg.xref, "Annots", "[]")
         pg.set_contents(overlay.new_stream_object(scratch, "<<>>", tagged))
         _redact(pg, boxes)
@@ -444,8 +449,14 @@ def _remove(page: pymupdf.Page, picked: list) -> tuple[bytes, list[_Glyph]]:
         # Redaction is intersection-based. A small central rectangle avoids
         # touching the overlapping advance boxes of tightly tracked neighbours.
         boxes.append(r + (r.width * .35, r.height * .35, -r.width * .35, -r.height * .35))
-    control = _survivors(doc.name, page.number, tag, tagged, [pymupdf.Rect(-10, -10, -9, -9)])
-    removed = control - _survivors(doc.name, page.number, tag, tagged, boxes)
+    # Earlier operations in a session may have introduced new font resources.
+    # Serializing the working document clears MuPDF's dirty-object tracking
+    # and can omit an earlier fill's new font from the final incremental save.
+    with pymupdf.open() as scratch:
+        scratch.insert_pdf(doc, from_page=page.number, to_page=page.number, annots=False, links=False)
+        source = scratch.tobytes()
+    control = _survivors(source, tag, tagged, [pymupdf.Rect(-10, -10, -9, -9)])
+    removed = control - _survivors(source, tag, tagged, boxes)
     glyphs = [part for show in shows for part in show.parts
               if isinstance(part, _Glyph) and part.marker in removed]
     expected = Counter((s["font"], c[1]) for c, s in picked)
@@ -465,8 +476,8 @@ class _FontEncodingError(ValueError):
     """The face cannot provide every requested glyph in a PDF."""
 
 
-def _encoded_subset(path: str, text: str) -> tuple[bytes, list[int]]:
-    with TTFont(path, fontNumber=0) as tt:
+def _encoded_subset(path: str, number: int, text: str) -> tuple[bytes, dict[str, int]]:
+    with TTFont(fonts._source(path), fontNumber=number) as tt:
         missing = set(map(ord, text)) - (tt.getBestCmap() or {}).keys()
         if missing:
             raise _FontEncodingError("installed font lacks " + ", ".join(f"U+{u:04X}" for u in sorted(missing)))
@@ -493,30 +504,19 @@ def _encoded_subset(path: str, text: str) -> tuple[bytes, list[int]]:
         page.insert_font(fontname="Probe", fontbuffer=data)
         font = _Font.load(page, page.get_fonts()[0])
         codes = font.codes(text, [])
-        if codes is None:
+        if len(codes) != len(set(text)):
             raise _FontEncodingError("installed subset cannot encode the replacement")
     return data, codes
 
 
-def _subset(page: pymupdf.Page, family: str, text: str) -> tuple[_Font, list[int], str, bool]:
-    font_class = fields.font_class(family)
-    path, exact = fonts.resolve(family, font_class)
-    try:
-        data, codes = _encoded_subset(path, text)
-    except _FontEncodingError:
-        fallback = fonts.nanum_fallback(font_class)
-        if fallback is None or os.path.samefile(fallback, path):
-            raise
-        path, exact = fallback, False
-        data, codes = _encoded_subset(path, text)
+def _install(page: pymupdf.Page, data: bytes) -> _Font:
     existing = {f[4] for f in page.get_fonts()}
     index = 1
     while f"PatchFont{index}" in existing:
         index += 1
     name = f"PatchFont{index}"
     page.insert_font(fontname=name, fontbuffer=data)
-    font = _Font.load(page, next(f for f in page.get_fonts() if f[4] == name))
-    return font, codes, Path(path).name, exact
+    return _Font.load(page, next(f for f in page.get_fonts() if f[4] == name))
 
 
 def _local_resources(page: pymupdf.Page) -> None:
@@ -568,25 +568,151 @@ def _color(span: dict, stroke: bool = False) -> str:
     return " ".join(map(_number, color)) + " " + (op.upper() if stroke else op)
 
 
-def _replacement_fonts(pg, glyphs, indices, text, spans):
-    # A Hancom word can change fonts between Hangul, digits and punctuation.
-    # Keep each original face and baseline for a length-preserving replacement.
+@dataclass(frozen=True)
+class _Fit:
+    x: float = 1.
+    y: float = 1.
+    down: float = 0.  # baseline offset in ems, positive towards the page bottom
+    stroke: float = 0.  # additional upright stem width in ems
+
+
+@dataclass(frozen=True)
+class _Letter:
+    font: _Font
+    code: int
+    family: str
+    exact: bool = True
+    fit: _Fit = _Fit()
+
+
+def _source_ink(font, samples):
+    """Render the original glyph program, including anonymous Type 3 CharProcs."""
+    em = fonts.STYLE_EM
+    face = mupdf.FzFont(mupdf.ll_fz_keep_font(font.desc.m_internal.font))
+    matrix = mupdf.FzMatrix(em, 0, 0, -em, 0, 0)
+    clip = mupdf.FzIrect(-2 * em, -2 * em, 2 * em, 2 * em)
+    result = {}
+    for ch, code in samples.items():
+        gid = font.desc.pdf_font_cid_to_gid(font.cid(code))
+        pix = mupdf.fz_render_glyph_pixmap(face, gid, matrix, clip, 8)
+        if not pix.m_internal or pix.n() != 1:
+            continue
+        mask = np.frombuffer(mupdf.fz_pixmap_samples_memoryview(pix), np.uint8).reshape(pix.h(), pix.w())
+        ink = fonts.measure_ink(mask, pix.y(), font.width(code) / 1000)
+        if ink:
+            result[ch] = ink
+    return result
+
+
+def _class_from_ink(font, samples):
+    # In Hangul, Myeongjo's crossbars are appreciably thinner than its
+    # uprights. This also works on Hancom path glyphs with no FontDescriptor.
+    contrast = [m.horizontal / m.vertical for ch, m in samples.items()
+                if "가" <= ch <= "힣" and m.vertical and m.horizontal]
+    if not contrast and font.kind == "Type3":
+        contrast = [m.horizontal / m.vertical for m in samples.values() if m.vertical and m.horizontal]
+    if contrast:
+        return "serif" if median(contrast) < .68 else "sans"
+    if font.kind != "Type3":
+        return "serif" if mupdf.ll_fz_font_is_serif(font.desc.m_internal.font) else "sans"
+    return fields.font_class(fields.fix_mojibake(font.family))
+
+
+def _fit_face(source, reference):
+    """Fit advance, ink height and baseline to corresponding source letters."""
+    pairs = [(source[ch], ink) for ch, ink in reference.items()]
+    if not pairs:
+        return _Fit(), float("inf")
+    advances = [a.advance / b.advance for a, b in pairs if a.advance and b.advance]
+    sx = median(advances) if advances else 1.
+    sx = min(1.5, max(.65, sx))
+    stroke = 0.
+    # Stroke expands both outside edges. Solve size and stroke together.
+    for _ in range(3):
+        sy = median((a.bottom - a.top - stroke) / (b.bottom - b.top) for a, b in pairs)
+        sy = min(1.5, max(.65, sy))
+        residuals = [old - new * scale for a, b in pairs for old, new, scale in
+                     ((a.vertical, b.vertical, sx), (a.horizontal, b.horizontal, sy)) if old and new]
+        residual = median(residuals) if residuals else 0.
+        stroke = min(.16, max(0., residual)) if residual > .009 else 0.
+    down = median(a.bottom - sy * b.bottom for a, b in pairs) - stroke / 2
+    return _Fit(sx, sy, down, stroke), abs(residual)
+
+
+def _fit_syllable(fit, source, ink, width):
+    """Keep the square Hangul cell and leave the counters of dense letters open."""
+    if not source or ink is None or width <= 0:
+        return fit
+    top, bottom = (median(getattr(m, edge) for m in source) for edge in ("top", "bottom"))
+    sx = median(m.advance for m in source) * 1000 / width
+    # Regular fonts leave less space between stacked strokes in complex
+    # syllables. Prefer the lighter end of the measured weight in tight gaps.
+    stems = [m.vertical for m in source if m.vertical]
+    stroke = fit.stroke
+    if stems and ink.vertical:
+        lower = .93 * median(stems) - ink.vertical * sx
+        stroke = min(stroke, max(lower, .5 * ink.gap_y * fit.y))
+    sy = min(1.5, max(.65, (bottom - top - stroke) / (ink.bottom - ink.top)))
+    return _Fit(sx, sy, bottom - ink.bottom * sy - stroke / 2, stroke)
+
+
+def _fallback(pg, family, font_class, samples, missing):
+    chain = fonts.resolve(family, font_class)
+    hangul = [m for ch, m in samples.items() if "가" <= ch <= "힣"]
+    remaining = dict.fromkeys(missing)
+    result = {}
+    error = None
+    same_class = "FormSerifKR" if font_class == "serif" else "FormSansKR"
+    preferred = [chain.primary]
+    if not chain.exact:
+        preferred.extend(p for p in chain.paths if Path(p).name.startswith(same_class))
+    groups = [preferred, *([p] for p in chain.paths if p not in preferred)]
+    for group in groups:
+        if not remaining:
+            break
+        candidates = []
+        faces = dict.fromkeys(face for path in group for face in fonts.style_faces(path))
+        for path, number in faces:
+            fit, cost = _fit_face(samples, fonts.face_ink(path, number, samples))
+            candidates.append((cost, path, number, fit))
+        for _, path, number, fit in sorted(candidates, key=lambda item: item[0]):
+            with TTFont(fonts._source(path), fontNumber=number, lazy=True) as tt:
+                cmap = tt.getBestCmap() or {}
+                letters = "".join(ch for ch in remaining if ord(ch) in cmap)
+            if not letters:
+                continue
+            try:
+                data, codes = _encoded_subset(path, number, letters)
+            except _FontEncodingError as exc:
+                error = exc
+                continue
+            face = _install(pg, data)
+            syllables = [ch for ch in codes if "가" <= ch <= "힣" and hangul]
+            inks = fonts.face_ink(path, number, syllables) if syllables else {}
+            for ch, code in codes.items():
+                shape = _fit_syllable(fit, hangul, inks.get(ch), face.width(code))
+                result[ch] = _Letter(face, code, Path(path).name, chain.exact and path == chain.primary, shape)
+                del remaining[ch]
+            if not remaining:
+                break
+    if remaining:
+        raise error or _FontEncodingError("installed font lacks " + ", ".join(f"U+{ord(ch):04X}" for ch in remaining))
+    return result
+
+
+def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
+    # The same replacement can use both source codes and an installed subset.
     requests = defaultdict(list)
     for i, letter in zip(indices, text):
         requests[glyphs[i].font.name].append(letter)
-    encoding, chosen = {}, {}
-    strategy = "reuse"
+    chosen = {}
     for name, letters in requests.items():
         font = next(g.font for g in glyphs if g.font.name == name)
         family = fields.fix_mojibake(font.family)
         observed = [(c[0], c[1]) for s in spans if s["font"] == font.family for c in s["chars"]]
         unique = "".join(dict.fromkeys(letters))
-        # A Type3 CharProc can paint arbitrary paths / images. Emit the new
-        # glyphs with a normal installed font even if the old code is available.
-        codes = None if font.kind == "Type3" else font.codes(unique, observed)
-        if codes is None and font.identity_gid and not font.desc.m_internal.to_unicode:
-            # A sibling page can use more of the same embedded subset. Font
-            # names alone do not identify it across pages; require the same xref.
+        codes = font.codes(unique, observed)
+        if len(codes) < len(unique) and font.identity_gid and not font.desc.m_internal.to_unicode:
             for sibling in pg.parent:
                 same_family = {f[0] for f in sibling.get_fonts() if
                                re.sub(r"^[A-Z]{6}\+", "", f[3]) == font.family}
@@ -594,17 +720,18 @@ def _replacement_fonts(pg, glyphs, indices, text, spans):
                     observed.extend((c[0], c[1]) for s in sibling.get_texttrace()
                                     if s["font"] == font.family for c in s["chars"])
             codes = font.codes(unique, observed)
-        exact = True
-        if codes is None:
-            font, codes, family, exact = _subset(pg, family, unique)
-            strategy = "installed"
-        encoding[name] = dict(zip(unique, codes))
-        chosen[name] = font, family, exact
+        mapping = {ch: _Letter(font, code, family) for ch, code in codes.items()}
+        missing = [ch for ch in unique if ch not in codes]
+        if missing:
+            samples = {chr(c[0]): g.code for (c, _), g in zip(picked, glyphs)
+                       if g.font.name == name and not chr(c[0]).isspace()}
+            ink = _source_ink(font, dict(list(samples.items())[:12]))
+            mapping.update(_fallback(pg, family, _class_from_ink(font, ink), ink, missing))
+        chosen.update(((name, ch), letter) for ch, letter in mapping.items())
+    return chosen
 
-    return encoding, chosen, strategy
 
-
-def _layout(picked, glyphs, indices, text, old, primary, chosen, encoding, left, right, align, auto):
+def _layout(picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto):
     same_length = len(text) == len(picked)
     # Keep original tracking / TJ adjustments, including manual Hancom positioning.
     tracking = [picked[i + 1][0][2][0] - c[2][0] - g.font.width(g.code) * s["size"] / 1000
@@ -615,9 +742,9 @@ def _layout(picked, glyphs, indices, text, old, primary, chosen, encoding, left,
     for i, letter in zip(indices, text):
         c, s = picked[i]
         glyph = glyphs[i]
-        font = chosen[glyph.font.name][0]
-        code = encoding[glyph.font.name][letter]
-        advance = font.width(code) * s["size"] / 1000
+        target = chosen[glyph.font.name, letter]
+        font, code = target.font, target.code
+        advance = font.width(code) * s["size"] * target.fit.x / 1000
         if same_length:
             offset = c[2][0] - old.x0 + delta
             delta += advance - glyph.font.width(glyph.code) * s["size"] / 1000
@@ -626,7 +753,7 @@ def _layout(picked, glyphs, indices, text, old, primary, chosen, encoding, left,
         # advance. Hancom rounds /Widths, so use the actual extent for the gap.
         gid = font.desc.pdf_font_cid_to_gid(font.cid(code))
         extent = mupdf.ll_fz_advance_glyph(font.desc.m_internal.font, gid, 0) * s["size"]
-        width = max(width, offset + extent)
+        width = max(width, offset + extent * target.fit.x)
         offset += advance + gap
     # Numeric auto alignment prefers the old right edge. On an inline date it
     # may also consume trailing whitespace before compressing the digits.
@@ -678,7 +805,7 @@ def _paints(spans, char, style, mode):
     return style, style
 
 
-def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen, encoding,
+def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
                         positions, x, squeeze, smaller) -> bytes:
     factor = smaller * squeeze
     unit = math.hypot(pg.transformation_matrix.a, pg.transformation_matrix.b)
@@ -689,30 +816,36 @@ def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen, encodi
     for i, offset, letter in zip(indices, positions, text):
         c, style = picked[i]
         glyph = glyphs[i]
-        font = chosen[glyph.font.name][0]
-        code = font.encoded(encoding[glyph.font.name][letter]).hex()
+        target = chosen[glyph.font.name, letter]
+        font, fit = target.font, target.fit
+        code = font.encoded(target.code).hex()
         mode = int(glyph.state.render)
         fill, stroke = _paints(spans, c, style, mode)
         em = c[3][3] - c[3][1]
-        size = em * smaller / unit
-        scale = style["size"] / em * squeeze * 100
+        size = em * smaller / unit * fit.y
+        scale = style["size"] / em * squeeze * 100 * fit.x / fit.y
         ctm = glyph.state.ctm or pymupdf.Identity
-        line_width = (stroke["linewidth"] or 1.) * math.hypot(ctm.a, ctm.b)
+        line_width = glyph.state.line_width * math.hypot(ctm.a, ctm.b)
+        line_join = int(glyph.state.line_join)
+        if fit.stroke and mode in (0, 2):
+            line_width = (line_width if mode == 2 else 0.) + fit.stroke * em * smaller / unit
+            line_join = 1
+            mode = 2
         key = (font.name, size, scale, mode, fill["color"], stroke["color"],
-               fill["opacity"], stroke["opacity"], line_width)
+               fill["opacity"], stroke["opacity"], line_width, line_join)
         if key != last:
             if last is not None:
                 stream.append("ET Q")
             paint = [_color(fill), _color(stroke, True)]
             if mode in (1, 2):
-                paint.append(_number(line_width) + " w")
+                paint.append(f"{_number(line_width)} w {line_join} j")
             opacity = _opacity(pg, opacities, fill["opacity"], stroke["opacity"])
             if opacity:
                 paint.append(_pdf_name(opacity) + " gs")
             stream.append(f"q {' '.join(paint)} BT {_pdf_name(font.name)} {_number(size)} Tf "
                           f"{mode} Tr {_number(scale)} Tz")
             last = key
-        pos = pymupdf.Point(x + offset * factor, c[2][1]) * inv
+        pos = pymupdf.Point(x + offset * factor, c[2][1] + fit.down * em * smaller) * inv
         stream.append(f"1 0 0 1 {_number(pos.x)} {_number(pos.y)} Tm <{code}> Tj")
     if stream:
         stream.append("ET Q")
@@ -767,7 +900,7 @@ def _edit(doc, number, rect, text, align):
     primary_index = next(i for i, g in enumerate(glyphs) if g.font.name == primary)
     indices = list(range(len(text))) if same_length else [primary_index] * len(text)
 
-    encoding, chosen, strategy = _replacement_fonts(pg, glyphs, indices, text, spans)
+    chosen = _replacement_fonts(pg, picked, glyphs, indices, text, spans)
     char, style = picked[primary_index]
     base = char[2][1]
     em = char[3][3] - char[3][1]
@@ -776,20 +909,33 @@ def _edit(doc, number, rect, text, align):
     if auto:
         align = "right" if re.fullmatch(r"[\d,.\-]+", text) else "left"
     positions, x, squeeze, smaller, extra_width = _layout(
-        picked, glyphs, indices, text, old, primary, chosen, encoding, left, right, align, auto)
-    stream = _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen, encoding,
+        picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto)
+    stream = _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
                                  positions, x, squeeze, smaller)
     addition = overlay.new_stream_object(doc, "<<>>", stream)
     doc.xref_set_key(pg.xref, "Contents", f"[{original} 0 R {addition} 0 R]")
     pg.set_rotation(rotation)
     provenance.write_log(doc, [provenance.log_entry(page=number, rect=rect, mode="edit-native")])
-    resource, family, _ = chosen.get(primary, (glyphs[primary_index].font, style["font"], True))
-    return {"page": number, "strategy": strategy, "font": family,
-            "font_exact": all(item[2] for item in chosen.values()), "resource": resource.name,
-            "resources": [item[0].name for item in chosen.values()], "align": align,
+    added = [target for (name, _), target in chosen.items() if target.font.name != name]
+    main = next(iter(added or chosen.values()), _Letter(glyphs[primary_index].font, 0, style["font"]))
+    return {"page": number, "strategy": "installed" if added else "reuse", "font": main.family,
+            "font_exact": all(target.exact for target in chosen.values()), "resource": main.font.name,
+            "resources": list(dict.fromkeys(t.font.name for t in chosen.values())), "align": align,
             "size": em * smaller, "scale": style["size"] / em * squeeze * 100,
             "origin": [x, base], "removed": len(glyphs),
             "overflow": extra_width > 0., "extra_width_pt": extra_width}
+
+
+def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto") -> dict:
+    """Edit one horizontal run on the current revision and append its provenance."""
+    rect = pymupdf.Rect(rect)
+    if rect.is_empty or rect.is_infinite or not all(map(math.isfinite, rect)):
+        raise ValueError("a finite nonempty selection is required")
+    if align not in ("auto", "left", "right", "center"):
+        raise ValueError("unknown alignment")
+    if any(ord(c) < 32 for c in new_text):
+        raise ValueError("replacement must be a single line")
+    return _edit(doc, page, rect, new_text, align)
 
 
 def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str = "auto") -> dict:
@@ -798,20 +944,13 @@ def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str 
     If the saved replacement exceeds the available space at the width and size
     floors, the report sets overflow and gives the shortfall in extra_width_pt.
     """
-    rect = pymupdf.Rect(rect)
-    if rect.is_empty or rect.is_infinite or not all(map(math.isfinite, rect)):
-        raise ValueError("a finite nonempty selection is required")
-    if align not in ("auto", "left", "right", "center"):
-        raise ValueError("unknown alignment")
-    if any(ord(c) < 32 for c in new_text):
-        raise ValueError("replacement must be a single line")
     if Path(src).resolve() == Path(dst).resolve() or (os.path.exists(dst) and os.path.samefile(src, dst)):
         raise ValueError("refusing to edit the input file in place")
     # Publish only complete, incrementally saved edits, including on retries.
     with tempfile.TemporaryDirectory(dir=Path(dst).parent) as tmp:
         staged = os.path.join(tmp, "edit.pdf")
         with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
-            report = _edit(doc, page, rect, new_text, align)
+            report = edit_text_document(doc, page, rect, new_text, align=align)
             overlay.save_incremental(doc)
         os.replace(staged, dst)
     return report

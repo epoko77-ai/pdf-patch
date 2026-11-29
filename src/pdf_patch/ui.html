@@ -14,15 +14,18 @@
       <label id="ocr-option"
         ><input type="checkbox" id="auto-ocr" checked /> <span data-i18n="ui.autoOcr"></span
       ></label>
-      <select id="language" data-i18n-aria-label="ui.language">
-        <option value="ko" lang="ko" data-i18n="ui.ko"></option>
-        <option value="en" lang="en" data-i18n="ui.en"></option>
-      </select>
+      <details id="language-picker">
+        <summary id="language" data-i18n-title="ui.language"></summary>
+        <div>
+          <button type="button" value="ko" lang="ko" data-i18n="ui.ko"></button>
+          <button type="button" value="en" lang="en" data-i18n="ui.en"></button>
+        </div>
+      </details>
       <button type="button" id="theme" data-i18n="ui.theme"></button
       ><button type="button" id="commands" data-i18n="ui.commands"></button>
     </header>
     <nav class="modes" data-i18n-aria-label="ui.modes">
-      <button data-mode="0" data-i18n="ui.home"></button><button data-mode="1" data-i18n="ui.fillMode"></button
+      <button data-mode="0" data-i18n="ui.home"></button><button data-mode="1" data-i18n="ui.editFillTab"></button
       ><button data-mode="2" data-i18n="ui.designMode"></button
       ><button data-mode="3" data-i18n="ui.verifyMode"></button
       ><button data-mode="4" data-i18n="ui.machineMode"></button
@@ -71,6 +74,10 @@
     <div id="workspace" hidden>
       <div class="agency-heading" id="agency-heading" hidden>
         <h1 data-i18n="ui.designMode"></h1>
+        <p data-i18n="ui.designIntro"></p>
+        <button type="button" id="design-sample" data-i18n="ui.sample"></button>
+        <p id="design-empty" hidden data-i18n="ui.addDesignField"></p>
+        <p id="design-issued" hidden data-i18n="ui.alreadyIssued"></p>
         <ol class="steps" id="design-steps">
           <li><span data-i18n="ui.openForm"></span></li>
           <li><span data-i18n="ui.reviewFields"></span></li>
@@ -98,7 +105,7 @@
         <button id="save" type="button" class="primary" hidden data-i18n="ui.save"></button>
       </div>
       <div class="subbar">
-        <span data-i18n="ui.placeHint"></span>
+        <span id="edit-hint"></span>
         <span class="legend" data-i18n-aria-label="ui.legend">
           <span><i class="dot cell"></i><span data-i18n="ui.cell"></span></span>
           <span><i class="dot gap"></i><span data-i18n="ui.gap"></span></span>
@@ -234,6 +241,7 @@
           <h2 data-i18n="ui.batchOpen"></h2>
           <p id="batch-document"></p>
           <div class="actions">
+            <button type="button" id="batch-add-fields" data-i18n="ui.addBatchField" hidden></button>
             <button type="button" class="primary" id="batch-current" data-i18n="ui.batchCurrent"></button>
             <button type="button" id="batch-open" data-i18n="ui.open"></button>
           </div>
@@ -284,6 +292,11 @@
     </section>
     <section id="receipt" class="wrap" hidden>
       <h1 data-i18n="ui.verifyMode"></h1>
+      <button type="button" id="verify-sample" data-i18n="ui.sample"></button>
+      <div id="verify-examples" class="actions" hidden>
+        <button type="button" id="example-filled"></button>
+        <button type="button" id="example-changed"></button>
+      </div>
       <ol class="steps" id="verify-steps">
         <li><span data-i18n="ui.submission"></span></li>
         <li><span data-i18n="ui.reference"></span></li>
@@ -307,6 +320,13 @@
             ><button type="button" id="clear-reference" data-i18n="ui.clearRef"></button>
           </div>
           <h2 id="verdict" role="status"></h2>
+          <div id="no-policy" hidden>
+            <p data-i18n="ui.noPolicy"></p>
+            <ol class="steps" data-i18n-aria-label="ui.policyWorkflow">
+              <li data-i18n="ui.designMode"></li><li data-i18n="ui.applicantFills"></li><li data-i18n="ui.verifyMode"></li>
+            </ol>
+            <button type="button" id="design-submission" data-i18n="ui.designThisFile"></button>
+          </div>
           <ul id="violations"></ul>
           <ul id="field-results"></ul>
           <button type="button" id="report-download" hidden data-i18n="ui.reportJson"></button>
@@ -373,7 +393,10 @@
                   <button type="button" id="review-next" data-i18n="ui.reviewNext"></button>
                 </div>
               </section>
-              <p id="review-empty" hidden data-i18n="ui.reviewEmpty"></p>
+              <div id="review-empty" hidden>
+                <p data-i18n="ui.reviewEmpty"></p>
+                <button type="button" data-mode="1" data-i18n="ui.editFillTab"></button>
+              </div>
               <button type="button" id="review-auto" aria-describedby="review-precision"></button>
               <p class="hint" id="review-precision" data-i18n="ui.reviewPrecision"></p>
             </div>

@@ -283,7 +283,8 @@ def test_keyboard_review_in_chromium(monkeypatch):
             page.locator("#review-text").fill("KEYBOARD")
             page.keyboard.press("Enter")
             pw.expect(remaining).to_have_text("2 remaining of 3")
-            page.select_option("#language", "ko")
+            page.click("#language")
+            page.click('#language-picker button[value="ko"]')
             assert "남은 검토" in page.locator("#review-remaining").inner_text()
             with page.expect_download() as result:
                 page.click("#review-save")

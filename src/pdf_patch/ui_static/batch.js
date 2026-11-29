@@ -20,7 +20,7 @@ export function createBatch({ t, post, request, uploadBytes, action, setStep, sa
     el("next").disabled = useMark ? !mark : !mapping.some(Boolean);
     el("position").hidden = !el("stamp").checked;
     el("document").textContent = info()?.loaded ? info().filename : t("ui.batchChoose");
-    el("current").disabled = !info()?.loaded || info().can_resume;
+    el("current").disabled = !fields().length || info().can_resume;
     if (info()?.can_resume) el("document").textContent += " · " + t("ui.batchCleanForm");
   }
 

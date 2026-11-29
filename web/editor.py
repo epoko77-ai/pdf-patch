@@ -84,8 +84,8 @@ async def with_ocr(req: Handler) -> None:
         req.do_POST()
     if not needed:
         return
-    # Only label reads, receipt/precheck reads, and validation before opening a PDF
-    # can get here. Never replay an edit. All observations are scoped to this request.
+    # Word targeting, region reads, labels, verification and pre-upload checks
+    # can request observations. Mutating edits never enter the discovery pass.
     pages = {}
     available = True
     try:
@@ -148,7 +148,7 @@ async def request(method, path, headers_json, payload):
     elif route.startswith("/api/review/"):
         with ui.language(ui.choose_language(headers.get("accept-language"), default="ko")):
             await review_request(req, route)
-    elif route in ("/api/ocr", "/api/verify", "/api/check", "/api/upload", "/api/sample"):
+    elif route in ("/api/words", "/api/read-region", "/api/ocr", "/api/verify", "/api/check", "/api/upload", "/api/sample"):
         await with_ocr(req)
     else:
         with observed_pages(None, {}):

@@ -58,10 +58,17 @@ def test_sample_language_download_and_receipt(tmp_path):
                 if index == 3:
                     page.evaluate("window.scrollTo(0, 300)")
                     y = page.evaluate("window.scrollY")
-                    page.eval_on_selector("#language", "el => {el.value='en';el.dispatchEvent(new Event('change'))}")
-                    page.wait_for_function("document.documentElement.lang === 'en'")
-                    assert y > 0 and page.evaluate("window.scrollY") == y
-                    assert page.input_value("#entry") == value
+                    assert y > 0
+                    for lang, arrow in (("en", "ArrowDown"), ("ko", "ArrowUp"), ("en", "ArrowDown")):
+                        page.click("#language")
+                        y = page.evaluate("window.scrollY")
+                        page.keyboard.press(arrow)
+                        page.keyboard.press("Enter")
+                        page.wait_for_function("(l) => document.documentElement.lang === l", arg=lang)
+                        assert page.evaluate("window.scrollY") == y
+                        assert page.locator("#entry").is_visible() and page.input_value("#entry") == value
+                        assert page.input_value("#field-list") == field
+                        assert page.locator("#entry:focus").count() == 1
                     page.screenshot(path=folder / "fill.png")
                 page.press("#entry", "Enter")
                 page.wait_for_function("(n) => document.querySelectorAll('.f.filled').length === n", arg=index)
