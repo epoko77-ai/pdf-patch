@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 from contextlib import contextmanager
 from datetime import date, datetime
 import itertools
@@ -38,8 +39,13 @@ def _cell(cell) -> str | None:
 def _rows(path: Path):
     ext = path.suffix.lower()
     if ext in (".csv", ".tsv"):
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            yield csv.reader(stream, delimiter="\t" if ext == ".tsv" else ",", strict=True)
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            # Korean Excel saves "CSV (쉼표로 분리)" in the ANSI code page (CP949), not UTF-8.
+            text = raw.decode("cp949")
+        yield csv.reader(io.StringIO(text, newline=""), delimiter="\t" if ext == ".tsv" else ",", strict=True)
     elif ext == ".xlsx":
         try:
             from openpyxl import load_workbook

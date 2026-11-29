@@ -70,14 +70,14 @@ def test_rerun_and_failures_do_not_publish_partial_files(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("header", ["성명,성명", "성명,", "", ",주소"])
 def test_reject_empty_or_duplicate_headers(tmp_path, header):
     data = tmp_path / "bad.csv"
-    data.write_text(header + "\n")
+    data.write_text(header + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="headers"):
         batch.batch(FORM, data, tmp_path / "out")
 
 
 def test_unmatched_columns_and_name_only(tmp_path):
     data = tmp_path / "rows.csv"
-    data.write_text("파일,미존재\nA,비밀\nB,\n")
+    data.write_text("파일,미존재\nA,비밀\nB,\n", encoding="utf-8")
     result = batch.batch(FORM, data, tmp_path / "out", name_column="파일")
     assert [r["reason"] for r in summary(result["summary"])] == ["unknown_field", "empty_fields"]
     with pytest.raises(ValueError, match="filename column"):
@@ -124,3 +124,12 @@ def test_malformed_csv_row_keeps_preceding_reports(tmp_path):
     result = batch.batch(FORM, data, tmp_path / "out")
     assert result["ok"] == result["failed"] == 1
     assert summary(result["summary"])[-1]["reason"] == "invalid_record"
+
+
+def test_cp949_csv_from_korean_excel(tmp_path):
+    """Korean Excel's default "CSV" is CP949; it must read the same as UTF-8."""
+    from pdf_patch.batch import _rows
+    data = tmp_path / "excel.csv"
+    data.write_bytes("성명,주소\n홍길동,서울특별시\n".encode("cp949"))
+    with _rows(data) as rows:
+        assert list(rows) == [["성명", "주소"], ["홍길동", "서울특별시"]]

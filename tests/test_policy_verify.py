@@ -18,6 +18,18 @@ from pdf_patch.fill import fill
 from pdf_patch.policy import Policy, PolicyField
 
 
+def _legit(rep: dict) -> bool:
+    """A legitimate scanned fill passes when local OCR can compare drawn and hidden text. Without OCR the
+    verifier must say "cannot confirm" (never pass, never fail) and nothing outside the fields may differ."""
+    from pdf_patch import ocr
+    if ocr.available():
+        assert rep["ok"] is True, rep
+        return True
+    assert rep["status"] == "unverifiable", rep
+    assert {v["code"] for v in rep["violations"]} == {"value_not_visually_confirmable"}, rep["violations"]
+    return False
+
+
 def _rect_intersects(a: list[float], b: list[float], pad: float = 2.0) -> bool:
     ra = pymupdf.Rect(a) + (-pad, -pad, pad, pad)
     rb = pymupdf.Rect(b)
@@ -232,12 +244,12 @@ def test_verify_legitimate_fill_scanned_lossless_ccitt(forms_dir, tmp_path):
     fill(str(pol_pdf), str(filled_pdf), values, fields=det)
 
     rep = verify.verify(filled_pdf)
-    assert rep["ok"] is True, rep
+    ocr_ok = _legit(rep)
     assert rep["pages"][0]["tolerance"] == 0
     assert rep["pages"][0]["max_outside_diff"] == 0
     f0 = rep["fields"][0]
     f8 = rep["fields"][8]
-    assert f0["filled"] and f0["valid"] and f0["source"] == "hidden_text"
+    assert f0["filled"] and f0["source"] == "hidden_text" and (f0["valid"] or not ocr_ok)
     assert f8["filled"] and f8["valid"] and f8["source"] == "ink"
 
 
@@ -276,7 +288,7 @@ def test_verify_legitimate_fill_scanned_lossless_flate_and_jpx(forms_dir, tmp_pa
     policy.embed(flate_src, flate_pol, pol_f)
     fill(str(flate_pol), str(flate_filled), {det[0].id: "홍길동", det[1].id: "2001. 3. 14."}, fields=det)
     rep_f = verify.verify(flate_filled)
-    assert rep_f["ok"] is True, rep_f
+    _legit(rep_f)
     assert rep_f["pages"][0]["tolerance"] == 0
     assert rep_f["pages"][0]["max_outside_diff"] == 0
 
@@ -302,7 +314,7 @@ def test_verify_legitimate_fill_scanned_lossless_flate_and_jpx(forms_dir, tmp_pa
     policy.embed(jpx_src, jpx_pol, pol_j)
     fill(str(jpx_pol), str(jpx_filled), {det[0].id: "홍길동"}, fields=det)
     rep_j = verify.verify(jpx_filled)
-    assert rep_j["ok"] is True, rep_j
+    _legit(rep_j)
     assert rep_j["pages"][0]["tolerance"] == 0
     assert rep_j["pages"][0]["max_outside_diff"] == 0
 
@@ -369,13 +381,12 @@ def test_verify_legitimate_fill_scanned_jpeg(forms_dir, tmp_path, name):
     fill(str(pol_pdf), str(filled_pdf), values, fields=det)
 
     rep = verify.verify(filled_pdf)
-    assert rep["ok"] is True, rep
+    ocr_ok = _legit(rep)
     assert rep["pages"][0]["tolerance"] == 0
     assert rep["pages"][0]["max_outside_diff"] == 0
     assert rep["pages"][0]["print_outside_diff_pixels"] == 0
-    assert rep["fields"][0]["filled"] and rep["fields"][0]["valid"]
-    assert rep["fields"][1]["filled"] and rep["fields"][1]["valid"]
-    assert rep["fields"][7]["filled"] and rep["fields"][7]["valid"]
+    for i in (0, 1, 7):
+        assert rep["fields"][i]["filled"] and (rep["fields"][i]["valid"] or not ocr_ok)
 
 
 def test_verify_dct_sof_mcu_grid_and_block_preserving_edit(tmp_path):

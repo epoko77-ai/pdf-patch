@@ -67,7 +67,7 @@ def test_native_auto_signature_field(drawn, tmp_path):
     photo = ASSETS / samples.SEAL
     if drawn:
         path = tmp_path / "pen.json"
-        path.write_text(json.dumps([[[1,2],[5,8],[12,1]], [[16,3]]]))
+        path.write_text(json.dumps([[[1,2],[5,8],[12,1]], [[16,3]]]), encoding="utf-8")
         args = ["--strokes", str(path)]
     else:
         args = ["--photo", str(photo)]
@@ -110,7 +110,7 @@ def test_scanned_form_composites_in_place(name, tmp_path, forms_dir):
     if not src.exists():
         src = forms_dir / src.name
     dst = tmp_path / "out.pdf"
-    sign = json.loads(src.with_suffix(".fields.json").read_text())[-1]["rect"]
+    sign = json.loads(src.with_suffix(".fields.json").read_text(encoding="utf-8"))[-1]["rect"]
     art, _ = stamp.extract_stamp(ASSETS / samples.SEAL)
     stamp.place_stamp(src, dst, art, rect=sign)
     assert dst.read_bytes().startswith(src.read_bytes())
