@@ -1,0 +1,121 @@
+"""Resolve the font to type with: the form's own font if installed, else a same-class fallback."""
+
+from __future__ import annotations
+
+import os
+import sys
+from functools import lru_cache
+
+# font name hints -> candidate files, most faithful first (Windows names, Hancom, macOS, OFL)
+SERIF_FILES = ["batang.ttc", "HANBatang.ttf", "HBATANG.TTF", "H2MJRE.TTF", "HMKMMAG.TTF",
+               "NanumMyeongjo.ttc", "NanumMyeongjo.ttf", "NotoSerifKR-Regular.otf", "DD5-NotoSerifKR-Regular.ttf",
+               "AppleMyungjo.ttf"]
+SANS_FILES = ["malgun.ttf", "gulim.ttc", "HANDotum.ttf", "HDOTUM.TTF", "H2GTRM.TTF",
+              "NanumGothic.ttc", "NanumGothic.ttf", "NotoSansKR-Regular.otf", "AppleSDGothicNeo.ttc", "AppleGothic.ttf"]
+NAME_FILES = {
+    "batang": ["batang.ttc"], "바탕": ["batang.ttc"], "haansoft batang": ["HANBatang.ttf", "batang.ttc"],
+    "함초롬바탕": ["HANBatang.ttf"], "hcr batang": ["HANBatang.ttf"], "휴먼명조": ["HMKMMAG.TTF"],
+    "dotum": ["gulim.ttc"], "돋움": ["gulim.ttc"], "gulim": ["gulim.ttc"], "굴림": ["gulim.ttc"],
+    "malgun": ["malgun.ttf"], "맑은": ["malgun.ttf"], "함초롬돋움": ["HANDotum.ttf"], "hcrdotum": ["HANDotum.ttf"],
+}
+
+
+def font_dirs() -> list[str]:
+    here = os.path.join(os.path.dirname(__file__), "assets", "fonts")
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        sysd = ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", f"{home}/Library/Fonts"]
+    elif sys.platform.startswith("win"):
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        sysd = [os.path.join(windir, "Fonts"), os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts")]
+    else:
+        sysd = ["/usr/share/fonts", "/usr/local/share/fonts", f"{home}/.local/share/fonts", f"{home}/.fonts"]
+    return [here, *sysd]
+
+
+@lru_cache(maxsize=1)
+def _index() -> dict[str, str]:
+    idx: dict[str, str] = {}
+    for d in font_dirs():
+        if not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for f in files:
+                if f.lower().endswith((".ttf", ".ttc", ".otf")):
+                    idx.setdefault(f.lower(), os.path.join(root, f))
+    return idx
+
+
+def _first(names: list[str]) -> str | None:
+    idx = _index()
+    for n in names:
+        p = idx.get(n.lower())
+        if p:
+            return p
+    return None
+
+
+def resolve(font_name: str, font_class: str) -> tuple[str, bool]:
+    """Return (font file, exact) for a form font name and class ('serif'|'sans')."""
+    low = (font_name or "").lower()
+    norm = low.replace(" ", "").replace("-", "").replace("regular", "")
+    if len(norm) >= 4:
+        for fname, path in _index().items():
+            if norm in fname.replace(" ", "").replace("-", ""):
+                return path, True
+    for hint, files in NAME_FILES.items():
+        if hint in low:
+            p = _first(files)
+            if p:
+                return p, True
+    p = _first(SERIF_FILES if font_class == "serif" else SANS_FILES)
+    if p:
+        return p, False
+    p = _first(SANS_FILES if font_class == "serif" else SERIF_FILES)
+    if p:
+        return p, False
+    raise FileNotFoundError("no Korean font found; install Nanum fonts or put one in pdf_patch/assets/fonts")
+
+
+_SUBSETS: dict[tuple[str, str], object] = {}
+
+
+def subset_font(source: str, text: str):
+    """A pymupdf.Font holding only the glyphs needed for `text`.
+
+    Embedding a font we add must never touch the document's own fonts, so instead of
+    Document.subset_fonts() (which rewrites every font in the file) we subset our font
+    up front with fontTools. `source` is a font file path or a PyMuPDF builtin name ("korea").
+    """
+    import io
+    import logging
+
+    import pymupdf
+    from fontTools import subset, ttLib
+
+    logging.getLogger("fontTools.subset").setLevel(logging.ERROR)  # e.g. "meta NOT subset"
+
+    chars = "".join(sorted(set(text) | {" "}))
+    key = (source, chars)
+    if key in _SUBSETS:
+        return _SUBSETS[key]
+    if os.path.exists(source):
+        with open(source, "rb") as fh:
+            data = fh.read()
+    else:
+        data = pymupdf.Font(source).buffer
+    tt = ttLib.TTFont(io.BytesIO(data), fontNumber=0, lazy=False)
+    opts = subset.Options()
+    opts.layout_features = []
+    opts.hinting = False
+    opts.notdef_outline = True
+    opts.name_IDs = ["*"]
+    opts.name_languages = ["*"]
+    sub = subset.Subsetter(opts)
+    sub.populate(unicodes=[ord(c) for c in chars])
+    sub.subset(tt)
+    buf = io.BytesIO()
+    tt.save(buf)
+    font = pymupdf.Font(fontbuffer=buf.getvalue())
+    _SUBSETS[key] = font
+    return font

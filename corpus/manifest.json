@@ -1,0 +1,1221 @@
+[
+ {
+  "id": "ia-book-01",
+  "path": "corpus/raw/ia-book-01/ia-book-01.pdf",
+  "url": "https://archive.org/download/gettysburgaddres00linc/gettysburgaddres00linc.pdf",
+  "source_page": "https://archive.org/details/gettysburgaddres00linc",
+  "title": "The Gettysburg address",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "public-domain book (pre-1930 publication) scanned by Internet Archive",
+  "sha256": "868ab78cad4df7d84f4b46744e4c0fd86542953107a90074854ce052957677c7",
+  "bytes": 219281,
+  "filters_seen": {
+   "FlateDecode": 8,
+   "JBIG2Decode": 8,
+   "JPXDecode": 16
+  },
+  "notes": "IA derived PDF: MRC (JPX background + JBIG2 mask) with hidden OCR text layer. [approx pages=n/a (object streams), fonts=1, images=24]"
+ },
+ {
+  "id": "ia-book-02",
+  "path": "corpus/raw/ia-book-02/ia-book-02.pdf",
+  "url": "https://archive.org/download/increasemankind00franrich/increasemankind00franrich.pdf",
+  "source_page": "https://archive.org/details/increasemankind00franrich",
+  "title": "Observations concerning the increase of mankind (Franklin)",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "public-domain book (pre-1930 publication) scanned by Internet Archive",
+  "sha256": "6ef285f09f3fb6ccc5ec2dc370a7de406e7ceb6b767301de5523274a93c0c99e",
+  "bytes": 871615,
+  "filters_seen": {
+   "FlateDecode": 14,
+   "JBIG2Decode": 14,
+   "JPXDecode": 28
+  },
+  "notes": "IA derived PDF: MRC (JPX background + JBIG2 mask) with hidden OCR text layer. [approx pages=n/a (object streams), fonts=1, images=42]"
+ },
+ {
+  "id": "ia-book-03",
+  "path": "corpus/raw/ia-book-03/ia-book-03.pdf",
+  "url": "https://archive.org/download/chinesecookbook00gals/chinesecookbook00gals.pdf",
+  "source_page": "https://archive.org/details/chinesecookbook00gals",
+  "title": "Chinese cook book (Galsworthy?)",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "public-domain book (pre-1930 publication) scanned by Internet Archive",
+  "sha256": "8b39a9844970270360e8e13e2f09894fcc56555b87d381dcb5dc591e8746105a",
+  "bytes": 751597,
+  "filters_seen": {
+   "FlateDecode": 16,
+   "JBIG2Decode": 16,
+   "JPXDecode": 32
+  },
+  "notes": "IA derived PDF: MRC (JPX background + JBIG2 mask) with hidden OCR text layer. [approx pages=n/a (object streams), fonts=1, images=48]"
+ },
+ {
+  "id": "ia-book-04",
+  "path": "corpus/raw/ia-book-04/ia-book-04.pdf",
+  "url": "https://archive.org/download/markonwall00wooluoft/markonwall00wooluoft.pdf",
+  "source_page": "https://archive.org/details/markonwall00wooluoft",
+  "title": "The mark on the wall (Woolf)",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "public-domain book (pre-1930 publication) scanned by Internet Archive",
+  "sha256": "7855e36eab8277a07b1f5bf2820cd34a3b2b28cad7da33ab85dc105d10591006",
+  "bytes": 4077717,
+  "filters_seen": {
+   "FlateDecode": 64,
+   "JBIG2Decode": 20,
+   "JPXDecode": 40
+  },
+  "notes": "IA derived PDF: MRC (JPX background + JBIG2 mask) with hidden OCR text layer. [approx pages=n/a (object streams), fonts=3, images=60]"
+ },
+ {
+  "id": "ia-book-05",
+  "path": "corpus/raw/ia-book-05/ia-book-05.pdf",
+  "url": "https://archive.org/download/movingfingerofom00dinsrich/movingfingerofom00dinsrich.pdf",
+  "source_page": "https://archive.org/details/movingfingerofom00dinsrich",
+  "title": "The moving finger of Omar Khayyam, a sermon",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "public-domain book (pre-1930 publication) scanned by Internet Archive",
+  "sha256": "fc7b118a9a7832138734c238c1c6a24466ce83aad6cb3e19324077156d0ff0bf",
+  "bytes": 621548,
+  "filters_seen": {
+   "FlateDecode": 20,
+   "JBIG2Decode": 20,
+   "JPXDecode": 40
+  },
+  "notes": "IA derived PDF: MRC (JPX background + JBIG2 mask) with hidden OCR text layer. [approx pages=n/a (object streams), fonts=1, images=60]"
+ },
+ {
+  "id": "ia-book-06",
+  "path": "corpus/raw/ia-book-06/ia-book-06.pdf",
+  "url": "https://archive.org/download/plegariaalsagrad00arguat/plegariaalsagrad00arguat.pdf",
+  "source_page": "https://archive.org/details/plegariaalsagrad00arguat",
+  "title": "Plegaria al Sagrado Corazon de Jesus (Spanish)",
+  "publisher": "Internet Archive scan",
+  "language": "es",
+  "why_public": "public-domain book (pre-1930 publication) scanned by Internet Archive",
+  "sha256": "7cfde882bf1ddb3d29dd1b20d329fa914ff8df4e3ba28eacdd7851fabb33a26e",
+  "bytes": 108864,
+  "filters_seen": {
+   "FlateDecode": 5,
+   "JBIG2Decode": 4,
+   "JPXDecode": 8
+  },
+  "notes": "IA derived PDF: MRC (JPX background + JBIG2 mask) with hidden OCR text layer. [approx pages=n/a (object streams), fonts=1, images=12]"
+ },
+ {
+  "id": "kr-assembly-01",
+  "path": "corpus/raw/kr-assembly-01/kr-assembly-01.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/d/db/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_12%EB%8C%80_132%ED%9A%8C_%EA%B0%9C%ED%9A%8C%EC%8B%9D_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_12%EB%8C%80_132%ED%9A%8C_%EA%B0%9C%ED%9A%8C%EC%8B%9D_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 12대 132회 개회식 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "4dac6a0a782f07cdc4cc38feed233089c904551c43a261b1a84af45ed236177b",
+  "bytes": 53080,
+  "filters_seen": {
+   "CCITTFaxDecode": 2,
+   "FlateDecode": 3
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=2, fonts=0, images=2]"
+ },
+ {
+  "id": "kr-assembly-02",
+  "path": "corpus/raw/kr-assembly-02/kr-assembly-02.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/7/75/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_14%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_14%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 제헌 1회 14차 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "b71791a497930ba1f7d9bcd4473a86470d93a312c515be77af11bbdfd2cafcb9",
+  "bytes": 443009,
+  "filters_seen": {
+   "CCITTFaxDecode": 7,
+   "FlateDecode": 14,
+   "LZWDecode": 1
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=7, fonts=0, images=7]"
+ },
+ {
+  "id": "kr-assembly-03",
+  "path": "corpus/raw/kr-assembly-03/kr-assembly-03.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/c/c1/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_16%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_16%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 제헌 1회 16차 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "853b4388ad7fd744906f599945d52e46cbd909719f127d9111aebbe0a76196aa",
+  "bytes": 483736,
+  "filters_seen": {
+   "CCITTFaxDecode": 9,
+   "FlateDecode": 18,
+   "LZWDecode": 1
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=9, fonts=0, images=9]"
+ },
+ {
+  "id": "kr-assembly-04",
+  "path": "corpus/raw/kr-assembly-04/kr-assembly-04.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/7/7f/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_33%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_33%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 제헌 1회 33차 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "5886d8179be3d3907ffcd470cee8fc2b8e8ed5321247e3c37eac2a31495260ec",
+  "bytes": 892911,
+  "filters_seen": {
+   "CCITTFaxDecode": 10,
+   "FlateDecode": 20,
+   "LZWDecode": 1
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=10, fonts=0, images=10]"
+ },
+ {
+  "id": "kr-assembly-05",
+  "path": "corpus/raw/kr-assembly-05/kr-assembly-05.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/1/1a/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_4%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_4%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 제헌 1회 4차 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "2521093470b1c97fd27d49f7dfa289d4b80f952c000216d0862221d2e7f1d647",
+  "bytes": 582100,
+  "filters_seen": {
+   "CCITTFaxDecode": 10,
+   "FlateDecode": 20,
+   "LZWDecode": 1
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=10, fonts=0, images=10]"
+ },
+ {
+  "id": "kr-assembly-06",
+  "path": "corpus/raw/kr-assembly-06/kr-assembly-06.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/a/a8/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_59%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_59%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 제헌 1회 59차 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "1adca1d964b4d5b25800947cebc84bc7fb272c307cadf187cddbbfb6575a25b4",
+  "bytes": 888695,
+  "filters_seen": {
+   "CCITTFaxDecode": 17,
+   "FlateDecode": 34,
+   "LZWDecode": 1
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=17, fonts=0, images=17]"
+ },
+ {
+  "id": "kr-assembly-07",
+  "path": "corpus/raw/kr-assembly-07/kr-assembly-07.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/6/6f/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_61%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_61%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 제헌 1회 61차 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "989a5aef116d82a5be9adf51bb1b9acf98dfe93b412b0b567d0fe6fa4ef42104",
+  "bytes": 736467,
+  "filters_seen": {
+   "CCITTFaxDecode": 14,
+   "FlateDecode": 28,
+   "LZWDecode": 1
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=14, fonts=0, images=14]"
+ },
+ {
+  "id": "kr-assembly-08",
+  "path": "corpus/raw/kr-assembly-08/kr-assembly-08.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/7/78/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_67%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_67%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 제헌 1회 67차 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "399364bde6dd9c1240bac0cd24731615348e14bb745ee45ebc234a075c3e9edb",
+  "bytes": 289687,
+  "filters_seen": {
+   "CCITTFaxDecode": 5,
+   "FlateDecode": 10,
+   "LZWDecode": 1
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=5, fonts=0, images=5]"
+ },
+ {
+  "id": "kr-assembly-09",
+  "path": "corpus/raw/kr-assembly-09/kr-assembly-09.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/3/39/%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_95%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:%EA%B5%AD%ED%9A%8C%ED%9A%8C%EC%9D%98%EB%A1%9D_%EC%A0%9C%ED%97%8C_1%ED%9A%8C_95%EC%B0%A8_%EA%B5%AD%ED%9A%8C%EB%B3%B8%ED%9A%8C%EC%9D%98.pdf",
+  "title": "국회회의록 제헌 1회 95차 국회본회의.pdf",
+  "publisher": "대한민국 국회 (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "국회회의록 official record of Korean National Assembly (public domain per Commons)",
+  "sha256": "6790fd7b5b4b8f28a05ac8085a8506f7008c30ee61569538712dc6800bddf26e",
+  "bytes": 879204,
+  "filters_seen": {
+   "CCITTFaxDecode": 13,
+   "FlateDecode": 26,
+   "LZWDecode": 1
+  },
+  "notes": "Scanned minutes, CCITT G4 1-bit pages with a Flate/LZW element; no text layer. Contains numbers/dates/names; 제헌국회 era, vertical/mixed Hanja layout. [approx pages=13, fonts=0, images=13]"
+ },
+ {
+  "id": "kr-commons-gwanbo-jeilho",
+  "path": "corpus/raw/kr-commons-gwanbo-jeilho/kr-commons-gwanbo-jeilho.pdf",
+  "url": "https://upload.wikimedia.org/wikipedia/commons/6/63/Gwanbo_jeilho.pdf",
+  "source_page": "https://commons.wikimedia.org/wiki/File:Gwanbo_jeilho.pdf",
+  "title": "관보 제1호 (Gwanbo jeilho) scan",
+  "publisher": "Korean government gazette (via Wikimedia Commons)",
+  "language": "ko",
+  "why_public": "historic gazette, public domain per Commons",
+  "sha256": "709b80db64c735010a844d76b7902a91f9aa5d896648b54d102c4b4db811896b",
+  "bytes": 4113605,
+  "filters_seen": {
+   "DCTDecode": 48,
+   "FlateDecode": 13
+  },
+  "notes": "Color/gray DCT page scans (48 DCT), 12 pages. [approx pages=n/a (object streams), fonts=0, images=48]"
+ },
+ {
+  "id": "kr-form-01",
+  "path": "corpus/raw/kr-form-01/kr-form-01.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=137431047",
+  "source_page": "https://www.law.go.kr",
+  "title": "[별지 8] 보조금시스템 업무처리 위임장 및 개인정보 수집·이용·제3자 제공 동의서 (법무부 국고보조금 관리 규정)",
+  "publisher": "법제처 국가법령정보센터 (law.go.kr)",
+  "language": "ko",
+  "why_public": "법령 부속 별지 서식 (Korean statutory form, government work)",
+  "sha256": "ffd2e7e1793b9886243568c03fdc10048f851da18fe1c1b0ce6f3aa800131925",
+  "bytes": 93890,
+  "filters_seen": {
+   "FlateDecode": 54
+  },
+  "notes": "born-digital form (HWP-converted, Flate only, many fonts, no scanned images). Blank form with table cells/underlines; checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=15, images=2]"
+ },
+ {
+  "id": "kr-form-02",
+  "path": "corpus/raw/kr-form-02/kr-form-02.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=162193501",
+  "source_page": "https://www.law.go.kr",
+  "title": "[별지 13] 보조금시스템 업무처리 위임장 및 개인정보 동의서 (산림청 국고보조금 관리지침)",
+  "publisher": "법제처 국가법령정보센터 (law.go.kr)",
+  "language": "ko",
+  "why_public": "법령 부속 별지 서식 (Korean statutory form, government work)",
+  "sha256": "27704399fea2cc348716236ca43d37f2cb1a548c795e3f0c7235612bb0f8c675",
+  "bytes": 108924,
+  "filters_seen": {
+   "FlateDecode": 89
+  },
+  "notes": "born-digital form (HWP-converted, Flate only, many fonts, no scanned images). Blank form with table cells/underlines; checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=15, images=2]"
+ },
+ {
+  "id": "kr-form-03",
+  "path": "corpus/raw/kr-form-03/kr-form-03.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=168913537",
+  "source_page": "https://www.law.go.kr",
+  "title": "[별지 8] 보조금시스템 업무처리 위임장 및 개인정보 동의서 (산업통상부 국고보조금 관리지침)",
+  "publisher": "법제처 국가법령정보센터 (law.go.kr)",
+  "language": "ko",
+  "why_public": "법령 부속 별지 서식 (Korean statutory form, government work)",
+  "sha256": "7ec16e78d9b69c0756fa7d6c8e3e0d1a520ebd330f9189dc90d99d0421a296bf",
+  "bytes": 90766,
+  "filters_seen": {
+   "FlateDecode": 46
+  },
+  "notes": "born-digital form (HWP-converted, Flate only, many fonts, no scanned images). Blank form with table cells/underlines; checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=11, images=0]"
+ },
+ {
+  "id": "kr-form-04",
+  "path": "corpus/raw/kr-form-04/kr-form-04.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=144029349",
+  "source_page": "https://www.law.go.kr",
+  "title": "[별지 2] 공공서비스 목록 열람 정보제공 (동의, 동의취소) 신청서",
+  "publisher": "법제처 국가법령정보센터 (law.go.kr)",
+  "language": "ko",
+  "why_public": "법령 부속 별지 서식 (Korean statutory form, government work)",
+  "sha256": "3f49afc31c4ed22c8648129840ef8e09380277bc0d5c5a329eb2d4cb254118c5",
+  "bytes": 76991,
+  "filters_seen": {
+   "FlateDecode": 36
+  },
+  "notes": "born-digital form (HWP-converted, Flate only, many fonts, no scanned images). Blank form with table cells/underlines; checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=10, images=0]"
+ },
+ {
+  "id": "kr-form-05",
+  "path": "corpus/raw/kr-form-05/kr-form-05.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=137431033",
+  "source_page": "https://www.law.go.kr",
+  "title": "[별지 6] 포상금 지급 신청서 (법무부 국고보조금 관리 규정)",
+  "publisher": "법제처 국가법령정보센터 (law.go.kr)",
+  "language": "ko",
+  "why_public": "법령 부속 별지 서식 (Korean statutory form, government work)",
+  "sha256": "3f7d8782d0910afcfa571a50bb26053a6f52e0a96bd19a53a780a536a7077637",
+  "bytes": 56244,
+  "filters_seen": {
+   "FlateDecode": 19
+  },
+  "notes": "born-digital form (HWP-converted, Flate only, many fonts, no scanned images). Blank form with table cells/underlines; checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=13, images=0]"
+ },
+ {
+  "id": "kr-form-06",
+  "path": "corpus/raw/kr-form-06/kr-form-06.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=147188687",
+  "source_page": "https://www.law.go.kr",
+  "title": "[별지 9] 보조금시스템 업무처리 위임장 (중소벤처기업부 보조사업 관리규정)",
+  "publisher": "법제처 국가법령정보센터 (law.go.kr)",
+  "language": "ko",
+  "why_public": "법령 부속 별지 서식 (Korean statutory form, government work)",
+  "sha256": "0fed7b2c91f5751a90b3e6bd9c3626005118b8cf20f9864cc5fc889d9f6db5c6",
+  "bytes": 94072,
+  "filters_seen": {
+   "FlateDecode": 54
+  },
+  "notes": "born-digital form (HWP-converted, Flate only, many fonts, no scanned images). Blank form with table cells/underlines; checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=16, images=2]"
+ },
+ {
+  "id": "kr-form-07",
+  "path": "corpus/raw/kr-form-07/kr-form-07.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=151168379",
+  "source_page": "https://www.law.go.kr",
+  "title": "[별지 1] 정보공개 청구서 (방위사업청 행정정보 공개 규정)",
+  "publisher": "법제처 국가법령정보센터 (law.go.kr)",
+  "language": "ko",
+  "why_public": "법령 부속 별지 서식 (Korean statutory form, government work)",
+  "sha256": "8dc0b9cea3dd59a7aee083da97907dc33067ddfb64142bd5dbb42304eead8b5e",
+  "bytes": 58960,
+  "filters_seen": {
+   "FlateDecode": 25
+  },
+  "notes": "born-digital form (HWP-converted, Flate only, many fonts, no scanned images). Blank form with table cells/underlines; checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=11, images=0]"
+ },
+ {
+  "id": "kr-form-08",
+  "path": "corpus/raw/kr-form-08/kr-form-08.pdf",
+  "url": "https://fcis.forest.go.kr/resources/pdf/form_001001.pdf",
+  "source_page": "https://fcis.forest.go.kr/resources/pdf/form_001001.pdf",
+  "title": "산지전용허가 신청서 (산림청 FCIS)",
+  "publisher": "산림청",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "1268207e9c50a15037a371dd8124fe7bd9c15fd6191c7f0b7935b9836bc782fe",
+  "bytes": 104311,
+  "filters_seen": {
+   "FlateDecode": 30
+  },
+  "notes": "born-digital form. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=13, images=0]"
+ },
+ {
+  "id": "kr-form-13",
+  "path": "corpus/raw/kr-form-13/kr-form-13.pdf",
+  "url": "https://pctlegal.wipo.int/eGuide/forms/ax_III_kr.pdf",
+  "source_page": "https://pctlegal.wipo.int/eGuide/forms/ax_III_kr.pdf",
+  "title": "PCT eGuide form annex III (Korean)",
+  "publisher": "WIPO PCT Legal",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "f7f96bd5efd5f3755608082e672c0384119017b12fbcf99330c63b5e17c9f52d",
+  "bytes": 103805,
+  "filters_seen": {
+   "FlateDecode": 48
+  },
+  "notes": "born-digital form; WIPO document, license UNSURE (not Korean gov). Checkbox/작성예시 presence not verified. [approx pages=10, fonts=0, images=0]"
+ },
+ {
+  "id": "kr-form-14",
+  "path": "corpus/raw/kr-form-14/kr-form-14.pdf",
+  "url": "https://www.goe.go.kr/resource/old/BBSMSTR_000000030181/BBS_202303070655526941.pdf",
+  "source_page": "https://www.goe.go.kr/resource/old/BBSMSTR_000000030181/BBS_202303070655526941.pdf",
+  "title": "교육비 지원 안내 (경기도교육청)",
+  "publisher": "경기도교육청",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "0f2793863e030ac63ac57eb76327623c6fb7a06b877784aea1ec62f2535d88b4",
+  "bytes": 2598272,
+  "filters_seen": {
+   "CCITTFaxDecode": 1,
+   "DCTDecode": 2,
+   "FlateDecode": 725
+  },
+  "notes": "UNSURE: has CCITT+DCT images plus 725 Flate objects and fonts; looks like a born-digital guide with some embedded forms/scans. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=6, images=36]"
+ },
+ {
+  "id": "kr-form-15",
+  "path": "corpus/raw/kr-form-15/kr-form-15.pdf",
+  "url": "https://www.doowon.ac.kr/bbs/kr/23/eWhNZ2Q2T1c4VDdqa24ydzRoWmdFdz09/download.do",
+  "source_page": "https://www.doowon.ac.kr/bbs/kr/23/eWhNZ2Q2T1c4VDdqa24ydzRoWmdFdz09/download.do",
+  "title": "부모님동의서 (양식) 두원공과대학교",
+  "publisher": "두원공과대학교 (university, not gov)",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "d4663320aa9170416d1a6decc7a2cba4ccb64c1a7ad9732324064c9a7ee500b2",
+  "bytes": 53079,
+  "filters_seen": {
+   "FlateDecode": 13
+  },
+  "notes": "UNSURE: no fonts and no images detected (maybe vector outlines or object streams); license UNSURE. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=0, images=0]"
+ },
+ {
+  "id": "kr-form-16",
+  "path": "corpus/raw/kr-form-16/kr-form-16.pdf",
+  "url": "https://www.ck.ac.kr/wp-content/uploads/2020/06/20200622_070442.pdf",
+  "source_page": "https://www.ck.ac.kr/wp-content/uploads/2020/06/20200622_070442.pdf",
+  "title": "청강문화산업대학교 PDF 20200622_070442",
+  "publisher": "청강문화산업대학교 (university)",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "05a6cc4a996af4d829755c8294deb1fb3ffd9b79b2bcfc7d4f97c62743b9d3d1",
+  "bytes": 61962,
+  "filters_seen": {
+   "FlateDecode": 9
+  },
+  "notes": "born-digital form-like; content unverified; license UNSURE. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=6, images=0]"
+ },
+ {
+  "id": "kr-form-17",
+  "path": "corpus/raw/kr-form-17/kr-form-17.pdf",
+  "url": "https://www.seoul.go.kr/festa/files/2026/02/699d84351ce437.34316780.pdf",
+  "source_page": "https://www.seoul.go.kr/festa/files/2026/02/699d84351ce437.34316780.pdf",
+  "title": "2026 서울국제정원박람회 시민정원해설사 공고/동의서 PDF",
+  "publisher": "서울특별시",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "c4fd41e133922ab3aacb9ee5340b5f6b76548fd51b8af9b727c4b286b5d1971d",
+  "bytes": 239886,
+  "filters_seen": {
+   "DCTDecode": 1,
+   "FlateDecode": 34
+  },
+  "notes": "mixed: 6 images (1 DCT) and no fonts -> likely image-based/scanned form; best scanned candidate. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=0, images=6]"
+ },
+ {
+  "id": "kr-form-20",
+  "path": "corpus/raw/kr-form-20/kr-form-20.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=131663171",
+  "source_page": "https://www.law.go.kr/LSW/flDownload.do?flSeq=131663171",
+  "title": "별지 서식 (law.go.kr flSeq=131663171)",
+  "publisher": "법제처 국가법령정보센터",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "9c434a112a0dc1d1fc4f7f0e0976aeed7ed14ceced2e7b2acfea639c9646c7b8",
+  "bytes": 47821,
+  "filters_seen": {
+   "FlateDecode": 21
+  },
+  "notes": "born-digital form. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=7, images=0]"
+ },
+ {
+  "id": "kr-form-21",
+  "path": "corpus/raw/kr-form-21/kr-form-21.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=160555111",
+  "source_page": "https://www.law.go.kr/LSW/flDownload.do?flSeq=160555111",
+  "title": "별지 서식 (law.go.kr flSeq=160555111)",
+  "publisher": "법제처 국가법령정보센터",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "9300ab7cd8a03ee60c8c0a9d161d26775c41ee3ae50164fa4cbc4b114b00469c",
+  "bytes": 40568,
+  "filters_seen": {
+   "FlateDecode": 8
+  },
+  "notes": "born-digital form. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=6, images=0]"
+ },
+ {
+  "id": "kr-form-22",
+  "path": "corpus/raw/kr-form-22/kr-form-22.pdf",
+  "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=140317685",
+  "source_page": "https://www.law.go.kr/LSW/flDownload.do?flSeq=140317685",
+  "title": "별지 서식 (law.go.kr flSeq=140317685)",
+  "publisher": "법제처 국가법령정보센터",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "a494e0d2c98927fffb1d9777821b099e7a5eb4966d91b4e6f8b8ce0247e3f6f5",
+  "bytes": 73194,
+  "filters_seen": {
+   "FlateDecode": 21
+  },
+  "notes": "born-digital form. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=11, images=0]"
+ },
+ {
+  "id": "kr-form-23",
+  "path": "corpus/raw/kr-form-23/kr-form-23.pdf",
+  "url": "https://grant-documents.thevc.kr/235255_2024%EB%85%84+%EA%B5%AD%EB%82%B4%EC%A0%84%EC%8B%9C%ED%9A%8C+%EC%B0%B8%EA%B0%80%EC%A7%80%EC%9B%90%EC%8B%A0%EC%B2%AD%EC%84%9C.pdf",
+  "source_page": "https://grant-documents.thevc.kr/235255_2024%EB%85%84+%EA%B5%AD%EB%82%B4%EC%A0%84%EC%8B%9C%ED%9A%8C+%EC%B0%B8%EA%B0%80%EC%A7%80%EC%9B%90%EC%8B%A0%EC%B2%AD%EC%84%9C.pdf",
+  "title": "2024년 국내전시회 참가지원신청서 (참가기업 지원사업 참가신청서)",
+  "publisher": "공공 지원사업 공고 (hosted by thevc.kr)",
+  "language": "ko",
+  "why_public": "공개 서식/공고 첨부 (public agency-published form)",
+  "sha256": "4aec850565b59f45851a69aaeb71fb966e9df2bc19cf22023867776559be0d41",
+  "bytes": 281842,
+  "filters_seen": {
+   "FlateDecode": 212
+  },
+  "notes": "born-digital form; hosting site third-party; license UNSURE. Checkbox/작성예시 presence not verified. [approx pages=n/a (object streams), fonts=38, images=0]"
+ },
+ {
+  "id": "kr-ia-03",
+  "path": "corpus/raw/kr-ia-03/kr-ia-03.pdf",
+  "url": "https://archive.org/download/tipstopreventconunse/tipstopreventconunse.pdf",
+  "source_page": "https://archive.org/details/tipstopreventconunse",
+  "title": "Tips to prevent consumer fraud (Korean edition, Illinois Attorney General)",
+  "publisher": "Illinois state agency via Internet Archive",
+  "language": "ko",
+  "why_public": "US state government publication (likely public; license not stated on IA)",
+  "sha256": "54b3bcba83d5fbb18aedcd0c5b559754480e20a3ee3536fe91ba66335954443f",
+  "bytes": 341869,
+  "filters_seen": {
+   "FlateDecode": 16,
+   "JBIG2Decode": 6,
+   "JPXDecode": 12
+  },
+  "notes": "Korean-language text; MRC JBIG2+JPX. NOT a Korean-government document. License UNSURE. [approx pages=n/a (object streams), fonts=5, images=18]"
+ },
+ {
+  "id": "kr-ia-04",
+  "path": "corpus/raw/kr-ia-04/kr-ia-04.pdf",
+  "url": "https://archive.org/download/olderpeopledeser00illi_0/olderpeopledeser00illi_0.pdf",
+  "source_page": "https://archive.org/details/olderpeopledeser00illi_0",
+  "title": "Older people deserve honor and respect ... not abuse (Korean edition, Illinois Dept. on Aging)",
+  "publisher": "Illinois state agency via Internet Archive",
+  "language": "ko",
+  "why_public": "US state government publication (likely public; license not stated on IA)",
+  "sha256": "93b458e7f319b9de5d73e211cf7cb95f3822bd5f0928c6ee47eaf8121ac320fc",
+  "bytes": 371084,
+  "filters_seen": {
+   "FlateDecode": 7,
+   "JBIG2Decode": 6,
+   "JPXDecode": 12
+  },
+  "notes": "Korean-language text; MRC JBIG2+JPX. NOT a Korean-government document. License UNSURE. [approx pages=n/a (object streams), fonts=1, images=18]"
+ },
+ {
+  "id": "oth-ia-01",
+  "path": "corpus/raw/oth-ia-01/oth-ia-01.pdf",
+  "url": "https://archive.org/download/currentindustria19852unit/currentindustria19852unit.pdf",
+  "source_page": "https://archive.org/details/currentindustria19852unit",
+  "title": "Current Industrial Reports ITA-991 Titanium mill products (1985)",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "US Census Bureau publication, public domain",
+  "sha256": "baf8cd28a960093177a7169664b89366e47367629fba5337c30e7de1e55c0ab9",
+  "bytes": 112182,
+  "filters_seen": {
+   "FlateDecode": 2,
+   "JBIG2Decode": 2,
+   "JPXDecode": 4
+  },
+  "notes": "Tables with ruled lines; MRC with text layer. [approx pages=n/a (object streams), fonts=1, images=6]"
+ },
+ {
+  "id": "oth-ia-02",
+  "path": "corpus/raw/oth-ia-02/oth-ia-02.pdf",
+  "url": "https://archive.org/download/currentindustria19882unit/currentindustria19882unit.pdf",
+  "source_page": "https://archive.org/details/currentindustria19882unit",
+  "title": "Current Industrial Reports ITA-991 Titanium mill products (1988)",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "US Census Bureau publication, public domain",
+  "sha256": "cd9441185e3d2d3a698536b3a2f7399c9b985a9b910f3d943240049b66918b45",
+  "bytes": 115139,
+  "filters_seen": {
+   "FlateDecode": 2,
+   "JBIG2Decode": 2,
+   "JPXDecode": 4
+  },
+  "notes": "Tables with ruled lines; MRC with text layer. [approx pages=n/a (object streams), fonts=1, images=6]"
+ },
+ {
+  "id": "oth-ia-03",
+  "path": "corpus/raw/oth-ia-03/oth-ia-03.pdf",
+  "url": "https://archive.org/download/worldscolumbian00worl/worldscolumbian00worl.pdf",
+  "source_page": "https://archive.org/details/worldscolumbian00worl",
+  "title": "World's Columbian Exposition art portfolio",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "public-domain book (1890s)",
+  "sha256": "784bca70352f2e395e36b220d4a7946f59854dd22b9e76906a550be9db366684",
+  "bytes": 1757834,
+  "filters_seen": {
+   "FlateDecode": 39,
+   "JBIG2Decode": 18,
+   "JPXDecode": 36
+  },
+  "notes": "Color illustrations, MRC. [approx pages=18, fonts=5, images=54]"
+ },
+ {
+  "id": "oth-ia-04",
+  "path": "corpus/raw/oth-ia-04/oth-ia-04.pdf",
+  "url": "https://archive.org/download/seiteikachoyjoy00wata/seiteikachoyjoy00wata.pdf",
+  "source_page": "https://archive.org/details/seiteikachoyjoy00wata",
+  "title": "Seitei kacho jo (Watanabe, Japanese woodblock flower-and-bird book)",
+  "publisher": "Internet Archive scan",
+  "language": "ja",
+  "why_public": "public-domain book",
+  "sha256": "5663bc6e2ca64e6fb047dd0b197c24e9447394f1f4ded7b18227b6453d60a068",
+  "bytes": 1842626,
+  "filters_seen": {
+   "FlateDecode": 21,
+   "JBIG2Decode": 19,
+   "JPXDecode": 38
+  },
+  "notes": "Japanese, color woodblock prints; MRC. [approx pages=19, fonts=1, images=57]"
+ },
+ {
+  "id": "oth-ia-05",
+  "path": "corpus/raw/oth-ia-05/oth-ia-05.pdf",
+  "url": "https://archive.org/download/fairbanksscales00etfa/fairbanksscales00etfa.pdf",
+  "source_page": "https://archive.org/details/fairbanksscales00etfa",
+  "title": "Fairbanks' scales, the world's standard",
+  "publisher": "Internet Archive scan",
+  "language": "en",
+  "why_public": "public-domain trade catalog (pre-1930)",
+  "sha256": "89c056fb4fbde5781e68881ecab7c3b03dbd970588a350b5ea0d8e5f06d82a7c",
+  "bytes": 1472227,
+  "filters_seen": {
+   "FlateDecode": 50,
+   "JBIG2Decode": 24,
+   "JPXDecode": 48
+  },
+  "notes": "Engravings and tables; MRC. [approx pages=24, fonts=5, images=72]"
+ },
+ {
+  "id": "us-cia-01",
+  "path": "corpus/raw/us-cia-01/us-cia-01.pdf",
+  "url": "https://archive.org/download/CIA-RDP96-00787R000500330001-2/CIA-RDP96-00787R000500330001-2.pdf",
+  "source_page": "https://archive.org/details/CIA-RDP96-00787R000500330001-2",
+  "title": "CIA Reading Room (CREST) document CIA-RDP96-00787R000500330001-2",
+  "publisher": "CIA via Internet Archive mirror",
+  "language": "en",
+  "why_public": "US federal government work (public domain); declassified CIA CREST",
+  "sha256": "75157af477a835baa6cc7f66dc938eb4d72b400512118e718ce4b9eff2758ffd",
+  "bytes": 319464,
+  "filters_seen": {
+   "JBIG2Decode": 8
+  },
+  "notes": "Typewritten scan with release stamps; 1-bit JBIG2; no text layer. [approx pages=1, fonts=0, images=8]"
+ },
+ {
+  "id": "us-cia-02",
+  "path": "corpus/raw/us-cia-02/us-cia-02.pdf",
+  "url": "https://archive.org/download/CIA-RDP80M00596A000400010001-1/CIA-RDP80M00596A000400010001-1.pdf",
+  "source_page": "https://archive.org/details/CIA-RDP80M00596A000400010001-1",
+  "title": "CIA Reading Room (CREST) document CIA-RDP80M00596A000400010001-1",
+  "publisher": "CIA via Internet Archive mirror",
+  "language": "en",
+  "why_public": "US federal government work (public domain); declassified CIA CREST",
+  "sha256": "ec7f38e44691f33437d56968d466eba2a0fc68eb51ffdae79e9d9c0716f12733",
+  "bytes": 269734,
+  "filters_seen": {
+   "CCITTFaxDecode": 7,
+   "FlateDecode": 7
+  },
+  "notes": "Typewritten scan with release stamps; 1-bit CCITT G4; no text layer. [approx pages=7, fonts=0, images=7]"
+ },
+ {
+  "id": "us-cia-03",
+  "path": "corpus/raw/us-cia-03/us-cia-03.pdf",
+  "url": "https://archive.org/download/CIA-RDP80-01237A000100010034-8/CIA-RDP80-01237A000100010034-8.pdf",
+  "source_page": "https://archive.org/details/CIA-RDP80-01237A000100010034-8",
+  "title": "CIA Reading Room (CREST) document CIA-RDP80-01237A000100010034-8",
+  "publisher": "CIA via Internet Archive mirror",
+  "language": "en",
+  "why_public": "US federal government work (public domain); declassified CIA CREST",
+  "sha256": "18401f15949b57327ce00196a2e513b3ef2db19e0a239406b0a839d7fd7d7148",
+  "bytes": 437743,
+  "filters_seen": {
+   "CCITTFaxDecode": 6,
+   "FlateDecode": 6
+  },
+  "notes": "Typewritten scan with release stamps; 1-bit CCITT G4; no text layer. [approx pages=6, fonts=0, images=6]"
+ },
+ {
+  "id": "us-cia-04",
+  "path": "corpus/raw/us-cia-04/us-cia-04.pdf",
+  "url": "https://archive.org/download/CIA-RDP79B01737A001500040004-1/CIA-RDP79B01737A001500040004-1.pdf",
+  "source_page": "https://archive.org/details/CIA-RDP79B01737A001500040004-1",
+  "title": "CIA Reading Room (CREST) document CIA-RDP79B01737A001500040004-1",
+  "publisher": "CIA via Internet Archive mirror",
+  "language": "en",
+  "why_public": "US federal government work (public domain); declassified CIA CREST",
+  "sha256": "5924dc6f9b69b1773a2674118ddc462dbd93e6d337151913706bc5b8870c4489",
+  "bytes": 116587,
+  "filters_seen": {
+   "CCITTFaxDecode": 3,
+   "FlateDecode": 3
+  },
+  "notes": "Typewritten scan with release stamps; 1-bit CCITT G4; no text layer. [approx pages=3, fonts=0, images=3]"
+ },
+ {
+  "id": "us-cia-05",
+  "path": "corpus/raw/us-cia-05/us-cia-05.pdf",
+  "url": "https://archive.org/download/CIA-RDP75-00793R000100260006-5/CIA-RDP75-00793R000100260006-5.pdf",
+  "source_page": "https://archive.org/details/CIA-RDP75-00793R000100260006-5",
+  "title": "CIA Reading Room (CREST) document CIA-RDP75-00793R000100260006-5",
+  "publisher": "CIA via Internet Archive mirror",
+  "language": "en",
+  "why_public": "US federal government work (public domain); declassified CIA CREST",
+  "sha256": "99b57bd4b9a2c3e8402dbbcddfdc09bb1b22dd152bda494ab313ac61e66160c2",
+  "bytes": 193333,
+  "filters_seen": {
+   "CCITTFaxDecode": 4,
+   "FlateDecode": 4
+  },
+  "notes": "Typewritten scan with release stamps; 1-bit CCITT G4; no text layer. [approx pages=4, fonts=0, images=4]"
+ },
+ {
+  "id": "us-cia-06",
+  "path": "corpus/raw/us-cia-06/us-cia-06.pdf",
+  "url": "https://archive.org/download/CIA-RDP82-00457R006300400004-8/CIA-RDP82-00457R006300400004-8.pdf",
+  "source_page": "https://archive.org/details/CIA-RDP82-00457R006300400004-8",
+  "title": "CIA Reading Room (CREST) document CIA-RDP82-00457R006300400004-8",
+  "publisher": "CIA via Internet Archive mirror",
+  "language": "en",
+  "why_public": "US federal government work (public domain); declassified CIA CREST",
+  "sha256": "a8ef6ab3b288f44695043fc71785a6b8315d200caffa8bb6ce497798a7e61ea1",
+  "bytes": 89243,
+  "filters_seen": {
+   "CCITTFaxDecode": 1,
+   "FlateDecode": 1
+  },
+  "notes": "Typewritten scan with release stamps; 1-bit CCITT G4; no text layer. [approx pages=1, fonts=0, images=1]"
+ },
+ {
+  "id": "us-cia-07",
+  "path": "corpus/raw/us-cia-07/us-cia-07.pdf",
+  "url": "https://archive.org/download/CIA-RDP83-00415R005700140001-2/CIA-RDP83-00415R005700140001-2.pdf",
+  "source_page": "https://archive.org/details/CIA-RDP83-00415R005700140001-2",
+  "title": "CIA Reading Room (CREST) document CIA-RDP83-00415R005700140001-2",
+  "publisher": "CIA via Internet Archive mirror",
+  "language": "en",
+  "why_public": "US federal government work (public domain); declassified CIA CREST",
+  "sha256": "1a8106d1a3b651ef1593e1c7957d9ab8b2291cbbdcc79b3043ad5901980363d5",
+  "bytes": 61544,
+  "filters_seen": {
+   "CCITTFaxDecode": 2,
+   "FlateDecode": 2
+  },
+  "notes": "Typewritten scan with release stamps; 1-bit CCITT G4; no text layer. [approx pages=2, fonts=0, images=2]"
+ },
+ {
+  "id": "us-ia-01",
+  "path": "corpus/raw/us-ia-01/us-ia-01.pdf",
+  "url": "https://archive.org/download/CIAMemoTheIsraeliAttackOnTheUSSLiberty/CIAMemoTheIsraeliAttackOnTheUSSLiberty.pdf",
+  "source_page": "https://archive.org/details/CIAMemoTheIsraeliAttackOnTheUSSLiberty",
+  "title": "CIA Memo: The Israeli Attack on the USS Liberty",
+  "publisher": "Internet Archive scan of US government publication",
+  "language": "en",
+  "why_public": "US federal government (CIA) document, public domain",
+  "sha256": "f1bb26706834c555fb8c393fb0cb025815c72ba912c48f89eb35be2719a56677",
+  "bytes": 383583,
+  "filters_seen": {
+   "FlateDecode": 31
+  },
+  "notes": "Image-only (Flate images) pages. [approx pages=15, fonts=2, images=15]"
+ },
+ {
+  "id": "us-ia-02",
+  "path": "corpus/raw/us-ia-02/us-ia-02.pdf",
+  "url": "https://archive.org/download/GuideForPlanningTheLocalVictoryGardenProgram/GuideForPlanningTheLocalVictoryGardenProgram.pdf",
+  "source_page": "https://archive.org/details/GuideForPlanningTheLocalVictoryGardenProgram",
+  "title": "Guide for Planning the Local Victory Garden Program (USDA, WWII)",
+  "publisher": "Internet Archive scan of US government publication",
+  "language": "en",
+  "why_public": "US federal government publication, public domain",
+  "sha256": "3a635faf06434d405ad4e4d12abe0a3c30952e63ed9b96de4e7d1ee7f9fe26ad",
+  "bytes": 2638018,
+  "filters_seen": {
+   "DCTDecode": 15,
+   "FlateDecode": 31
+  },
+  "notes": "DCT page images; illustrated. [approx pages=15, fonts=0, images=15]"
+ },
+ {
+  "id": "us-ia-03",
+  "path": "corpus/raw/us-ia-03/us-ia-03.pdf",
+  "url": "https://archive.org/download/CAT31307986/CAT31307986.pdf",
+  "source_page": "https://archive.org/details/CAT31307986",
+  "title": "Foods to choose for Vitamin G (USDA)",
+  "publisher": "Internet Archive scan of US government publication",
+  "language": "en",
+  "why_public": "US federal government publication, public domain",
+  "sha256": "0df4622bc41fb1e3d40d23517fb376f812975109375dd63d6f7526a18af7f855",
+  "bytes": 222623,
+  "filters_seen": {
+   "FlateDecode": 5,
+   "JBIG2Decode": 4,
+   "JPXDecode": 8
+  },
+  "notes": "MRC JBIG2+JPX, OCR text layer. [approx pages=n/a (object streams), fonts=1, images=12]"
+ },
+ {
+  "id": "us-ia-04",
+  "path": "corpus/raw/us-ia-04/us-ia-04.pdf",
+  "url": "https://archive.org/download/jobsharingforfed020507mbp/jobsharingforfed020507mbp.pdf",
+  "source_page": "https://archive.org/details/jobsharingforfed020507mbp",
+  "title": "Job Sharing for Federal Employees",
+  "publisher": "Internet Archive scan of US government publication",
+  "language": "en",
+  "why_public": "US federal government publication, public domain",
+  "sha256": "ab606a9d374b49f00f081ed2cfd7e38bec8564936552eefdb96cc1599815be93",
+  "bytes": 511535,
+  "filters_seen": {
+   "FlateDecode": 47,
+   "JBIG2Decode": 23
+  },
+  "notes": "JBIG2 pages, OCR text layer; likely tables/forms. [approx pages=23, fonts=1, images=23]"
+ },
+ {
+  "id": "us-ia-05",
+  "path": "corpus/raw/us-ia-05/us-ia-05.pdf",
+  "url": "https://archive.org/download/TM9-1215/TM9-1215.pdf",
+  "source_page": "https://archive.org/details/TM9-1215",
+  "title": "TM 9-1215 Ordnance Maintenance: Thompson Submachine Gun",
+  "publisher": "Internet Archive scan of US government publication",
+  "language": "en",
+  "why_public": "US Army technical manual, public domain",
+  "sha256": "97df630f2a460ff8452c626819e72cfc4aef63f4dd456614de10bbc7ca9c03ed",
+  "bytes": 1435122,
+  "filters_seen": {
+   "FlateDecode": 14
+  },
+  "notes": "Flate page images, no text layer; diagrams. [approx pages=15, fonts=0, images=14]"
+ },
+ {
+  "id": "us-ia-06",
+  "path": "corpus/raw/us-ia-06/us-ia-06.pdf",
+  "url": "https://archive.org/download/treatywithhaiti00pomegoog/treatywithhaiti00pomegoog.pdf",
+  "source_page": "https://archive.org/details/treatywithhaiti00pomegoog",
+  "title": "Treaty with Haiti (US-Haiti)",
+  "publisher": "Internet Archive scan of US government publication",
+  "language": "en",
+  "why_public": "US treaty text, public domain",
+  "sha256": "515e13635ab0d9bdba0d6638eb798b9741700df0fedeedad7ec5bffb9aa2b128",
+  "bytes": 722202,
+  "filters_seen": {
+   "FlateDecode": 21,
+   "JBIG2Decode": 16,
+   "JPXDecode": 5
+  },
+  "notes": "Google-scanned pipeline; JBIG2+JPX with text layer. [approx pages=21, fonts=4, images=21]"
+ },
+ {
+  "id": "us-nara-jfk-01",
+  "path": "corpus/raw/us-nara-jfk-01/us-nara-jfk-01.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/104-10006-10247.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 104-10006-10247.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "52f91b8250ed8b825a867774ea5edf55d64f6fb6f6a2097f04b4a9034a8a3555",
+  "bytes": 298691,
+  "filters_seen": {
+   "FlateDecode": 3
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=3, fonts=0, images=3]"
+ },
+ {
+  "id": "us-nara-jfk-02",
+  "path": "corpus/raw/us-nara-jfk-02/us-nara-jfk-02.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/104-10059-10218.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 104-10059-10218.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "0f03fd0c9377c36b7a160afa3cb9e77f9812f794ea03ffb53ae4af3a3b1de1b9",
+  "bytes": 382492,
+  "filters_seen": {
+   "FlateDecode": 4
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=4, fonts=0, images=4]"
+ },
+ {
+  "id": "us-nara-jfk-03",
+  "path": "corpus/raw/us-nara-jfk-03/us-nara-jfk-03.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/124-10163-10134.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 124-10163-10134.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "07d4d3dadd460d5327d5027a468c36577ca406500fbb2fcec746e21b476ad8fc",
+  "bytes": 199973,
+  "filters_seen": {
+   "FlateDecode": 3
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=3, fonts=0, images=3]"
+ },
+ {
+  "id": "us-nara-jfk-05",
+  "path": "corpus/raw/us-nara-jfk-05/us-nara-jfk-05.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/144-10001-10059.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 144-10001-10059.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "7e7e69aa1c12418c53a577b3b225eef81d35e5f9d8df7de52042440e73f75e5b",
+  "bytes": 1715801,
+  "filters_seen": {
+   "DCTDecode": 3,
+   "FlateDecode": 9
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=3, fonts=1, images=3]"
+ },
+ {
+  "id": "us-nara-jfk-06",
+  "path": "corpus/raw/us-nara-jfk-06/us-nara-jfk-06.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/144-10001-10095.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 144-10001-10095.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "37b9a337fdca91e4668e213b4705febfd5a752f9540201a8161156bb9db88ec7",
+  "bytes": 1769255,
+  "filters_seen": {
+   "DCTDecode": 2,
+   "FlateDecode": 6
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=2, fonts=1, images=2]"
+ },
+ {
+  "id": "us-nara-jfk-07",
+  "path": "corpus/raw/us-nara-jfk-07/us-nara-jfk-07.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/157-10002-10150.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 157-10002-10150.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "3024ca2db63c809b15b17e765cef72013752fb54f1f8824996a016f094cf7a47",
+  "bytes": 1669791,
+  "filters_seen": {
+   "FlateDecode": 18
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=18, fonts=0, images=18]"
+ },
+ {
+  "id": "us-nara-jfk-08",
+  "path": "corpus/raw/us-nara-jfk-08/us-nara-jfk-08.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/157-10011-10048.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 157-10011-10048.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "69cc7fef9c91d9dca81d9dea94669b0d69fc03c3d6505743e7b6882d4c84371f",
+  "bytes": 3427136,
+  "filters_seen": {
+   "FlateDecode": 31
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=31, fonts=0, images=31]"
+ },
+ {
+  "id": "us-nara-jfk-09",
+  "path": "corpus/raw/us-nara-jfk-09/us-nara-jfk-09.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/176-10033-10151.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 176-10033-10151.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "2a883094e5d94fb4bd5ab23de8b41a4ca93da59d8b4ef4ac910bc1eda7ed5bcc",
+  "bytes": 518522,
+  "filters_seen": {
+   "FlateDecode": 6
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=6, fonts=0, images=6]"
+ },
+ {
+  "id": "us-nara-jfk-10",
+  "path": "corpus/raw/us-nara-jfk-10/us-nara-jfk-10.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/176-10036-10142.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 176-10036-10142.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "2126cd41ea040838e86d083883d5817155317ecc926d9befdf0459e7f5be7f61",
+  "bytes": 379964,
+  "filters_seen": {
+   "FlateDecode": 5
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=5, fonts=0, images=5]"
+ },
+ {
+  "id": "us-nara-jfk-11",
+  "path": "corpus/raw/us-nara-jfk-11/us-nara-jfk-11.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/180-10060-10444.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 180-10060-10444.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "414264b77b8f6c33a2ee946372a15a4132f13e21f1c3826286e367259b98698e",
+  "bytes": 305961,
+  "filters_seen": {
+   "CCITTFaxDecode": 7
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=n/a (object streams), fonts=0, images=7]"
+ },
+ {
+  "id": "us-nara-jfk-12",
+  "path": "corpus/raw/us-nara-jfk-12/us-nara-jfk-12.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/180-10060-10489.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 180-10060-10489.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "5e2660f10ce8962f8b9a3440d19d06035820c13da6e48f061ad78e0867a96305",
+  "bytes": 905895,
+  "filters_seen": {
+   "CCITTFaxDecode": 14
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=n/a (object streams), fonts=0, images=14]"
+ },
+ {
+  "id": "us-nara-jfk-14",
+  "path": "corpus/raw/us-nara-jfk-14/us-nara-jfk-14.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/194-10004-10354.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 194-10004-10354.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "bb3537eeec7dae8a0cc9cc2cb681c818b6ee23353018ae79710cbce6944604c1",
+  "bytes": 65001,
+  "filters_seen": {
+   "CCITTFaxDecode": 2
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=n/a (object streams), fonts=0, images=2]"
+ },
+ {
+  "id": "us-nara-jfk-15",
+  "path": "corpus/raw/us-nara-jfk-15/us-nara-jfk-15.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/135-10001-10253.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 135-10001-10253.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "4c7f69729cc049ba5c5459411ee64d9eeb026e79bc015b9a2cd002f323549d77",
+  "bytes": 1421063,
+  "filters_seen": {
+   "CCITTFaxDecode": 23
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=n/a (object streams), fonts=0, images=23]"
+ },
+ {
+  "id": "us-nara-jfk-16",
+  "path": "corpus/raw/us-nara-jfk-16/us-nara-jfk-16.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/178-10003-10090.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 178-10003-10090.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "737b691561f61b4197a5e79081105a0d84c65587250f5f71ec4d44d2b54b5a6a",
+  "bytes": 240793,
+  "filters_seen": {
+   "FlateDecode": 6
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=6, fonts=0, images=6]"
+ },
+ {
+  "id": "us-nara-jfk-17",
+  "path": "corpus/raw/us-nara-jfk-17/us-nara-jfk-17.pdf",
+  "url": "https://www.archives.gov/files/research/jfk/releases/2025/0318/206-10001-10006.pdf",
+  "source_page": "https://www.archives.gov/research/jfk/release-2025",
+  "title": "NARA JFK Assassination Records 2025 release: 206-10001-10006.pdf",
+  "publisher": "US National Archives (NARA)",
+  "language": "en",
+  "why_public": "US federal government records (public domain)",
+  "sha256": "840a35c4502bb3f9a0d73542662dd066aaf6e8c948e0bf1ca65572dee54d07ba",
+  "bytes": 2070429,
+  "filters_seen": {
+   "CCITTFaxDecode": 9
+  },
+  "notes": "Scanned page images (one image per page, no OCR text layer unless noted); CIA/FBI/other agency records with stamps and typewritten text. [approx pages=n/a (object streams), fonts=0, images=9]"
+ },
+ {
+  "id": "us-nasa-01",
+  "path": "corpus/raw/us-nasa-01/us-nasa-01.pdf",
+  "url": "https://ntrs.nasa.gov/api/citations/19650020588/downloads/19650020588.pdf",
+  "source_page": "https://ntrs.nasa.gov/citations/19650020588",
+  "title": "NASA technical report NTRS 19650020588",
+  "publisher": "NASA",
+  "language": "en",
+  "why_public": "US federal government work (NASA NTRS, public use permitted)",
+  "sha256": "28713c5fcad722892416993f3775dcc9ef6e9ff443c83f6a88484b64a4b82f5b",
+  "bytes": 4049263,
+  "filters_seen": {
+   "CCITTFaxDecode": 23,
+   "FlateDecode": 26
+  },
+  "notes": "CCITT G4 page scans with a few DCT figure images; has OCR text layer. Pages >30 for 03/04. [approx pages=24, fonts=3, images=24]"
+ },
+ {
+  "id": "us-nasa-03",
+  "path": "corpus/raw/us-nasa-03/us-nasa-03.pdf",
+  "url": "https://ntrs.nasa.gov/api/citations/19630002613/downloads/19630002613.pdf",
+  "source_page": "https://ntrs.nasa.gov/citations/19630002613",
+  "title": "NASA technical report NTRS 19630002613",
+  "publisher": "NASA",
+  "language": "en",
+  "why_public": "US federal government work (NASA NTRS, public use permitted)",
+  "sha256": "2e121778e057f602f4934b4d75c5c3ee4762272972266392742b3bdf3d2576df",
+  "bytes": 2939247,
+  "filters_seen": {
+   "CCITTFaxDecode": 46,
+   "DCTDecode": 3,
+   "FlateDecode": 56
+  },
+  "notes": "CCITT G4 page scans with a few DCT figure images; no text layer. Pages >30 for 03/04. [approx pages=49, fonts=0, images=49]"
+ },
+ {
+  "id": "us-nasa-04",
+  "path": "corpus/raw/us-nasa-04/us-nasa-04.pdf",
+  "url": "https://ntrs.nasa.gov/api/citations/19620003758/downloads/19620003758.pdf",
+  "source_page": "https://ntrs.nasa.gov/citations/19620003758",
+  "title": "NASA technical report NTRS 19620003758",
+  "publisher": "NASA",
+  "language": "en",
+  "why_public": "US federal government work (NASA NTRS, public use permitted)",
+  "sha256": "d71d39346650a6558cb1c03cdae5585b67d7524b294449ccb33a0a4f6d863b6c",
+  "bytes": 3258134,
+  "filters_seen": {
+   "CCITTFaxDecode": 46,
+   "DCTDecode": 4,
+   "FlateDecode": 153
+  },
+  "notes": "CCITT G4 page scans with a few DCT figure images; no text layer. Pages >30 for 03/04. [approx pages=50, fonts=0, images=50]"
+ },
+ {
+  "id": "us-nasa-05",
+  "path": "corpus/raw/us-nasa-05/us-nasa-05.pdf",
+  "url": "https://ntrs.nasa.gov/api/citations/19660029075/downloads/19660029075.pdf",
+  "source_page": "https://ntrs.nasa.gov/citations/19660029075",
+  "title": "NASA technical report NTRS 19660029075",
+  "publisher": "NASA",
+  "language": "en",
+  "why_public": "US federal government work (NASA NTRS, public use permitted)",
+  "sha256": "3c134eaa50f06a0d1da4f351205e3e218c14ad215818dc98244080b11dc19c32",
+  "bytes": 7329977,
+  "filters_seen": {
+   "CCITTFaxDecode": 19,
+   "FlateDecode": 33
+  },
+  "notes": "CCITT G4 page scans with a few DCT figure images; has OCR text layer. Pages >30 for 03/04. [approx pages=22, fonts=4, images=22]"
+ }
+]

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pdf-patch</title>
+<style>
+  :root { --bg:#f4f4f2; --panel:#fff; --ink:#1d1d1f; --muted:#6b6b70; --accent:#2563eb; --cell:#16a34a; --gap:#2563eb; --line:#a21caf; --box:#ea580c; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; background:var(--bg); color:var(--ink); }
+  header { position:sticky; top:0; z-index:5; display:flex; gap:12px; align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid #ddd; }
+  header h1 { font-size:15px; margin:0 8px 0 0; }
+  header .sp { flex:1; }
+  button { font:inherit; padding:6px 12px; border:1px solid #ccc; border-radius:6px; background:#fff; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  #status { color:var(--muted); font-size:13px; }
+  main { display:flex; flex-direction:column; align-items:center; gap:18px; padding:18px 16px 60px; }
+  .page { position:relative; background:#fff; box-shadow:0 1px 4px rgba(0,0,0,.15); width:min(900px, 100%); }
+  .page img { display:block; width:100%; height:auto; user-select:none; }
+  .f { position:absolute; border:1.5px solid; border-radius:2px; cursor:text; background:rgba(37,99,235,.04); }
+  .f.cell { border-color:var(--cell); } .f.gap { border-color:var(--gap); } .f.underline, .f.free { border-color:var(--line); }
+  .f.checkbox { border-color:var(--box); cursor:pointer; }
+  .f.filled { background:transparent; border-style:dashed; opacity:.55; }
+  .hide-fields .f { border-color:transparent !important; background:transparent; }
+  .editor { position:absolute; z-index:4; display:flex; gap:8px; align-items:center; padding:4px 6px; border:2px solid var(--accent); border-radius:6px; background:#fff; box-shadow:0 2px 8px rgba(0,0,0,.15); }
+  .editor input[type=text] { font-size:15px; padding:2px 4px; border:1px solid #ccc; border-radius:4px; min-width:140px; flex:1; }
+  .editor label { font-size:12px; color:var(--muted); white-space:nowrap; }
+  .hint { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>pdf-patch</h1>
+  <span class="hint">칸을 눌러 입력 · 체크박스는 눌러서 선택 · 빈 곳을 누르면 자유 입력</span>
+  <span class="sp"></span>
+  <span id="status">불러오는 중…</span>
+  <button id="toggle">칸 표시 끄기</button>
+  <button id="save" class="primary">저장</button>
+</header>
+<main id="pages"></main>
+<script>
+const token = new URLSearchParams(location.search).get("t");
+const H = { "X-Token": token, "Content-Type": "application/json" };
+let info = null, editor = null;
+
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: "POST", headers: H, body: JSON.stringify(body) } : { headers: H });
+  const j = await r.json();
+  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+  return j;
+}
+const status = (t) => document.getElementById("status").textContent = t;
+
+function pageEl(p) { return document.querySelector(`.page[data-p="${p}"]`); }
+function pct(v, total) { return (100 * v / total) + "%"; }
+
+function placeField(f) {
+  const [w, h] = info.sizes[f.page - 1];
+  const el = document.createElement("div");
+  el.className = `f ${f.kind}` + (info.values[f.id] ? " filled" : "");
+  el.dataset.id = f.id;
+  el.title = `${f.label || f.id} (${f.kind})`;
+  Object.assign(el.style, { left: pct(f.rect[0], w), top: pct(f.rect[1], h), width: pct(f.rect[2] - f.rect[0], w), height: pct(f.rect[3] - f.rect[1], h) });
+  el.addEventListener("click", (e) => { e.stopPropagation(); f.kind === "checkbox" ? toggle(f) : edit(f); });
+  pageEl(f.page).appendChild(el);
+}
+
+function render() {
+  const root = document.getElementById("pages");
+  root.innerHTML = "";
+  for (let p = 1; p <= info.pages; p++) {
+    const d = document.createElement("div");
+    d.className = "page"; d.dataset.p = p;
+    const img = document.createElement("img");
+    img.src = `/api/page/${p}?t=${token}&v=${info.version}`;
+    img.alt = `page ${p}`;
+    d.appendChild(img);
+    d.addEventListener("click", (e) => freeClick(e, p));
+    root.appendChild(d);
+  }
+  info.fields.forEach(placeField);
+}
+
+function refreshImages() {
+  document.querySelectorAll(".page img").forEach((img, i) => img.src = `/api/page/${i + 1}?t=${token}&v=${info.version}`);
+  document.querySelectorAll(".f").forEach((el) => el.classList.toggle("filled", !!info.values[el.dataset.id]));
+}
+
+async function setValue(f, value, erase = false) {
+  status("적용 중…");
+  try {
+    const r = await api("/api/value", { id: f.id, value, erase });
+    info.version = r.version;
+    if (value || erase) info.values[f.id] = value; else delete info.values[f.id];
+    info.erase = (info.erase || []).filter((x) => x !== f.id).concat(erase ? [f.id] : []);
+    refreshImages();
+    const last = (r.report || []).find((x) => x.field === f.id);
+    status(last && last.font ? `${f.label || f.id}: ${last.font}${last.font_exact ? "" : " (대체 서체)"}` : "완료");
+  } catch (e) { status("오류: " + e.message); }
+}
+
+function toggle(f) { setValue(f, info.values[f.id] ? "" : "v"); }
+
+function edit(f) {
+  closeEditor();
+  const [w, h] = info.sizes[f.page - 1];
+  const page = pageEl(f.page);
+  const box = document.createElement("div");
+  box.className = "editor";
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.value = info.values[f.id] || "";
+  inp.placeholder = f.label || "";
+  const lab = document.createElement("label");
+  const chk = document.createElement("input");
+  chk.type = "checkbox";
+  chk.checked = (info.erase || []).includes(f.id);
+  lab.append(chk, " 기존 글자 지우고 쓰기");
+  lab.title = "스캔본에서 칸 안의 기존 글자(본인 기재, 작성 예시)를 지운 뒤 씁니다. 값을 비우면 지우기만 합니다.";
+  box.append(inp, lab);
+  Object.assign(box.style, { left: pct(f.rect[0], w), top: `calc(${pct(f.rect[3], h)} + 2px)`, minWidth: `max(260px, ${pct(f.rect[2] - f.rect[0], w)})` });
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { const v = inp.value, er = chk.checked; closeEditor(); setValue(f, v, er); }
+    if (e.key === "Escape") closeEditor();
+  });
+  box.addEventListener("click", (e) => e.stopPropagation());
+  page.appendChild(box); inp.focus(); editor = box;
+}
+function closeEditor() { if (editor) { editor.remove(); editor = null; } }
+
+async function freeClick(e, p) {
+  if (e.target.tagName !== "IMG") return;
+  const rect = e.target.getBoundingClientRect();
+  const [w, h] = info.sizes[p - 1];
+  const x = (e.clientX - rect.left) / rect.width * w, y = (e.clientY - rect.top) / rect.height * h;
+  try {
+    const f = await api("/api/free", { page: p, x, y });
+    info.fields.push(f); placeField(f); edit(f);
+  } catch (err) { status("오류: " + err.message); }
+}
+
+document.getElementById("toggle").onclick = (e) => {
+  const on = document.body.classList.toggle("hide-fields");
+  e.target.textContent = on ? "칸 표시 켜기" : "칸 표시 끄기";
+};
+document.getElementById("save").onclick = async () => {
+  try { const r = await api("/api/save", {}); status("저장됨: " + r.saved); } catch (e) { status("오류: " + e.message); }
+};
+
+api("/api/info").then((j) => { info = j; render(); status(`칸 ${info.fields.length}개 · 출력: ${info.out}`); })
+  .catch((e) => status("오류: " + e.message));
+</script>
+</body>
+</html>

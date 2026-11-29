@@ -1,0 +1,166 @@
+"""pdf-patch command line."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+import pymupdf
+
+from . import inspector
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    s = inspector.survey(args.pdf, max_pages=args.max_pages)
+    if args.json:
+        json.dump(s, sys.stdout, ensure_ascii=False, indent=1, default=str)
+        print()
+        return 0
+    summ = inspector.summarize(s)
+    print(f"{s['file']}: {s['pages']} page(s), producer={summ['producer']!r}")
+    flags = [k for k in ("encrypted", "signed") if summ[k]]
+    if s.get("repaired"):
+        flags.append("repaired")
+    if flags:
+        print("  flags:", ", ".join(flags))
+    for p in s["page_list"][: args.show_pages]:
+        imgs = ", ".join(
+            f"{'+'.join(im['filters']) or 'raw'} {im['bpc']}bpc{' mask' if im['imagemask'] else ''} {im['width']}x{im['height']} @{min(im['dpi']):.0f}dpi"
+            for im in p["images"][:3]
+        )
+        extra = f" (+{p['n_images'] - 3} more)" if p["n_images"] > 3 else ""
+        print(f"  p{p['page'] + 1}: {p['kind']:<22} rot={p['rotation']:<3} vis={p['visible_chars']:<5} hidden={p['hidden_chars']:<5}{'/'.join(p['hidden_kinds'])} imgs: {imgs}{extra}")
+    if s.get("fonts"):
+        for f in s["fonts"][:8]:
+            print(f"  font {f.get('basefont')}: embedded={f.get('embedded')} digits={f.get('digits', '-')!r}")
+    return 0
+
+
+def _cmd_region(args: argparse.Namespace) -> int:
+    doc = pymupdf.open(args.pdf)
+    page = doc[args.page - 1]
+    info = inspector.classify_region(doc, page, pymupdf.Rect(*args.rect))
+    from dataclasses import asdict
+
+    json.dump(asdict(info), sys.stdout, ensure_ascii=False, indent=1, default=str)
+    print()
+    return 0
+
+
+def _cmd_fields(args: argparse.Namespace) -> int:
+    from . import fields as fl
+
+    doc = pymupdf.open(args.pdf)
+    pages = range(doc.page_count) if not args.page else [args.page - 1]
+    allf = []
+    for pno in pages:
+        fs = fl.detect_fields(doc, pno)
+        allf.extend(fs)
+        if args.preview:
+            out = args.preview if len(pages) == 1 else args.preview.replace(".png", f"-p{pno + 1}.png")
+            fl.preview(doc, pno, fs, out)
+    data = [f.to_dict() for f in allf]
+    if args.output:
+        with open(args.output, "w") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+    else:
+        for f in allf:
+            st = f.style
+            print(f"{f.id:<9} {f.kind:<9} {f.label[:10]:<10} rect={[round(v) for v in f.rect]} "
+                  f"font={st.get('font_name', '')[:14]!r} size={st.get('size_pt')} class={st.get('font_class')}")
+    return 0
+
+
+def _cmd_fill(args: argparse.Namespace) -> int:
+    from . import fill as fl
+
+    values: dict[str, str] = {}
+    if args.values:
+        with open(args.values) as fh:
+            values.update(json.load(fh))
+    for kv in args.set or []:
+        k, _, v = kv.partition("=")
+        values[k] = v
+    erase = set(args.erase or [])
+    for k in erase:
+        values.setdefault(k, "")
+    if not values:
+        print("nothing to fill: use --set LABEL_OR_ID=VALUE or --values file.json", file=sys.stderr)
+        return 2
+    report = fl.fill(args.pdf, args.output, values, erase=erase)
+    for r in report:
+        print(f"{r['field']:<9} {r['label'][:10]:<10} {r.get('mode', r.get('skipped', '')):<12} "
+              f"font={r['font']}{'' if r['font_exact'] else ' (fallback)'} size={r.get('size')}")
+    print(f"-> {args.output} (original kept as previous revision)")
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from . import ui
+
+    out = args.output or args.pdf[:-4] + ".filled.pdf"
+    ui.serve(args.pdf, out, open_browser=not args.no_browser)
+    return 0
+
+
+def _cmd_edit(args: argparse.Namespace) -> int:
+    from .native_edit import edit_text
+
+    try:
+        report = edit_text(args.pdf, args.output, args.page, args.rect, args.text, align=args.align)
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"edit failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="pdf-patch")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("inspect", help="survey PDF structure (scan / OCR layer / native text)")
+    a.add_argument("pdf")
+    a.add_argument("--json", action="store_true")
+    a.add_argument("--max-pages", type=int, default=300)
+    a.add_argument("--show-pages", type=int, default=5)
+    a.set_defaults(func=_cmd_inspect)
+    r = sub.add_parser("region", help="classify which edit route applies to a region")
+    r.add_argument("pdf")
+    r.add_argument("--page", type=int, default=1)
+    r.add_argument("--rect", type=float, nargs=4, required=True, metavar=("X0", "Y0", "X1", "Y1"))
+    r.set_defaults(func=_cmd_region)
+    fd = sub.add_parser("fields", help="detect fillable fields (cells, gaps, underlines, checkboxes)")
+    fd.add_argument("pdf")
+    fd.add_argument("--page", type=int, default=0)
+    fd.add_argument("-o", "--output", help="write fields JSON")
+    fd.add_argument("--preview", help="write a PNG with detected fields drawn")
+    fd.set_defaults(func=_cmd_fields)
+    fi = sub.add_parser("fill", help="type values into fields (by label or field id)")
+    fi.add_argument("pdf")
+    fi.add_argument("-o", "--output", required=True)
+    fi.add_argument("--set", action="append", metavar="LABEL_OR_ID=VALUE")
+    fi.add_argument("--values", help="JSON object {label_or_id: value}")
+    fi.add_argument("--erase", action="append", metavar="LABEL_OR_ID",
+                    help="scanned pages: clear existing ink in this field first (own entry / guide text); "
+                         "without a value it only erases")
+    fi.set_defaults(func=_cmd_fill)
+    ed = sub.add_parser("edit", help="replace existing visible text on one baseline")
+    ed.add_argument("pdf")
+    ed.add_argument("--page", type=int, required=True)
+    ed.add_argument("--rect", type=float, nargs=4, required=True, metavar=("X0", "Y0", "X1", "Y1"))
+    ed.add_argument("--text", required=True)
+    ed.add_argument("-o", "--output", required=True)
+    ed.add_argument("--align", choices=("auto", "left", "right", "center"), default="auto")
+    ed.set_defaults(func=_cmd_edit)
+    u = sub.add_parser("ui", help="open the local fill/edit UI in a browser")
+    u.add_argument("pdf")
+    u.add_argument("-o", "--output")
+    u.add_argument("--no-browser", action="store_true")
+    u.set_defaults(func=_cmd_ui)
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

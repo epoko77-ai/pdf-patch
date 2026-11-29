@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+corpus/raw/
+corpus/synthetic/
+out/
+tools/bin/
+corpus/forms/
+corpus/scanned-forms/

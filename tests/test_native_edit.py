@@ -1,0 +1,366 @@
+"""Native text edits must preserve the old revision and all surrounding page content."""
+
+import io
+import json
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pymupdf as pdf
+import pytest
+from fontTools.ttLib import TTFont
+
+from pdf_patch.cli import main
+from pdf_patch.native_edit import edit_text
+from pdf_patch.overlay import new_stream_object
+
+ROOT = Path(__file__).resolve().parents[1]
+FORM = ROOT / "corpus/forms/form01-native.pdf"
+
+
+def _word(page, word):
+    return pdf.Rect(next(w[:4] for w in page.get_text("words") if w[4] == word))
+
+
+def _inside(box, rect):
+    return (box & rect).get_area() > .5 * box.get_area()
+
+
+def _outside_words(page, rect):
+    return Counter((w[4], *(round(v, 2) for v in w[:4])) for w in page.get_text("words")
+                   if not _inside(pdf.Rect(w[:4]), rect))
+
+
+def _render(page, zoom):
+    pix = page.get_pixmap(matrix=pdf.Matrix(zoom, zoom))
+    return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)
+
+
+def _check(src, dst, rect, old, new, number=0):
+    assert dst.read_bytes().startswith(src.read_bytes())
+    with pdf.open(src) as a, pdf.open(dst) as b:
+        before, after = a[number], b[number]
+        assert "edit-native" in b.get_xml_metadata()
+        words = [w[4] for w in after.get_text("words") if _inside(pdf.Rect(w[:4]), rect)]
+        assert new in words and old not in words
+        assert _outside_words(before, rect) == _outside_words(after, rect)
+        for zoom in (1, 2, 3):
+            changed = (_render(before, zoom) != _render(after, zoom)).any(axis=2)
+            assert changed.any()
+            region = ((rect + (-1, -1, 1, 1)) * before.rotation_matrix * zoom).irect
+            changed[max(0, region.y0):region.y1, max(0, region.x0):region.x1] = False
+            assert not changed.any(), f"{changed.sum()} collateral pixels at {zoom}x"
+        for info in before.get_fonts():
+            xref = info[0]
+            assert a.xref_object(xref) == b.xref_object(xref)
+            assert a.extract_font(xref)[3] == b.extract_font(xref)[3]
+
+
+@pytest.mark.parametrize("old,new,strategy", [
+    ("2026년", "2062년", "reuse"), ("2026년", "2025년", "installed"),
+    ("생년월일", "신청금액", "reuse"), ("생년월일", "홍길동", "installed"),
+])
+def test_subset_nanum(tmp_path, old, new, strategy):
+    dst = tmp_path / "result.pdf"
+    with pdf.open(FORM) as doc:
+        rect = _word(doc[0], old)
+    report = edit_text(str(FORM), str(dst), 1, rect, new)
+    assert report["strategy"] == strategy
+    _check(FORM, dst, rect, old, new)
+    with pdf.open(dst) as doc:
+        assert old not in doc.get_xml_metadata() and new not in doc.get_xml_metadata()
+        if strategy == "installed":
+            xref = next(f[0] for f in doc[0].get_fonts() if f[4] == report["resource"])
+            with TTFont(io.BytesIO(doc.extract_font(xref)[3])) as embedded:
+                assert set(embedded.getBestCmap()) == set(map(ord, new))
+                assert embedded["maxp"].numGlyphs < 40
+
+
+@pytest.mark.parametrize("index,old,new,strategy", [
+    (1, "제8호", "제9호", "installed"), (2, "【별지제13호서식】", "【별지제23호서식】", "installed"),
+    (4, "①신청인1)", "①신청인2)", "reuse"), (8, "2026.", "3026.", "reuse"),
+    (15, "1.", "2.", "reuse"), (23, "2021~2023년", "3021~2023년", "reuse"),
+])
+def test_hancom(tmp_path, index, old, new, strategy):
+    name = f"kr-form-{index:02d}"
+    src = ROOT / "corpus/raw" / name / (name + ".pdf")
+    if not src.is_file():
+        pytest.skip(f"{name} missing from local corpus")
+    with pdf.open(src) as doc:
+        rect = _word(doc[0], old)
+    dst = tmp_path / "edited.pdf"
+    report = edit_text(str(src), str(dst), 1, rect, new)
+    assert report["strategy"] == strategy
+    _check(src, dst, rect, old, new)
+
+
+def _sample(tmp_path):
+    src = tmp_path / "source.pdf"
+    with pdf.open() as doc:
+        pg = doc.new_page(width=320, height=240)
+        pg.insert_font(fontname="helv")
+        pg.set_contents(new_stream_object(doc, "<<>>", (
+            b"q 100 0 0 36 32 115 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID "
+            b"\xd0\xf0\xf0 EI Q\n"
+            b"q BT /helv 16 Tf .1 .3 .6 rg 77 Tz 1 0 0 1 56 128 Tm (2025) Tj ET Q\n"
+            b"q BT /helv 16 Tf 77 Tz 3 Tr 1 0 0 1 56 128 Tm (2025) Tj ET Q\n"
+            b"q 1 w 88 118 m 88 147 l S Q\n"
+        )))
+        pg.insert_text((95, 112), "RIGHT")
+        pg.add_redact_annot(pdf.Rect(230, 160, 260, 170), fill=False)
+        pg.set_cropbox(pdf.Rect(12, 9, 310, 230))
+        pg.set_rotation(90)
+        doc.save(src)
+    return src
+
+
+def test_crop_rotation_inline_image_hidden_text_and_pending_redaction(tmp_path):
+    src, dst = _sample(tmp_path), tmp_path / "out.pdf"
+    with pdf.open(src) as doc:
+        pg = doc[0]
+        rect = _word(pg, "2025")
+        original = pg.get_texttrace()[0]
+        prior = _render(pg, 2)
+    report = edit_text(str(src), str(dst), 1, rect, "2026")
+    assert report["strategy"] == "reuse" and report["scale"] == pytest.approx(77, abs=.001)
+    assert report["align"] == "right"
+    assert dst.read_bytes().startswith(src.read_bytes())
+    with pdf.open(dst) as doc:
+        pg = doc[0]
+        hidden = [s for s in pg.get_texttrace() if s["type"] == 3]
+        assert ["".join(chr(c[0]) for c in s["chars"]) for s in hidden] == ["2025"]
+        new = next(s for s in pg.get_texttrace() if "".join(chr(c[0]) for c in s["chars"]) == "2026")
+        assert new["color"] == pytest.approx(original["color"])
+        assert new["chars"][0][2] == pytest.approx(original["chars"][0][2], abs=.001)
+        assert len(list(pg.annots(types=[pdf.PDF_ANNOT_REDACT]))) == 1
+        region = ((rect + (-1, -1, 1, 1)) * pg.rotation_matrix * 2).irect
+        diff = (prior != _render(pg, 2)).any(axis=2)
+        assert diff.any()
+        diff[region.y0:region.y1, region.x0:region.x1] = False
+        assert not diff.any()
+
+
+@pytest.mark.parametrize("align", ["left", "right", "center", "auto"])
+def test_alignment(tmp_path, align):
+    src, dst = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    with pdf.open() as doc:
+        pg = doc.new_page()
+        pg.insert_text((70, 120), "12345", fontsize=12)
+        doc.save(src)
+        rect = _word(pg, "12345")
+    report = edit_text(str(src), str(dst), 1, rect, "42", align=align)
+    with pdf.open(dst) as doc:
+        new = _word(doc[0], "42")
+    effective = "right" if align == "auto" else align
+    assert report["align"] == effective and report["scale"] == pytest.approx(100)
+    index = {"left": 0, "right": 1, "center": 2}[effective]
+    def anchor(r):
+        return (r.x0, r.x1, (r.x0 + r.x1) / 2)[index]
+    assert anchor(new) == pytest.approx(anchor(rect), abs=.001)
+    _check(src, dst, rect, "12345", "42")
+
+
+def test_cell_border_limits_expansion(tmp_path):
+    src, dst = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    with pdf.open() as doc:
+        pg = doc.new_page()
+        pg.insert_text((70, 120), "A", fontsize=12)
+        pg.draw_line((88, 100), (88, 130))
+        doc.save(src)
+    rect = pdf.Rect(68, 100, 170, 124)
+    report = edit_text(str(src), str(dst), 1, rect, "AMOUNT")
+    assert report["align"] == "left" and report["scale"] == pytest.approx(85)
+    assert report["size"] == pytest.approx(12 * .92)
+    assert report["overflow"]
+    with pdf.open(dst) as doc:
+        assert _word(doc[0], "AMOUNT").x1 - 88 == pytest.approx(report["extra_width_pt"], abs=.01)
+    _check(src, dst, rect, "A", "AMOUNT")
+
+
+@pytest.mark.parametrize("room,scale,size_factor", [
+    (32, 100, 1), (28.8 * .90, 90, 1), (28.8 * .85 * .96, 85, .96), (18, 85, .92),
+])
+def test_width_policy_at_next_printed_character(tmp_path, room, scale, size_factor):
+    src, dst = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    em, x = 12, 70
+    # Four Courier letters advance 28.8 pt. The literal trailing space in
+    # the source is usable. Keep 0.25 em before the next printed character.
+    next_x = x + room + .25 * em
+    with pdf.open() as doc:
+        pg = doc.new_page()
+        pg.insert_text((x, 120), "A ", fontname="cour", fontsize=em)
+        pg.insert_text((next_x, 120), "N", fontname="cour", fontsize=em)
+        rect = _word(pg, "A")
+        doc.save(src)
+    report = edit_text(str(src), str(dst), 1, rect, "ABCD")
+    assert report["size"] == pytest.approx(em * size_factor, abs=.001)
+    assert report["scale"] == pytest.approx(scale, abs=.001)
+    with pdf.open(dst) as doc:
+        spans = doc[0].get_texttrace()
+        assert next(c[2][0] for s in spans for c in s["chars"] if c[0] == ord("N")) == pytest.approx(next_x)
+        end = spans[-1]["chars"][-1][3][2]
+        assert end == pytest.approx(x + 28.8 * scale / 100 * size_factor, abs=.001)
+        assert report["extra_width_pt"] == pytest.approx(max(0, end + .25 * em - next_x), abs=.001)
+        assert report["overflow"] == (room == 18)
+
+
+def test_hancom_inline_date_uses_whitespace_on_both_sides(tmp_path):
+    src = ROOT / "corpus/raw/kr-form-22/kr-form-22.pdf"
+    if not src.is_file():
+        pytest.skip("kr-form-22 missing from local corpus")
+    dst = tmp_path / "date.pdf"
+    report = edit_text(str(src), str(dst), 1, (451, 55, 463, 70), "11.")
+    assert report["size"] == pytest.approx(12, abs=.02)
+    assert 95 < report["scale"] < 100 and not report["overflow"]
+    with pdf.open(dst) as doc:
+        chars = [c for s in doc[0].get_texttrace() for c in s["chars"] if 55 < c[3][1] < 58]
+        new = chars[-3:]
+        assert "".join(chr(c[0]) for c in new) == "11."
+        prev = max(c[3][2] for c in chars[:-3] if not chr(c[0]).isspace() and c[3][2] < new[0][3][0])
+        following = min(c[3][0] for c in chars[:-3] if not chr(c[0]).isspace() and c[3][0] > new[-1][3][2])
+        for gap in (new[0][3][0] - prev, following - new[-1][3][2]):
+            assert gap == pytest.approx(.25 * report["size"], abs=.01)
+
+
+def test_hancom_type3_charproc_paint_is_removed(tmp_path):
+    src = ROOT / "corpus/raw/kr-form-01/kr-form-01.pdf"
+    if not src.is_file():
+        pytest.skip("kr-form-01 missing from local corpus")
+    dst = tmp_path / "type3.pdf"
+    with pdf.open(src) as doc:
+        pg = doc[0]
+        digit = next(s for s in pg.get_texttrace() if s["font"] == "T1" and s["chars"][0][0] == ord("8"))
+        assert digit["type"] == 3
+        rect = pdf.Rect(digit["bbox"])
+        before = _render(pg, 3)
+        # Build an independent reference by emptying just the drawing procedure
+        # for this digit in memory, preserving its metrics and all surrounding ink.
+        font = next(f[0] for f in pg.get_fonts() if f[3] == "T1")
+        proc = int(doc.xref_get_key(font, "CharProcs/HFT2")[1].split()[0])
+        doc.update_stream(proc, doc.xref_stream(proc).splitlines()[0])
+        with pdf.open(stream=doc.tobytes()) as reference:
+            erased = _render(reference[0], 3)
+        assert np.any(before != erased)
+    # T1 already contains '3'. It must still use an installed subset.
+    report = edit_text(str(src), str(dst), 1, rect, "3")
+    assert report["strategy"] == "installed" and report["removed"] == 1
+    assert dst.read_bytes().startswith(src.read_bytes())
+    with pdf.open(dst) as doc:
+        pg = doc[0]
+        new = pg.get_texttrace()[-1]
+        assert new["type"] == 0 and [c[0] for c in new["chars"]] == [ord("3")]
+        assert np.any(_render(pg, 3) != erased)
+        # Suppress only the newly appended text. Every pixel left on the page
+        # must match the source rendered without the old CharProc.
+        pg.set_contents(pg.get_contents()[0])
+        np.testing.assert_array_equal(_render(pg, 3), erased)
+
+
+def test_nonidentity_cid_to_gid(tmp_path):
+    src, dst = tmp_path / "cid.pdf", tmp_path / "cid-edited.pdf"
+    # Two CIDs exchange glyphs. Both the visible outline and extraction require
+    # reversing ToUnicode; encoding the trace GID directly would swap 0 and 2.
+    with pdf.open(FORM) as doc:
+        pg = doc[0]
+        font = next(f[0] for f in pg.get_fonts() if f[4] == "san")
+        descendant = int(doc.xref_get_key(font, "DescendantFonts")[1][1:].split()[0])
+        mapping = np.arange(32768, dtype=">u2")
+        mapping[17], mapping[19] = 19, 17
+        gid_map = new_stream_object(doc, "<<>>", mapping.tobytes(), compress=True)
+        doc.xref_set_key(descendant, "CIDToGIDMap", f"{gid_map} 0 R")
+        cmap = int(doc.xref_get_key(font, "ToUnicode")[1].split()[0])
+        data = doc.xref_stream(cmap).replace(b"endcmap", b"2 beginbfchar\n<0011><0032>\n<0013><0030>\nendbfchar\nendcmap")
+        doc.update_stream(cmap, data)
+        doc.save(src)
+    with pdf.open(src) as doc:
+        rect = _word(doc[0], "0206년도")
+    report = edit_text(str(src), str(dst), 1, rect, "2020년도")
+    assert report["strategy"] == "reuse"
+    _check(src, dst, rect, "0206년도", "2020년도")
+
+
+def test_cli_and_failed_edits_preserve_existing_output(tmp_path, capsys):
+    dst = tmp_path / "out.pdf"
+    with pdf.open(FORM) as doc:
+        rect = _word(doc[0], "2026년")
+    args = ["edit", str(FORM), "--page", "1", "--rect", *map(str, rect), "--text", "2025년", "-o", str(dst)]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["strategy"] == "installed"
+    saved = dst.read_bytes()
+    for page, box in [(0, rect), (2, rect), (1, (0, 0, 10, 10))]:
+        with pytest.raises(ValueError):
+            edit_text(str(FORM), str(dst), page, box, "123")
+        assert dst.read_bytes() == saved
+    with pytest.raises(ValueError):
+        edit_text(str(FORM), str(FORM), 1, rect, "123")
+
+
+def test_reedit_two_subsets_of_same_face(tmp_path):
+    src = FORM
+    for i, (old, new, strategy) in enumerate([
+        ("생년월일", "홍길동", "installed"), ("신청금액", "김철수", "installed"),
+        ("홍길동", "동길홍", "reuse"), ("김철수", "최수진", "installed"),
+    ]):
+        dst = tmp_path / f"revision-{i}.pdf"
+        with pdf.open(src) as doc:
+            rect = _word(doc[0], old)
+        assert edit_text(str(src), str(dst), 1, rect, new)["strategy"] == strategy
+        _check(src, dst, rect, old, new)
+        src = dst
+
+
+def test_variable_length_encoding(tmp_path):
+    src, dst = tmp_path / "variable.pdf", tmp_path / "edited.pdf"
+    with pdf.open(FORM) as doc:
+        pg = doc[0]
+        font = next(f[0] for f in pg.get_fonts() if f[4] == "san")
+        base = (b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap "
+                b"/CIDSystemInfo <</Registry(Adobe)/Ordering(Identity)/Supplement 0>> def "
+                b"2 begincodespacerange <00><7f> <8100><81ff> endcodespacerange ")
+        end = b" endcmap CMapName currentdict /CMap defineresource pop end end"
+        for key, mapping in [
+            ("Encoding", b"/CMapName /Mixed def /CMapType 1 def "
+                         b"3 begincidchar <41> 19 <8101> 17 <8102> 23 endcidchar"),
+            ("ToUnicode", b"/CMapName /Unicode def /CMapType 2 def "
+                          b"3 beginbfchar <41><0032> <8101><0030> <8102><0036> endbfchar"),
+        ]:
+            ref = new_stream_object(doc, "<<>>", base + mapping + end)
+            doc.xref_set_key(font, key, f"{ref} 0 R")
+        pg.set_contents(new_stream_object(doc, "<<>>", b"BT /san 18 Tf 100 742 Td <418101418102> Tj ET"))
+        doc.save(src)
+    with pdf.open(src) as doc:
+        rect = _word(doc[0], "2026")
+    assert edit_text(str(src), str(dst), 1, rect, "2062")["strategy"] == "reuse"
+    _check(src, dst, rect, "2026", "2062")
+
+
+def test_partial_run_preserves_opacity_and_shared_page(tmp_path):
+    src, dst = tmp_path / "two-pages.pdf", tmp_path / "out.pdf"
+    with pdf.open() as doc:
+        for _ in range(2):
+            pg = doc.new_page()
+            pg.insert_text((40, 60), "AB2025CD", fontsize=15, fill_opacity=.375, color=(.1, .4, .2))
+        doc.save(src, garbage=4)
+    with pdf.open(src) as doc:
+        a, b = doc[0], doc[1]
+        assert a.get_contents() == b.get_contents()
+        original = a.get_texttrace()[0]
+        rect = pdf.Rect(original["chars"][5][3])
+        pix = _render(b, 2)
+        all_original = _render(a, 2)
+    report = edit_text(str(src), str(dst), 2, rect, "6")
+    assert report["removed"] == 1 and report["strategy"] == "reuse"
+    with pdf.open(dst) as doc:
+        np.testing.assert_array_equal(_render(doc[0], 2), all_original)
+        chars = [c for s in doc[1].get_texttrace() for c in s["chars"]]
+        assert "".join(chr(c[0]) for c in sorted(chars, key=lambda c: c[2][0])) == "AB2026CD"
+        addition = doc[1].get_texttrace()[-1]
+        assert addition["opacity"] == pytest.approx(original["opacity"])
+        assert addition["color"] == pytest.approx(original["color"])
+        assert addition["chars"][0][2] == pytest.approx(original["chars"][5][2], abs=.001)
+        changes = (pix != _render(doc[1], 2)).any(axis=2)
+        region = ((rect + (-1, -1, 1, 1)) * 2).irect
+        assert changes.any()
+        changes[region.y0:region.y1, region.x0:region.x1] = False
+        assert not changes.any()
+    assert dst.read_bytes().startswith(src.read_bytes())
