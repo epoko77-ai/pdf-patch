@@ -44,3 +44,14 @@ Avoid "undetectable"/"티 안 나게" wording (reads as a forgery tool). Avoid "
 | 글꼴 | 나눔명조·나눔고딕 내장 (SIL OFL) |
 | 기관 | 망분리 동작, 입력값 미기록(개인정보보호법 고려), 정해진 칸만 편집·접수 검증 |
 | Evidence | Same Korean scanned forms: pdf-patch recall 0.99 vs English-trained CommonForms 0.10 (0.35 at a lowered threshold) |
+
+## Second message (B2B/B2G data teams): machine-readable PDF
+
+- KO: **겉만 OCR된 PDF를, AI가 정확히 읽는 PDF로.** 화면은 그대로, 속 텍스트·읽기 순서·표 구조·좌표를 바로잡습니다.
+- EN: *Turn "OCR'd-on-the-surface" PDFs into truly machine-readable PDFs — same look, corrected text layer, reading order, tables and coordinates.*
+- Four failure modes addressed: misrecognised characters (re-OCR diff + suspicious patterns → human review, text layer only),
+  reading order (block reorder → rewrite invisible text in order), table structure (grid from rule detection → per-cell text + PDF structure
+  tags + CSV/JSON), bbox mismatch (per-word boxes fitted to ink; visual edits only for real content errors, logged mode).
+- Honest competition note: ABBYY FineReader's OCR editor and Acrobat's "correct recognized text" already do confidence-guided correction
+  of the text layer. Differentiate on Korean admin documents, local/free/OSS, batch + API for RAG pipelines, agency-form closed loop.
+- Proof metrics: CER, reading-order accuracy, table-cell accuracy, bbox IoU before/after on a Korean admin scan test set with ground truth.
