@@ -179,7 +179,8 @@ def _rule_profile(profile: np.ndarray, phase: np.ndarray, clean: np.ndarray,
 
 
 def _restore_rules(a: np.ndarray, paper: np.ndarray, ink: np.ndarray,
-                   result: np.ndarray, strength: np.ndarray, binary: bool) -> None:
+                   result: np.ndarray, strength: np.ndarray, binary: bool,
+                   selection: tuple[int, int], text_height: int) -> None:
     """Preserve clean rule samples and repair overprinted columns from the rule's profile."""
     h, w = ink.shape
     for centers_x, centers_y, width, step in _rule_tracks(ink):
@@ -231,8 +232,24 @@ def _restore_rules(a: np.ndarray, paper: np.ndarray, ink: np.ndarray,
         # Aligned strokes of adjacent letters can vote in several strips. A rule must
         # also have a continuous run of support at its measured center.
         edges = np.flatnonzero(np.diff(np.r_[False, supported, False]))
+        def meets_crossbar(i: int) -> bool:
+            yy, xx = int(center[i]), xs[i]
+            if not 0 <= yy < h:
+                return False
+            across = ink[:, max(0, xx - 3):xx + 4].any(axis=1)
+            gaps = np.flatnonzero(~np.r_[False, across, False])
+            a, b = np.searchsorted(gaps, [yy + 1, yy + 2])
+            return a == b and gaps[b] - gaps[a - 1] - 1 >= 1.5 * text_height
+
         for first, last in edges.reshape(-1, 2):
-            if last - first < min(w, _MIN_RULE_RUN):
+            extends = xs[first] < selection[0] - 2 or xs[last - 1] >= selection[1] + 2
+            # A page-wide line or a side of an enclosing table can terminate
+            # inside the selection. Check for transverse rules at both ends.
+            full_rule = xs[first] == 0 and xs[last - 1] == w - 1
+            frame = (last - first >= .85 * (selection[1] - selection[0]) and
+                     meets_crossbar(first) and meets_crossbar(last - 1))
+            if last - first < min(w, _MIN_RULE_RUN) or (not (extends or full_rule or frame)
+                                                      and last - first < 1.5 * text_height):
                 supported[first:last] = False
         clean = supported & ~(ink[ys, xs] & (rows == ys) & wings).any(axis=0)
         if clean.sum() < 3:
@@ -298,9 +315,12 @@ def erase_patch(pixels: np.ndarray, region: tuple[int, int, int, int], *, protec
         result = _paper_grain(a, paper, mask, np.random.default_rng(seed))
     if protect_lines and ink.any():
         strength = np.full(ink.shape, -1, np.float32)
-        _restore_rules(a, paper, ink, result, strength, binary)
+        # The short dimension also handles a vertical selection. A straight stroke
+        # wholly inside a word must be substantially longer than a letter to survive.
+        height = min(x1 - x0, y1 - y0)
+        _restore_rules(a, paper, ink, result, strength, binary, (x0 - left, x1 - left), height)
         _restore_rules(a.swapaxes(0, 1), paper.swapaxes(0, 1), ink.T, result.swapaxes(0, 1),
-                       strength.T, binary)
+                       strength.T, binary, (y0 - top, y1 - top), height)
     inner = np.s_[y0 - top:y1 - top, x0 - left:x1 - left]
     values = np.rint(result[inner]).clip(0, 255).astype(np.uint8)
     if inverted:

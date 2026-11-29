@@ -287,19 +287,6 @@ def _build_upright_image(
     )
 
 
-def _quad_mask_in_pr(p: Placement, r: pymupdf.Rect, pr: PixelRect) -> np.ndarray | None:
-    if p.axis_aligned:
-        return None
-    pts = [
-        (p.page_to_pixel(pt)[0] - pr.x0, p.page_to_pixel(pt)[1] - pr.y0)
-        for pt in (r.tl, r.tr, r.br, r.bl)
-    ]
-    mask = np.zeros((pr.height, pr.width), np.uint8)
-    cv2.fillPoly(mask, [np.rint(pts).astype(np.int32)], 1)
-    return mask.astype(bool)
-
-
-# ------------------------------------------------------------------ page character discovery
 def _assign_lines(chars: list[_CharBox]) -> list[_CharBox]:
     """Group characters on the same horizontal reading line into shared line_ids."""
     if not chars:
@@ -846,7 +833,7 @@ def _erase_mrc_backgrounds(
 ) -> None:
     """Clear colored bleed in MRC background image layers under erased foreground mask strokes."""
     for bg in bgs:
-        bpr = bg.pixel_rect_for(rect)
+        bpr = overlay.inward_pixels(bg, rect)
         if bpr.is_empty():
             continue
         if bg.xref in dirty_images:
@@ -859,7 +846,7 @@ def _erase_mrc_backgrounds(
         want = (bg_er_sub != bg_orig_sub).any(axis=2)
         if not want.any():
             continue
-        bg_quad = _quad_mask_in_pr(bg, rect, bpr)
+        bg_quad = overlay.inward_mask(bg, rect, bpr)
         if bg_quad is not None:
             want &= bg_quad
         if cleared.any():
@@ -969,13 +956,13 @@ def _edit_printed_doc(
         return None
 
     rect_disp = rect_to_displayed(page, rect)
-    rx0_f, ry0_f, rx1_f, ry1_f = target_uimg.disp_to_upright(rect_disp)
+    rx0_f, ry0_f, rx1_f, ry1_f = target_uimg.disp_to_upright(rect_to_displayed(page, overlay.raster_selection(target_p, rect)))
     img_w, img_h = target_uimg.upright_size()
     if target_uimg.axis_aligned:
-        ux0 = max(0, int(math.floor(rx0_f + 1e-6)))
-        uy0 = max(0, int(math.floor(ry0_f + 1e-6)))
-        ux1 = min(img_w, int(math.ceil(rx1_f - 1e-6)))
-        uy1 = min(img_h, int(math.ceil(ry1_f - 1e-6)))
+        ux0 = max(0, int(math.ceil(rx0_f - 1e-4)))
+        uy0 = max(0, int(math.ceil(ry0_f - 1e-4)))
+        ux1 = min(img_w, int(math.floor(rx1_f + 1e-4)))
+        uy1 = min(img_h, int(math.floor(ry1_f + 1e-4)))
     else:
         ux0 = int(math.floor(rx0_f + 1e-6))
         uy0 = int(math.floor(ry0_f + 1e-6))
@@ -1428,6 +1415,18 @@ def _edit_printed_doc(
             paste_positions.append((px, py))
             x_cur += adv
 
+    # A misregistered OCR baseline or source slot can put an otherwise fitting
+    # digit across the edge. Fit the actual bitmap, including its antialiasing.
+    for i, (glyph, (px, py)) in enumerate(zip(plans, paste_positions)):
+        if glyph.alpha is None:
+            continue
+        h, w = glyph.alpha.shape
+        factor = min(1.0, (uy1 - uy0) / h, (ux1 - ux0) / w)
+        if factor < 1:
+            w, h = max(1, round(w * factor)), max(1, round(h * factor))
+            glyph.alpha = cv2.resize(glyph.alpha, (w, h), interpolation=cv2.INTER_AREA)
+        paste_positions[i] = (int(np.clip(px, 0, ux1 - ux0 - w)), int(np.clip(py, 0, uy1 - uy0 - h)))
+
     # 5. Erase ONLY the selected region with erase_region, then composite glyphs.
     seed = zlib.crc32(f"{page_number}|{rect.x0:.2f},{rect.y0:.2f},{rect.x1:.2f},{rect.y1:.2f}".encode())
     dirty_images: dict[int, tuple[np.ndarray, bool]] = {}
@@ -1458,7 +1457,7 @@ def _edit_printed_doc(
         dirty_images[target_p.xref] = (target_uimg.raw, target_uimg.is_mask)
 
         if mask_kind is not None and bgs:
-            pr = target_p.pixel_rect_for(rect)
+            pr = overlay.inward_pixels(target_p, rect)
             # Map upright cleared mask back to raw pixel orientation for MRC background cleanup.
             raw_cleared_full = np.zeros(target_uimg.work.shape[:2], dtype=bool)
             # Mirror view transform on boolean array.
@@ -1483,8 +1482,8 @@ def _edit_printed_doc(
             )
     else:
         # Oblique placement fallback: erase on raw pixels masked to quad, warp composited patch back.
-        pr = target_p.pixel_rect_for(rect)
-        quad_mask = _quad_mask_in_pr(target_p, rect, pr)
+        pr = overlay.inward_pixels(target_p, rect)
+        quad_mask = overlay.inward_mask(target_p, rect, pr)
         erased_raw = erase.erase_region(target_uimg.work, (pr.x0, pr.y0, pr.x1, pr.y1), protect_lines=True, seed=seed)
         cleared = (target_uimg.work[pr.y0:pr.y1, pr.x0:pr.x1, 0] < 128) & (erased_raw[pr.y0:pr.y1, pr.x0:pr.x1, 0] >= 128)
         if quad_mask is not None:
@@ -1528,22 +1527,25 @@ def _edit_printed_doc(
     # Ensure foreground image carrying an SMask/Mask is dark enough under newly pasted glyphs.
     if parent_xref is not None and any(g.alpha is not None for g in plans):
         fg_full = overlay.decode_pixels(doc, parent_xref)
-        fpr = top_p.pixel_rect_for(rect)
+        fpr = overlay.inward_pixels(top_p, rect)
         if not fpr.is_empty():
             fg_sub = fg_full[fpr.y0:fpr.y1, fpr.x0:fpr.x1]
             fg_n = fg_sub.shape[2]
             luma = (255.0 - fg_sub[..., 3]) if fg_n == 4 else fg_sub.mean(axis=2)
             if float(np.percentile(luma, 50)) > 155.0:
-                if fg_n == 4:
-                    fg_sub[...] = np.array([0, 0, 0, 225], np.uint8)
-                else:
-                    fg_sub[...] = np.full(fg_n, 30, np.uint8)
+                color = [0, 0, 0, 225] if fg_n == 4 else [30] * fg_n
+                quad = overlay.inward_mask(top_p, rect, fpr)
+                np.copyto(fg_sub, np.array(color, np.uint8), where=True if quad is None else quad[..., None])
                 dirty_images[parent_xref] = (fg_full, False)
 
     # 6. Re-encode modified page image(s) in place (cloning per page if shared).
+    log = provenance.log_entry(page=page_number, rect=rect, mode=MODE_NAME)
+    log["selections"] = [rect]
     encoding_used = ""
     for xref, (pix_arr, mask_flag) in sorted(dirty_images.items(), key=lambda kv: kv[1][1]):
-        _, enc = overlay.reencode_for_page(doc, page, xref, pix_arr)
+        dest, enc = overlay.reencode_for_page(doc, page, xref, pix_arr)
+        pl = target_p if xref == target_p.xref else next(p for p in imgs if p.xref == xref)
+        overlay.log_image_changes(doc, dest, pl, [log])
         if xref == target_p.xref:
             encoding_used = enc
 
@@ -1559,7 +1561,7 @@ def _edit_printed_doc(
         overlay.insert_hidden_text(page, rect, new_text.strip())
 
     # 8. Mandatory provenance log (never records old/new strings; mode is always "edit-printed").
-    provenance.write_log(doc, [provenance.log_entry(page=page_number, rect=rect, mode=MODE_NAME)])
+    overlay.write_raster_log(doc, [log])
 
     cloned_chars = [g.char for g in plans if g.source == "cloned"]
     rendered_chars = [g.char for g in plans if g.source == "rendered"]

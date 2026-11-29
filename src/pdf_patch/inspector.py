@@ -7,7 +7,7 @@ born-digital: `classify_region` decides per region which edit path applies.
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 import pymupdf
@@ -33,6 +33,7 @@ class Span:
     font: str
     size: float
     seqno: int
+    chars: tuple[tuple[str, tuple, tuple], ...] = ()
 
 
 @dataclass
@@ -134,7 +135,8 @@ def text_spans(page: pymupdf.Page, bboxlog: list | None = None) -> list[Span]:
             vis = "under_image"
         else:
             vis = "visible"
-        out.append(Span(text=text, bbox=tuple(bbox), visibility=vis, font=s.get("font", ""), size=s.get("size", 0.0), seqno=s["seqno"]))
+        out.append(Span(text=text, bbox=tuple(bbox), visibility=vis, font=s.get("font", ""), size=s.get("size", 0.0), seqno=s["seqno"],
+                        chars=tuple((chr(c[0]), c[2], c[3]) for c in s["chars"] if c[0] > 0)))
     return out
 
 
@@ -151,7 +153,26 @@ def classify_region(doc: pymupdf.Document, page: pymupdf.Page, rect, *, spans=No
     bboxlog = page.get_bboxlog() if bboxlog is None else bboxlog
     spans = text_spans(page, bboxlog) if spans is None else spans
     plc = placements(page) if plc is None else plc
-    inside = [s for s in spans if _overlap_frac(pymupdf.Rect(s.bbox), rect) > 0.3]
+    # Rawdict carries the word extractor's glyph geometry. Use trace origins
+    # to associate each glyph with the paint operation which controls visibility.
+    raw_boxes = None
+    inside = []
+    for span in spans:
+        bounds = pymupdf.Rect(span.bbox)
+        if not bounds.intersects(rect):
+            continue
+        if rect.contains(bounds) or (not span.chars and _overlap_frac(bounds, rect) > .3):
+            inside.append(span)
+            continue
+        if raw_boxes is None:
+            flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+            blocks = page.get_text("rawdict", flags=flags)["blocks"]
+            raw_boxes = {(ch["c"], ch["origin"]): ch["bbox"] for b in blocks
+                         for line in b.get("lines", []) for s in line["spans"] for ch in s["chars"]}
+        selected = "".join(c for c, origin, box in span.chars
+                           if _overlap_frac(pymupdf.Rect(raw_boxes.get((c, origin), box)), rect) > .3)
+        if selected.strip():
+            inside.append(replace(span, text=selected))
     visible = [s for s in inside if s.visibility == "visible" and s.text.strip()]
     hidden = [s for s in inside if s.visibility != "visible" and s.text.strip()]
     imgs = [p for p in plc if pymupdf.Rect(p.bbox).intersects(rect)]

@@ -1368,15 +1368,15 @@ def infer_style(f: Field, spans: list[dict], hidden_boxes: list[pymupdf.Rect], g
         if row and sb.y0 >= r.y0 - 3 and sb.y1 <= r.y1 + 3:
             style["baseline_y"] = round(sp["origin"][1], 2)
         if any(hb.intersects(sb) for hb in hidden_boxes):  # OCR layer: trust its geometry less, measure ink instead
-            style.update(_ink_style(r, gray, ink, lines))
+            style.update(_ink_style(r, gray, ink, lines, free=f.kind == "free"))
             style.update({"source": "ocr+ink", "font_name": "", "font_class": "serif"})  # OCR font says nothing about print
         return style
-    st = _ink_style(r, gray, ink, lines)
+    st = _ink_style(r, gray, ink, lines, free=f.kind == "free")
     st.update({"font_name": "", "font_class": "serif", "source": "ink"})
     return st
 
 
-def _ink_style(r: pymupdf.Rect, gray, ink, lines) -> dict:
+def _ink_style(r: pymupdf.Rect, gray, ink, lines, *, free: bool = False) -> dict:
     """Measure printed text in the same row: glyph height, baseline, ink grey."""
     # measure on a taller band so glyphs of this row are never cut, but keep only glyphs
     # whose centre lies inside the field's row
@@ -1411,6 +1411,27 @@ def _ink_style(r: pymupdf.Rect, gray, ink, lines) -> dict:
         hh = float(np.median([b[3] for b in keep])) / S
         out["size_pt"] = round(hh / 0.88, 2)  # hangul glyph box ≈ 0.88 em
         out["baseline_y"] = round((band[0] + float(np.median([b[1] + b[3] for b in keep]))) / S - 0.12 * hh, 2)
+    # A page-wide projection can join a two-line heading in a different cell.
+    # Limit the estimate by the ink extent of the nearest printed label or word.
+    anchor = r.x0 * S
+    candidates = [b for b in boxes if b[2] >= 2 * S and
+                  (free or b[0] + b[2] <= anchor + S or b[0] >= r.x1 * S)]
+    if candidates:
+        center = (lo + hi) / 2
+        def distance(box):
+            x, y, w, h = box
+            gap = max(0, anchor - x - w, x - (anchor if free else r.x1 * S))
+            return gap + 3 * abs(y + h / 2 - center)
+        near = min(candidates, key=distance)
+        if distance(near) < 95 * S:
+            x, y, w, h = near
+            group = [b for b in candidates if max(x - b[0] - b[2], b[0] - x - w) < 10 * S
+                     and abs(b[1] + b[3] / 2 - y - h / 2) < .4 * max(h, b[3])]
+            height = (max(b[1] + b[3] for b in group) - min(b[1] for b in group)) / S
+            local_em = height / (.82 if free else .88)
+            if out.get("size_pt", 0) > 1.25 * local_em:
+                out["size_pt"] = round(local_em, 2)
+                out["baseline_y"] = round((band[0] + y + h) / S - .1 * height, 2)
     dark = gray[band[0]:band[1], :][sub.astype(bool)]
     if dark.size:
         out["ink_gray"] = int(np.median(np.sort(dark)[: max(1, dark.size // 3)]))

@@ -44,17 +44,105 @@ drawn later (stamps, typed text). Re-encoding with matched parameters is near-lo
 JPEG with the original quantization tables + chroma subsampling gives mean error
 0.002–0.008 levels per generation (synthetic) and ≤ 8 max / < 1 mean (real scanner JPEGs).
 
-Encodings: DCT → JPEG same qtables; 1-bpc (CCITT/JBIG2/Flate) → CCITT G4 (lossless);
-stencil masks stay stencil masks; other → Flate. Overlay remains only as a fallback.
+### Local writes to scanned images (Task AA)
 
-Open items:
-- JPX (archive.org-style MRC) is currently re-encoded as Flate → +3–14 MB per file. Needs a JPX
-  re-encode path; MRC needs mask + background edited together.
-- Images shared by several pages (duplicated blank form pages) must be re-pointed per page,
-  not replaced globally.
-- Preserve Indexed/ICC colour spaces (one real file showed mean diff ≈ 4 after falling back
-  to Device RGB).
-- PDFium differs up to 107 on JPX pages because its JPX decoder disagrees with MuPDF's; mean ≤ 2.7.
+The writer compares the edited samples with the original MuPDF decode. For an 8-bit
+Huffman DCT image, it reads the quantized coefficients from the entropy stream, including
+restart intervals, spectral selection and successive approximation. It computes a forward
+DCT of the sample difference in each affected MCU and adds the requantized difference to
+the original coefficients. This follows from linearity of the DCT and avoids a second
+rounding of the original samples. The output is sequential JPEG with the original sampling
+factors, quantization tables and colour markers. Every untouched MCU keeps its coefficients.
+The writer reuses the source Huffman tables when they can represent the new symbols.
+Progressive refinement tables and optimized tables can omit required symbols. In that
+case it uses the ordinary libjpeg Huffman table for the affected selector.
+
+The coefficient reader and writer are original Python/NumPy code under this project's
+AGPL-3.0-or-later licence. NumPy has a BSD licence. The existing Pillow installation
+supplies standard JPEG Huffman tables and its OpenJPEG codec for reversible JPX.
+We evaluated the integration requirements of `jpeglib` (direct coefficient arrays)
+and PyTurboJPEG (requires a compatible native TurboJPEG shared library). Neither
+binding nor a matching wheel set for Python 3.11/3.12 on macOS arm64/x86_64 and Windows
+x64 was available in the offline environment. The installed Homebrew libjpeg-turbo
+has BSD-style/IJG licences, but relying on its local dylib would add a platform-specific
+runtime requirement. The selected implementation adds no dependency or native ABI.
+Only the available macOS Python 3.12 environment was tested here.
+
+For changed JPX streams the writer compares reversible JPEG 2000 and Flate of the
+same decoded samples and keeps the smaller stream. Identity writes retain the
+original JPX payload. Across 13 changed JPX streams in the Task Y visible edits,
+10 selected JPX and three selected Flate. Their combined compressed payload grew
+from 301,075 to 13,746,390 bytes, counting independent edit outputs separately.
+The largest individual increase was 4,772,156 bytes. Bilevel and stencil writes
+stay lossless. Shared images and mask resources are repointed per edited page.
+
+`overlay.changed_region(xref, doc=doc)` returns half-open image-pixel rectangles
+for the last write to the destination xref. Omitting `doc` selects the current
+execution context's most recently written document. DCT rectangles contain only
+MCUs intersecting changed samples. Distinct field rectangles stay separate on
+lossless images. The XMP log retains the original selection. Each raster log item
+has an RDF ID, with a matching `rdf:about="#..."` description carrying
+`pdfpatch:changedRegion`. Its JSON array records the destination xref, integer
+pixel rectangle, and corresponding unrotated page rectangle for each region.
+These are geometry claims that a verifier can check against the original image
+and the authorized selection.
+
+At 144 dpi MuPDF can interpolate across an image pixel or MCU edge. Normal
+fill and printed edits clip complete source-pixel footprints inward and reserve
+one device sample at resampled selection boundaries. A manual offset moves the
+fill selection with the text. The test suite checks original and saved native
+samples, coefficients and 2× page renders. A low-level caller replacing samples
+right up to an MCU edge can still cause a render difference across that edge at
+a non-native scale, even with bit-identical exterior coefficients and pixels.
+On the 300 dpi random-texture fixture rendered at 144 dpi, partial-block edits
+left four exterior device pixels different by one level in 4:4:4 and one pixel
+different by one level in grayscale. The corresponding 144 dpi fixtures were
+exact. The regression assertions retain zero tolerance for every encoding.
+Different JPEG 2000 decoders can also disagree about the original lossy decode.
+
+#### Task Y comparison at 144 dpi
+
+The same 27 PDFs and 54 pages were sampled. All 39 selected word routes now agree
+with the inventory, including the five previously missed selections. The 12 hidden
+swaps retained all 2,416 non-target words and had zero visible changes in both runs.
+
+| Probe | Task Y | Task AA |
+|---|---:|---:|
+| File-level routing checks passed | 24/27 | 27/27 |
+| Fill beside a printed line | 15/16 | 16/16 |
+| Median absolute ink-height / bottom offset, pt | 1.25 / 1.0 | 1.0 / 0.5 |
+| Erase and fill | 9/16 | 16/16 |
+| Rule samples surviving | 60/60 | 60/60 |
+| Printed number edits | 5/12 | 12/12 |
+| Cloned / rendered characters | 34 / 7 | 34 / 7 |
+| Policy pairs accepted inside and localized outside | 16/16 | 8/16 |
+
+In the four reported erasure failures, surviving dark samples fell from 47 to 0
+on `ia-book-04`, 646 to 0 on `kr-ia-03`, 239 to 0 on `kr-ia-04`, and 195 to 0
+on `oth-ia-04`. The visible height and bottom offsets for “Issued” fell from
++5.5 / +4.5 pt to +1.0 / 0.0 pt. The 주소 row estimate fell from 25.67 to
+10.23 pt against 9.96 pt ground truth.
+
+Each Task Y exterior failure is listed below as maximum RGB difference / number
+of device pixels exceeding that run's tolerance. Task Y allowed 10 levels for
+changed lossy streams. Task AA allowed zero levels. Across all 44 raster probes,
+the exterior decoded samples and page render both matched the originals.
+
+| File and page | Erase and fill, Y → AA | Printed edit, Y → AA |
+|---|---:|---:|
+| `ia-book-01` p2 | 0/0 → 0/0 | 23/6 → 0/0 |
+| `ia-book-03` p1 | 1/0 → 0/0 | 40/11 → 0/0 |
+| `ia-book-04` p1 | 11/2 → 0/0 | 5/0 → 0/0 |
+| `kr-ia-03` p1 | — | 51/13 → 0/0 |
+| `kr-ia-04` p1 | 21/33 → 0/0 | 21/27 → 0/0 |
+| `oth-ia-04` p2 | 41/549 → 0/0 | 70/598 → 0/0 |
+| `oth-ia-05` p1 | 13/3 → 0/0 | No numeric probe |
+| `us-nasa-03` p2 | 5/4 → 0/0 | 41/28 → 0/0 |
+| `us-nasa-04` p2 | 69/10 → 0/0 | 80/5 → 0/0 |
+
+The shared-tree verifier rejected six original cross-reference sections as
+unparsable and two cross-reference chains as invalid. Per-file diagnostics,
+byte counts, and crop paths are in `out/real_ocr/report.json`.
 
 ### D2. OCR text layer sync
 

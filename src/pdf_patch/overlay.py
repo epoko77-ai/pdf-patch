@@ -4,10 +4,15 @@ save incrementally so the original revision stays inside the file.
 
 from __future__ import annotations
 
+import base64
+from contextvars import ContextVar
 import io
+import json
+import math
 import os
 import re
 import shutil
+import uuid
 import zlib
 
 import numpy as np
@@ -452,50 +457,425 @@ def _encode_jpeg(pixels: np.ndarray, n: int, jp: dict | None, *, invert_cmyk: bo
     return buf.getvalue()
 
 
-def _jpx_cod_mct(raw: bytes, n: int) -> int:
-    """Read MCT (multi-component transform) flag from a J2K/JP2 COD marker, defaulting to 1 for RGB."""
-    idx = raw.find(b"\xff\x52")
-    if idx >= 0 and idx + 9 < len(raw):
-        return 1 if raw[idx + 8] else 0
-    return 1 if n == 3 else 0
+# Natural indices of the 8 x 8 DCT in JPEG spectral selection order.
+_ZIGZAG = (
+     0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+)
 
 
-def _encode_jpx(pixels: np.ndarray, orig_len: int, *, mct: int | None = None) -> bytes:
-    """Encode uint8 Gray/RGB/CMYK pixels as JPEG 2000 keeping stream size <= 1.5x original."""
-    h, w = pixels.shape[:2]
-    n = 1 if pixels.ndim == 2 else pixels.shape[2]
-    g = pixels if pixels.ndim == 2 else pixels[..., 0]
-    mode = {1: "L", 3: "RGB", 4: "CMYK"}[n]
-    im = Image.fromarray(g.reshape(h, w) if n == 1 else pixels, mode)
-    uncomp = h * w * n
-    use_mct = (1 if n == 3 else 0) if mct is None else (1 if (mct and n == 3) else 0)
+def _jpeg_segments(raw: bytes):
+    """Yield marker payload and (for SOS) byte-stuffed entropy data, including restarts."""
+    if raw[:2] != b"\xff\xd8":
+        raise ValueError("invalid JPEG signature")
+    pos = 2
+    while pos < len(raw):
+        if raw[pos] != 255:
+            raise ValueError("expected JPEG marker")
+        while raw[pos] == 255:
+            pos += 1
+        marker = raw[pos]
+        if marker == 0xd9:
+            return
+        length = int.from_bytes(raw[pos + 1:pos + 3], "big")
+        if length < 2 or pos + 1 + length > len(raw):
+            raise ValueError("invalid JPEG segment length")
+        data = raw[pos + 3:pos + 1 + length]
+        pos += 1 + length
+        entropy = b""
+        if marker == 0xda:
+            end = re.search(rb"\xff[^\x00\xff\xd0-\xd7]", raw[pos:])
+            if end is None:
+                raise ValueError("unterminated JPEG scan")
+            entropy = raw[pos:pos + end.start()]
+            pos += len(entropy)
+        yield marker, data, entropy
+    raise ValueError("missing JPEG end marker")
 
-    def _save(rate: float, *, irreversible: bool) -> bytes:
-        buf = io.BytesIO()
-        kw: dict = {
-            "irreversible": irreversible,
-            "quality_mode": "rates",
-            "quality_layers": [0 if not irreversible else max(1.0, rate)],
-        }
-        if n == 3:
-            kw["mct"] = use_mct
-        im.save(buf, format="JPEG2000", **kw)
-        return buf.getvalue()
 
-    if orig_len <= 0:
-        return _save(20.0, irreversible=True)
-    target = max(orig_len * 1.28, 256.0)
-    rate = uncomp / target
-    if rate <= 1.15:
-        jb = _save(0.0, irreversible=False)
-        if len(jb) <= orig_len * 1.4:
-            return jb
-        rate = max(1.0, uncomp / (orig_len * 1.28))
-    jb = _save(rate, irreversible=True)
-    if orig_len > 256 and len(jb) > orig_len * 1.42:
-        rate2 = max(1.0, rate * (len(jb) / (orig_len * 1.28)))
-        jb = _save(rate2, irreversible=True)
-    return jb
+class _Huffman:
+    """JPEG canonical codes, with a 16-bit prefix lookup for decoding."""
+
+    def __init__(self, counts: bytes, symbols: bytes):
+        self.data = counts + symbols
+        self.codes = {}
+        self.lookup = [None] * 65536
+        code = pos = 0
+        for size, count in enumerate(counts, 1):
+            code <<= 1
+            for symbol in symbols[pos:pos + count]:
+                if code >= (1 << size) - 1:
+                    raise ValueError("invalid JPEG Huffman tree")
+                self.codes[symbol] = (code, size)
+                first = code << (16 - size)
+                width = 1 << (16 - size)
+                self.lookup[first:first + width] = [(symbol, size)] * width
+                code += 1
+            pos += count
+        if pos != len(symbols):
+            raise ValueError("truncated JPEG Huffman table")
+
+
+class _ScanBits:
+    def __init__(self, data: bytes):
+        data = data.replace(b"\xff\x00", b"\xff")
+        self.end = len(data) * 8
+        self.data = data + bytes(4)
+        self.pos = 0
+
+    def read(self, size: int) -> int:
+        pos = self.pos
+        self.pos += size
+        if self.pos > self.end:
+            raise ValueError("truncated JPEG coefficient")
+        i = pos >> 3
+        value = int.from_bytes(self.data[i:i + 3], "big")
+        return (value >> (24 - (pos & 7) - size)) & ((1 << size) - 1)
+
+    def signed(self, size: int) -> int:
+        if not size:
+            return 0
+        value = self.read(size)
+        return value if value >= 1 << (size - 1) else value + 1 - (1 << size)
+
+    def symbol(self, table: _Huffman) -> int:
+        pos = self.pos
+        i = pos >> 3
+        value = int.from_bytes(self.data[i:i + 3], "big")
+        entry = table.lookup[(value >> (8 - (pos & 7))) & 65535]
+        if entry is None or pos + entry[1] > self.end:
+            raise ValueError("invalid JPEG Huffman code")
+        self.pos += entry[1]
+        return entry[0]
+
+
+class _JpegCoefficients:
+    """8-bit sequential / progressive Huffman DCT. Blocks are in scan (zigzag) order."""
+
+    def __init__(self, raw: bytes, shape: tuple):
+        self.tables = {}
+        self.planes = {}
+        self.quant = {}
+        self.sampling = {}
+        self.selectors = {}
+        self.headers = []
+        restart = 0
+        for marker, data, entropy in _jpeg_segments(raw):
+            if marker in (0xc0, 0xc1, 0xc2):
+                if self.planes or data[0] != 8:
+                    raise ValueError("expected one 8-bit JPEG frame")
+                h, w = int.from_bytes(data[1:3], "big"), int.from_bytes(data[3:5], "big")
+                if (h, w) != shape[:2] or len(data) != 6 + 3 * data[5] or data[5] != shape[2]:
+                    raise ValueError("JPEG and PDF image geometry differ")
+                for c, hv, q in zip(data[6::3], data[7::3], data[8::3]):
+                    self.sampling[c] = (1, 1, q) if data[5] == 1 else (hv >> 4, hv & 15, q)
+                if not self.sampling or any(not (1 <= h <= 4 and 1 <= v <= 4) for h, v, _ in self.sampling.values()):
+                    raise ValueError("invalid JPEG sampling factors")
+                self.mw = 8 * max(hv[0] for hv in self.sampling.values())
+                self.mh = 8 * max(hv[1] for hv in self.sampling.values())
+                self.nx, self.ny = math.ceil(w / self.mw), math.ceil(h / self.mh)
+                for c, (hs, vs, _) in self.sampling.items():
+                    self.planes[c] = np.zeros((self.ny * vs, self.nx * hs, 64), np.int16)
+                self.headers.append((0xc0, data))
+            elif marker == 0xdb:
+                self.headers.append((marker, data))
+                while data:
+                    tag = data[0]
+                    width = 128 if tag >> 4 else 64
+                    self.quant[tag & 15] = np.frombuffer(data[1:1 + width], '>u2' if width == 128 else 'u1')
+                    data = data[1 + width:]
+            elif marker == 0xc4:
+                while data:
+                    size = sum(data[1:17])
+                    self.tables[data[0]] = _Huffman(data[1:17], data[17:17 + size])
+                    data = data[17 + size:]
+            elif marker == 0xdd:
+                restart = int.from_bytes(data, "big")
+            elif marker == 0xda:
+                self._scan(data, entropy, shape, restart)
+            elif 0xe0 <= marker <= 0xef or marker == 0xfe:
+                self.headers.append((marker, data))
+            else:
+                raise ValueError(f"unsupported JPEG marker {marker:#x}")
+        if not self.planes or set(self.selectors) != set(self.planes):
+            raise ValueError("incomplete JPEG frame")
+
+    def _scan(self, data: bytes, entropy: bytes, shape: tuple, restart: int) -> None:
+        components = list(zip(data[1:-3:2], data[2:-3:2]))
+        ss, se, approx = data[-3:]
+        ah, al = divmod(approx, 16)
+        if not components or not 0 <= ss <= se <= 63 or max(ah, al) > 13:
+            raise ValueError("invalid JPEG scan parameters")
+        interleaved = len(components) > 1
+        order = []
+        for c, sel in components:
+            hs, vs, _ = self.sampling[c]
+            dc, ac = sel >> 4, 16 + (sel & 15)
+            self.selectors[c] = (dc if ss == 0 else self.selectors[c][0],
+                                 ac if se else self.selectors.get(c, (dc, ac))[1])
+            for iy in range(vs if interleaved else 1):
+                for ix in range(hs if interleaved else 1):
+                    order.append((c, hs if interleaved else 1, vs if interleaved else 1, ix, iy,
+                                  self.tables.get(dc), self.tables.get(ac)))
+        nx = self.nx if interleaved else math.ceil(shape[1] * hs / self.mw)
+        ny = self.ny if interleaved else math.ceil(shape[0] * vs / self.mh)
+        parts = iter(re.split(rb"\xff+[\xd0-\xd7]", entropy))
+        for mcu in range(nx * ny):
+            if mcu == 0 or (restart and mcu % restart == 0):
+                chunk = next(parts, None)
+                if chunk is None:
+                    raise ValueError("missing JPEG restart")
+                bits = _ScanBits(chunk)
+                pred = dict.fromkeys(self.planes, 0)
+                eob = 0
+            y, x = divmod(mcu, nx)
+            for c, h, v, ix, iy, dc, ac in order:
+                block = self.planes[c][y * v + iy, x * h + ix]
+                if ss == 0:
+                    if ah:
+                        block[0] |= bits.read(1) << al
+                    else:
+                        pred[c] += bits.signed(bits.symbol(dc))
+                        block[0] = pred[c] << al
+                if se == 0:
+                    continue
+                k = max(ss, 1)
+                while k <= se and not eob:
+                    run, size = divmod(bits.symbol(ac), 16)
+                    if size == 0 and run != 15:
+                        eob = (1 << run) + bits.read(run)
+                        break
+                    value = (bits.signed(size) << al) if size else 0
+                    if ah:
+                        # A refinement run counts zeros only. Existing nonzeros
+                        # consume one correction bit each, including within EOB runs.
+                        while k <= se:
+                            if block[k]:
+                                if bits.read(1):
+                                    block[k] += (1 << al) if block[k] > 0 else -(1 << al)
+                            elif run == 0:
+                                break
+                            else:
+                                run -= 1
+                            k += 1
+                    else:
+                        k += run
+                    if k > se:
+                        raise ValueError("JPEG AC run exceeds block")
+                    block[k] = value
+                    k += 1
+                if eob:
+                    if ah:
+                        for k in range(k, se + 1):
+                            if block[k] and bits.read(1):
+                                block[k] += (1 << al) if block[k] > 0 else -(1 << al)
+                    eob -= 1
+
+    @staticmethod
+    def _symbols(blocks: np.ndarray, previous_dc: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Baseline Huffman symbols and amplitude bits for a component in MCU order."""
+        b = blocks.reshape(-1, 64)
+        # Include DC and a trailing EOB unless coefficient 63 is nonzero.
+        row, col = np.nonzero(b[:, 1:])
+        indices = row * 64 + col + 1
+        dc = np.arange(len(b)) * 64
+        ends = dc[b[:, 63] == 0] + 63
+        positions = np.sort(np.concatenate((dc, indices, ends)))
+        vals = b.ravel()[positions].astype(np.int32)
+        vals[positions % 64 == 0] = np.diff(b[:, 0].astype(np.int32), prepend=previous_dc)
+        gaps = np.diff(positions, prepend=-1) - 1
+        gaps[(positions % 64 == 0) | (vals == 0)] = 0
+        zrl = gaps // 16
+        offsets = np.arange(len(vals)) + np.cumsum(zrl)
+        ids = np.full(len(vals) + zrl.sum(), 0xf0, np.uint16)
+        size = np.frexp(np.abs(vals))[1]
+        dc_entries = positions % 64 == 0
+        ids[offsets] = ((gaps % 16) << 4) | size
+        ids[offsets[dc_entries]] += 256
+        amp = np.zeros(len(ids), np.uint32)
+        amp[offsets] = np.where(vals >= 0, vals, vals + (1 << size) - 1)
+        return ids, amp, offsets[np.flatnonzero(dc_entries)]
+
+    def _chunks(self):
+        """Yield component tokens in bounded strips, carrying DC predictors across strips."""
+        dc_predictor = dict.fromkeys(self.planes, 0)
+        rows = max(1, 1024 // self.nx)
+        for top in range(0, self.ny, rows):
+            height = min(rows, self.ny - top)
+            streams = []
+            for c, plane in self.planes.items():
+                hs, vs, _ = self.sampling[c]
+                strip = plane[top * vs:(top + height) * vs]
+                blocks = strip.reshape(height, vs, self.nx, hs, 64).transpose(0, 2, 1, 3, 4)
+                ids, amps, starts = self._symbols(blocks, dc_predictor[c])
+                dc_predictor[c] = int(blocks[-1, -1, -1, -1, 0])
+                dc, ac = self.selectors[c]
+                streams.append((dc, ac, ids, amps, starts[::hs * vs]))
+            yield streams
+
+    @staticmethod
+    def _pack_chunk(streams: list, tables: dict, carry: int, used: int) -> tuple[bytes, int, int]:
+        """Scatter Huffman tokens into interleaved MCU order, retaining a partial final byte."""
+        encoded = []
+        for dc, ac, ids, amps, starts in streams:
+            codes = np.zeros(512, np.uint32)
+            lengths = np.zeros(512, np.int32)
+            for key, offset in ((dc, 256), (ac, 0)):
+                for symbol, (code, size) in tables[key].codes.items():
+                    codes[offset + symbol] = code << (symbol & 15)
+                    lengths[offset + symbol] = size + (symbol & 15)
+            length = lengths[ids]
+            pos = np.concatenate(([0], np.cumsum(length, dtype=np.int64)))
+            per_mcu = np.diff(pos[np.append(starts, len(ids))])
+            encoded.append((codes[ids] | amps, length, pos[:-1], starts, per_mcu))
+        total = sum(e[-1] for e in encoded)
+        dest = used + np.cumsum(total) - total
+        nbits = used + int(total.sum())
+        out = np.zeros((nbits + 7) // 8 + 4, np.uint8)
+        out[0] = carry
+        for code, length, pos, starts, per_mcu in encoded:
+            shift = np.repeat(dest - pos[starts], np.diff(np.append(starts, len(pos))))
+            bit = pos + shift
+            # At most 16 Huffman bits plus 11 amplitude bits and 7 initial padding bits.
+            word = code.astype(np.uint64) << (40 - (bit % 8) - length).astype(np.uint64)
+            for i in range(5):
+                np.bitwise_or.at(out, bit // 8 + i, (word >> (32 - i * 8)).astype(np.uint8))
+            dest += per_mcu
+        end, used = divmod(nbits, 8)
+        return out[:end].tobytes().replace(b"\xff", b"\xff\x00"), int(out[end]), used
+
+    def encode(self) -> bytes:
+        """Interleave the quantized blocks into a single sequential Huffman scan."""
+        def segment(marker, data):
+            return b"\xff" + bytes([marker]) + (len(data) + 2).to_bytes(2, "big") + data
+
+        # A progressive refinement table or an optimized sequential table may
+        # lack a symbol introduced by this edit. Keep all sufficient input tables.
+        default = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(default, "JPEG")
+        defaults = {data[0]: _Huffman(data[1:17], data[17:]) for m, data, _ in
+                    _jpeg_segments(default.getvalue()) if m == 0xc4}
+        tables = dict(self.tables)
+        keys = sorted({k for selectors in self.selectors.values() for k in selectors})
+        sparse = {k for k in keys if k not in tables or
+                  not defaults[k & 16].codes.keys() <= tables[k].codes.keys()}
+        if sparse:
+            for chunk in self._chunks():
+                for dc, ac, ids, _, _ in chunk:
+                    for key in (dc, ac):
+                        if key in sparse:
+                            used = ids[ids < 256] if key >= 16 else ids[ids >= 256] - 256
+                            if key not in tables or not set(np.unique(used)).issubset(tables[key].codes):
+                                tables[key] = defaults[(key & 16) + int(bool(key & 15))]
+                                sparse.remove(key)
+                if not sparse:
+                    break
+        dht = b"".join(bytes([k]) + tables[k].data for k in keys)
+        sos = bytearray([len(self.planes)])
+        for c in self.planes:
+            dc, ac = self.selectors[c]
+            sos.extend((c, dc * 16 + ac - 16))
+        sos.extend((0, 63, 0))
+        out = io.BytesIO()
+        out.write(b"\xff\xd8")
+        for marker, data in self.headers:
+            out.write(segment(marker, data))
+        out.write(segment(0xc4, dht))
+        out.write(segment(0xda, sos))
+        carry = used = 0
+        for chunk in self._chunks():
+            data, carry, used = self._pack_chunk(chunk, tables, carry, used)
+            out.write(data)
+        if used:
+            pad = bytes([carry | ((1 << (8 - used)) - 1)])
+            out.write(pad.replace(b"\xff", b"\xff\x00"))
+        out.write(b"\xff\xd9")
+        return out.getvalue()
+
+    def patch(self, old: np.ndarray, new: np.ndarray, rectangles: list[PixelRect], *,
+              transform: int, decode: list[float] | None) -> None:
+        """FDCT the edited sample delta. Linearity retains original dequantized detail."""
+        cos = np.cos(np.outer(np.arange(8), np.arange(8) + .5) * np.pi / 8) / 2
+        cos[0] /= np.sqrt(2)
+        for r in rectangles:
+            delta = new[r.y0:r.y1, r.x0:r.x1].astype(float) - old[r.y0:r.y1, r.x0:r.x1]
+            if decode is not None:
+                scale = np.asarray(decode[1::2]) - decode[::2]
+                delta = np.divide(delta, scale, out=np.zeros_like(delta), where=scale != 0)
+            if transform and delta.shape[2] in (3, 4):
+                if delta.shape[2] == 4:
+                    # YCCK stores complementary RGB in its first three components.
+                    delta[..., :3] *= -1
+                # JPEG/JFIF YCbCr, with no level offsets for a difference signal.
+                delta[..., :3] = delta[..., :3] @ np.array([[.299, -.168736, .5], [.587, -.331264, -.418688],
+                                          [.114, .5, -.081312]])
+            delta = np.pad(delta, ((0, -r.height % self.mh), (0, -r.width % self.mw), (0, 0)), mode="edge")
+            for channel, (c, (hs, vs, qt)) in enumerate(self.sampling.items()):
+                sy, sx = self.mh // (8 * vs), self.mw // (8 * hs)
+                plane = delta[..., channel]
+                plane = plane.reshape(plane.shape[0] // sy, sy, plane.shape[1] // sx, sx).mean(axis=(1, 3))
+                by, bx = plane.shape[0] // 8, plane.shape[1] // 8
+                blocks = plane.reshape(by, 8, bx, 8).transpose(0, 2, 1, 3)
+                freq = (cos @ blocks @ cos.T).reshape(by, bx, 64)[..., _ZIGZAG]
+                y, x = r.y0 // self.mh * vs, r.x0 // self.mw * hs
+                dest = self.planes[c][y:y + by, x:x + bx]
+                quantized = dest + np.rint(freq / self.quant[qt])
+                dest[..., 0] = np.clip(quantized[..., 0], -1024, 1023)
+                dest[..., 1:] = np.clip(quantized[..., 1:], -1023, 1023)
+
+
+def raster_selection(p: Placement, rect: pymupdf.Rect) -> pymupdf.Rect:
+    """Reserve the reconstruction filter footprint at the 2x display grid."""
+    # MuPDF filters samples even when /Interpolate is absent. At 144 dpi a
+    # changed sample near an edge can contribute to the next device pixel.
+    m = p.matrix
+    if (p.axis_aligned and abs(math.hypot(m.a, m.b) * 2 - p.width) < 1e-5
+            and abs(math.hypot(m.c, m.d) * 2 - p.height) < 1e-5
+            and abs(m.e * 2 - round(m.e * 2)) < 1e-5 and abs(m.f * 2 - round(m.f * 2)) < 1e-5):
+        return rect
+    outer = (rect * 2).irect
+    safe = pymupdf.Rect(outer.x0 + 1, outer.y0 + 1, outer.x1 - 1, outer.y1 - 1) * .5
+    return safe & rect
+
+
+def inward_pixels(p: Placement, rect: pymupdf.Rect) -> PixelRect:
+    """Half-open bounds of complete image pixels inside an axis-aligned selection."""
+    rect = raster_selection(p, rect)
+    if rect.is_empty:
+        return PixelRect(0, 0, 0, 0)
+    if not p.axis_aligned:
+        return p.pixel_rect_for(rect)
+    xs, ys = zip(*(p.page_to_pixel(pt) for pt in (rect.tl, rect.tr, rect.bl, rect.br)))
+    # MuPDF Matrix operations round to float32, including on integer pixel boundaries.
+    eps = 1e-4
+    return PixelRect(max(0, math.ceil(min(xs) - eps)), max(0, math.ceil(min(ys) - eps)),
+                     min(p.width, math.floor(max(xs) + eps)), min(p.height, math.floor(max(ys) + eps)))
+
+
+def inward_mask(p: Placement, rect: pymupdf.Rect, pr: PixelRect) -> np.ndarray | None:
+    """For a skewed placement, test the entire pixel footprint against all four edges."""
+    if p.axis_aligned:
+        return None
+    rect = raster_selection(p, rect)
+    x = (np.arange(pr.x0, pr.x1) + .5) / p.width
+    y = (np.arange(pr.y0, pr.y1)[:, None] + .5) / p.height
+    m = p.matrix
+    cx, cy = x * m.a + y * m.c + m.e, x * m.b + y * m.d + m.f
+    hx = .5 * (abs(m.a) / p.width + abs(m.c) / p.height)
+    hy = .5 * (abs(m.b) / p.width + abs(m.d) / p.height)
+    return (cx - hx >= rect.x0) & (cx + hx <= rect.x1) & (cy - hy >= rect.y0) & (cy + hy <= rect.y1)
+
+
+def _encode_jpx(pixels: np.ndarray) -> bytes:
+    """Reversible JPEG 2000 of the original decoder's component samples."""
+    n = pixels.shape[2] if pixels.ndim == 3 else 1
+    image = Image.fromarray(pixels.squeeze(axis=2) if n == 1 and pixels.ndim == 3 else pixels,
+                            {1: "L", 3: "RGB", 4: "CMYK"}[n])
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG2000", irreversible=False, mct=int(n == 3))
+    return buf.getvalue()
 
 
 def new_stream_object(doc: pymupdf.Document, obj: str, data: bytes, *, filter: str | None = None,
@@ -765,12 +1145,113 @@ def repoint_page_image(doc: pymupdf.Document, page: pymupdf.Page, old_xref: int,
     )
 
 
+_last_image_changes = ContextVar("pdf_patch_last_image_changes", default=None)
+
+
+def changed_region(xref: int, *, doc: pymupdf.Document | None = None) -> list[PixelRect]:
+    """Image-space rectangles of the last write to this xref on the working document."""
+    changes = _last_image_changes.get() if doc is None else getattr(doc, "_pdf_patch_changes", {})
+    return list((changes or {}).get(xref, ()))
+
+
+def _mcu_rects(mask: np.ndarray, mw: int, mh: int) -> list[PixelRect]:
+    """Merge adjacent changed MCUs without filling gaps between independent edits."""
+    h, w = mask.shape
+    dirty = np.logical_or.reduceat(mask, np.arange(0, h, mh), axis=0)
+    dirty = np.logical_or.reduceat(dirty, np.arange(0, w, mw), axis=1)
+    result = []
+    active = {}
+    for y, row in enumerate(dirty):
+        runs = np.flatnonzero(np.diff(np.r_[False, row, False])).reshape(-1, 2)
+        previous, active = active, {}
+        for start, stop in runs:
+            key = int(start * mw), min(w, int(stop * mw))
+            active[key] = previous.pop(key, y * mh)
+        result.extend(PixelRect(x0, top, x1, y * mh) for (x0, x1), top in previous.items())
+    result.extend(PixelRect(x0, top, x1, h) for (x0, x1), top in active.items())
+    return result
+
+
+def _changed_boxes(mask: np.ndarray, patches: list[PixelRect] | None) -> list[PixelRect]:
+    h, w = mask.shape
+    boxes = []
+    for p in patches or [PixelRect(0, 0, w, h)]:
+        sub = mask[p.y0:p.y1, p.x0:p.x1]
+        rows = np.flatnonzero(sub.any(axis=1))
+        if rows.size:
+            cols = np.flatnonzero(sub.any(axis=0))
+            box = PixelRect(int(cols[0]) + p.x0, int(rows[0]) + p.y0,
+                            int(cols[-1]) + p.x0 + 1, int(rows[-1]) + p.y0 + 1)
+            if box not in boxes:
+                boxes.append(box)
+    if patches:
+        for p in patches:
+            mask[p.y0:p.y1, p.x0:p.x1] = False
+        if mask.any():
+            raise ValueError("modified samples outside supplied image patches")
+    return boxes
+
+
+def log_image_changes(doc: pymupdf.Document, xref: int, p: Placement, entries: list[dict]) -> None:
+    """Associate each changed rectangle with the selection(s) which touched it."""
+    regions = changed_region(xref, doc=doc)
+    if not regions:
+        return
+    mx = my = 1
+    if doc.xref_get_key(xref, "Filter")[1] == "/DCTDecode":
+        with Image.open(io.BytesIO(doc.xref_stream_raw(xref))) as image:
+            if image.layers > 1:
+                mx = 8 * max(c[1] for c in image.layer)
+                my = 8 * max(c[2] for c in image.layer)
+            else:
+                mx = my = 8
+    for entry in entries:
+        for selection in entry.get("selections", [entry["rect"]]):
+            b = p.pixel_rect_for(pymupdf.Rect(selection))
+            for region in regions:
+                clipped = PixelRect(max(region.x0, b.x0 // mx * mx), max(region.y0, b.y0 // my * my),
+                                    min(region.x1, -(-b.x1 // mx) * mx), min(region.y1, -(-b.y1 // my) * my))
+                if not clipped.is_empty():
+                    record = {"xref": xref, "pixels": [clipped.x0, clipped.y0, clipped.x1, clipped.y1],
+                              "page_rect": list(p.page_rect_of(clipped))}
+                    changes = entry.setdefault("changes", [])
+                    if record not in changes:
+                        changes.append(record)
+
+
+def write_raster_log(doc: pymupdf.Document, entries: list[dict]) -> None:
+    """Qualify the RDF log membership statement with its exact image geometry."""
+    from . import provenance
+
+    if not any(entry.get("changes") for entry in entries):
+        provenance.write_log(doc, entries)
+        return
+    xmp = doc.get_xml_metadata() or ""
+    for entry in entries:
+        merged = provenance.merged_xmp(xmp, [entry])
+        if changes := entry.get("changes"):
+            # rdf:ID reifies this exact Seq membership. Standoff qualifiers preserve
+            # the original five literal properties and their existing XMP consumers.
+            ident = "edit-" + uuid.uuid4().hex
+            pos = merged.rindex('<rdf:li rdf:parseType="Resource">')
+            merged = merged[:pos] + merged[pos:].replace("<rdf:li ", f'<rdf:li rdf:ID="{ident}" ', 1)
+            pos = merged.rindex("</rdf:RDF>")
+            geometry = json.dumps(changes, separators=(",", ":"), allow_nan=False)
+            qualifier = (f'<rdf:Description rdf:about="#{ident}" xmlns:pdfpatch="{provenance.NS}">'
+                         f'<pdfpatch:changedRegion>{geometry}</pdfpatch:changedRegion></rdf:Description>')
+            merged = merged[:pos] + qualifier + merged[pos:]
+        xmp = merged
+    if entries:
+        doc.set_xml_metadata(xmp)
+
+
 def reencode_in_place(
     doc: pymupdf.Document,
     xref: int,
     pixels: np.ndarray,
     *,
     target_xref: int | None = None,
+    patches: list[PixelRect] | None = None,
 ) -> str:
     """Replace the samples of image `xref` (or write a copy into `target_xref`) with `pixels`
     (decoded values, Decode already applied), re-encoded with parameters matched to `xref`:
@@ -778,12 +1259,23 @@ def reencode_in_place(
       Indexed -> re-quantized to original palette, original /ColorSpace preserved (Flate)
       1bpc    -> CCITT G4 (lossless, /Decode [1 0] preserved)
       DCT     -> JPEG (Gray/RGB/CMYK incl. Adobe APP14) with original qtables + subsampling
-      JPX     -> JPEG 2000 (Pillow + OpenJPEG) sized <= 1.5x original stream
+      JPX     -> smaller of reversible JPEG 2000 and Flate
       else    -> Flate (lossless, ICCBased/CalRGB/CalGray/Lab preserved)
     Returns the encoding used. With incremental saving the old samples stay in the
     previous revision only.
     """
     dst_xref = xref if target_xref is None else target_xref
+    regions = []
+    encoding = _write_image(doc, xref, dst_xref, pixels, patches, regions)
+    if not hasattr(doc, "_pdf_patch_changes"):
+        doc._pdf_patch_changes = {}
+    doc._pdf_patch_changes[dst_xref] = regions
+    _last_image_changes.set(doc._pdf_patch_changes)
+    return encoding
+
+
+def _write_image(doc: pymupdf.Document, xref: int, dst_xref: int, pixels: np.ndarray,
+                 patches: list[PixelRect] | None, regions: list[PixelRect]) -> str:
     _, im_v = doc.xref_get_key(xref, "ImageMask")
     imagemask = im_v == "true"
     filters = []
@@ -801,6 +1293,12 @@ def reencode_in_place(
             keep.append(f"/{k} {kv}")
     head = f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} {' '.join(keep)}"
     g = pixels if pixels.ndim == 2 else pixels[..., 0]
+    original = decode_pixels(doc, xref)
+    if original.shape != (h, w, n):
+        raise ValueError("replacement must match the decoded image geometry")
+    changed = np.any(original != pixels.reshape(h, w, n), axis=2)
+    boxes = _changed_boxes(changed.copy() if patches else changed, patches)
+    regions.extend(boxes)
     if imagemask:
         bits = g >= 128  # samples are paint coverage inverted: 255 = no paint
         data = np.packbits(bits, axis=1).tobytes()
@@ -817,7 +1315,7 @@ def reencode_in_place(
         doc.update_object(dst_xref, head + f" /ColorSpace {cs_expr} /BitsPerComponent {out_bpc} >>")
         doc.update_stream(dst_xref, data, compress=True)
         return "indexed-flate"
-    if bpc == 1 and n == 1:
+    if bpc == 1 and n == 1 and filters != ["JPXDecode"]:
         inv_dec = _is_inverted_decode(doc, xref, 1)
         cs = colorspace_entry(doc, xref, 1)
         dec_str = " /Decode [1 0]" if inv_dec else ""
@@ -834,29 +1332,60 @@ def reencode_in_place(
         doc.xref_set_key(dst_xref, "DecodeParms", f"<< /K -1 /Columns {w} /Rows {h} >>")
         return "ccitt-g4"
     cs = colorspace_entry(doc, xref, n)
-    jp = jpeg_params(doc, xref) if filters == ["DCTDecode"] and n in (1, 3, 4) else None
-    if jp:
-        if n == 4:
-            inv_dec = _is_inverted_decode(doc, xref, 4)
-            jb = _encode_jpeg(pixels, 4, jp, invert_cmyk=not inv_dec)
-            dec_str = " /Decode [1 0 1 0 1 0 1 0]" if inv_dec else ""
-        else:
-            jb = _encode_jpeg(pixels, n, jp)
-            dec_str = ""
-        doc.update_object(dst_xref, head + f" /ColorSpace {cs} /BitsPerComponent 8{dec_str} >>")
-        doc.update_stream(dst_xref, jb, compress=False)
-        doc.xref_set_key(dst_xref, "Filter", "/DCTDecode")
+    if filters and filters[-1] == "DCTDecode":
+        if boxes:
+            raw = doc.xref_stream_raw(xref)
+            for wrapper in filters[:-1]:
+                if wrapper == "ASCII85Decode":
+                    raw = base64.a85decode(raw.strip().removesuffix(b"~>"))
+                elif wrapper == "ASCIIHexDecode":
+                    encoded = b"".join(raw.strip().removesuffix(b">").split())
+                    raw = bytes.fromhex((encoded + b"0" * (len(encoded) % 2)).decode("ascii"))
+                elif wrapper == "FlateDecode":
+                    raw = zlib.decompress(raw)
+                else:
+                    raise ValueError(f"unsupported JPEG wrapper /{wrapper}")
+            coeffs = _JpegCoefficients(raw, original.shape)
+            regions[:] = _mcu_rects(changed, coeffs.mw, coeffs.mh)
+            jp = Image.open(io.BytesIO(raw))
+            transform = jp.info.get("adobe_transform", int(n == 3 and list(coeffs.planes) != [82, 71, 66]))
+            # DecodeParms is an array for a filter chain. Preserve the DCT
+            # parameters when removing the preceding transport filters.
+            kind, parms = doc.xref_get_key(xref, "DecodeParms")
+            if kind == "array":
+                array, _ = _parse_pdf_value(_tokenize_pdf(parms), 0)
+                parms = _serialize_pdf_value(array[-1])
+            resolved = doc.xref_object(int(parms.split()[0])) if parms.endswith(" R") else parms
+            ct = re.search(r"/ColorTransform\s+(\d+)", resolved)
+            if ct:
+                transform = int(ct[1])
+            coeffs.patch(original, pixels.reshape(h, w, n), regions,
+                         transform=transform, decode=_decode_array(doc, xref))
+            jb = coeffs.encode()
+        if dst_xref != xref:
+            doc.update_object(dst_xref, "<<>>")
+            doc.xref_copy(xref, dst_xref)
+        if boxes:
+            # Keep APP markers and the PDF image dictionary (including color
+            # transform, ICC profile, Decode and Interpolate) exactly as supplied.
+            doc.update_stream(dst_xref, jb, compress=False)
+            doc.xref_set_key(dst_xref, "Filter", "/DCTDecode")
+            if parms != "null":
+                doc.xref_set_key(dst_xref, "DecodeParms", parms)
         return "jpeg-cmyk-same-qtables" if n == 4 else "jpeg-same-qtables"
     if filters == ["JPXDecode"] and n in (1, 3, 4) and _has_openjpeg():
-        raw_orig = doc.xref_stream_raw(xref)
-        orig_len = len(raw_orig)
-        cs_t, _ = doc.xref_get_key(xref, "ColorSpace")
-        cs_part = f" /ColorSpace {cs}" if (cs_t != "null" or n == 4) else ""
-        jb = _encode_jpx(pixels, orig_len, mct=_jpx_cod_mct(raw_orig, n))
-        doc.update_object(dst_xref, head + f"{cs_part} /BitsPerComponent 8 >>")
-        doc.update_stream(dst_xref, jb, compress=False)
-        doc.xref_set_key(dst_xref, "Filter", "/JPXDecode")
-        return "jpx"
+        if not boxes:
+            if dst_xref != xref:
+                doc.update_object(dst_xref, "<<>>")
+                doc.xref_copy(xref, dst_xref)
+            return "jpx"
+        jb = _encode_jpx(pixels)
+        lossless = zlib.compress(memoryview(np.ascontiguousarray(pixels)))
+        use_jpx = len(jb) <= len(lossless)
+        doc.update_object(dst_xref, head + f" /ColorSpace {cs} /BitsPerComponent 8 >>")
+        doc.update_stream(dst_xref, jb if use_jpx else lossless, compress=False)
+        doc.xref_set_key(dst_xref, "Filter", "/JPXDecode" if use_jpx else "/FlateDecode")
+        return "jpx" if use_jpx else "flate"
     data = zlib.compress(memoryview(np.ascontiguousarray(pixels)))
     doc.update_object(dst_xref, head + f" /ColorSpace {cs} /BitsPerComponent 8 >>")
     doc.update_stream(dst_xref, data, compress=False)
@@ -869,16 +1398,17 @@ def reencode_for_page(
     page: pymupdf.Page,
     xref: int,
     pixels: np.ndarray,
+    *, patches: list[PixelRect] | None = None,
 ) -> tuple[int, str]:
     """Re-encode `xref` for `page`, cloning and re-pointing only `page` if `xref` is shared."""
     users = image_users(doc, xref)
     if len(users) > 1 or (users and any(u != page.number for u in users)):
         new_xref = doc.get_new_xref()
-        enc = reencode_in_place(doc, xref, pixels, target_xref=new_xref)
+        enc = reencode_in_place(doc, xref, pixels, target_xref=new_xref, patches=patches)
         if not repoint_page_image(doc, page, xref, new_xref):
             raise RuntimeError(f"failed to re-point shared image xref {xref} on page {page.number + 1}")
         return new_xref, enc
-    return xref, reencode_in_place(doc, xref, pixels)
+    return xref, reencode_in_place(doc, xref, pixels, patches=patches)
 
 
 def place_image(doc: pymupdf.Document, page: pymupdf.Page, img_xref: int, m_page: pymupdf.Matrix) -> None:

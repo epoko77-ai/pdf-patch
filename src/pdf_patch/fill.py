@@ -167,6 +167,138 @@ def _text_coverage(text: str, font_file: str, size_px: float, w: int, h: int, or
     return np.asarray(im, np.float32) / 255.0
 
 
+def _stroke_width(depth: np.ndarray, peak: float) -> float:
+    """Mean stroke width at half contrast, in scan pixels (including fractional edges)."""
+    import cv2
+
+    enlarged = cv2.resize(depth, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+    mask = np.pad((enlarged > peak / 2).astype(np.uint8), 1)
+    if not mask.any():
+        return 0.0
+    distance = cv2.distanceTransform(mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    # Across a stroke the mean distance to its edges is a quarter of its width.
+    # Subtract half an enlarged pixel from centre-to-centre distances first.
+    return max(0.5, 2 * float(distance[mask != 0].mean()) - 1)
+
+
+def _label_profile(gray: np.ndarray, em: float, from_left: bool) -> tuple[float, float] | None:
+    """Measure the nearest group of printed components, excluding rules and speckles."""
+    import cv2
+
+    paper = float(np.percentile(gray, 80))
+    otsu, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    mark = (gray <= min(otsu, paper - 20)).astype(np.uint8)
+    _, ids, stats, _ = cv2.connectedComponentsWithStats(mark)
+    boxes = []
+    for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        gap = x if from_left else gray.shape[1] - (x + w)
+        clipped = y == 0 or y + h == gray.shape[0]
+        # Skewed fax rules can break into little islands along the cell edge.
+        divider = gap < 0.15 * em and w < 0.18 * em
+        if (clipped or divider or area < max(3, 0.003 * em**2)
+                or max(w, h) > 1.65 * em or h > 8 * w or w > 12 * h):
+            continue
+        boxes.append((gap, y + h / 2, w, i))
+    if not boxes:
+        return None
+    boxes.sort()
+    _, cy, _, _ = boxes[0]
+    selected = []
+    end = boxes[0][0]
+    for gap, center, width, i in boxes:
+        if gap > end + 1.2 * em:
+            break
+        if abs(center - cy) <= 0.85 * em:
+            selected.append(i)
+            end = max(end, gap + width)
+    glyphs = np.isin(ids, selected).astype(np.uint8)
+    x, y, w, h = cv2.boundingRect(glyphs)
+    if h < 0.35 * em or glyphs.sum() < max(8, em * 0.6):
+        return None
+    # Keep the antialiased shoulders of accepted components for the width estimate.
+    glyphs = cv2.dilate(glyphs, np.ones((3, 3), np.uint8))[y:y + h, x:x + w]
+    depth = (paper - gray[y:y + h, x:x + w].astype(np.float32)) * glyphs
+    peak = float(np.percentile(depth, 98))
+    if peak < 25:
+        return None
+    return paper - peak, _stroke_width(depth, peak)
+
+
+def _row_ink(page: pymupdf.Page, f: Field, sx: float, sy: float, *, cmyk: bool) -> tuple[float, float] | None:
+    """Read the original printed row at image resolution, before any cached fills."""
+    r = rect_to_displayed(page, f.rect)
+    em = min(36.0, max(4.0, float(f.style.get("size_pt") or 10)))
+    # Bound the sample on unusually large fields and high-resolution images.
+    top = r.y0 - 0.2 * em
+    bottom = min(r.y1 + 0.2 * em, top + 4 * em)
+    reach = max(84.0, 8 * em)
+    factor = min(1.0, 8 / max(sx, sy))
+    matrix = pymupdf.Matrix(sx * factor, sy * factor)
+    for x0, x1, from_left in ((r.x0 - reach, r.x0, False), (r.x1, r.x1 + reach, True)):
+        clip = pymupdf.Rect(x0, top, x1, bottom) & page.rect
+        if clip.is_empty:
+            continue
+        pix = page.get_pixmap(matrix=matrix, clip=clip, annots=False,
+                              colorspace=pymupdf.csCMYK if cmyk else pymupdf.csGRAY)
+        if pix.width < 3 or pix.height < 3:
+            continue
+        samples = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, pix.n)
+        # The CMYK compositor writes only black. Measure that same separation.
+        gray = 255 - samples[..., 3] if cmyk else samples[..., 0]
+        profile = _label_profile(gray, em * math.sqrt(sx * sy) * factor, from_left)
+        if profile is not None:
+            dark, width = profile
+            return dark, width / factor
+    return None
+
+
+def _match_ink(a: np.ndarray, paper: float, target: tuple[float, float], bilevel: bool) -> float:
+    """Fit fractional stroke spread and the core ink level on the rendered glyphs."""
+    import cv2
+
+    dark, width = target
+    x, y, w, h = cv2.boundingRect((a > 0.05).astype(np.uint8))
+    if not w or not h:
+        return dark
+    patch = a[max(0, y - 2):y + h + 2, max(0, x - 2):x + w + 2]
+
+    def measure(alpha: np.ndarray) -> tuple[float, float]:
+        coverage = (alpha >= 0.5).astype(np.float32) if bilevel else alpha
+        peak = float(np.percentile(coverage, 98))
+        if peak < 0.05 and coverage.any():  # widely spaced or very sparse text
+            peak = float(np.percentile(coverage[coverage > 0], 90))
+        return peak, _stroke_width(coverage, peak)
+
+    peak, current = measure(patch)
+    if abs(current - width) > 0.08 * width:
+        spread = current < width
+        morph = cv2.dilate if spread else cv2.erode
+        limit = morph(patch, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        best, error = patch, abs(current - width)
+        # Search fractional pixels: after fax thresholding, a quarter-pixel
+        # step can change a thin stroke from one black column to three.
+        low, high = 0.0, 1.0 if spread else 0.65
+        strength = high
+        for _ in range(7):
+            candidate = cv2.addWeighted(patch, 1 - strength, limit, strength, 0)
+            candidate_peak, candidate_width = measure(candidate)
+            if candidate_peak > 0 and abs(candidate_width - width) < error:
+                best, error, peak = candidate, abs(candidate_width - width), candidate_peak
+            if (candidate_width < width) == spread:
+                low = strength
+            else:
+                high = strength
+            if high == low or error < 0.025 * width:
+                break
+            strength = (low + high) / 2
+        patch[:] = best
+    # Solve paper * (1 - alpha) + ink * alpha = target at the measured core.
+    contrast = max(0.0, paper - dark) / max(peak, 0.05)
+    if not bilevel and contrast > paper > 0:
+        np.minimum(patch * (contrast / paper), 1, out=patch)
+    return max(0.0, paper - contrast)
+
+
 def _ensure_cached(
     doc: pymupdf.Document,
     cache: dict,
@@ -186,21 +318,6 @@ def _ensure_cached(
             "is_mask": is_mask,
         }
     return cache[xref]
-
-
-def _quad_mask_in_pr(p: Placement, r: pymupdf.Rect, pr) -> np.ndarray | None:
-    """Boolean mask of `r`'s transformed quad inside `pr` for non-axis-aligned placements."""
-    if p.axis_aligned:
-        return None
-    import cv2
-
-    pts = [
-        (p.page_to_pixel(pt)[0] - pr.x0, p.page_to_pixel(pt)[1] - pr.y0)
-        for pt in (r.tl, r.tr, r.br, r.bl)
-    ]
-    mask = np.zeros((pr.height, pr.width), np.uint8)
-    cv2.fillPoly(mask, [np.rint(pts).astype(np.int32)], 1)
-    return mask.astype(bool)
 
 
 def _check_coverage(w: int, h: int) -> np.ndarray:
@@ -261,15 +378,16 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
         return write_vector(page, f, text, font_file) | {"note": "degenerate image transform: vector fallback"}
 
     full = cache[target_xref]["pixels"]
-    pr = target_p.pixel_rect_for(r)
+    pr = overlay.inward_pixels(target_p, r)
     if pr.is_empty():
         return {"skipped": "field outside image"}
 
+    cache[target_xref].setdefault("patches", []).append(pr)
     if erase:  # correct an existing entry / remove guide text: clear ink, keep rules and paper grain
         from .erase import erase_patch
 
         seed = zlib.crc32(f.id.encode())
-        quad_mask = _quad_mask_in_pr(target_p, r, pr)
+        quad_mask = overlay.inward_mask(target_p, r, pr)
         sub = full[pr.y0:pr.y1, pr.x0:pr.x1]
         erased = erase_patch(full, (pr.x0, pr.y0, pr.x1, pr.y1), seed=seed, inverted=inverted_mask)
         if bgs:
@@ -286,7 +404,7 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
             import cv2
 
             for bg in bgs:
-                bpr = bg.pixel_rect_for(r)
+                bpr = overlay.inward_pixels(bg, r)
                 if bpr.is_empty():
                     continue
                 bg_entry = _ensure_cached(doc, cache, bg.xref, bg, is_mask=False)
@@ -296,7 +414,7 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
                 want = (bg_er_sub != bg_orig_sub).any(axis=2)
                 if not want.any():
                     continue
-                bg_quad = _quad_mask_in_pr(bg, r, bpr)
+                bg_quad = overlay.inward_mask(bg, r, bpr)
                 if bg_quad is not None:
                     want &= bg_quad
                 if cleared.any():
@@ -322,6 +440,7 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
                     keep = want
                 if keep.any():
                     np.copyto(bg_full[bpr.y0:bpr.y1, bpr.x0:bpr.x1], bg_er_sub, where=keep[..., None])
+                    bg_entry.setdefault("patches", []).append(bpr)
                     bg_entry["dirty"] = True
 
         overlay.swap_hidden_text(page, r, "")  # the old value must not stay searchable either
@@ -355,15 +474,14 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
     # Move the ink buffer as well as its baseline. Erasure above stays in the original cell.
     if dx or dy or f.style.get("size_delta") or f.style.get("align"):
         r_disp += (dx, dy, dx, dy)
-        if text_rect is not None:
-            r_disp |= pymupdf.Rect(x - size * .2, y - size * 1.3, x + width + size * .2, y + size * .4)
         r_disp &= page.rect
         if r_disp.is_empty:
             return {"skipped": "field outside page"}
         r = rect_from_displayed(page, r_disp)
-        pr = target_p.pixel_rect_for(r)
+        pr = overlay.inward_pixels(target_p, r)
         if pr.is_empty():
             return {"skipped": "field outside image"}
+        cache[target_xref]["patches"].append(pr)
 
     if upright:
         if f.kind == "checkbox":
@@ -403,6 +521,17 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
     rng = np.random.default_rng(zlib.crc32(f"{f.id}|{text}".encode()))  # deterministic output
     n_ch = full.shape[2]
     foreground_hit = a >= 0.3 if parent_xref is not None else None
+    if mask_kind is None and not bits:
+        import cv2
+
+        sigma = 0.45 * math.sqrt(sx * sy) / (300 / 72)
+        a = cv2.GaussianBlur(a, (0, 0), sigma) if sigma > 0.2 else a
+    if mask_kind is None and f.kind != "checkbox" and "ink_darkness" not in f.style:
+        target = _row_ink(page, f, sx, sy, cmyk=n_ch == 4)
+        if target is not None:
+            sample = region[::4, ::4]
+            paper = float(np.median(255 - sample[..., 3] if n_ch == 4 else sample))
+            ink = _match_ink(a, paper, target, bits)
     if "ink_darkness" in f.style:
         density = f.style["ink_darkness"] / 100
         ink = 255 * (1 - density)
@@ -414,6 +543,11 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
             a = a * (rng.random(a.shape) < density)
         elif inverted_mask:
             a = a * density
+    quad = overlay.inward_mask(target_p, r, pr)
+    if quad is not None:
+        a *= quad
+        if foreground_hit is not None:
+            foreground_hit &= quad
     if mask_kind is not None:
         if inverted_mask and not bits:
             region[...] = region + (255 - region) * a[..., None]
@@ -423,7 +557,7 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
         if parent_xref is not None and foreground_hit is not None and foreground_hit.any():
             fg_entry = _ensure_cached(doc, cache, parent_xref, p, is_mask=False)
             fg_full = fg_entry["pixels"]
-            fpr = p.pixel_rect_for(r)
+            fpr = overlay.inward_pixels(p, r)
             if not fpr.is_empty():
                 if target_p.width == p.width and target_p.height == p.height and fpr == pr:
                     fg_hit = foreground_hit
@@ -454,23 +588,19 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
                             ink_col = np.array([0, 0, 0, int(round(255.0 - fg_ink))], np.uint8)
                         else:
                             ink_col = np.full(fg_n, int(round(fg_ink)), np.uint8)
+                        fg_quad = overlay.inward_mask(p, r, fpr)
+                        if fg_quad is not None:
+                            fg_hit_dil &= fg_quad
                         fg_sub[fg_hit_dil] = ink_col
+                        fg_entry.setdefault("patches", []).append(fpr)
                         fg_entry["dirty"] = True
     elif bits:
         region[a >= 0.5] = 0
     elif n_ch == 4:
-        import cv2
-
-        sigma = 0.45 * math.sqrt(sx * sy) / (300 / 72)
-        a = cv2.GaussianBlur(a, (0, 0), sigma) if sigma > 0.2 else a
         target_k = np.clip((255.0 - ink) + rng.normal(0, 3.0, a.shape), 0.0, 255.0)
         lerp_k = region[..., 3] * (1 - a) + target_k * a
         region[..., 3] = np.maximum(region[..., 3], lerp_k).clip(0, 255)
     else:
-        import cv2
-
-        sigma = 0.45 * math.sqrt(sx * sy) / (300 / 72)  # scanner blur ≈ 0.45 px at 300 dpi
-        a = cv2.GaussianBlur(a, (0, 0), sigma) if sigma > 0.2 else a
         target = ink + rng.normal(0, 3.0, a.shape)
         # Composite one channel at a time, keeping the original double-precision
         # noise sequence and rounding while avoiding two floating-point colour images.
@@ -538,6 +668,11 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
                 res = write_vector(page, f, text, font_file)
             report.append({"field": f.id, "label": f.label, "kind": f.kind, "font": os.path.basename(font_file), "font_exact": exact, **res})
             log.append(provenance.log_entry(page=f.page, rect=f.rect, mode="erase+fill" if f.id in erase_ids else "fill"))
+            selections = [pymupdf.Rect(f.rect)]
+            if st.get("dx") or st.get("dy"):
+                dx, dy = st.get("dx", 0), st.get("dy", 0)
+                selections.append(rect_from_displayed(page, rect_to_displayed(page, f.rect) + (dx, dy, dx, dy)))
+            log[-1]["selections"] = selections
             if i == last_on_page[f.page] and f.page in caches:
                 cache = caches.pop(f.page)
                 del page_images[f.page]
@@ -547,8 +682,9 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
                 for xref in sorted(cache, key=lambda x: cache[x]["is_mask"]):
                     entry = cache.pop(xref)
                     if entry.get("dirty"):
-                        overlay.reencode_for_page(doc, page, xref, entry["pixels"])
+                        dest, _ = overlay.reencode_for_page(doc, page, xref, entry["pixels"], patches=entry["patches"])
+                        overlay.log_image_changes(doc, dest, entry["placement"], [e for e in log if e["page"] == f.page])
                     del entry
-        provenance.write_log(doc, log)
+        overlay.write_raster_log(doc, log)
         overlay.save_incremental(doc)
     return report
