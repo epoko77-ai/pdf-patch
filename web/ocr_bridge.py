@@ -55,7 +55,7 @@ def _crop(img, q):
     return np.rot90(cropped) if h >= 1.5*w else cropped
 
 
-async def recognize(page, dpi=200):
+async def recognize(page, dpi=200, *, confidence=False):
     scale = min(dpi / 72, 2400 / max(page.rect.width, page.rect.height, 1))
     img, left, top = ocr._page_image(page, scale)
     height, width = img.shape[:2]
@@ -73,7 +73,7 @@ async def recognize(page, dpi=200):
     boxes = _boxes(prob, width, height)
     crops = [_crop(img, q) for q in boxes]
     order = sorted(range(len(boxes)), key=lambda i: crops[i].shape[1] / crops[i].shape[0])
-    texts = [""] * len(boxes)
+    texts = [("", [])] * len(boxes)
     for start in range(0, len(order), 6):
         indices = order[start:start + 6]
         widths = [48 * crops[i].shape[1] / crops[i].shape[0] for i in indices]
@@ -83,17 +83,27 @@ async def recognize(page, dpi=200):
             n = min(longest, math.ceil(ratio_width))
             patch = cv2.resize(crops[i], (n, 48)).astype(np.float32)
             batch[j, :, :, :n] = ((patch / 255 - .5) / .5).transpose(2, 0, 1)
-        lines = json.loads(await run_ocr_model("recognizer", batch))
+        lines = json.loads(await run_ocr_model("recognizer", batch, confidence))
         for i, line in zip(indices, lines):
-            texts[i] = line
+            texts[i] = line if confidence else (line, [])
     rows = sorted(zip(boxes, texts), key=lambda pair: (
         round((pair[0][:, 1].mean() + top - pad) / max(6, .08 * scale * 72)), pair[0][:, 0].min()))
     words = []
-    for line, (quad, text) in enumerate(rows):
+    for line, (quad, (text, char_scores)) in enumerate(rows):
+        position = 0
         for j, (x0, y0, x1, y1, token) in enumerate(ocr._split_line_words(quad, text)):
             display = pymupdf.Rect((x0+left)/scale, (y0+top-pad)/scale,
                                    (x1+left)/scale, (y1+top-pad)/scale) & page.rect
             box = rect_from_displayed(page, display) & page_box(page)
+            word = (*box, token, line, 0, j)
+            if confidence:
+                start = text.find(token, position)
+                end = start + len(token)
+                scores = char_scores[start:end] if start >= 0 else []
+                if not scores:
+                    scores = [0.0]
+                word += (sum(scores) / len(scores), min(scores))
+                position = max(position, end)
             if not box.is_empty:
-                words.append((*box, token, line, 0, j))
+                words.append(word)
     return words

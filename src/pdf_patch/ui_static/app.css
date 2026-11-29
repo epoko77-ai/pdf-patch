@@ -172,3 +172,47 @@ select {
 #role-intro { color: var(--action); font-weight: 700 }
 #entry-prompt, #entry-error { margin: .22rem 0; font-size: .9rem }
 #entry-error { color: var(--bad); font-weight: 650 }
+
+#machine { max-width: 1360px; margin: auto; padding-top: 1.5rem; border: 0; background: transparent }
+.review-heading h1 { font-size: clamp(2rem, 3.8vw, 3.2rem) }
+.review-heading p { margin: .5rem 0 1.25rem; color: var(--muted) }
+.review-bar, .review-output, .review-desk { border: 1px solid var(--edge); border-radius: 12px; background: var(--paper); padding: 1rem }
+.review-bar strong { margin-right: auto }
+.review-nav { padding: .75rem 0 }
+.review-nav label { margin: 0 0 0 auto; display: flex; align-items: center; gap: .5rem }
+.review-nav [aria-pressed=true] { background: var(--action); color: var(--on) }
+.review-columns { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(19rem, 1fr); align-items: start; gap: 1.25rem }
+.review-desk { min-width: 0 }
+.review-desk p, .review-desk .actions, .review-output .actions { margin: .6rem 0 }
+#review-queue progress { width: 100%; accent-color: var(--action) }
+#review-remaining { font-weight: 700 }
+#review-boxes { position: absolute; inset: 0; pointer-events: none }
+.review-box { position: absolute; border: 1px dashed #345545; outline: 1px solid white }
+.review-box.current { border: 2px solid #006148; box-shadow: 0 0 0 2px white }
+.review-box span { position: absolute; bottom: 100%; left: 0; font: bold .8rem/1.2 system-ui; background: #214a36; color: white; padding: 0 .22rem }
+#review-crop { display: block; max-width: 100%; max-height: 9rem; width: auto; margin: .35rem 0; border: 1px solid var(--edge) }
+#review-detail dl { display: grid; grid-template-columns: minmax(5rem, auto) 1fr; gap: .35rem .8rem }
+#review-detail dt { color: var(--muted) }
+#review-detail dd { margin: 0; white-space: pre-wrap; font-weight: 600 }
+#review-layout-data { overflow: auto; max-height: 65vh; margin: .5rem 0 }
+#review-layout-data ol { padding-left: 2rem; margin-block: 0 }
+#review-layout-data li { border-bottom: 1px solid var(--edge); padding: .4rem; cursor: grab }
+#review-layout-data li div { display: flex; align-items: center; gap: .4rem }
+#review-layout-data li span { flex: 1 }
+#review-layout-data table { border-collapse: collapse; width: 100%; margin-bottom: 1rem }
+#review-layout-data caption { text-align: left; font-weight: 700 }
+#review-layout-data td { border: 1px solid var(--edge); padding: .35rem; white-space: pre-wrap }
+.review-output { margin-top: 1.25rem }
+@media (max-width: 760px) {
+  .review-columns { grid-template-columns: minmax(0,1fr) }
+  #review-sheet { max-width: min(100%, 52vh); margin-inline: auto; width: 100% }
+  .review-nav label { margin-left: 0 }
+}
+@media (forced-colors: active) {
+  .review-box { border-color: CanvasText }
+  .review-box.current { outline: 3px solid Highlight }
+}
+#review-groups button { font-size: .9rem }
+#review-groups [aria-pressed=true] { border-width: 2px; border-color: var(--action) }
+body:has(#machine:not([hidden])) #drop-overlay { display: none }
+body:has(#drop-overlay:not([hidden])) .review-bar { outline: 3px dashed var(--focus) }

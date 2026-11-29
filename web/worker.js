@@ -50,13 +50,13 @@ async function boot({ buffers, wheel }) {
     self.postMessage({ ocr: 'ready' });
     return result;
   }
-  self.run_ocr_model = async (name, array) => {
+  self.run_ocr_model = async (name, array, withScores = false) => {
     if (!engine) engine = startOCR().catch(e => {
       engine = undefined;
       self.postMessage({ ocr: 'error' });
       throw e;
     });
-    return (await engine).run(name, array);
+    return (await engine).run(name, array, withScores);
   };
   dispatch = py.runPython("import sys; sys.path.insert(0, '/app'); import editor; editor.request");
   sealNetwork();

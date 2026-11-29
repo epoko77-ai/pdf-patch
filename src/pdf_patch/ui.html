@@ -260,10 +260,84 @@
         </div>
       </div>
     </section>
-    <section id="machine" class="wrap" hidden>
-      <h1 data-i18n="ui.machineMode"></h1>
-      <h2 data-i18n="ui.coming"></h2>
-      <p data-i18n="ui.machineDescription"></p>
+    <section id="machine" class="wrap" hidden aria-labelledby="review-title">
+      <div class="review-heading">
+        <h1 id="review-title" data-i18n="ui.machineMode"></h1>
+        <p data-i18n="ui.reviewBanner"></p>
+      </div>
+      <div class="actions review-bar">
+        <strong id="review-name"></strong>
+        <button type="button" id="review-open" data-i18n="ui.open"></button>
+        <button type="button" id="review-sample" data-i18n="ui.scanSample"></button>
+        <button type="button" class="primary" id="review-scan" data-i18n="ui.reviewScan"></button>
+      </div>
+      <p id="review-source-note" class="hint" data-i18n="ui.reviewSourceNote" hidden></p>
+      <div id="review-work" hidden>
+        <div class="actions review-nav">
+          <button type="button" data-review-view="queue" data-i18n="ui.reviewQueue"></button>
+          <button type="button" data-review-view="order" data-i18n="ui.reviewOrder"></button>
+          <button type="button" data-review-view="tables" data-i18n="ui.reviewTables"></button>
+          <label><span data-i18n="ui.page"></span><select id="review-page"></select></label>
+        </div>
+        <div class="review-columns">
+          <div class="sheet" id="review-sheet"><img id="review-image" data-i18n-alt="ui.pages" /><div id="review-boxes" aria-hidden="true"></div></div>
+          <div class="review-desk">
+            <div id="review-queue" tabindex="-1">
+              <label for="review-progress" id="review-remaining" role="status" aria-live="polite"></label>
+              <progress id="review-progress"></progress>
+              <p id="review-ocr-note" class="hint" hidden data-i18n="ui.reviewOcrUnavailable"></p>
+              <div id="review-layer" hidden>
+                <label><input type="checkbox" id="review-create" /><span data-i18n="ui.reviewCreateLayer"></span></label>
+                <p id="review-layer-help"></p>
+              </div>
+              <div id="review-groups" class="actions"></div>
+              <label id="review-select-label"><span data-i18n="ui.reviewQueue"></span><select id="review-select"></select></label>
+              <section id="review-detail" aria-labelledby="review-item-title">
+                <h2 id="review-item-title"></h2>
+                <figure><figcaption data-i18n="ui.reviewPrinted"></figcaption><img id="review-crop" data-i18n-alt="ui.reviewPrinted" /></figure>
+                <dl><dt data-i18n="ui.reviewCurrent"></dt><dd id="review-current"></dd>
+                  <dt data-i18n="ui.reviewSuggestion"></dt><dd id="review-suggested"></dd>
+                  <dt id="review-decision-label" data-i18n="ui.reviewDecision"></dt><dd id="review-decision"></dd></dl>
+                <form id="review-edit-form" hidden>
+                  <label><span data-i18n="ui.reviewEditText"></span><input id="review-text" required autocomplete="off" /></label>
+                  <button type="submit" class="primary" data-i18n="ui.apply"></button>
+                  <button type="button" id="review-cancel" data-i18n="ui.cancel"></button>
+                </form>
+                <div class="actions">
+                  <button type="button" class="primary" id="review-accept" data-i18n="ui.reviewAccept"></button>
+                  <button type="button" id="review-edit" data-i18n="ui.reviewEdit"></button>
+                  <button type="button" id="review-keep" data-i18n="ui.reviewKeep"></button>
+                </div>
+                <div class="actions">
+                  <button type="button" id="review-prev" data-i18n="ui.reviewPrev"></button>
+                  <button type="button" id="review-next" data-i18n="ui.reviewNext"></button>
+                </div>
+              </section>
+              <p id="review-empty" hidden data-i18n="ui.reviewEmpty"></p>
+              <button type="button" id="review-auto" aria-describedby="review-precision"></button>
+              <p class="hint" id="review-precision" data-i18n="ui.reviewPrecision"></p>
+            </div>
+            <div id="review-layout" hidden>
+              <h2 id="review-layout-title"></h2><p id="review-layout-note"></p>
+              <div id="review-layout-data"></div>
+              <button type="button" id="review-use-order" hidden data-i18n="ui.reviewUseOrder"></button>
+            </div>
+            <label><input type="checkbox" id="review-keys" checked /><span data-i18n="ui.reviewKeys"></span></label>
+            <button type="button" id="review-undo" data-i18n="ui.reviewUndo"></button>
+          </div>
+        </div>
+        <div class="review-output">
+          <label><input id="review-audit" type="checkbox" aria-describedby="review-privacy" /><span data-i18n="ui.reviewAudit"></span></label>
+          <p id="review-privacy" class="hint" data-i18n="ui.reviewPrivacy"></p>
+          <div class="actions">
+            <button type="button" class="primary" id="review-save" data-i18n="ui.reviewSave"></button>
+            <button type="button" id="review-audit-download" hidden data-i18n="ui.reviewAuditDownload"></button>
+            <button type="button" data-review-export="json" data-i18n="ui.reviewJson"></button>
+            <button type="button" data-review-export="txt" data-i18n="ui.reviewTxt"></button>
+            <button type="button" data-review-export="csv" data-i18n="ui.reviewCsv"></button>
+          </div>
+        </div>
+      </div>
     </section>
     <dialog id="dialog" aria-labelledby="dialog-title">
       <div class="dialog-head">

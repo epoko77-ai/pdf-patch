@@ -11,7 +11,8 @@ import pymupdf
 from js import Object
 from pyodide.ffi import to_js
 
-from pdf_patch import ocr, ui, verify
+from pdf_patch import inspector, ocr, ui, verify
+from pdf_patch.geometry import page_box
 from observations import observed_pages
 
 
@@ -99,7 +100,34 @@ async def with_ocr(req: Handler) -> None:
         req.do_POST()
 
 
+# Reuse the scan observations when apply creates image-only layers. Writes run once.
+review_document = None
+review_source = None
+review_pages = {}
+
+
+async def review_request(req: Handler, route: str) -> None:
+    global review_document, review_source, review_pages
+    if route == "/api/review/scan" and session.src:
+        from ocr_bridge import recognize
+        source = Path(session.src).read_bytes()
+        pages = {}
+        with pymupdf.open(stream=source) as doc:
+            for page in doc:
+                kind = inspector.classify_region(doc, page, page_box(page)).route
+                if kind in (inspector.SCAN_WITH_TEXT_LAYER, inspector.SCAN_IMAGE_ONLY):
+                    try:
+                        pages[page.number] = await recognize(page, confidence=True)
+                    except Exception:
+                        req._json({"error": ui.tr("ui.reviewBrowserOcrFailed")}, 503)
+                        return
+        review_document, review_source, review_pages = session.doc_id, source, pages
+    with observed_pages(review_source, review_pages):
+        req.do_POST()
+
+
 async def request(method, path, headers_json, payload):
+    global review_document, review_source, review_pages
     route = urlsplit(path).path
     req = Handler.__new__(Handler)
     req.headers = Message()
@@ -117,10 +145,15 @@ async def request(method, path, headers_json, payload):
         req.do_GET()
     elif method != "POST":
         req._json({"error": "Unsupported method"}, 405)
+    elif route.startswith("/api/review/"):
+        with ui.language(ui.choose_language(headers.get("accept-language"), default="ko")):
+            await review_request(req, route)
     elif route in ("/api/ocr", "/api/verify", "/api/check", "/api/upload", "/api/sample"):
         await with_ocr(req)
     else:
         with observed_pages(None, {}):
             req.do_POST()
+    if review_document != session.doc_id:
+        review_document, review_source, review_pages = None, None, {}
     return to_js({"status": req.status, "headers": req.response_headers, "body": req.wfile.getvalue()},
                  dict_converter=Object.fromEntries)

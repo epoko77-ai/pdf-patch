@@ -1,3 +1,4 @@
+const { createReview } = await import("./review.js");
 const token = new URLSearchParams(location.search).get("t") || "";
 const encToken = encodeURIComponent(token);
 const JSON_HEADERS = { "X-Token": token, "Content-Type": "application/json" };
@@ -121,7 +122,7 @@ function downloadFilename(name) {
 
 function updateHeaderControls() {
   const loaded = !!(info && info.loaded);
-  $("ocr-option").hidden = info?.allow_ocr === false;
+  $("ocr-option").hidden = mode === 4 || info?.allow_ocr === false;
   const work = loaded && (mode === 1 || mode === 2);
   $("start-view").hidden = !(mode === 0 || (!loaded && (mode === 1 || mode === 2)));
   $("workspace").hidden = !work;
@@ -348,6 +349,11 @@ function renderDocument() {
     return;
   }
 
+  if (mode === 4) {
+    machineReadableReview.enter();
+    setStatus(t("ui.reviewReady"));
+    return;
+  }
   const multi = info.pages > 1;
   thumbs.hidden = !multi;
 
@@ -434,11 +440,11 @@ function translatePages() {
 
 async function recognizePages() {
   const job = recognition;
-  if (!job || job.running || !$("auto-ocr").checked) return;
+  if (mode === 4 || !job || job.running || !$("auto-ocr").checked) return;
   job.running = true;
   try {
     for (const page of info.ocr_pages) {
-      if (recognition !== job || !$("auto-ocr").checked) break;
+      if (mode === 4 || recognition !== job || !$("auto-ocr").checked) break;
       if (job.seen.has(page)) continue;
       job.seen.add(page);
       $("ocr-progress").hidden = false;
@@ -813,7 +819,7 @@ async function uploadFile(file) {
     return;
   }
 
-  if (info && info.loaded && (info.can_undo || info.can_redo || designDirty || isDirty())) {
+  if (info && info.loaded && (info.can_undo || info.can_redo || designDirty || machineReadableReview.dirty() || isDirty())) {
     if (!confirm(t("ui.confirmSwitch"))) {
       return;
     }
@@ -836,7 +842,7 @@ async function uploadFile(file) {
     } catch (_) {}
     if (!r.ok || j.error) throw new Error(j.error || t("ui.http", { status: r.status }));
     info = j;
-    if (mode !== 2) mode = 1;
+    if (![2, 4].includes(mode)) mode = 1;
     showStartError("");
     renderDocument();
   } catch (e) {
@@ -1104,7 +1110,7 @@ window.addEventListener("dragleave", (e) => {
 });
 function dropFile(file) {
   if (file && mode === 3) return action(() => loadSubmission(file));
-  if (file && mode !== 4) return uploadFile(file);
+  if (file) return uploadFile(file);
 }
 window.addEventListener("drop", (e) => {
   if (!hasFiles(e)) return;
@@ -1134,7 +1140,8 @@ function translate() {
     if (editor) showStyle();
   }
   translateExtra();
-  if (info) documentStatus();
+  if (mode === 4) machineReadableReview.enter();
+  else if (info) documentStatus();
   else setStatus(t("ui.loading"));
 }
 
@@ -1172,15 +1179,18 @@ $("auto-ocr").onchange = (e) => {
   $("ocr-progress").hidden = !e.target.checked || !recognition.running;
   recognizePages();
 };
-// Backend integration point for the machine-readable review screen.
-// TODO API routes: GET /api/review/queue, POST /api/review/correct,
-// POST /api/review/order, GET /api/review/table, POST /api/review/export.
-export const machineReadableReview = Object.freeze({
-  enter() {
-    $("machine").hidden = false;
+export const machineReadableReview = createReview({
+  t, post, setImage, setStatus, action, saveBlob, token: encToken,
+  info: () => info, available: () => mode === 4 && !modal && !busy && !uploading,
+  sample: () => sample("scan"),
+  async download(path, body) {
+    const response = await request(path, body === undefined ? { headers: { "X-Token": token } } : {
+      method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ ...body, doc_id: info.doc_id, version: info.version }),
+    });
+    if (!response.ok) throw new Error((await response.json()).error);
+    return response.blob();
   },
 });
-
 function selectedField() {
   return info?.fields.find((f) => f.id === $("field-list").value);
 }
@@ -1423,12 +1433,16 @@ async function goMode(next) {
 
   if (mode !== next) applicantPreview = false;
   mode = next;
-  if (info?.loaded) {
+  if (info?.loaded && mode !== 4 && pageEl(1)) {
     listFields();
     refreshImages();
   }
   updateHeaderControls();
   if (mode === 4) machineReadableReview.enter();
+  else if (info?.loaded && [1, 2].includes(mode)) {
+    if (pageEl(1)) recognizePages();
+    else renderDocument();
+  }
   setStatus(
     t(
       !info?.loaded && [1, 2].includes(mode)
@@ -1442,10 +1456,10 @@ async function goMode(next) {
 for (const el of document.querySelectorAll("[data-mode]")) el.onclick = () => action(() => goMode(+el.dataset.mode));
 
 async function sample(kind) {
-  if ((info?.can_undo || designDirty || isDirty()) && !confirm(t("ui.confirmSwitch"))) return;
+  if ((info?.can_undo || designDirty || machineReadableReview.dirty() || isDirty()) && !confirm(t("ui.confirmSwitch"))) return;
   setStatus(t("ui.loading"));
   info = await post("sample", { kind });
-  mode = mode === 2 ? 2 : 1;
+  if (![2, 4].includes(mode)) mode = 1;
   renderDocument();
   if (mode === 1 && selectedField()) openEditor(selectedField());
 }
@@ -2184,6 +2198,8 @@ function renderCommands() {
       "applicant",
       "publish",
       "verify-run",
+      "review-scan",
+      "review-save",
       "report-download",
       "download",
       "undo",

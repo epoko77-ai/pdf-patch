@@ -38,12 +38,13 @@ function alphabet(bytes) {
   throw Error('Missing Korean model dictionary');
 }
 
-function decode(output, dictionary) {
+function decode(output, dictionary, withScores) {
   const [batch, steps, classes] = output.dims;
   if (classes !== dictionary.length) throw Error('CTC dictionary size mismatch');
   const lines = [];
   for (let i = 0; i < batch; i++) {
     let previous = -1, line = '', score = 0, count = 0;
+    const scores = [];
     for (let step = 0; step < steps; step++) {
       const start = (i * steps + step) * classes;
       let best = 0;
@@ -53,11 +54,13 @@ function decode(output, dictionary) {
       if (best && best !== previous) {
         line += dictionary[best];
         score += output.data[start + best];
+        if (withScores) for (const char of dictionary[best]) scores.push(output.data[start + best]);
         count++;
       }
       previous = best;
     }
-    lines.push(count && score / count >= 0.5 ? line : '');
+    const accepted = count && score / count >= 0.5 ? line : '';
+    lines.push(withScores ? [accepted, accepted ? scores : []] : accepted);
   }
   return lines;
 }
@@ -77,7 +80,7 @@ export async function createOCR(ort, base, wasm, detector, recognizer) {
   }
   return {
     initMs, classes: dictionary.length,
-    async run(name, array) {
+    async run(name, array, withScores = false) {
       const view = array.getBuffer('f32');
       let input;
       try {
@@ -90,7 +93,7 @@ export async function createOCR(ort, base, wasm, detector, recognizer) {
         const result = await session.run({ [session.inputNames[0]]: input });
         const output = result[session.outputNames[0]];
         try {
-          return name === 'detector' ? output.data.slice() : JSON.stringify(decode(output, dictionary));
+          return name === 'detector' ? output.data.slice() : JSON.stringify(decode(output, dictionary, withScores));
         } finally {
           output.dispose();
         }

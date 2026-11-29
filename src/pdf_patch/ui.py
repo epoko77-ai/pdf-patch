@@ -31,6 +31,7 @@ import pymupdf
 from PIL import Image
 
 from . import fill as filler
+from . import inspector, ocr_review
 from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
@@ -1190,7 +1191,272 @@ class Session:
             return data, name
 
 
+def _review_blocks(page: dict, rotation: pymupdf.Matrix) -> list[dict]:
+    """Group consecutive exported words on one printed line, splitting across column gaps."""
+    blocks = []
+    previous = None
+    for index, word in enumerate(page["words"]):
+        rect = pymupdf.Rect(word["bbox"]) * rotation
+        height = min(rect.height, previous.height) if previous else 0
+        if (previous is None or min(rect.y1, previous.y1) - max(rect.y0, previous.y0) < .4 * height
+                or rect.x0 < previous.x0 or rect.x0 - previous.x1 > 2 * height):
+            blocks.append({"id": len(blocks), "bbox": list(rect), "words": [], "text": ""})
+        block = blocks[-1]
+        block["bbox"] = list(pymupdf.Rect(block["bbox"]) | rect)
+        block["words"].append(index)
+        block["text"] = (block["text"] + " " + word["text"]).strip()
+        previous = rect
+    return blocks
+
+
+def _review_saved_order(doc: pymupdf.Document) -> set[int]:
+    """Find pages whose content-stream order a previous review explicitly saved."""
+    xmp = policy.read_catalog_xmp(doc)
+    if "reviewCounts" not in xmp:
+        return set()
+    rdf = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
+    ns = "{" + policy.NS + "}"
+    try:
+        root = policy._parse_xmp_root(xmp)
+        entries = {"#" + node.get(rdf + "ID"): node.findtext(ns + "page") for node in root.iter(rdf + "li")
+                   if node.get(rdf + "ID") and node.findtext(ns + "mode") == ocr_review.REVIEW_MODE}
+        pages = set()
+        for desc in root.iter(rdf + "Description"):
+            number = entries.get(desc.get(rdf + "about"))
+            if number and number.isdecimal():
+                counts = json.loads(desc.findtext(ns + "reviewCounts") or "{}")
+                if isinstance(counts, dict) and counts.get("reordered") is True:
+                    pages.add(int(number))
+        return pages
+    except (SyntaxError, ValueError):
+        return set()
+
+
+def _review_ordered_copy(source: str, staged: Path, output: Path, ordered: dict) -> None:
+    """Combine apply's pending changes and manual hidden-layer order in one source revision."""
+    with overlay.open_copy(source, str(output)) as dest, pymupdf.open(staged) as patch:
+        if patch.version_count == dest.version_count + 1:
+            # apply owns its save. Replay only its newest xref section against the identical
+            # base so adding manual order does not append a second historical revision.
+            pdf = pymupdf.mupdf.PdfDocument(patch.this)
+            while dest.xref_length() < patch.xref_length():
+                dest.get_new_xref()
+            for xref in range(1, patch.xref_length()):
+                ref = pymupdf.mupdf.pdf_new_indirect(pdf, xref, 0)
+                if pymupdf.mupdf.pdf_find_version_for_obj(pdf, ref) != 0:
+                    continue
+                dest.update_object(xref, patch.xref_object(xref, ascii=True))
+                if patch.xref_is_stream(xref):
+                    dest.update_stream(xref, patch.xref_stream_raw(xref), compress=False)
+                    for key in ("Filter", "DecodeParms"):
+                        kind, value = patch.xref_get_key(xref, key)
+                        if kind != "null":
+                            dest.xref_set_key(xref, key, value)
+        elif patch.version_count != dest.version_count:
+            raise UIError(tr("ui.reviewSaveFailed"))
+        logs = []
+        for number, words in ordered.items():
+            page = dest[number - 1]
+            # Redaction removes links inside its rectangle and consumes pending redactions.
+            # Detach the existing annotation array while rewriting the invisible words.
+            annot_type, annots = dest.xref_get_key(page.xref, "Annots")
+            if annot_type != "null":
+                dest.xref_set_key(page.xref, "Annots", "null")
+                page = dest.reload_page(page)
+            rect = page_box(page)
+            overlay.swap_hidden_text(page, rect, "", inset=0)
+            ocr_review._insert_word_sequence(page, [ocr_review.WordBox(w["text"], w["bbox"]) for w in words])
+            if annot_type != "null":
+                dest.xref_set_key(page.xref, "Annots", annots)
+            logs.append({"page": number, "rect": list(rect), "counts": {"reordered": True}})
+        ocr_review._write_review_xmp_log(dest, logs)
+        overlay.save_incremental(dest)
+
+
+class _Review:
+    """Ephemeral review queue and downloads bound to one source and scan generation."""
+
+    def __init__(self, session: Session):
+        self.session = session
+        self.doc_id = -1
+        self.scan_id = ""
+        self.source_hash: str | None = None
+        self.ordered_pages: set[int] = set()
+        self.items: list[dict] = []
+        self.layers: set[int] = set()
+        self.audit: bytes | None = None
+
+    def scan(self) -> dict:
+        src = self.session.src
+        if not src:
+            raise UIError(tr("err.noDoc"))
+        digest = None if self.session.uploaded else self.session._source_hash()
+        result = ocr_review.scan(src)
+        with pymupdf.open(src) as doc:
+            self.ordered_pages = _review_saved_order(doc)
+        self.source_hash = digest
+        self.doc_id = self.session.doc_id
+        self.scan_id = secrets.token_hex(12)
+        self.audit = None
+        self.items = result["items"]
+        for index, item in enumerate(self.items):
+            item["id"] = index
+            item["display_bbox"] = list(pymupdf.Rect(item["bbox"]) * self.session.rotations[item["page"] - 1])
+        summary_keys = ("page", "route", "layer_word_count", "ocr_word_count", "needs_ocr_layer",
+                        "offer_full_ocr", "item_count", "auto_acceptable_count")
+        pages = [{k: page[k] for k in summary_keys} for page in result["pages"]]
+        self.layers = {p["page"] for p in pages if p["offer_full_ocr"] and p["ocr_word_count"]}
+        return {k: result[k] for k in ("pages_scanned", "item_count", "auto_acceptable_count",
+                                        "by_reason", "ocr_available")} | {"scan_id": self.scan_id, "pages": pages}
+
+    def check(self, scan_id: str) -> None:
+        if not scan_id or self.doc_id != self.session.doc_id or self.scan_id != scan_id:
+            raise UIError(tr("err.stale"))
+
+    def item(self, index: int) -> dict:
+        if type(index) is not int or not 0 <= index < len(self.items):
+            raise UIError(tr("err.request"))
+        return self.items[index]
+
+    def crop(self, index: int) -> bytes:
+        item = self.item(index)
+        with pymupdf.open(self.session.src) as doc:
+            page = doc[item["page"] - 1]
+            ink = pymupdf.Rect(item.get("ink_bbox") or item["bbox"]) * page.rotation_matrix
+            clip = (ink + (-5, -3, 5, 3)) & page.rect
+            return page.get_pixmap(dpi=300, clip=clip).tobytes("png")
+
+    def decisions(self, body: dict) -> dict:
+        changes = []
+        seen = set()
+        for choice in body.get("decisions", []):
+            item = self.item(choice["id"])
+            if item["id"] in seen:
+                raise UIError(tr("err.request"))
+            seen.add(item["id"])
+            if choice.get("action") == "accept" and item["suggested"]:
+                changes.append({**item, "approved": True})
+            elif choice.get("action") == "edit" and isinstance(choice.get("text"), str) and choice["text"].strip():
+                changes.append({**item, "text": choice["text"]})
+            elif choice.get("action") != "keep":
+                raise UIError(tr("err.request"))
+        pages = body.get("layers", [])
+        if not isinstance(pages, list) or any(type(p) is not int or p not in self.layers for p in pages):
+            raise UIError(tr("err.page"))
+        return {"items": changes, "create_ocr_layer_pages": pages}
+
+    def data(self, candidate: str, pages: list[int] | None = None, csv_path: Path | None = None) -> dict:
+        data = ocr_review.export(candidate, pages=pages, tables_csv=csv_path)
+        data["file"] = self.session.filename
+        if self.ordered_pages:
+            # The CLI export always computes XY-cut. A reopened reviewed PDF can
+            # already contain a deliberate different sequence in its text streams.
+            with pymupdf.open(candidate) as doc:
+                for p in data["pages"]:
+                    if p["page"] in self.ordered_pages and p["route"] == inspector.SCAN_WITH_TEXT_LAYER:
+                        page = doc[p["page"] - 1]
+                        words = ocr_review.extract_layer_words(page)
+                        p["words"] = [{"text": w.text, "bbox": w.bbox, "conf": w.conf, "order": i}
+                                      for i, w in enumerate(words)]
+                        p["text"] = ocr_review._render_plain_text(words, page)
+        return data
+
+    def arrange(self, data: dict, orders: dict, *, pdf: bool) -> dict:
+        """Apply explicit permutations to the same blocks displayed in the order view."""
+        custom = {}
+        for p in data["pages"]:
+            n = p["page"]
+            key = str(n)
+            if key not in orders:
+                continue
+            blocks = _review_blocks(p, self.session.rotations[n - 1])
+            order = orders[key]
+            if (not isinstance(order, list) or any(type(i) is not int for i in order)
+                    or sorted(order) != list(range(len(blocks)))):
+                raise UIError(tr("err.stale"))
+            if pdf and p["route"] != inspector.SCAN_WITH_TEXT_LAYER:
+                raise UIError(tr("ui.reviewExportOrderOnly"))
+            rows = [blocks[i] for i in order]
+            words = [p["words"][i] for block in rows for i in block["words"]]
+            for i, word in enumerate(words):
+                word["order"] = i
+            p["words"] = custom[n] = words
+            p["text"] = "\n".join(block["text"] for block in rows)
+        if set(orders) != {str(n) for n in custom}:
+            raise UIError(tr("err.page"))
+        return custom
+
+    def export(self, candidate: str, body: dict, directory: Path) -> tuple[bytes, str]:
+        fmt = body.get("format")
+        csv_path = directory / "tables.csv" if fmt == "csv" else None
+        data = self.data(candidate, csv_path=csv_path)
+        self.arrange(data, body.get("orders", {}), pdf=False)
+        data["text"] = "\n\n".join(p["text"] for p in data["pages"] if p["text"])
+        if csv_path:
+            return csv_path.read_bytes(), "text/csv; charset=utf-8"
+        if fmt == "txt":
+            return data["text"].encode(), "text/plain; charset=utf-8"
+        if fmt == "json":
+            return json.dumps(data, ensure_ascii=False, indent=2).encode(), "application/json"
+        raise UIError(tr("err.request"))
+
+    def run(self, route: str, body: dict, directory: Path) -> tuple[bytes, str]:
+        """Prepare a disposable corrected copy for layout, export or an explicit save."""
+        self.check(body.get("scan_id"))
+        if self.source_hash and self.source_hash != self.session._source_hash():
+            raise UIError(tr("err.stale"))
+        src = self.session.src
+        changes = self.decisions(body)
+        save = route == "apply"
+        if save:
+            self.audit = None
+        audit = directory / "audit.json" if save and body.get("audit") is True else None
+        staged = directory / "reviewed.pdf"
+        candidate = src
+        if save or changes["items"] or changes["create_ocr_layer_pages"]:
+            pages = [body["page"]] if route == "layout" else None
+            report = ocr_review.apply(src, staged, changes, audit=audit, pages=pages)
+            requested = set(changes["create_ocr_layer_pages"])
+            if pages:
+                requested.intersection_update(pages)
+            if len(requested) != report["totals"]["layers_created"]:
+                raise UIError(tr("ui.reviewLayerFailed"))
+            candidate = str(staged)
+        if route == "layout":
+            n = body["page"]
+            page = self.data(candidate, [n])["pages"][0]
+            layout = {"blocks": _review_blocks(page, self.session.rotations[n - 1]), "tables": page["tables"],
+                      "pdf_order": page["route"] == inspector.SCAN_WITH_TEXT_LAYER}
+            return json.dumps(layout, ensure_ascii=False).encode(), "application/json"
+        if route == "export":
+            return self.export(candidate, body, directory)
+        orders = body.get("orders", {})
+        if orders:
+            data = self.data(candidate, [int(n) for n in orders])
+            custom = self.arrange(data, orders, pdf=True)
+            ordered = directory / "ordered.pdf"
+            _review_ordered_copy(src, staged, ordered, custom)
+            candidate = str(ordered)
+        with pymupdf.open(src) as before, pymupdf.open(candidate) as after:
+            if after.version_count != before.version_count + 1:
+                raise UIError(tr("ui.reviewNoChanges"))
+            for original, revised in zip(before, after):
+                if original.annot_xrefs() != revised.annot_xrefs():
+                    raise UIError(tr("ui.reviewAnnotationsChanged"))
+                if original.get_pixmap(dpi=144).digest != revised.get_pixmap(dpi=144).digest:
+                    raise UIError(tr("ui.reviewSaveFailed"))
+        pdf_bytes = Path(candidate).read_bytes()
+        if audit:
+            contents = json.loads(audit.read_text(encoding="utf-8"))
+            contents["source"] = self.session.filename
+            contents["output"] = Path(self.session.filename).stem + ".reviewed.pdf"
+            contents["block_orders"] = orders
+            self.audit = json.dumps(contents, ensure_ascii=False, indent=2).encode()
+        return pdf_bytes, "application/pdf"
+
+
 def make_handler(session: Session, token: str, port: int):
+    review = _Review(session)
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     class H(BaseHTTPRequestHandler):
@@ -1276,12 +1542,22 @@ def make_handler(session: Session, token: str, port: int):
                     payload = json.dumps(messages, ensure_ascii=False).replace("<", "\\u003c")
                     html = fh.read().replace("/* CATALOGS */ {}", payload)
                     return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
-            assets = {"/ui/app.js": "text/javascript", "/ui/app.css": "text/css"}
+            assets = {"/ui/app.js": "text/javascript", "/ui/app.css": "text/css", "/ui/review.js": "text/javascript"}
             if u.path in assets:
                 path = Path(HTML).parent / "ui_static" / u.path.rsplit("/", 1)[1]
                 return self._send(200, path.read_bytes(), assets[u.path] + "; charset=utf-8")
             if not self._authorized(q):
                 return self._json({"error": tr("err.forbidden")}, 403)
+            if u.path in ("/api/review/crop", "/api/review/audit", "/api/review/page"):
+                with session.lock:
+                    review.check(q.get("scan_id", [""])[0])
+                    if u.path.endswith("/page"):
+                        return self._send(200, session.render(int(q["page"][0]), original=True), "image/png")
+                    if u.path.endswith("/crop"):
+                        return self._send(200, review.crop(int(q["id"][0])), "image/png")
+                    if review.audit is None:
+                        return self._json({"error": tr("err.notFound")}, 404)
+                    return self._send(200, review.audit, "application/json")
             if u.path == "/api/sample-cover":
                 with pymupdf.open(stream=files(samples).joinpath(samples.SAMPLES["native"]).read_bytes()) as doc:
                     return self._send(200, doc[0].get_pixmap().tobytes("png"), "image/png")
@@ -1414,6 +1690,15 @@ def make_handler(session: Session, token: str, port: int):
                 with session.lock:
                     if body.get("doc_id", session.doc_id) != session.doc_id or body.get("version", session.version) != session.version:
                         return self._json({"error": tr("err.stale")}, 409)
+                    if u.path == "/api/review/scan":
+                        return self._json(review.scan())
+                    if u.path == "/api/review/queue":
+                        review.check(body.get("scan_id"))
+                        return self._json({"items": review.items})
+                    if u.path in ("/api/review/apply", "/api/review/layout", "/api/review/export"):
+                        with tempfile.TemporaryDirectory(dir=session.tmpdir) as directory:
+                            payload, mime = review.run(u.path.rsplit("/", 1)[1], body, Path(directory))
+                        return self._send(200, payload, mime)
                     if u.path == "/api/preview":
                         png = session.preview_entry(body["id"], str(body.get("value", "")), bool(body.get("erase")), body["override"])
                         result = None
