@@ -20,7 +20,7 @@ def run_case(name: str, out: Path, *steps: str) -> dict:
     cmd = [sys.executable, "-I", str(ROOT / "tools/eval_real_ocr.py"), "--case", name, "--out", str(out)]
     if steps:
         cmd.extend(["--steps", *steps])
-    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8")
     case, = json.loads((out / "report.json").read_text())["files"]
     assert case["id"] == name
     return case

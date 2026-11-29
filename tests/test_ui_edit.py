@@ -272,7 +272,7 @@ console.log(JSON.stringify(writes[0]));
 """
     module = Path(ui.HTML).parent / "ui_static" / "printed.js"
     result = subprocess.run([node, "--input-type=module", "-e", script, module.as_uri()],
-                            input=json.dumps({"words": words, "info": info}), capture_output=True, text=True)
+                            input=json.dumps({"words": words, "info": info}), capture_output=True, text=True, encoding="utf-8")
     assert result.returncode == 0, result.stderr
     request = json.loads(result.stdout)
     client("edit-text", request)
