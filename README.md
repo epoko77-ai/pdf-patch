@@ -1,279 +1,159 @@
-# pdf-patch
+# 모든 PDF, 필요한 칸만 채우고 고친다.
 
-[English README](README.en.md) · [English user guide](docs/USER-GUIDE.en.md)
+[English](README.en.md) · [사용자 가이드](docs/USER-GUIDE.md)
 
-스캔한 신청서 PDF나 한글(HWP)에서 변환된 PDF를 **문서 전체를 변환하지 않고** 빈칸 작성·부분 정정하는 로컬 전용 오픈소스 도구입니다.
+**pdf-patch**는 한글 문서와 행정 서식을 아는 PDF 도구입니다. 스캔본, OCR 텍스트가 있는 스캔본, 한글(HWP)에서 변환한 PDF를 알아서 구분합니다. 받은 신청서를 인쇄할 필요 없이 이름을 쓰고, 도장을 놓고, 작성본을 저장하세요.
 
-PDF가 스캔본(이미지 전용)인지, OCR 텍스트 레이어가 포함된 스캔본인지, 한글(HWP) 등에서 만든 디지털 PDF인지 **영역별로 자동 판별**해 가장 자연스러운 방식으로 기록합니다.
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/ko/fill-dark.png">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/ko/fill-light.png">
+  <img src="docs/images/ko/walkthrough.gif" alt="스캔 견본 위임장을 열어 성명·생년월일·주소를 입력하고 견본 도장을 찍은 뒤 전후를 비교하는 과정">
+</picture>
 
-- **디지털 PDF (HWP→PDF 등)**: 서식의 글꼴(미설치 시 같은 계열 대체 서체)·크기·기준선에 맞춰 벡터 텍스트로 채우고, 기존 한 줄 텍스트도 주변 글자나 표선을 건드리지 않고 정정합니다.
-- **스캔본 PDF**: 스캔의 흐림·잉크 농도·종이 질감에 맞춰 글자를 합성한 뒤 원본과 동일한 압축 방식으로 페이지를 제자리 재인코딩합니다. 검색 가능한 투명 텍스트 레이어도 함께 동기화합니다.
-- **표선 보호 지우기**: 스캔본 칸 안에 이미 적힌 본인 오타나 작성 예시를 지울 때 표의 가로·세로 선과 종이 질감을 유지한 채 글자만 지울 수 있습니다.
+- **원래 인쇄된 것처럼.** 한글 변환본에서는 같은 줄의 글꼴과 기준선을, 스캔본에서는 주변 글씨의 진하기와 흐림을 맞춥니다. 작성한 글자는 검색할 수 있습니다.
+- **정해 둔 칸만, 접수할 때 한 번 더 확인.** 발급 기관이 작성할 칸을 지정합니다. 접수 담당자는 필수 항목이 비었는지, 칸 밖에 바뀐 곳이 있는지 확인할 수 있습니다.
+- **파일은 PC 밖으로 나가지 않습니다.** 브라우저 화면도, 한글 OCR도 내 컴퓨터에서 실행됩니다. 계정 없이 쓸 수 있습니다.
 
----
+## 내려받아 써 보기
 
-## 설치 없이 실행(실행 파일)
+<a href="https://github.com/epoko77-ai/pdf-patch/releases/latest"><kbd> 최신 릴리스 </kbd></a>
+<a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.3.0/pdf-patch-v0.3.0-macos-arm64.zip"><kbd> ↓ macOS · Apple Silicon </kbd></a>
+<a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.3.0/pdf-patch-v0.3.0-windows-x64.zip"><kbd> ↓ Windows · x64 </kbd></a>
+<!-- Pages 공개 후 표시: [설치 없이 브라우저에서](https://epoko77-ai.github.io/pdf-patch/) -->
 
-Python이나 개발 도구 없이 바로 사용할 수 있도록 macOS(Apple Silicon) 및 Windows(64비트)용 실행 파일 묶음(`.zip`)을 **GitHub Releases**에서 제공합니다. 신청서는 외부 웹사이트로 올라가지 않고 **내 컴퓨터 안에서만** 처리됩니다.
+**v0.3.0 실행 파일**은 ZIP 전체를 풀고 macOS에서 `pdf-patch.command`, Windows에서 `pdf-patch.exe`를 열면 됩니다. **PDF 열기**에서 신청서를 선택하세요. 연습용 파일도 있습니다. [스캔 위임장 내려받기](src/pdf_patch/assets/samples/mandate-scan.pdf)
 
-1. GitHub Releases 페이지에서 내 PC에 맞는 압축 파일을 내려받아 원하는 폴더에 압축을 풉니다.
-   - **macOS (Apple Silicon / arm64)**: `pdf-patch-vX.Y.Z-macos-arm64.zip`
-   - **Windows (64비트 / x64)**: `pdf-patch-vX.Y.Z-windows-x64.zip`
-2. 압축을 푼 `pdf-patch` 폴더에서 실행 파일을 더블클릭합니다.
-   - **macOS**: `pdf-patch.command` 더블클릭 (또는 터미널에서 `./pdf-patch`)
-   - **Windows**: `pdf-patch.exe` (또는 `pdf-patch.bat`) 더블클릭
-     - PDF 파일을 `pdf-patch.exe` 아이콘 위에 직접 끌어다 놓아 바로 열 수도 있습니다.
-3. 기본 브라우저에 시작 화면이 자동으로 열립니다. PDF 파일을 끌어다 놓거나 **PDF 열기** 버튼으로 선택한 뒤, 칸을 눌러 작성하고 **다운로드** 버튼으로 저장하세요.
+v0.3.0은 코드 서명 전 배포본이라 처음 열 때 운영체제 경고가 뜰 수 있습니다. ZIP의 체크섬은 릴리스의 `SHA256SUMS.txt`에서 확인하세요. [첫 실행 안내](docs/USER-GUIDE.md)
 
-### 처음 실행 안내 (보안 경고·첫 실행 대기 시간)
+**위 GIF는 현재 소스의 화면입니다.** 종이 위 직접 입력, 도장 배치 미리보기, 서식 설정·접수 검증 화면은 v0.3.0 이후에 추가됐습니다. 같은 화면을 열려면 이 저장소를 내려받은 뒤 Python 3.11 이상 환경에서 다음을 실행하고 **스캔 샘플 열기**를 누르세요.
 
-> 현재 릴리스 실행 파일에는 **코드 서명(Apple Developer / Windows Authenticode)이 아직 설정되어 있지 않습니다.** 오픈소스 초기 배포 단계이므로 처음 실행할 때 운영체제 보안 경고나 확인 대기가 나타날 수 있습니다.
-
-- **macOS (Apple Silicon)**
-  - **첫 실행 시 약 15초 대기**: 코드 서명이 없는 실행 파일과 내장 라이브러리(`.dylib`·`.so`)를 macOS 보안 기능(Gatekeeper / XProtect)이 처음 한 번 검사하기 때문에, 실행 후 브라우저가 열리기까지 **약 15초** 정도 멈춘 것처럼 보일 수 있습니다. 두 번째 실행부터는 검사 결과가 캐시되어 바로 열립니다.
-  - **보안 경고 허용 방법**:
-    1. `pdf-patch.command`를 **우클릭(Control+클릭) → 열기**로 실행합니다.
-    2. *"확인되지 않은 개발자"* 경고로 바로 열리지 않으면 경고 창을 닫은 뒤 **시스템 설정 → 개인정보 보호 및 보안(System Settings → Privacy & Security)** 화면 아래쪽의 **「확인 없이 열기(Open Anyway)」** 를 누르고 다시 실행하세요. (처음 1회는 내부 `pdf-patch` 실행 파일에 대해 같은 허용을 한 번 더 물어볼 수 있습니다.)
-- **Windows (64비트)**
-  - 처음 실행할 때 **Windows SmartScreen** 파란색 경고창(*"Windows의 PC 보호"*)이 뜨면 **「추가 정보」 → 「실행」** 을 차례로 누르세요.
-
-### 다운로드 무결성 확인 (`SHA256SUMS.txt`)
-
-코드 서명 전에도 GitHub Releases에 함께 올라오는 `SHA256SUMS.txt`로 내려받은 압축 파일이 GitHub Actions 빌드 원본과 일치하는지 확인할 수 있습니다. `.zip` 파일과 `SHA256SUMS.txt`를 같은 폴더에 내려받은 뒤 아래 명령을 실행하세요.
-
-- **macOS (터미널)**
-  ```bash
-  # macOS 압축 파일만 자동 대조 (끝에 OK가 나오면 정상)
-  grep macos-arm64 SHA256SUMS.txt | shasum -a 256 -c -
-
-  # 또는 해시를 직접 출력해 SHA256SUMS.txt와 비교
-  shasum -a 256 pdf-patch-vX.Y.Z-macos-arm64.zip
-  ```
-- **Windows (PowerShell)**
-  ```powershell
-  (Get-FileHash .\pdf-patch-vX.Y.Z-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
-  Get-Content .\SHA256SUMS.txt
-  ```
-  출력된 64자리 해시 값이 `SHA256SUMS.txt`의 `windows-x64.zip` 줄과 일치하면 정상입니다.
-
-> - 실행 파일에는 **나눔명조·나눔고딕(SIL OFL 1.1)** 폰트가 내장되어 있어 별도 폰트 설치가 필요 없습니다.
-> - 새 독립 실행형 빌드 사양에는 로컬 OCR과 검출·한글 인식 모델이 포함됩니다. 기존 배포본의 포함 여부는 `pdf-patch ocr-models`로 확인하세요.
-
----
-
-## 직접 설치
-
-Python **3.11 이상**이 필요합니다 (macOS / Windows 지원).
-
-### `pip`로 설치
-
-```bash
-# 저장소를 내려받은 뒤 로컬에서 설치
-pip install .
-
-# 텍스트 레이어가 없는 스캔본용 로컬 OCR(RapidOCR + ONNX Runtime)까지 함께 설치
-pip install "pdf-patch[ocr]"
-
-# 개발·테스트 의존성(pytest, pypdfium2)까지 함께 설치
-pip install -e ".[dev]"
-```
-
-> PyPI 배포 후에는 `pip install pdf-patch`로 바로 설치할 수 있습니다.
-
-### 더블클릭 런처 (소스 설치용)
-
-소스 저장소에서 `.venv` 가상환경에 설치하거나 `pip`로 설치한 뒤에는 매번 터미널 명령을 치지 않고 런처를 더블클릭해 UI를 열 수 있습니다.
-
-- **macOS**: [`packaging/macos/pdf-patch.command`](packaging/macos/pdf-patch.command) (실행 권한이 없다면 최초 1회 `chmod +x packaging/macos/pdf-patch.command`)
-- **Windows**: [`packaging/windows/pdf-patch.bat`](packaging/windows/pdf-patch.bat)
-
-런처는 저장소의 `.venv`와 시스템 `PATH`에서 `pdf-patch`를 자동으로 찾아 `pdf-patch ui`를 실행하며, 설치되어 있지 않으면 해결 방법을 한국어로 안내합니다.
-
-### `uvx`로 바로 실행
-
-[uv](https://docs.astral.sh/uv/)가 설치되어 있다면 별도 가상환경 없이 바로 실행할 수 있습니다.
-
-```bash
-# 로컬 저장소에서 바로 UI 시작 화면 열기
-uvx --from . pdf-patch ui
-
-# 특정 PDF 파일을 바로 열기
-uvx --from . pdf-patch ui 신청서.pdf
-
-# (PyPI 배포 후)
-uvx pdf-patch ui
-```
-
-### 한글 폰트 안내
-
-`pdf-patch`는 패키지 내 `src/pdf_patch/assets/fonts/` 폴더를 먼저 탐색한 뒤, OS 시스템 폰트 폴더(Windows `맑은 고딕`/`바탕`/`굴림`, macOS `AppleSDGothicNeo`/`AppleMyungjo`, 사용자 설치 나눔글꼴 등)를 탐색합니다.
-
-> 패키지에 **나눔명조·나눔고딕(SIL OFL 1.1)** 이 함께 들어 있어, 시스템에 한글 폰트가 없어도 바로 작동합니다. 서식에 쓰인 글꼴(바탕·돋움·맑은 고딕 등)이 PC에 설치돼 있으면 그 글꼴을 먼저 쓰고, 없을 때 같은 계열의 나눔 글꼴로 대체합니다. 출처·라이선스: [`src/pdf_patch/assets/fonts/README.md`](src/pdf_patch/assets/fonts/README.md)
-
----
-
-## 빠른 시작
-
-### 1. 브라우저 UI로 작성하기 (`ui`) — 가장 쉬운 방법
-
-파일 인자 없이 실행하면 브라우저에 시작 화면이 열립니다. PDF 파일을 끌어다 놓거나 **PDF 열기** 버튼으로 열어 작성하세요.
-
-```bash
-# 시작 화면 열기 (브라우저에서 드래그 앤 드롭 또는 PDF 열기)
+```sh
+python -m pip install .
 pdf-patch ui
-
-# 특정 파일 경로를 지정해 바로 열기
-pdf-patch ui 신청서.pdf
 ```
 
-브라우저 언어에 맞춰 로컬 화면이 열립니다. 상단에서 **한국어 / English**를 바꿀 수 있습니다. 칸을 클릭해 입력하고 **Enter**를 누르면 값을 적용하고 다음 칸으로 이동합니다. **Shift+Enter**는 적용 후 현재 칸에 머물고 **Esc**는 취소합니다. CLI 언어는 `--lang ko|en`, `PDF_PATCH_LANG`, 시스템 언어 순으로 선택합니다.
+<details>
+<summary>시작 화면 보기</summary>
 
-- **다른 파일로 전환**: 서버를 재시작하지 않고 상단 **다른 PDF 열기** 버튼을 누르거나 새 PDF를 브라우저 창에 끌어다 놓아 바로 전환할 수 있습니다.
-- **저장 방법**:
-  - **다운로드**: 브라우저에서 `<파일명>.filled.pdf`로 바로 내려받기 (언제나 사용 가능)
-  - **원본 옆에 저장**: `pdf-patch ui 신청서.pdf`처럼 파일 경로를 지정해 실행한 경우 원본 옆에 `신청서.filled.pdf`(또는 `-o` 지정 경로)와 `.pdfpatch.json` 레시피를 바로 저장 (원본 파일은 절대 덮어쓰지 않습니다)
-- **여러 페이지 이동**: 2페이지 이상 PDF에서는 왼쪽 페이지 썸네일 목록과 상단 `◀ / ▶` 버튼으로 원하는 페이지로 바로 이동할 수 있습니다.
-- **보안·업로드 제한**: 서버는 `127.0.0.1`에만 열리고 일회용 토큰과 `Host` 헤더를 검사합니다. 브라우저에서 연 PDF는 최대 100 MB, PDF 파일(`application/pdf`, `%PDF-` 헤더)만 허용되며 세션 임시 폴더에만 보관된 뒤 종료 시 자동 삭제됩니다.
-- 출력 경로 지정: `pdf-patch ui 신청서.pdf -o 작성완료.pdf`
-- 브라우저 자동 실행 끄기: `pdf-patch ui --no-browser` (또는 `pdf-patch ui 신청서.pdf --no-browser`)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/start-dark.png">
+  <img src="docs/images/ko/start-light.png" alt="시작 화면의 PDF 열기, 스캔 샘플 열기 버튼과 견본 위임장">
+</picture>
 
-UI의 단계별 사용법과 **「기존 글자 지우고 쓰기」** 기능은 [사용자 가이드 (`docs/USER-GUIDE.md`)](docs/USER-GUIDE.md)를 참고하세요.
+</details>
 
-### 2. 입력 가능한 칸 확인하기 (`fields`)
+## 한국 서식에서 자주 만나는 것들
 
-```bash
-# 감지된 모든 칸(ID, 종류, 라벨, 좌표, 추정 글꼴)을 터미널에 출력
-pdf-patch fields 신청서.pdf
+| 서식에서 만나는 것 | pdf-patch가 하는 일 |
+| --- | --- |
+| 한글에서 PDF로 바꿨더니 깨진 글꼴 이름 | EUC-KR 계열 글꼴명을 복원합니다. 본문 정정에는 필요한 글자가 있으면 내장 글꼴을 재사용하고, 대체용 나눔명조·나눔고딕도 제공합니다. |
+| 칸 안에 붙은 ‘성명(법인명)’, 옆선이 열린 표, 회색 기관 기재란 | 라벨 옆의 쓸 자리를 찾고 음영이 있는 기관용 칸은 추천에서 제외합니다. |
+| `[ ] 동의`, ‘년 월 일’, ‘시 분’, ‘(서명 또는 인)’ | 체크할 곳과 단위 앞의 빈자리, 도장·서명 자리를 찾습니다. |
+| ‘2026. 11. 29.’, 전화번호, 사업자등록번호, 한글 금액 | 날짜와 하이픈 형식을 맞추고 금액을 한글로 바꿉니다. 주민번호 칸은 뒷자리를 가려 쓸 수 있습니다. |
+| 복합기에서 막 스캔해 검색이 안 되는 신청서 | 로컬 한글 OCR로 항목명을 읽습니다. 이름을 못 읽은 칸도 화면에서 고르거나 칸 번호로 채울 수 있습니다. |
+| 망이 분리된 기관 | 서식 배포부터 작성·접수 검증까지 오프라인으로 처리합니다. 검증 보고서에는 입력값을 싣지 않습니다. |
 
-# 1페이지만 JSON으로 저장하고, 칸 위치가 표시된 미리보기 PNG 생성
-pdf-patch fields 신청서.pdf --page 1 -o fields.json --preview fields.png
+## 작성
+
+성명 칸을 누르고 이름을 쓴 뒤 **Enter**를 누르면 다음 칸으로 넘어갑니다. 스캔본에 남은 작성 예시나 내가 쓴 오타는 **기존 글자 지우고 쓰기**로 고치세요. **전/후 비교**로 표선과 입력 위치를 확인하고 **다운로드**를 누르면 작성본이 저장됩니다.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/fill-dark.png">
+  <img src="docs/images/ko/fill-light.png" alt="스캔 위임장에 한가람과 생년월일을 채운 뒤 종이 위 주소 칸을 편집하는 화면">
+</picture>
+
+<details>
+<summary>같은 스캔을 작성 전·후로 비교하기</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/compare-dark.png">
+  <img src="docs/images/ko/compare-light.png" alt="전/후 비교 슬라이더의 양 끝. 왼쪽 위임장은 비어 있고 오른쪽에는 세 항목이 채워져 있다">
+</picture>
+
+</details>
+
+## 도장·서명
+
+**도장·서명**에서 종이에 찍은 도장 사진을 고르면 배경을 걷어 내고 인영만 남깁니다. 미리보기에서 위치와 크기를 맞춘 뒤 **적용**을 누르세요. 마우스나 펜으로 서명을 그려 넣을 수도 있습니다. [연습용 견본 도장 사진](src/pdf_patch/assets/samples/sample-seal.jpg)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/seal-dark.png">
+  <img src="docs/images/ko/seal-light.png" alt="위임인 서명선 위에 붉은 견본 도장을 놓고 크기를 조정하는 미리보기">
+</picture>
+
+## 서식 설정·접수 검증
+
+**서식 설정**에서 신청인이 쓸 칸, 필수 항목, 기관 기재란을 정하고 배포용 PDF를 만드세요. 기준 정책 JSON은 기관이 따로 보관합니다. **접수 검증**에서 제출본을 그 정책과 대조하면 규칙을 지킨 파일에는 **PASS**가 뜹니다. 아래 견본은 제목에 밑줄이 추가되어 **FAIL**이 뜨고 해당 위치가 표시됐습니다. 화면과 숨은 글자의 일치 여부를 판별하기 어려운 경우에는 별도로 확인을 요청합니다. [기관 모드 안내](docs/AGENCY-MODE.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/fail-dark.png">
+  <img src="docs/images/ko/fail-light.png" alt="접수 검증 FAIL과 위임장 제목 아래 허용 범위 밖에서 달라진 위치">
+</picture>
+
+<details>
+<summary>발급 기관의 설정 화면과 정상 제출본의 PASS 보기</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/design-dark.png">
+  <img src="docs/images/ko/design-light.png" alt="발급 담당자가 배포할 칸과 작성 역할, 필수 항목을 정하는 화면">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/pass-dark.png">
+  <img src="docs/images/ko/pass-light.png" alt="성명 칸에만 이름을 넣은 정상 제출본의 PASS와 항목별 검사 결과">
+</picture>
+
+</details>
+
+## 머신리더블 검수 (미리보기)
+
+**겉만 OCR된 PDF를, AI가 정확히 읽는 PDF로.** 화면에는 맞게 보이는데 복사하면 다른 글자가 나오거나 표의 열이 뒤섞일 때 쓰는 기능입니다. 현재 소스의 CLI에서 `pdf-patch review scan 신청서.pdf`로 검토할 곳을 찾고, `review apply`로 숨은 텍스트와 읽기 순서를 고칠 수 있습니다. `pdf-patch review export 신청서.pdf --tables 표.csv`는 좌표가 담긴 JSON과 셀별 CSV를 내보냅니다. 브라우저 검수 탭은 준비 중입니다.
+
+Acrobat과 ABBYY FineReader에도 OCR 오류를 검토하는 기능이 있습니다. pdf-patch에서는 한글 행정 서식을 오프라인으로 검수하고, 고친 텍스트를 PDF 안에 저장할 수 있습니다. [도구별 기능 비교](docs/POSITIONING.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/review-dark.png">
+  <img src="docs/images/ko/review-light.png" alt="머신리더블 검수 탭의 준비 중 안내. 검수 명령은 현재 소스의 CLI에서 사용한다">
+</picture>
+
+## 여러 명 한 번에
+
+명단의 첫 줄에 `성명,생년월일,주소`처럼 서식의 항목명을 적으세요. `pdf-patch batch 위임장.pdf 명단.csv -o 작성본`을 실행하면 한 행마다 PDF 한 부가 생깁니다. 아래는 두 행으로 만든 위임장에서 같은 부분을 잘라 본 모습입니다. 한국어 Excel의 CP949 CSV, TSV, XLSX도 읽습니다. `summary.csv`에는 행 번호와 처리 결과가 남습니다.
+
+![같은 위임장에 한가람과 김바다의 성명·생년월일·주소가 각각 들어간 일괄 작성 결과](docs/images/batch.png)
+
+## CLI
+
+연습용 디지털 [위임장](src/pdf_patch/assets/samples/mandate.pdf)을 `mandate.pdf`로 저장한 폴더에서 실행하세요. `fields`로 칸 번호를 확인하면 한 문서에 ‘성명’이 두 번 나와도 쓸 곳을 정확히 고를 수 있습니다.
+
+```sh
+pdf-patch fields mandate.pdf --preview fields.png
+pdf-patch fill mandate.pdf --set "p1-f01=한가람" -o filled.pdf
 ```
 
-출력 예시:
+![fields 명령이 만든 위임장 미리보기의 일부. 빈칸에 초록 테두리와 f01, f02, f03 번호가 표시된다](docs/images/field-ids.png)
 
-```text
-p1-f01    cell      성명         rect=[140, 120, 300, 150] font='NanumMyeongjo' size=10.5 class=serif
-p1-f02    cell      생년월일      rect=[380, 120, 535, 150] font='NanumMyeongjo' size=10.5 class=serif
-p1-f07    gap       원          rect=[162, 242, 513, 268] font='NanumMyeongjo' size=10.5 class=serif
-p1-f08    checkbox  신규         rect=[152, 280, 162, 290] font='NanumMyeongjo' size=10.5 class=serif
-```
+## 측정 결과
 
-### 3. CLI로 빈칸 채우기·지우고 쓰기 (`fill`)
+| 무엇을 확인했나 | 결과 | 근거 |
+| --- | --- | --- |
+| 실제 HWP 서식 13종의 인쇄·스캔 모사본에서 빈칸 찾기 (정밀도 / 재현율) | JPEG **0.936 / 0.988**, JPEG+OCR **0.976 / 0.985**, 1비트 **0.877 / 0.880** (v0.1.1 측정) | [서식 검출 평가](docs/DESIGN.md) |
+| 실제 문서의 스캔 영역을 수정한 뒤 바깥 픽셀 비교 | **44/44회** 편집 영역 밖 디코딩 픽셀과 144 dpi 렌더 픽셀이 원본과 비트 단위로 일치. JPEG는 바뀐 압축 블록 경계를 기준으로 비교 | [편집 전후 비교](docs/DESIGN.md) |
+| 허용 범위 밖 변경, 숨은 글자 불일치 등을 다루는 접수 검증 회귀 시험 | **70/70개** 테스트 통과 | [검증 테스트](tests/test_verify_attacks.py) |
+| 배포한 Windows x64 실행 파일 | **v0.3.0에서 21개 항목 통과**. 한글 경로, 스캔 작성·정정, UI 열기·저장 등 | [v0.3.0 릴리스 노트](https://github.com/epoko77-ai/pdf-patch/releases/tag/v0.3.0) |
+| 머신리더블 검수, 자체 제작 한글 행정 문서 32쪽 | 공백 제외 글자 오류율 **20.4% → 0.4%**. **32/32쪽** 화면 픽셀 일치. 실제 문서의 자동 승인 기준은 조정 중 | [평가 기록](https://github.com/epoko77-ai/pdf-patch/commit/a40e77f5955cc14ba24991fa2fd18212de582291) |
 
-라벨 이름(`성명`, `신청금액`) 또는 필드 ID(`p1-f01`)로 값을 넣을 수 있습니다.
+## 자주 묻는 질문
 
-```bash
-# 옵션으로 바로 입력 (체크박스는 v / x / o / 1 / 체크 / 예 등 지원)
-pdf-patch fill 신청서.pdf -o 작성완료.pdf \
-  --set 성명=홍길동 \
-  --set 생년월일="2001. 3. 14." \
-  --set 신청금액=2,500,000 \
-  --set 신규=v
-```
+**암호가 있거나 전자서명된 PDF도 고칠 수 있나요?** 비밀번호로 보호된 PDF와 이미 전자서명된 PDF의 편집은 지원하지 않습니다. 서명이 걸린 문서는 변경 시 서명 효력에 영향을 주므로 발급처에서 서명 전 사본을 받아 쓰세요. 사진 도장과 손으로 그린 서명은 종이에 보이는 표시입니다.
 
-여러 항목을 JSON 파일(UTF-8)로 관리해 한꺼번에 채울 수도 있습니다.
+**한글에서 변환한 PDF의 본문도 고칠 수 있나요?** `pdf-patch edit`은 가로 한 줄의 텍스트를 정정합니다. 글자를 도형 윤곽선으로 변환한 서식은 빈칸 작성만 지원합니다.
 
-```json
-{
-  "성명": "홍길동",
-  "생년월일": "2001. 3. 14.",
-  "신청금액": "2,500,000",
-  "신규": "v",
-  "p1-f10": "11",
-  "p1-f11": "28"
-}
-```
+**이름이나 주민번호는 어디에 남나요?** 작성본에는 입력한 내용이 들어갑니다. PDF 안의 수정 이력은 위치와 작업 종류 등을 기록하며 이전 값과 새 값은 기록하지 않습니다. 원본 리비전은 보존하므로 지우기 전 내용도 복구할 수 있습니다. 영구 삭제에는 전용 도구가 필요합니다. 별도로 저장하는 편집 레시피에는 입력값이 들어갑니다. **내 정보**는 동의한 항목만 OS 자격 증명 저장소에 보관하며 주민번호 전체는 저장하지 않습니다.
 
-```bash
-pdf-patch fill 신청서.pdf -o 작성완료.pdf --values values.json
-```
+**인터넷이 끊겨도 되나요?** 네. 실행 파일에는 한글 OCR 모델이 들어 있습니다. 소스 설치에서 OCR까지 쓰려면 연결된 환경에서 먼저 `python -m pip install ".[ocr]"`과 `pdf-patch ocr-models --fetch`를 실행하세요. 이후에는 오프라인으로 작성하고 검수할 수 있습니다. 소스에서 XLSX를 쓰려면 `.[xlsx]`, 내 정보 저장을 쓰려면 `.[profile]`을 설치하세요.
 
-**스캔본에서 기존 기재나 작성 예시를 지우고 다시 쓰기 (`--erase`)**:
+**어떤 라이선스인가요?** 프로그램과 소스는 **AGPL-3.0-or-later**, 번들 나눔 글꼴은 **SIL OFL 1.1**로 배포합니다. [라이선스 전문](LICENSE) · [글꼴 라이선스](src/pdf_patch/assets/fonts/README.md)
 
-```bash
-# 칸 안의 기존 글자를 지운 뒤 새 값 입력
-pdf-patch fill 스캔신청서.pdf -o 정정완료.pdf --erase 성명 --set 성명=김철수
+## 기여·라이선스
 
-# 새 값을 넣지 않고 지우기만 할 때
-pdf-patch fill 스캔신청서.pdf -o 지움완료.pdf --erase p1-f01
-```
-
-### 4. 디지털 PDF의 기존 글자 정정하기 (`edit`)
-
-한글(HWP) 변환 PDF 등 디지털 텍스트에서 특정 영역의 한 줄 글자를 바꿀 때 사용합니다. `--rect`에는 비회전 페이지 좌표(`X0 Y0 X1 Y1`, 포인트 단위)를 넣습니다.
-
-```bash
-# 날짜의 숫자만 정정 (숫자는 기본 --align auto로 오른쪽 정렬)
-pdf-patch edit 서식.pdf --page 1 --rect 451 55 463 70 --text "11." -o 정정완료.pdf
-
-# 정렬 직접 지정 (auto | left | right | center)
-pdf-patch edit 서식.pdf --page 1 --rect 140 120 300 150 --text "홍길동" --align left -o 정정완료.pdf
-```
-
-### 참고: PDF 구조 점검 (`inspect`, `region`)
-
-```bash
-pdf-patch inspect 신청서.pdf
-pdf-patch region 신청서.pdf --page 1 --rect 140 120 300 150
-```
-
-### 5. 텍스트 레이어가 없는 스캔본용 로컬 OCR (`--ocr`, 선택 기능)
-
-브라우저 UI는 로컬 모델이 있으면 텍스트 레이어가 없는 스캔 페이지의 라벨을 백그라운드에서 읽습니다. 읽는 동안에도 입력할 수 있으며, 이름을 모르는 칸에는 쪽·행·칸 순서가 표시됩니다. PDF를 열기 전에 상단 **스캔본 라벨 자동 인식**을 끄거나 `pdf-patch ui --no-ocr`로 시작할 수 있습니다.
-
-- **CLI에서는** `fields`·`fill`에 `--ocr`을 붙여 한글 라벨, 체크박스, 날짜 빈칸 등을 감지하세요. 텍스트가 이미 있는 페이지에서는 OCR을 건너뜁니다.
-- **설치**: 기본 설치에는 포함되지 않는 선택 기능입니다.
-  ```bash
-  pip install "pdf-patch[ocr]"
-  ```
-- **모델 확인 및 다운로드 (`ocr-models`)**: `pdf-patch`는 실행 도중 자동으로 인터넷에서 모델을 내려받지 않습니다. 아래 명령으로 모델 저장 위치와 존재 여부를 확인하고, 필요할 때 사용자가 직접 `--fetch`로 다운로드하세요(출처 URL 표시 및 파일 크기·SHA-256 검증).
-  ```bash
-  pdf-patch ocr-models            # 모델 경로와 설치 여부 확인
-  pdf-patch ocr-models --fetch    # 최초 1회: ONNX 모델 다운로드 및 체크섬 검증
-  ```
-- **사용 예시**:
-  ```bash
-  pdf-patch fields 스캔신청서.pdf --ocr
-  pdf-patch fill 스캔신청서.pdf -o 작성완료.pdf --ocr --set 성명=홍길동 --set 주민등록번호=900101-1234567
-  pdf-patch ui 스캔신청서.pdf --ocr
-  ```
-- **속도**: CPU 기준 페이지당 약 1~3초(일반 노트북 CPU 약 3초, Apple Silicon 약 1초)가 걸리며, 같은 파일·페이지 결과는 메모리에 캐시됩니다.
-- **개인정보 보호**: 모델을 내려받은 뒤에는 네트워크 연결 없이 **100% 로컬(오프라인)** 으로만 실행되므로 문서 이미지가 외부 서버로 전송되지 않습니다.
-
----
-
-## 현재 한계
-
-- **짧은 한 줄 텍스트 중심**: 이름, 날짜, 금액, 번호, 체크박스 등 짧은 입력에 최적화되어 있습니다. 긴 문장의 자동 줄바꿈이나 다단 레이아웃 편집은 지원하지 않습니다.
-- **스캔 품질에 따른 칸 감지**: 매우 흐린 회색 표선, 심한 기울기·구겨짐·그림자가 있는 스캔본에서는 일부 칸이 감지되지 않을 수 있습니다. 이 경우 UI에서 빈 곳을 직접 클릭해 자유 입력으로 채울 수 있습니다.
-- **복잡한 배경 위 지우기**: 단색·일반 종이 질감과 표선 위에서는 깔끔하게 지워지지만, 워터마크·격자 무늬·사진 배경 위의 지우기는 흔적이 남을 수 있습니다.
-- **디지털 텍스트 편집(`edit`) 범위**: 한 가로 줄의 일반 텍스트만 지원합니다. 글자가 벡터 도형(아웃라인)으로 변환된 문서, 세로쓰기, 여러 줄 동시 치환은 지원하지 않습니다.
-- **암호화·전자서명 PDF**: 비밀번호로 보호되거나 전자서명이 포함된 PDF는 편집하지 마세요(수정 시 전자서명이 무효화됩니다).
-- **대체 서체**: 서식 글꼴이 설치돼 있지 않으면 같은 계열의 나눔 글꼴로 대체되므로, 숫자·영문 모양이 원본과 조금 다를 수 있습니다. Windows에는 바탕·돋움·굴림·맑은 고딕이 기본 설치돼 있어 원본 글꼴과 일치하는 경우가 많습니다.
-
----
-
-## 안전 원칙 및 주의사항
-
-- **개인정보 가림(레드액션) 도구가 아닙니다.**
-  `pdf-patch`는 원본을 보존하는 증분 저장을 사용하므로, 지우거나 덮어쓴 내용의 원본 픽셀·텍스트가 PDF 파일 내부의 이전 리비전에 그대로 남아 있습니다. 주민등록번호·계좌번호 등 민감 정보를 영구 삭제하려면 전용 PDF 레드액션(영구 삭제) 도구를 사용하세요.
-- **원본 리비전 보존 및 XMP 수정 이력 기록**
-  - 모든 출력은 입력 파일의 바이트를 그대로 앞부분에 유지하는 **증분 저장(incremental update)** 으로 생성되므로 원본 리비전이 파일 안에 보존됩니다.
-  - 수정된 페이지, 영역 좌표, 작업 모드, 도구 버전, 시각이 PDF의 XMP 메타데이터(`pdfpatch:Log`)에 자동으로 기록됩니다. (개인정보 보호를 위해 삭제·입력한 문자열 자체는 기록하지 않습니다.)
-- **100% 로컬 처리 & 결정적 렌더링**
-  - 일반 실행 중에는 네트워크 통신을 전혀 하지 않으며, 문서가 외부 서버로 전송되지 않습니다. (선택 기능인 OCR 모델 역시 사용자가 `pdf-patch ocr-models --fetch`를 직접 실행할 때만 내려받으며, 이후 OCR 실행은 100% 오프라인·로컬로만 처리됩니다.)
-  - 생성형 AI 모델로 글자를 만들어내지 않고, 실제 폰트 글리프를 결정적으로 렌더링합니다.
-- **정당한 권한이 있는 문서만 수정하세요.**
-  - 이 도구는 시각적 자연스러움을 목표로 하며, 포렌식 분석 회피나 위변조는 목적 외입니다. 본인이 작성·정정할 권한이 있는 신청서와 문서에만 사용하세요.
-
----
-
-## 문서
-
-- [사용자 가이드 (`docs/USER-GUIDE.md`)](docs/USER-GUIDE.md) — UI 단계별 안내, 「기존 글자 지우고 쓰기」, 라벨 vs 필드 ID, 스캔본 로컬 OCR(`--ocr`), 글꼴/대체 서체, macOS vs Windows 차이
-- [설계 문서 (`docs/DESIGN.md`)](docs/DESIGN.md) — 아키텍처 및 기술 의사결정
-- [특허 검토 메모 (`docs/PATENT-NOTES.md`)](docs/PATENT-NOTES.md) — 글리프 재사용 관련 설계 가드레일
-
-## 라이선스
-
-**AGPL-3.0-or-later** (핵심 PDF 엔진인 PyMuPDF가 AGPL-3.0-or-later 라이선스를 따릅니다).
+칸을 놓치거나 글줄이 어긋난 서식을 찾았다면 견본으로 재현해 알려 주세요. 스캔 해상도, 예상한 칸 위치, 사용한 OS를 함께 적으면 같은 조건에서 확인하기 쉽습니다. 기여한 코드에도 프로젝트의 AGPL 라이선스를 적용합니다. [이슈 열기](https://github.com/epoko77-ai/pdf-patch/issues) · [설계와 평가](docs/DESIGN.md) · [사용자 가이드](docs/USER-GUIDE.md)
