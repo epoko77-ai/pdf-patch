@@ -106,7 +106,10 @@ def nanum_fallback(font_class: str) -> str | None:
     return _index(tuple(font_dirs())).get(name.lower())
 
 
-_SUBSETS: dict[tuple[str, str], object] = {}
+from collections import OrderedDict
+
+_SUBSETS: "OrderedDict[tuple[str, str], object]" = OrderedDict()
+_SUBSETS_MAX = 64  # bounded: long UI sessions create a new glyph set per preview
 
 
 def subset_font(source: str, text: str):
@@ -127,6 +130,7 @@ def subset_font(source: str, text: str):
     chars = "".join(sorted(set(text) | {" "}))
     key = (source, chars)
     if key in _SUBSETS:
+        _SUBSETS.move_to_end(key)
         return _SUBSETS[key]
     if os.path.exists(source):
         with open(source, "rb") as fh:
@@ -147,4 +151,6 @@ def subset_font(source: str, text: str):
         tt.save(buf)
     font = pymupdf.Font(fontbuffer=buf.getvalue())
     _SUBSETS[key] = font
+    while len(_SUBSETS) > _SUBSETS_MAX:
+        _SUBSETS.popitem(last=False)
     return font

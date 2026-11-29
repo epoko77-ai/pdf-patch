@@ -19,11 +19,40 @@ Python이나 개발 도구 없이 바로 사용할 수 있도록 macOS(Apple Sil
    - **Windows (64비트 / x64)**: `pdf-patch-vX.Y.Z-windows-x64.zip`
 2. 압축을 푼 `pdf-patch` 폴더에서 실행 파일을 더블클릭합니다.
    - **macOS**: `pdf-patch.command` 더블클릭 (또는 터미널에서 `./pdf-patch`)
-     - 처음 실행할 때 보안 경고(Gatekeeper)가 뜨면 `pdf-patch.command` 또는 `pdf-patch`를 **우클릭(Control+클릭) → 열기**로 실행하세요.
    - **Windows**: `pdf-patch.exe` (또는 `pdf-patch.bat`) 더블클릭
-     - Windows SmartScreen 안내가 뜨면 **추가 정보 → 실행**을 누르세요.
      - PDF 파일을 `pdf-patch.exe` 아이콘 위에 직접 끌어다 놓아 바로 열 수도 있습니다.
 3. 기본 브라우저에 시작 화면이 자동으로 열립니다. PDF 파일을 끌어다 놓거나 **PDF 열기** 버튼으로 선택한 뒤, 칸을 눌러 작성하고 **다운로드** 버튼으로 저장하세요.
+
+### 처음 실행 안내 (보안 경고·첫 실행 대기 시간)
+
+> 현재 릴리스 실행 파일에는 **코드 서명(Apple Developer / Windows Authenticode)이 아직 설정되어 있지 않습니다.** 오픈소스 초기 배포 단계이므로 처음 실행할 때 운영체제 보안 경고나 확인 대기가 나타날 수 있습니다.
+
+- **macOS (Apple Silicon)**
+  - **첫 실행 시 약 15초 대기**: 코드 서명이 없는 실행 파일과 내장 라이브러리(`.dylib`·`.so`)를 macOS 보안 기능(Gatekeeper / XProtect)이 처음 한 번 검사하기 때문에, 실행 후 브라우저가 열리기까지 **약 15초** 정도 멈춘 것처럼 보일 수 있습니다. 두 번째 실행부터는 검사 결과가 캐시되어 바로 열립니다.
+  - **보안 경고 허용 방법**:
+    1. `pdf-patch.command`를 **우클릭(Control+클릭) → 열기**로 실행합니다.
+    2. *"확인되지 않은 개발자"* 경고로 바로 열리지 않으면 경고 창을 닫은 뒤 **시스템 설정 → 개인정보 보호 및 보안(System Settings → Privacy & Security)** 화면 아래쪽의 **「확인 없이 열기(Open Anyway)」** 를 누르고 다시 실행하세요. (처음 1회는 내부 `pdf-patch` 실행 파일에 대해 같은 허용을 한 번 더 물어볼 수 있습니다.)
+- **Windows (64비트)**
+  - 처음 실행할 때 **Windows SmartScreen** 파란색 경고창(*"Windows의 PC 보호"*)이 뜨면 **「추가 정보」 → 「실행」** 을 차례로 누르세요.
+
+### 다운로드 무결성 확인 (`SHA256SUMS.txt`)
+
+코드 서명 전에도 GitHub Releases에 함께 올라오는 `SHA256SUMS.txt`로 내려받은 압축 파일이 GitHub Actions 빌드 원본과 일치하는지 확인할 수 있습니다. `.zip` 파일과 `SHA256SUMS.txt`를 같은 폴더에 내려받은 뒤 아래 명령을 실행하세요.
+
+- **macOS (터미널)**
+  ```bash
+  # macOS 압축 파일만 자동 대조 (끝에 OK가 나오면 정상)
+  grep macos-arm64 SHA256SUMS.txt | shasum -a 256 -c -
+
+  # 또는 해시를 직접 출력해 SHA256SUMS.txt와 비교
+  shasum -a 256 pdf-patch-vX.Y.Z-macos-arm64.zip
+  ```
+- **Windows (PowerShell)**
+  ```powershell
+  (Get-FileHash .\pdf-patch-vX.Y.Z-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+  Get-Content .\SHA256SUMS.txt
+  ```
+  출력된 64자리 해시 값이 `SHA256SUMS.txt`의 `windows-x64.zip` 줄과 일치하면 정상입니다.
 
 > - 실행 파일에는 **나눔명조·나눔고딕(SIL OFL 1.1)** 폰트가 내장되어 있어 별도 폰트 설치가 필요 없습니다.
 > - 용량 절감을 위해 선택 기능인 로컬 OCR(`--ocr`)은 기본 실행 파일에 포함되지 않습니다. 텍스트 레이어가 전혀 없는 순수 스캔본에서 한글 라벨 인식이 필요하면 아래 **직접 설치**의 `pip install "pdf-patch[ocr]"`를 사용해 주세요.

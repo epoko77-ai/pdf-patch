@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+  # Manual dry-run before tagging: builds both targets, runs end-to-end smoke tests,
+  # prints dist/ size breakdowns, and uploads zip artifacts without publishing a GitHub Release.
   workflow_dispatch:
 
 permissions:
@@ -50,6 +52,26 @@ jobs:
       - name: Build one-folder bundle with PyInstaller
         run: pyinstaller --noconfirm --clean packaging/pyinstaller/pdf-patch.spec
 
+      - name: Strip local symbols and re-sign macOS shared libraries
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stripped=0
+          if [ -d dist/pdf-patch/_internal ]; then
+            while IFS= read -r -d '' f; do
+              if strip -x -o "${f}.stripped" "$f" 2>/dev/null; then
+                mv -f "${f}.stripped" "$f"
+                chmod 755 "$f"
+                codesign --force --sign - "$f"
+                stripped=$((stripped + 1))
+              else
+                rm -f "${f}.stripped"
+              fi
+            done < <(find dist/pdf-patch/_internal -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
+          fi
+          echo "Stripped and ad-hoc signed ${stripped} macOS shared libraries"
+
       - name: Copy convenience launcher into bundle
         shell: bash
         run: |
@@ -60,28 +82,31 @@ jobs:
             cp packaging/windows/pdf-patch.bat dist/pdf-patch/pdf-patch.bat
           fi
 
-      - name: Smoke-test standalone executable
+      - name: Smoke-test standalone executable end to end
         run: python packaging/pyinstaller/smoke_test.py "${{ matrix.exe }}"
 
       - name: Package zip artifact (macOS)
         if: runner.os == 'macOS'
         shell: bash
         env:
-          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+          TAG_NAME: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'dev' }}
         run: |
           ARCHIVE="pdf-patch-${TAG_NAME}-${{ matrix.target }}.zip"
-          (cd dist && zip -ry "../${ARCHIVE}" pdf-patch)
+          (cd dist && zip -9ry "../${ARCHIVE}" pdf-patch)
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
 
       - name: Package zip artifact (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+          TAG_NAME: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'dev' }}
         run: |
           $archive = "pdf-patch-$($env:TAG_NAME)-${{ matrix.target }}.zip"
-          Compress-Archive -Path dist/pdf-patch -DestinationPath $archive -Force
+          Compress-Archive -Path dist/pdf-patch -DestinationPath $archive -CompressionLevel Optimal -Force
           "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Report bundle size breakdown
+        run: python packaging/pyinstaller/report_sizes.py dist/pdf-patch --top 35 --archive "${{ env.ARCHIVE }}" --target "${{ matrix.target }}" --github-summary
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -93,7 +118,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write

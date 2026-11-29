@@ -7,6 +7,7 @@ Uploaded PDFs live only in a per-session temp directory and are removed on exit.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import threading
 import webbrowser
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -97,7 +99,9 @@ def _remove_quietly(path: str | None) -> None:
         pass
 
 
-def _parse_pdf(path: str | None, ocr: bool, data: bytes | None = None) -> tuple[int, list[tuple[float, float]], list[pymupdf.Matrix], list[Field]]:
+def _parse_pdf(
+    path: str | None, ocr: bool, data: bytes | None = None,
+) -> tuple[int, list[tuple[float, float]], list[pymupdf.Matrix], list[Field], list[int]]:
     """Open `path` (or in-memory `data`), verify it is an unencrypted PDF with >=1 page, and detect fields.
 
     Uploads are validated from memory so rejected bytes never touch the disk (on Windows an open
@@ -116,6 +120,7 @@ def _parse_pdf(path: str | None, ocr: bool, data: bytes | None = None) -> tuple[
         pages = doc.page_count
         sizes = [(p.rect.width, p.rect.height) for p in doc]
         rotations = [p.rotation_matrix for p in doc]
+        scanned = [p.number + 1 for p in doc if filler.is_scanned(p)]
         fields: list[Field] = []
         for p in range(doc.page_count):
             try:
@@ -125,7 +130,38 @@ def _parse_pdf(path: str | None, ocr: bool, data: bytes | None = None) -> tuple[
                     raise
                 detected = detect_fields(doc, p)
             fields.extend(detected)
-    return pages, sizes, rotations, fields
+    return pages, sizes, rotations, fields, scanned
+
+
+def _number(value, low: float, high: float) -> float:
+    if type(value) not in (int, float) or not low <= value <= high:
+        raise ValueError(f"{low:g}~{high:g} 범위의 숫자를 입력하세요.")
+    return float(value)
+
+
+def _style_override(style: dict, field: Field, scanned: list[int]) -> dict:
+    """Validate a complete override independently of the inferred field style."""
+    if not isinstance(style, dict):
+        raise ValueError("칸 조정값은 JSON 객체여야 합니다.")
+    out = {}
+    for key, val in style.items():
+        if key in ("dx", "dy", "size_delta"):
+            n = _number(val, -72, 72)
+            if not (2 * n).is_integer():
+                raise ValueError("크기와 위치는 0.5 pt 단위로 조정하세요.")
+            if n:
+                out[key] = n
+        elif key == "align" and val in ("left", "center", "right"):
+            out[key] = val
+        elif key == "font_class" and val in ("serif", "sans"):
+            out[key] = val
+        elif key == "ink_darkness" and field.page in scanned:
+            out[key] = _number(val, 0, 100)
+        else:
+            raise ValueError("이 칸에서 사용할 수 없는 조정값입니다.")
+    if field.kind == "checkbox" and out.keys() & {"size_delta", "align", "font_class"}:
+        raise ValueError("체크박스에서는 위치와 스캔 잉크만 조정할 수 있습니다.")
+    return out
 
 
 class Session:
@@ -141,7 +177,7 @@ class Session:
         self.ocr = bool(ocr)
         self.max_upload_bytes = int(max_upload_bytes)
         self.tmpdir = tempfile.mkdtemp(prefix="pdfpatch-")
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.src: str | None = None
         self.out: str | None = None
         self.filename: str = ""
@@ -150,6 +186,12 @@ class Session:
         self.sizes: list[tuple[float, float]] = []
         self.rotations: list[pymupdf.Matrix] = []
         self.fields: list[Field] = []
+        self.detected: list[Field] = []
+        self.scanned: list[int] = []
+        self.overrides: dict[str, dict] = {}
+        self._past: list[tuple] = []
+        self._future: list[tuple] = []
+        self._free_seq = 0
         self.values: dict[str, str] = {}
         self.erase: set[str] = set()  # fields whose existing ink is cleared before writing
         self.preview: str | None = None
@@ -177,7 +219,7 @@ class Session:
             _remove_quietly(old_src)
 
     def _load_local(self, src: str, out: str) -> None:
-        pages, sizes, rotations, fields = _parse_pdf(src, self.ocr)
+        pages, sizes, rotations, fields, scanned = _parse_pdf(src, self.ocr)
         with self.lock:
             old_src, old_preview, old_uploaded = self.src, self.preview, self.uploaded
             self.src = src
@@ -187,9 +229,7 @@ class Session:
             self.pages = pages
             self.sizes = sizes
             self.rotations = rotations
-            self.fields = fields
-            self.values = {}
-            self.erase = set()
+            self._reset_edits(fields, scanned)
             self.preview = src
             self.version = 0
             self.doc_id += 1
@@ -210,7 +250,7 @@ class Session:
             self._upload_seq += 1
             tmp_src = os.path.join(self.tmpdir, f"upload-{self._upload_seq}.pdf")
 
-        pages, sizes, rotations, fields = _parse_pdf(None, self.ocr, data=data)  # validate before writing
+        pages, sizes, rotations, fields, scanned = _parse_pdf(None, self.ocr, data=data)
         try:
             with open(tmp_src, "wb") as fh:
                 fh.write(data)
@@ -227,9 +267,7 @@ class Session:
             self.pages = pages
             self.sizes = sizes
             self.rotations = rotations
-            self.fields = fields
-            self.values = {}
-            self.erase = set()
+            self._reset_edits(fields, scanned)
             self.preview = tmp_src
             self.version = 0
             self.doc_id += 1
@@ -256,45 +294,163 @@ class Session:
             "fields": [self._ui_field(f) for f in self.fields],
             "values": dict(self.values),
             "erase": sorted(self.erase),
+            "scanned_pages": self.scanned,
+            "overrides": self.overrides.copy(),
+            "can_undo": bool(self._past),
+            "can_redo": bool(self._future),
         }
 
     def info(self) -> dict:
         with self.lock:
             return self._info_unlocked()
 
-    def set_value(self, fid: str, value: str, erase: bool = False) -> dict:
+    def _reset_edits(self, fields: list[Field], scanned: list[int]) -> None:
+        self.detected = fields.copy()
+        self.fields, self.scanned = fields, scanned
+        self.values, self.erase, self.overrides = {}, set(), {}
+        self._past.clear()
+        self._future.clear()
+        self._free_seq = len(fields)
+
+    def _snapshot(self) -> tuple:
+        # Fields and individual override dictionaries are replaced, never edited in place.
+        return self.fields.copy(), self.values.copy(), self.erase.copy(), self.overrides.copy()
+
+    def _restore(self, state: tuple) -> None:
+        self.fields, self.values, self.erase, self.overrides = state
+
+    @contextmanager
+    def _edit(self):
+        before = self._snapshot()
+        try:
+            yield
+            if before == self._snapshot() and list(before[1]) == list(self.values):
+                return
+            self._apply()
+        except Exception:
+            self._restore(before)
+            raise
+        self._past.append(before)
+        del self._past[:-100]
+        self._future.clear()
+
+    def _field(self, fid: str) -> Field:
+        if self.src is None:
+            raise ValueError("열려 있는 PDF가 없습니다.")
+        for f in self.fields:
+            if f.id == fid:
+                return f
+        raise ValueError("입력 칸을 찾을 수 없습니다.")
+
+    def _set_override(self, field: Field, override: dict) -> None:
+        style = _style_override(override, field, self.scanned)
+        if style:
+            self.overrides[field.id] = style
+        else:
+            self.overrides.pop(field.id, None)
+
+    def _set_entry(self, fid: str, value: str, erase: bool, override: dict | None) -> Field:
+        if self.src is None:
+            raise ValueError("열려 있는 PDF가 없습니다.")
+        field, _ = filler.match_values(self.fields, {fid: value})[0]
+        if override is not None:
+            self._set_override(field, override)
+        if erase:
+            self.erase.add(field.id)
+        else:
+            self.erase.discard(field.id)
+        if value or erase:
+            self.values[field.id] = value
+        else:
+            self.values.pop(field.id, None)
+        return field
+
+    def set_value(self, fid: str, value: str, erase: bool = False, override: dict | None = None) -> dict:
         with self.lock:
-            if self.src is None:
-                raise ValueError("열려 있는 PDF가 없습니다.")
-            prev_values = dict(self.values)
-            prev_erase = set(self.erase)
-            if erase:
-                self.erase.add(fid)
-            else:
-                self.erase.discard(fid)
-            if value or erase:
-                self.values[fid] = value
-            else:
-                self.values.pop(fid, None)
+            with self._edit():
+                self._set_entry(fid, value, erase, override)
+            return self._info_unlocked() | {"report": self.report}
+
+    def set_style(self, fid: str, override: dict) -> dict:
+        with self.lock:
+            with self._edit():
+                self._set_override(self._field(fid), override)
+            return self._info_unlocked() | {"report": self.report}
+
+    def history(self, redo: bool) -> dict:
+        with self.lock:
+            prev, following = (self._future, self._past) if redo else (self._past, self._future)
+            if not prev:
+                raise ValueError("다시 실행할 작업이 없습니다." if redo else "실행 취소할 작업이 없습니다.")
+            current = self._snapshot()
+            self._restore(prev[-1])
             try:
                 self._apply()
             except Exception:
-                self.values = prev_values
-                self.erase = prev_erase
+                self._restore(current)
                 raise
-            return {"version": self.version, "report": self.report}
+            prev.pop()
+            following.append(current)
+            return self._info_unlocked()
 
-    def add_free(self, page: int, x: float, y: float) -> dict:
+    def delete_field(self, fid: str) -> dict:
         with self.lock:
-            if self.src is None:
-                raise ValueError("열려 있는 PDF가 없습니다.")
-            if not (1 <= page <= self.pages):
+            with self._edit():
+                self.fields.remove(self._field(fid))
+                self.values.pop(fid, None)
+                self.overrides.pop(fid, None)
+                self.erase.discard(fid)
+            return self._info_unlocked()
+
+    def add_free(self, page: int, x: float | None = None, y: float | None = None,
+                 rect: list[float] | None = None) -> dict:
+        with self.lock:
+            if self.src is None or not 1 <= page <= self.pages:
                 raise ValueError("페이지 번호가 올바르지 않습니다.")
+            w, h = self.sizes[page - 1]
+            box = None
+            if rect is not None:
+                if not isinstance(rect, list) or len(rect) != 4:
+                    raise ValueError("사각형의 두 모서리를 지정하세요.")
+                box = pymupdf.Rect([_number(v, 0, limit) for v, limit in zip(rect, (w, h, w, h))]).normalize()
+                if box.width < 1 or box.height < 1:
+                    raise ValueError("칸의 너비와 높이는 1 pt 이상이어야 합니다.")
+                x, y = box.x0, (box.y0 + box.y1) / 2
+            pt = pymupdf.Point(_number(x, 0, w), _number(y, 0, h))
+            self._free_seq += 1
             with pymupdf.open(self.src) as doc:
-                pt = pymupdf.Point(x, y) * doc[page - 1].derotation_matrix
-                f = infer_style_at(doc, page - 1, pt, f"p{page}-u{len(self.fields) + 1:02d}")
-            self.fields.append(f)
+                pg = doc[page - 1]
+                f = infer_style_at(doc, page - 1, pt * pg.derotation_matrix, f"p{page}-u{self._free_seq:02d}")
+                if box is not None:
+                    if "baseline_offset" in f.style:
+                        old_top = (pymupdf.Rect(f.rect) * pg.rotation_matrix).y0
+                        f.style["baseline_offset"] += old_top - box.y0
+                    f.rect = list(box * pg.derotation_matrix)
+                if pymupdf.Rect(f.rect).is_empty:
+                    raise ValueError("페이지 안쪽에 칸을 만드세요.")
+            with self._edit():
+                self.fields.append(f)
             return self._ui_field(f)
+
+    def preview_entry(self, fid: str, value: str, erase: bool, override: dict) -> bytes:
+        """Render the draft page without changing the session, export or undo stacks."""
+        with self.lock:
+            state = self._snapshot()
+            try:
+                field = self._set_entry(fid, value, erase, override)
+                fields = [f for f in self.fields if f.page == field.page]
+                ids = {f.id for f in fields}
+                # Overlapping fields (especially with erasure) must replay in commit order.
+                values = {fid: text for fid, text in self.values.items() if fid in ids}
+                with tempfile.TemporaryDirectory(dir=self.tmpdir) as tmp:
+                    path = self.src
+                    if values:
+                        path = os.path.join(tmp, "draft.pdf")
+                        filler.fill(self.src, path, values, fields, self.erase & values.keys(), overrides=self.overrides)
+                    with pymupdf.open(path) as doc:
+                        return doc[field.page - 1].get_pixmap(matrix=pymupdf.Matrix(SCALE, SCALE), alpha=False).tobytes("png")
+            finally:
+                self._restore(state)
 
     def _apply(self) -> None:
         if not self.values:
@@ -313,6 +469,7 @@ class Session:
                 dict(self.values),
                 fields=self.fields,
                 erase=set(self.erase) & set(self.values),
+                overrides=self.overrides,
             )
         except Exception:
             _remove_quietly(dst)
@@ -344,27 +501,104 @@ class Session:
                 pix = doc[page - 1].get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
                 return pix.tobytes("png")
 
+    def _source_hash(self) -> str:
+        if self.src is None:
+            raise ValueError("먼저 원본 PDF를 여세요.")
+        with open(self.src, "rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+
+    def recipe(self) -> dict:
+        with self.lock:
+            return {
+                "sha256": self._source_hash(),
+                "source": self.filename if self.uploaded else os.path.abspath(self.src),
+                "values": self.values.copy(),
+                "erase": sorted(self.erase),
+                "overrides": self.overrides.copy(),
+                "fields": [f.to_dict() for f in self.fields if f.id in self.values],
+                "unfilled_fields": [f.to_dict() for f in self.fields if f.id not in self.values],
+            }
+
+    def _recipe_field(self, record: dict) -> Field:
+        page, fid, kind = record["page"], record["id"], record["kind"]
+        if type(page) is not int or not 1 <= page <= self.pages or kind not in ("cell", "gap", "underline", "checkbox", "free"):
+            raise ValueError("레시피의 입력 칸을 확인하세요.")
+        prefix = "u" if kind == "free" else "[fm]"
+        if not re.fullmatch(rf"p{page}-{prefix}[0-9]{{1,10}}", fid):
+            raise ValueError("레시피의 칸 번호를 확인하세요.")
+        w, h = self.sizes[page - 1]
+        rect = record["rect"]
+        if not isinstance(rect, list) or len(rect) != 4:
+            raise ValueError("레시피의 칸 좌표를 확인하세요.")
+        box = pymupdf.Rect([_number(v, -.02, max(w, h) + .02) for v in rect])
+        visible = box * self.rotations[page - 1]
+        if box.is_empty or not pymupdf.Rect(-.02, -.02, w + .02, h + .02).contains(visible):
+            raise ValueError("레시피의 칸이 페이지를 벗어납니다.")
+        st = record.get("style", {})
+        style = {k: str(st[k]) for k in ("source", "font_name", "font_class", "box") if k in st}
+        for k, low, high in (("size_pt", 0, max(w, h)), ("ink_gray", 0, 255), ("color", 0, 0xffffff),
+                             ("baseline_y", -max(w, h), max(w, h)), ("baseline_offset", -h, h)):
+            if k in st:
+                style[k] = _number(st[k], low, high)
+        if "color" in style:
+            style["color"] = int(style["color"])
+        return Field(fid, page, kind, list(box), str(record.get("label", "")), str(record.get("context", "")),
+                     style, _number(record.get("confidence", 1), 0, 1))
+
+    def load_recipe(self, recipe: dict) -> dict:
+        """Replay on the open PDF. A recipe cannot select a local path."""
+        with self.lock:
+            digest = self._source_hash()
+            if recipe.get("sha256", digest) != digest:
+                raise ValueError("레시피를 저장할 때 사용한 원본 PDF를 여세요.")
+            with self._edit():
+                detected = {f.id: f for f in self.detected}
+                restored = {}
+                for record in recipe["fields"] + recipe.get("unfilled_fields", []):
+                    fid = record["id"]
+                    if fid in restored:
+                        raise ValueError("레시피에 중복된 칸이 있습니다.")
+                    f = detected.get(fid)
+                    restored[fid] = f if f and record == f.to_dict() else self._recipe_field(record)
+                # Older recipes describe only filled fields. Retain the other detected blanks.
+                if "unfilled_fields" not in recipe:
+                    restored = detected | restored
+                self.fields = list(restored.values())
+                self.values, self.erase, self.overrides = {}, set(), {}
+                for fid, value in recipe["values"].items():
+                    self._field(fid)
+                    if not isinstance(value, str):
+                        raise ValueError("칸에 입력할 문자열이 필요합니다.")
+                    self.values[fid] = value
+                self.erase = set(recipe.get("erase", []))
+                if not self.erase <= self.values.keys():
+                    raise ValueError("레시피의 지우기 대상을 확인하세요.")
+                for fid, override in recipe.get("overrides", {}).items():
+                    self._set_override(self._field(fid), override)
+            for f in self.fields:
+                if f.kind == "free":
+                    self._free_seq = max(self._free_seq, int(f.id.split("-u")[1]))
+            return self._info_unlocked()
+
     def save(self) -> str:
         with self.lock:
             if self.src is None:
                 raise ValueError("열려 있는 PDF가 없습니다.")
             if not self.out or self.uploaded:
                 raise ValueError("업로드한 파일은 '다운로드' 버튼으로 저장해 주세요.")
-            if self.preview is None or self.preview == self.src:
+            if self.preview == self.src and self.fields == self.detected and not self.overrides:
                 raise ValueError("아직 입력한 내용이 없습니다.")
-            shutil.copyfile(self.preview, self.out)
-            with open(self.out + ".pdfpatch.json", "w", encoding="utf-8") as fh:  # local edit recipe (undo / replay)
-                json.dump(
-                    {
-                        "source": os.path.abspath(self.src),
-                        "values": self.values,
-                        "erase": sorted(self.erase),
-                        "fields": [f.to_dict() for f in self.fields if f.id in self.values],
-                    },
-                    fh,
-                    ensure_ascii=False,
-                    indent=1,
-                )
+            recipe_path = self.out + ".pdfpatch.json"
+            for path in (self.out, recipe_path):
+                if os.path.exists(path) and os.path.samefile(self.src, path):
+                    raise ValueError("원본 PDF와 다른 출력 경로를 지정하세요.")
+            recipe = self.recipe()
+            if self.preview == self.src:  # Only blank fields or their styles changed.
+                filler.fill(self.src, self.out, {}, fields=self.fields)
+            else:
+                shutil.copyfile(self.preview, self.out)
+            with open(recipe_path, "w", encoding="utf-8") as fh:
+                json.dump(recipe, fh, ensure_ascii=False, indent=1)
             return self.out
 
     def download_bytes(self) -> tuple[bytes, str]:
@@ -448,6 +682,11 @@ def make_handler(session: Session, token: str, port: int):
                 return self._send(403, b"forbidden", "text/plain")
             if u.path == "/api/info":
                 return self._json(session.info())
+            if u.path == "/api/recipe":
+                try:
+                    return self._json(session.recipe())
+                except ValueError as ex:
+                    return self._json({"error": str(ex)}, 400)
             if u.path.startswith("/api/page/"):
                 try:
                     page = self._parse_page_param(u.path)
@@ -531,21 +770,39 @@ def make_handler(session: Session, token: str, port: int):
             raw = self.rfile.read(n) if n else b""
             try:
                 body = json.loads(raw or b"{}")
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 return self._json({"error": "올바른 JSON 요청이 아닙니다."}, 400)
             if not isinstance(body, dict):
                 return self._json({"error": "JSON 객체가 필요합니다."}, 400)
 
             try:
-                if u.path == "/api/value":
-                    return self._json(session.set_value(body["id"], str(body.get("value", "")), bool(body.get("erase"))))
-                if u.path == "/api/free":
-                    return self._json(session.add_free(int(body["page"]), float(body["x"]), float(body["y"])))
-                if u.path == "/api/save":
-                    return self._json({"saved": session.save()})
+                with session.lock:
+                    if body.get("doc_id", session.doc_id) != session.doc_id or body.get("version", session.version) != session.version:
+                        return self._json({"error": "문서가 변경되었습니다. 새로 고침 후 다시 시도하세요."}, 409)
+                    if u.path == "/api/preview":
+                        png = session.preview_entry(body["id"], str(body.get("value", "")), bool(body.get("erase")), body["override"])
+                        result = None
+                    elif u.path == "/api/value":
+                        result = session.set_value(body["id"], str(body.get("value", "")), bool(body.get("erase")), body.get("override"))
+                    elif u.path == "/api/style":
+                        result = session.set_style(body["id"], body["override"])
+                    elif u.path == "/api/free":
+                        result = session.add_free(int(body["page"]), body.get("x"), body.get("y"), body.get("rect"))
+                    elif u.path == "/api/delete":
+                        result = session.delete_field(body["id"])
+                    elif u.path in ("/api/undo", "/api/redo"):
+                        result = session.history(redo=u.path == "/api/redo")
+                    elif u.path == "/api/recipe":
+                        result = session.load_recipe(body["recipe"])
+                    elif u.path == "/api/save":
+                        result = {"saved": session.save()}
+                    else:
+                        return self._send(404, b"not found", "text/plain")
+                if result is None:
+                    return self._send(200, png, "image/png")
+                return self._json(result)
             except Exception as ex:  # noqa: BLE001
                 return self._json({"error": str(ex)}, 400)
-            return self._send(404, b"not found", "text/plain")
 
     return H
 

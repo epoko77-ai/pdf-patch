@@ -130,22 +130,33 @@
   .f.filled { background:transparent; border-style:dashed; opacity:.55; }
   .hide-fields .f { border-color:transparent !important; background:transparent; }
 
-  .editor {
-    position:absolute; z-index:6; display:flex; flex-wrap:wrap; gap:6px 8px; align-items:center;
-    padding:6px 8px; border:2px solid var(--accent); border-radius:8px; background:#fff;
-    box-shadow:0 4px 16px rgba(0,0,0,.2); max-width:min(460px, 96%);
+  #tools {
+    position:sticky; top:56px; flex:0 0 252px; max-height:calc(100vh - 60px); overflow:auto;
+    background:var(--panel); border-left:1px solid var(--border); padding:14px; font-size:13px;
   }
-  .editor-title { width:100%; font-size:11.5px; color:var(--muted); font-weight:600; }
-  .editor input[type=text] {
-    font-size:15px; padding:4px 7px; border:1px solid #c7c7cc; border-radius:5px;
-    min-width:150px; flex:1 1 180px;
+  #tools h2 { font-size:15px; margin:0 0 8px; }
+  #tools h3 { font-size:13px; margin:12px 0 4px; }
+  #tools select, #tools input:not([type=checkbox]) { width:100%; font:inherit; }
+  #tools select, #tools input[type=text], #tools input[type=number] {
+    padding:5px; border:1px solid var(--border); border-radius:4px; background:#fff; color:var(--ink);
   }
-  .editor label.erase-opt {
-    font-size:12px; color:var(--muted); white-space:nowrap; display:inline-flex; align-items:center; gap:4px;
-    cursor:pointer;
+  #tools label { display:block; margin:8px 0; }
+  #tools fieldset { margin:10px 0; padding:8px; border:1px solid var(--border); border-radius:5px; }
+  #tools legend { font-weight:600; }
+  #tools output { float:right; color:var(--muted); font-variant-numeric:tabular-nums; }
+  #tools details { margin:10px 0; }
+  #tools summary { cursor:pointer; }
+  .tool-actions { display:flex; gap:4px; flex-wrap:wrap; margin:6px 0; }
+  .coords { display:grid; grid-template-columns:1fr 1fr; gap:0 8px; }
+  .hint { color:var(--muted); font-size:12px; }
+  .page.drawing, .draw-mode .page { touch-action:none; cursor:crosshair; }
+  .draw-mode .f { pointer-events:none; }
+  .selection { position:absolute; border:2px dashed var(--line); background:#a21caf18; pointer-events:none; }
+  .f.selected { outline:2px solid var(--accent); outline-offset:2px; opacity:1; }
+  @media (max-width:760px) {
+    #tools { position:static; order:-1; width:100%; flex-basis:auto; max-height:none; border-bottom:1px solid var(--border); }
+    main#pages { width:100%; }
   }
-  .editor-actions { display:inline-flex; gap:4px; margin-left:auto; }
-
   /* Full-window drop overlay when dragging a file */
   #drop-overlay {
     position:fixed; inset:0; z-index:30; background:rgba(37,99,235,.14);
@@ -214,7 +225,7 @@
 
 <div id="workspace" hidden>
   <div class="subbar">
-    <span>칸을 눌러 입력 · 체크박스는 눌러서 선택 · 빈 곳을 누르면 자유 입력 · 다른 PDF를 끌어다 놓아 바로 전환</span>
+    <span>칸을 눌러 입력 · 빈 곳을 누르거나 드래그해 새 칸 만들기</span>
     <span class="legend" aria-label="칸 색상 안내">
       <span><i class="dot cell"></i>표 칸</span>
       <span><i class="dot gap"></i>빈칸</span>
@@ -225,6 +236,53 @@
   <div class="workspace-body">
     <aside id="thumbs" aria-label="페이지 목록" hidden></aside>
     <main id="pages" aria-label="문서 페이지"></main>
+    <aside id="tools" aria-label="칸 편집 도구">
+      <h2><label for="field-list">입력 칸 목록</label></h2>
+      <select id="field-list"></select>
+      <div class="tool-actions">
+        <button id="open-field" type="button">칸 편집</button>
+        <button id="delete-field" type="button">칸 삭제</button>
+      </div>
+      <form id="editor" hidden>
+        <h3 id="editor-title"></h3>
+        <label id="text-label">입력할 값 <input id="entry" type="text" autocomplete="off" aria-describedby="entry-keys"></label>
+        <label id="check-label"><input id="check-entry" type="checkbox"> 체크 표시</label>
+        <label id="erase-label"><input id="erase-entry" type="checkbox"> 기존 글자 지우고 쓰기</label>
+        <fieldset>
+          <legend>모양 조정</legend>
+          <label id="size-label" for="size_delta">글자 크기 보정 <output for="size_delta"></output><input id="size_delta" type="range" min="-72" max="72" step="0.5"></label>
+          <label for="dx">가로 이동 <output for="dx"></output><input id="dx" type="range" min="-72" max="72" step="0.5"></label>
+          <label for="dy">세로 이동 <output for="dy"></output><input id="dy" type="range" min="-72" max="72" step="0.5"></label>
+          <label id="align-label">정렬 <select id="align"><option value="">자동</option><option value="left">왼쪽</option><option value="center">가운데</option><option value="right">오른쪽</option></select></label>
+          <label id="font-label">글꼴 <select id="font_class"><option value="">자동</option><option value="serif">명조</option><option value="sans">고딕</option></select></label>
+          <label id="ink-label" for="ink_darkness">잉크 농도 <output for="ink_darkness"></output><input id="ink_darkness" type="range" min="0" max="100" step="1"></label>
+          <button id="reset-style" type="button" class="sm">자동 추정값 복원</button>
+        </fieldset>
+        <div class="tool-actions"><button type="submit" class="primary">적용</button><button id="cancel" type="button">취소</button></div>
+        <p id="entry-keys" class="hint">값 입력 중 Tab은 다음 칸, Shift+Tab은 이전 칸, ↓는 모양 조정으로 이동합니다.</p>
+      </form>
+      <div class="tool-actions">
+        <button id="undo" type="button">실행 취소</button>
+        <button id="redo" type="button">다시 실행</button>
+      </div>
+      <button id="draw" type="button" aria-pressed="false">사각형 그리기</button>
+      <details id="manual"><summary>좌표로 칸 추가</summary>
+        <form id="manual-form">
+          <label>페이지 <input id="mp" type="number" min="1" value="1" required></label>
+          <div class="coords">
+            <label>왼쪽 (pt)<input id="mx" type="number" min="0" step="any" value="10" required></label>
+            <label>위 (pt)<input id="my" type="number" min="0" step="any" value="10" required></label>
+            <label>너비 (pt)<input id="mw" type="number" min="1" step="any" value="100" required></label>
+            <label>높이 (pt)<input id="mh" type="number" min="1" step="any" value="20" required></label>
+          </div>
+          <button type="submit">칸 추가</button>
+        </form>
+      </details>
+      <details><summary>편집 레시피</summary>
+        <div class="tool-actions"><button id="save-recipe" type="button">레시피 저장</button><button id="load-recipe" type="button">레시피 열기</button></div>
+        <input id="recipe-file" type="file" accept=".json,application/json" hidden>
+      </details>
+    </aside>
   </div>
 </div>
 
@@ -244,6 +302,11 @@ const KIND_LABELS = { cell: "표 칸", gap: "빈칸", underline: "밑줄 칸", f
 let info = null;
 let editor = null;
 let editorReturnFocus = null;
+let draftStyle = {};
+let previewTimer, previewUrl;
+let draftRevision = 0, previewPending = false, previewRendering = false;
+let busy = false;
+let selection = null;
 let currentPage = 1;
 let pageObserver = null;
 let uploading = false;
@@ -351,6 +414,37 @@ function updateThumbBadges() {
   });
 }
 
+function readingOrder() {
+  const middle = f => (f.display_rect[1] + f.display_rect[3]) / 2;
+  const height = f => f.display_rect[3] - f.display_rect[1];
+  const rows = [];
+  for (const f of [...info.fields].sort((a,b) => a.page - b.page || middle(a) - middle(b))) {
+    const row = rows[rows.length - 1];
+    const first = row?.[0];
+    if (first && first.page === f.page &&
+        middle(f) - middle(first) <= Math.max(3, Math.min(height(f), height(first)) / 2)) {
+      row.push(f);
+    } else {
+      rows.push([f]);
+    }
+  }
+  return rows.flatMap(row => row.sort((a,b) => a.display_rect[0] - b.display_rect[0]));
+}
+
+function fieldElement(id) { return document.querySelector(`.f[data-id="${CSS.escape(id)}"]`); }
+
+function listFields(selected = $("field-list").value) {
+  const fields = readingOrder();
+  const list = $("field-list");
+  list.replaceChildren(...fields.map(f => new Option(`${f.page}쪽 · ${f.label || KIND_LABELS[f.kind]} (${f.id})`, f.id)));
+  if (fields.some(f => f.id === selected)) list.value = selected;
+  list.disabled = $("delete-field").disabled = $("open-field").disabled = !fields.length;
+  $("undo").disabled = !info.can_undo;
+  $("redo").disabled = !info.can_redo;
+  document.querySelectorAll(".f").forEach(el => el.remove());
+  fields.forEach(placeField);
+}
+
 function placeField(f) {
   const [w, h] = info.sizes[f.page - 1];
   const [left, top, right, bottom] = f.display_rect;
@@ -371,7 +465,7 @@ function placeField(f) {
   });
   const activate = (e) => {
     e.stopPropagation();
-    if (f.kind === "checkbox") toggle(f);
+    if (f.kind === "checkbox") toggleCheck(f);
     else edit(f, el);
   };
   el.addEventListener("click", activate);
@@ -401,6 +495,7 @@ function setupObserver() {
 
 function renderDocument() {
   closeEditor();
+  stopDrawing();
   updateHeaderControls();
   const root = $("pages");
   const thumbs = $("thumbs");
@@ -454,13 +549,17 @@ function renderDocument() {
     const img = document.createElement("img");
     img.src = pageImgUrl(p);
     img.alt = `${p}페이지`;
+    img.draggable = false;
+    const [pw, ph] = info.sizes[p - 1];
+    img.style.aspectRatio = `${pw} / ${ph}`;
     d.appendChild(img);
-    d.addEventListener("click", (e) => freeClick(e, p));
+    bindPlacement(d, p);
     wrap.appendChild(d);
     root.appendChild(wrap);
   }
 
-  info.fields.forEach(placeField);
+  listFields();
+  $("mp").max = info.pages;
   updateActivePage(1);
   updateThumbBadges();
   setupObserver();
@@ -486,142 +585,245 @@ function refreshImages(onlyPage = null) {
   updateThumbBadges();
 }
 
-async function setValue(f, value, erase = false) {
-  setStatus("적용 중…");
-  try {
-    const r = await api("/api/value", { id: f.id, value, erase });
-    info.version = r.version;
-    if (value || erase) info.values[f.id] = value;
-    else delete info.values[f.id];
-    info.erase = (info.erase || []).filter((x) => x !== f.id).concat(erase ? [f.id] : []);
-    refreshImages(f.page);
-    const last = (r.report || []).find((x) => x.field === f.id);
-    if (last && last.skipped) {
-      setStatus(`안내: ${last.skipped}`);
-    } else if (last && last.font) {
-      setStatus(`${f.label || f.id}: ${last.font}${last.font_exact ? "" : " (대체 서체)"}`);
-    } else {
-      setStatus("완료");
-    }
-  } catch (e) {
-    setStatus("오류: " + e.message, true);
+function post(path, body = {}) {
+  return api("/api/" + path, { ...body, doc_id: info.doc_id, version: info.version });
+}
+
+async function action(work) {
+  if (busy || uploading) return;
+  busy = true;
+  try { await work(); }
+  catch (e) { setStatus("오류: " + e.message, true); }
+  finally { busy = false; }
+}
+
+function entryData() {
+  const value = editor.kind === "checkbox" ? ($("check-entry").checked ? "v" : "") : $("entry").value;
+  return { id: editor.id, value, erase: $("erase-entry").checked, override: { ...draftStyle } };
+}
+
+function isDirty() {
+  if (!editor) return false;
+  const {id, value, erase, override} = entryData();
+  const saved = info.overrides[id] || {};
+  return value !== (info.values[id] || "") || erase !== info.erase.includes(id) ||
+    Object.keys(saved).length !== Object.keys(override).length ||
+    Object.keys(override).some(key => saved[key] !== override[key]);
+}
+
+function cancelPreview() {
+  clearTimeout(previewTimer);
+  draftRevision++;
+  previewPending = false;
+}
+
+function clearPreview() {
+  cancelPreview();
+  if (previewUrl) {
+    if (editor) pageEl(editor.page).querySelector("img").src = pageImgUrl(editor.page);
+    URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
   }
 }
 
-function toggle(f) { setValue(f, info.values[f.id] ? "" : "v"); }
+function previewDraft() {
+  cancelPreview();
+  if (!isDirty()) { clearPreview(); return; }
+  previewTimer = setTimeout(() => {
+    previewPending = true;
+    renderDraft();
+  }, 180);
+}
 
-function edit(f, triggerEl = null) {
-  closeEditor(false);
-  editorReturnFocus = triggerEl;
-  const [w, h] = info.sizes[f.page - 1];
-  const [left, , right, bottom] = f.display_rect;
-  const page = pageEl(f.page);
-  const box = document.createElement("div");
-  box.className = "editor";
-  box.setAttribute("role", "dialog");
-  box.setAttribute("aria-label", `${f.label || f.id} 입력`);
-
-  if (f.label) {
-    const title = document.createElement("div");
-    title.className = "editor-title";
-    title.textContent = f.label;
-    box.appendChild(title);
+async function renderDraft() {
+  // One render in flight. While a scan is rendering, keep only the newest draft.
+  if (previewRendering || !previewPending) return;
+  previewPending = false;
+  previewRendering = true;
+  const revision = draftRevision, page = editor.page;
+  try {
+    const r = await fetch("/api/preview", {
+      method: "POST", headers: JSON_HEADERS,
+      body: JSON.stringify({ ...entryData(), doc_id:info.doc_id, version:info.version }),
+    });
+    if (!r.ok) throw new Error((await r.json()).error);
+    const blob = await r.blob();
+    if (revision !== draftRevision) return;
+    const previous = previewUrl;
+    previewUrl = URL.createObjectURL(blob);
+    pageEl(page).querySelector("img").src = previewUrl;
+    if (previous) URL.revokeObjectURL(previous);
+    setStatus("미리보기 · Enter로 적용");
+  } catch (e) {
+    if (revision === draftRevision) setStatus("미리보기 오류: " + e.message, true);
+  } finally {
+    previewRendering = false;
+    if (previewPending) renderDraft();
   }
+}
 
-  const inp = document.createElement("input");
-  inp.type = "text";
-  inp.value = info.values[f.id] || "";
-  inp.placeholder = f.label || "내용 입력";
-  inp.setAttribute("aria-label", `${f.label || f.id} 값`);
+const ranges = ["size_delta", "dx", "dy", "ink_darkness"];
 
-  const lab = document.createElement("label");
-  lab.className = "erase-opt";
-  const chk = document.createElement("input");
-  chk.type = "checkbox";
-  chk.checked = (info.erase || []).includes(f.id);
-  lab.append(chk, " 기존 글자 지우고 쓰기");
-  lab.title = "스캔본에서 칸 안의 기존 글자(본인 기재, 작성 예시)를 지운 뒤 씁니다. 값을 비우면 지우기만 합니다.";
-
-  const actions = document.createElement("div");
-  actions.className = "editor-actions";
-  const okBtn = document.createElement("button");
-  okBtn.type = "button";
-  okBtn.className = "primary sm";
-  okBtn.textContent = "적용";
-  const cancelBtn = document.createElement("button");
-  cancelBtn.type = "button";
-  cancelBtn.className = "sm";
-  cancelBtn.textContent = "취소";
-  actions.append(okBtn, cancelBtn);
-
-  const submit = () => {
-    const v = inp.value, er = chk.checked;
-    closeEditor(true);
-    setValue(f, v, er);
-  };
-  okBtn.addEventListener("click", submit);
-  cancelBtn.addEventListener("click", () => closeEditor(true));
-
-  box.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && e.target !== cancelBtn && e.target !== okBtn) {
-      e.preventDefault();
-      submit();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      closeEditor(true);
-    }
-  });
-  box.addEventListener("click", (e) => e.stopPropagation());
-
-  box.append(inp, lab, actions);
-  Object.assign(box.style, {
-    left: pct(left, w),
-    top: `calc(${pct(bottom, h)} + 4px)`,
-    minWidth: `max(280px, ${pct(right - left, w)})`,
-  });
-  page.appendChild(box);
-  // Keep popover inside page right edge
-  const overflow = box.offsetLeft + box.offsetWidth - page.clientWidth;
-  if (overflow > 0) {
-    box.style.left = Math.max(4, box.offsetLeft - overflow - 6) + "px";
+function showStyle() {
+  for (const key of ranges) {
+    const ink = key === "ink_darkness";
+    const inferred = ink ? Math.round(100 * (1 - (editor.style.ink_gray ?? 35) / 255)) : 0;
+    const n = draftStyle[key] ?? inferred;
+    const output = document.querySelector(`output[for="${key}"]`);
+    $(key).value = n;
+    output.textContent = ink ? `${n}%` : `${n > 0 ? "+" : ""}${n} pt`;
+    $(key).setAttribute("aria-valuetext", output.textContent);
   }
-  inp.focus();
-  inp.select();
-  editor = box;
+  const align = editor.kind === "gap" ? "가운데" : "왼쪽";
+  $("align").options[0].textContent = `자동 (${align})`;
+  $("font_class").options[0].textContent = editor.style.font_class === "sans" ? "자동 (고딕)" : "자동 (명조)";
+  $("align").value = draftStyle.align || "";
+  $("font_class").value = draftStyle.font_class || "";
 }
 
 function closeEditor(restoreFocus = false) {
-  if (editor) {
-    editor.remove();
-    editor = null;
-  }
-  if (restoreFocus && editorReturnFocus && document.contains(editorReturnFocus)) {
-    editorReturnFocus.focus();
-  }
+  if (!editor) return;
+  clearPreview();
+  fieldElement(editor.id)?.classList.remove("selected");
+  const focus = editorReturnFocus === $("field-list") ? editorReturnFocus : fieldElement(editor.id);
+  editor = null;
+  $("editor").hidden = true;
+  if (restoreFocus) (focus || $("field-list")).focus();
   editorReturnFocus = null;
 }
 
-async function freeClick(e, p) {
-  if (editor) { closeEditor(false); return; }
-  if (e.target.tagName !== "IMG") return;
-  const rect = e.target.getBoundingClientRect();
-  const [w, h] = info.sizes[p - 1];
-  const x = (e.clientX - rect.left) / rect.width * w;
-  const y = (e.clientY - rect.top) / rect.height * h;
-  try {
-    const f = await api("/api/free", { page: p, x, y });
-    info.fields.push(f);
-    placeField(f);
-    const el = document.querySelector(`.f[data-id="${CSS.escape(f.id)}"]`);
-    edit(f, el);
-  } catch (err) {
-    setStatus("오류: " + err.message, true);
+function openEditor(f, trigger = null) {
+  closeEditor();
+  editor = f;
+  editorReturnFocus = trigger;
+  $("field-list").value = f.id;
+  fieldElement(f.id)?.classList.add("selected");
+  const check = f.kind === "checkbox";
+  const scan = info.scanned_pages.includes(f.page);
+  for (const id of ["text-label", "size-label", "align-label", "font-label"]) $(id).hidden = check;
+  $("check-label").hidden = !check;
+  $("ink-label").hidden = $("erase-label").hidden = !scan;
+  $("editor-title").textContent = f.label || `${KIND_LABELS[f.kind]} (${f.id})`;
+  $("entry").value = info.values[f.id] || "";
+  $("check-entry").checked = !!info.values[f.id];
+  $("erase-entry").checked = info.erase.includes(f.id);
+  draftStyle = { ...info.overrides[f.id] };
+  showStyle();
+  $("editor").hidden = false;
+  fieldElement(f.id)?.scrollIntoView({block:"nearest"});
+  const input = check ? $("check-entry") : $("entry");
+  input.focus();
+  if (!check) input.select();
+}
+
+async function commitEditor(restoreFocus = false) {
+  if (!editor) return;
+  if (isDirty()) {
+    cancelPreview();
+    const field = editor;
+    $("editor").inert = true;
+    let updated;
+    try { updated = await post("value", entryData()); }
+    finally { $("editor").inert = false; }
+    closeEditor();
+    info = updated;
+    listFields(field.id);
+    refreshImages(field.page);
+    if (restoreFocus) fieldElement(field.id)?.focus();
+    const result = info.report.find(r => r.field === field.id);
+    setStatus(result?.font ? `${field.label || field.id} · ${result.font}${result.font_exact ? "" : " (대체 서체)"}` : "적용했습니다.");
+  } else {
+    closeEditor(restoreFocus);
   }
 }
 
+function edit(f, trigger) {
+  return action(async () => { await commitEditor(); openEditor(f, trigger); });
+}
+
+function toggleCheck(f) {
+  return action(async () => {
+    await commitEditor();
+    info = await post("value", {id:f.id, value:info.values[f.id] ? "" : "v", erase:info.erase.includes(f.id)});
+    listFields(f.id);
+    refreshImages(f.page);
+    fieldElement(f.id)?.focus();
+    setStatus(info.values[f.id] ? "체크했습니다." : "체크를 해제했습니다.");
+  });
+}
+
+async function addField(payload) {
+  await commitEditor();
+  const f = await post("free", payload);
+  info = await api("/api/info");
+  listFields(f.id);
+  openEditor(f, fieldElement(f.id));
+  setStatus("자유 입력 칸을 추가했습니다.");
+}
+
+function stopDrawing() {
+  if (selection) {
+    selection.box.remove();
+    selection.page.classList.remove("drawing");
+    if (selection.page.hasPointerCapture(selection.pointer)) selection.page.releasePointerCapture(selection.pointer);
+    selection = null;
+  }
+  document.body.classList.remove("draw-mode");
+  $("draw").setAttribute("aria-pressed", "false");
+}
+
+function bindPlacement(page, number) {
+  const [w, h] = info.sizes[number - 1];
+  function point(e) {
+    const b = page.getBoundingClientRect();
+    return [Math.max(0, Math.min(w, (e.clientX-b.left)*w/b.width)),
+            Math.max(0, Math.min(h, (e.clientY-b.top)*h/b.height))];
+  }
+  function bounds(e) {
+    const [x, y] = point(e), [x0, y0] = selection.start;
+    return [Math.min(x0,x), Math.min(y0,y), Math.max(x0,x), Math.max(y0,y)];
+  }
+  page.addEventListener("pointerdown", e => {
+    if (busy || uploading || selection || e.button !== 0 || e.target.tagName !== "IMG") return;
+    const box = document.createElement("div");
+    box.className = "selection";
+    page.appendChild(box);
+    selection = { page, box, start:point(e), clientX:e.clientX, clientY:e.clientY, pointer:e.pointerId };
+    page.classList.add("drawing");
+    page.setPointerCapture(e.pointerId);
+  });
+  page.addEventListener("pointermove", e => {
+    if (selection?.page !== page || selection.pointer !== e.pointerId) return;
+    const [l,t,r,b] = bounds(e);
+    Object.assign(selection.box.style, {left:pct(l,w), top:pct(t,h), width:pct(r-l,w), height:pct(b-t,h)});
+  });
+  page.addEventListener("pointerup", e => {
+    if (selection?.page !== page || selection.pointer !== e.pointerId) return;
+    const rect = bounds(e), [x,y] = selection.start;
+    const drag = Math.hypot(e.clientX-selection.clientX, e.clientY-selection.clientY) >= 4;
+    stopDrawing();
+    action(() => addField(drag ? {page:number, rect} : {page:number, x, y}));
+  });
+  page.addEventListener("pointercancel", stopDrawing);
+  page.addEventListener("lostpointercapture", () => { if (selection?.page === page) stopDrawing(); });
+}
+
+function stepHistory(redo) {
+  return action(async () => {
+    const id = editor?.id || $("field-list").value;
+    if (redo && isDirty()) { setStatus("입력 중인 내용을 먼저 적용하거나 취소하세요."); return; }
+    await commitEditor();
+    if (!(redo ? info.can_redo : info.can_undo)) return;
+    info = await post(redo ? "redo" : "undo");
+    listFields(id);
+    refreshImages();
+    (fieldElement(id) || $("field-list")).focus();
+    setStatus(redo ? "다시 실행했습니다." : "실행을 취소했습니다.");
+  });
+}
+
 async function uploadFile(file) {
-  if (!file || uploading) return;
+  if (!file || uploading || busy) return;
   showStartError("");
 
   const maxBytes = (info && info.max_upload_bytes) || (100 * 1024 * 1024);
@@ -647,7 +849,7 @@ async function uploadFile(file) {
     return;
   }
 
-  if (info && info.loaded && Object.keys(info.values || {}).length > 0) {
+  if (info && info.loaded && (info.can_undo || info.can_redo || isDirty())) {
     if (!confirm("현재 입력 중인 내용이 있습니다. 다른 PDF를 열면 입력 내용이 초기화됩니다. 계속할까요?")) {
       return;
     }
@@ -681,29 +883,19 @@ async function uploadFile(file) {
   }
 }
 
-async function downloadPdf() {
-  setStatus("PDF 다운로드 준비 중…");
-  try {
-    const r = await fetch("/api/download", { headers: { "X-Token": token } });
-    if (!r.ok) {
-      let msg = `HTTP ${r.status}`;
-      try { const j = await r.json(); if (j.error) msg = j.error; } catch (_) {}
-      throw new Error(msg);
-    }
-    const blob = await r.blob();
-    const fname = downloadFilename(info && info.filename);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fname;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    setStatus(`다운로드됨: ${fname}`);
-  } catch (e) {
-    setStatus("오류: " + e.message, true);
-  }
+async function download(recipe) {
+  await commitEditor();
+  const r = await fetch(recipe ? "/api/recipe" : "/api/download", {headers:{"X-Token":token}});
+  if (!r.ok) throw new Error((await r.json()).error);
+  const url = URL.createObjectURL(await r.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = downloadFilename(info.filename) + (recipe ? ".pdfpatch.json" : "");
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  setStatus(`다운로드됨: ${a.download}`);
 }
 
 // Button bindings
@@ -724,23 +916,95 @@ $("toggle").addEventListener("click", (e) => {
   e.target.textContent = on ? "칸 표시 켜기" : "칸 표시 끄기";
   e.target.setAttribute("aria-pressed", String(on));
 });
-$("download").addEventListener("click", downloadPdf);
-$("save").addEventListener("click", async () => {
-  try {
-    const r = await api("/api/save", {});
-    setStatus("원본 옆에 저장됨: " + r.saved);
-  } catch (e) {
-    setStatus("오류: " + e.message, true);
-  }
+$("download").addEventListener("click", () => action(() => download(false)));
+$("save-recipe").addEventListener("click", () => action(() => download(true)));
+$("save").addEventListener("click", () => action(async () => {
+  await commitEditor();
+  const r = await post("save");
+  setStatus("원본 옆에 저장됨: " + r.saved);
+}));
+$("load-recipe").onclick = () => $("recipe-file").click();
+$("recipe-file").onchange = e => action(async () => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const recipe = JSON.parse(await file.text());
+  await commitEditor();
+  info = await post("recipe", {recipe});
+  listFields();
+  refreshImages();
+  setStatus("레시피를 적용했습니다.");
 });
 $("prev-page").addEventListener("click", () => scrollToPage(currentPage - 1));
 $("next-page").addEventListener("click", () => scrollToPage(currentPage + 1));
+$("open-field").onclick = () => edit(info.fields.find(f => f.id === $("field-list").value), $("field-list"));
+$("delete-field").onclick = () => action(async () => {
+  const id = $("field-list").value;
+  info = await post("delete", {id});
+  closeEditor();
+  listFields();
+  refreshImages();
+  ($("field-list").disabled ? $("draw") : $("field-list")).focus();
+  setStatus("칸을 삭제했습니다.");
+});
+$("field-list").onchange = () => action(async () => {
+  const id = $("field-list").value;
+  await commitEditor();
+  $("field-list").value = id;
+  fieldElement(id)?.scrollIntoView({block:"nearest"});
+});
+$("manual").ontoggle = () => { if ($("manual").open) $("mp").value = currentPage; };
+$("manual-form").onsubmit = e => {
+  e.preventDefault();
+  const x = $("mx").valueAsNumber, y = $("my").valueAsNumber;
+  action(() => addField({page:$("mp").valueAsNumber, rect:[x, y, x + $("mw").valueAsNumber, y + $("mh").valueAsNumber]}));
+};
+$("draw").onclick = () => {
+  const on = document.body.classList.toggle("draw-mode");
+  $("draw").setAttribute("aria-pressed", String(on));
+  setStatus(on ? "새 칸의 한쪽 모서리에서 반대쪽 모서리까지 드래그하세요." : "그리기를 마쳤습니다.");
+};
+$("undo").onclick = () => stepHistory(false);
+$("redo").onclick = () => stepHistory(true);
+$("cancel").onclick = () => { closeEditor(true); setStatus("입력을 취소했습니다."); };
+$("reset-style").onclick = () => { draftStyle = {}; showStyle(); previewDraft(); };
+$("editor").addEventListener("input", e => {
+  const key = e.target.id;
+  if ([...ranges, "align", "font_class"].includes(key)) {
+    const value = ranges.includes(key) ? e.target.valueAsNumber : e.target.value;
+    if (value || key === "ink_darkness") draftStyle[key] = value;
+    else delete draftStyle[key];
+    showStyle();
+  }
+  previewDraft();
+});
+$("editor").onsubmit = e => { e.preventDefault(); action(() => commitEditor(true)); };
 
-// Global Escape closes editor
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && editor) {
+document.addEventListener("keydown", e => {
+  if (!info?.loaded || busy || uploading || e.isComposing || e.keyCode === 229) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
     e.preventDefault();
+    if (!e.repeat) stepHistory(e.shiftKey);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    stopDrawing();
     closeEditor(true);
+    setStatus("취소했습니다.");
+  } else if (editor && (e.target === $("entry") || e.target === $("check-entry")) && e.key === "Tab") {
+    e.preventDefault();
+    const fields = readingOrder();
+    const next = fields[fields.findIndex(f => f.id === editor.id) + (e.shiftKey ? -1 : 1)];
+    action(async () => {
+      await commitEditor();
+      if (next) openEditor(next, fieldElement(next.id));
+      else $("field-list").focus();
+    });
+  } else if (editor && (e.target === $("entry") || e.target === $("check-entry")) && e.key === "ArrowDown") {
+    e.preventDefault();
+    $(editor.kind === "checkbox" ? "dx" : "size_delta").focus();
+  } else if (editor && $("editor").contains(e.target) && e.target.tagName !== "BUTTON" && e.key === "Enter") {
+    e.preventDefault();
+    action(() => commitEditor(true));
   }
 });
 

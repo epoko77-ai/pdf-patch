@@ -1,10 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller one-folder spec for pdf-patch (without optional OCR extra).
+"""PyInstaller one-folder spec for pdf-patch (core only, without optional OCR extra).
 
 Build from the repository root:
     pyinstaller --noconfirm --clean packaging/pyinstaller/pdf-patch.spec
 """
 
+from __future__ import annotations
+
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
@@ -12,6 +15,181 @@ from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
 SPEC_DIR = Path(SPECPATH).resolve()  # noqa: F821
 ROOT = SPEC_DIR.parents[1]
 PKG_DIR = ROOT / "src" / "pdf_patch"
+IS_MACOS = sys.platform == "darwin"
+
+_PYMUPDF_SKIP_PREFIXES = (
+    "pymupdf.layout",
+    "pymupdf.tgif",
+    "pymupdf._tgif",
+    "pymupdf.features",
+    "pymupdf._features",
+    "pymupdf.show_features",
+    "pymupdf.__main__",
+)
+
+
+def _norm_path(path: str) -> str:
+    return str(path).replace("\\", "/").lower()
+
+
+def _has_subpath(norm: str, sub: str) -> bool:
+    return norm.startswith(sub) or f"/{sub}" in norm
+
+
+def _keep_pymupdf_submodule(name: str) -> bool:
+    return not any(name == p or name.startswith(p + ".") for p in _PYMUPDF_SKIP_PREFIXES)
+
+
+_EXCLUDED_BINARY_SUBPATHS = (
+    "pymupdf/layout/",
+    "pymupdf_layout/",
+    "pymupdf4llm/",
+    "onnxruntime/",
+    "rapidocr/",
+    "networkx/",
+    "pypdfium2",
+    "numpy/testing/",
+    "numpy/tests/",
+    "numpy/f2py/",
+    "numpy/fft/",
+    "numpy/polynomial/",
+    "fonttools/cu2qu/",
+    "fonttools/qu2cu/",
+    "fonttools/varlib/avar/",
+    "fonttools/fealib/lexer.",
+    "fonttools/pens/momentspen.",
+)
+
+# NOTE on cv2 videoio libraries:
+# - On Windows, opencv_videoio_ffmpeg*.dll (~25-30 MB) is dynamically LoadLibrary'd only when
+#   VideoCapture/VideoWriter is called, so dropping it is safe for image-only cv2 usage.
+# - On macOS, cv2.abi3.so has hard LC_LOAD_DYLIB links to @loader_path/.dylibs/libav*.dylib,
+#   so libav* CANNOT be dropped on macOS without breaking `import cv2`.
+_EXCLUDED_BINARY_PREFIXES = (
+    # Windows OpenCV dynamically-loaded video plugins
+    "opencv_videoio_ffmpeg",
+    "opencv_videoio_msmf",
+    "opencv_videoio_openh264",
+    # Unused Pillow optional codec/GUI C extensions and their exclusive shared libraries
+    # (verified via Mach-O LC_LOAD_DYLIB: _imaging and _imagingft do not link any of these)
+    "_avif.",
+    "_webp.",
+    "_imagingcms.",
+    "_imagingtk.",
+    "_imagingmath.",
+    "_imagingmorph.",
+    "libavif",
+    "libwebp",
+    "libwebpmux",
+    "libwebpdemux",
+    "libsharpyuv",
+    "liblcms2",
+    # Unused NumPy test/FFT extensions
+    "_multiarray_tests.",
+    "_pocketfft_umath.",
+    # Unused GUI / Tcl / Tk / Qt / SQLite / Curses libraries
+    "_tkinter.",
+    "libtcl",
+    "libtk",
+    "tcl8",
+    "tk8",
+    "qt5",
+    "qt6",
+    "libqt5",
+    "libqt6",
+    "_sqlite3.",
+    "sqlite3.",
+    "libsqlite3",
+    "_curses",
+)
+
+_EXCLUDED_DATA_SUBPATHS = (
+    "pymupdf/layout/",
+    "pymupdf/mupdf-devel/",
+    "pymupdf_layout/",
+    "pymupdf4llm/",
+    "onnxruntime/",
+    "rapidocr/",
+    "networkx/",
+    "pypdfium2",
+    "_tcl_data/",
+    "_tk_data/",
+    "tcl/",
+    "tk/",
+    "tcl8/",
+    "tk8/",
+    "qt5/",
+    "qt6/",
+    "pyqt5/",
+    "pyqt6/",
+    "pyside2/",
+    "pyside6/",
+    "numpy/testing/",
+    "numpy/tests/",
+    "numpy/f2py/",
+    "numpy/fft/",
+    "numpy/polynomial/",
+    "numpy/doc/",
+    "numpy/_core/tests/",
+    "numpy/_core/include/",
+    "numpy/lib/tests/",
+    "numpy/ma/tests/",
+    "numpy/linalg/tests/",
+    "numpy/random/tests/",
+    "numpy/typing/tests/",
+    "fonttools/cu2qu/",
+    "fonttools/qu2cu/",
+    "fonttools/ufolib/",
+    "fonttools/svglib/",
+    "fonttools/voltlib/",
+    "fonttools/mtilib/",
+    "fonttools/t1lib/",
+    "fonttools/afmlib/",
+    "fonttools/varlib/avar/",
+)
+
+_EXCLUDED_DATA_SUFFIXES = (
+    ".onnx",
+    ".pyi",
+    ".c",
+    ".h",
+    ".hpp",
+    ".cpp",
+    ".pxd",
+    ".pyx",
+    ".f",
+    ".f90",
+    ".f95",
+    ".a",
+    ".pdb",
+)
+
+
+def _should_drop_binary(dest: str, src: str) -> bool:
+    d = _norm_path(dest)
+    s = _norm_path(src)
+    name = Path(d).name
+    if any(_has_subpath(d, sub) or _has_subpath(s, sub) for sub in _EXCLUDED_BINARY_SUBPATHS):
+        return True
+    if ("pymupdf" in d or "pymupdf" in s) and name.startswith(("_tgif.", "_features.")):
+        return True
+    if name.startswith(_EXCLUDED_BINARY_PREFIXES):
+        return True
+    return False
+
+
+def _should_drop_data(dest: str, src: str) -> bool:
+    d = _norm_path(dest)
+    if d.startswith("pdf_patch/") or d in ("license", "./license"):
+        return False
+    s = _norm_path(src)
+    name = Path(d).name
+    if any(_has_subpath(d, sub) or _has_subpath(s, sub) for sub in _EXCLUDED_DATA_SUBPATHS):
+        return True
+    if name.endswith(_EXCLUDED_DATA_SUFFIXES):
+        return True
+    return False
+
 
 datas = [
     (str(PKG_DIR / "ui.html"), "pdf_patch"),
@@ -20,31 +198,179 @@ datas = [
 ]
 
 binaries = [
-    *collect_dynamic_libs("pymupdf"),
+    item
+    for item in collect_dynamic_libs("pymupdf")
+    if not Path(item[0]).name.lower().startswith(("_tgif.", "_features."))
 ]
 
 hiddenimports = [
     *collect_submodules("pdf_patch"),
-    *collect_submodules("pymupdf", filter=lambda name: not name.startswith("pymupdf.layout")),
+    *collect_submodules("pymupdf", filter=_keep_pymupdf_submodule),
     *collect_submodules("fontTools.ttLib.tables"),
     *collect_submodules("fontTools.subset"),
     "PIL._imagingft",
+    "PIL.JpegImagePlugin",
+    "PIL.Jpeg2KImagePlugin",
+    "PIL.TiffImagePlugin",
+    "PIL.PngImagePlugin",
+    "PIL.BmpImagePlugin",
 ]
 
-# Optional OCR extra (rapidocr + onnxruntime), PyMuPDF optional layout/ONNX, and dev packages are excluded by default.
+# Optional OCR extra, PyMuPDF 2.x layout/LLM/ONNX stack, dev/GUI tools, unused Pillow codecs,
+# NumPy test/FFT/polynomial packages, unused fontTools compilers/pens, and unused stdlib modules.
 excludes = [
+    # Optional OCR extra & PyMuPDF 2.x ML/layout stack
     "rapidocr",
     "onnxruntime",
     "pymupdf.layout",
+    "pymupdf_layout",
+    "pymupdf4llm",
+    "pymupdf.tgif",
+    "pymupdf._tgif",
+    "pymupdf.features",
+    "pymupdf._features",
+    "pymupdf.show_features",
+    "pymupdf.__main__",
+    "networkx",
+    "psutil",
+    "tabulate",
+    "yaml",
+    "_yaml",
+    "flatbuffers",
+    "protobuf",
+    "google",
+    "sympy",
+    "mpmath",
+    "coloredlogs",
+    "humanfriendly",
+    "pyclipper",
+    "shapely",
+    "omegaconf",
+    "colorlog",
+    "tqdm",
+    "requests",
+    "urllib3",
+    "certifi",
+    "charset_normalizer",
+    "idna",
+    # Dev, test, scientific, and GUI toolkits
     "pypdfium2",
+    "pypdfium2_raw",
     "pytest",
-    "tkinter",
-    "_tkinter",
+    "_pytest",
+    "pluggy",
+    "iniconfig",
+    "pygments",
     "matplotlib",
     "scipy",
     "pandas",
     "torch",
     "tensorflow",
+    "IPython",
+    "jupyter",
+    "notebook",
+    "PyQt5",
+    "PyQt6",
+    "PySide2",
+    "PySide6",
+    "wx",
+    "gi",
+    "tkinter",
+    "_tkinter",
+    "turtle",
+    "turtledemo",
+    "idlelib",
+    # Unused Pillow optional codecs and GUI bridges
+    "PIL.AvifImagePlugin",
+    "PIL._avif",
+    "PIL.WebPImagePlugin",
+    "PIL._webp",
+    "PIL.ImageCms",
+    "PIL._imagingcms",
+    "PIL.ImageTk",
+    "PIL._imagingtk",
+    "PIL.ImageMath",
+    "PIL._imagingmath",
+    "PIL.ImageMorph",
+    "PIL._imagingmorph",
+    "PIL.ImageQt",
+    "PIL.ImageShow",
+    "PIL.ImageGrab",
+    # Unused NumPy test/build/optional modules
+    "numpy.f2py",
+    "numpy.testing",
+    "numpy.tests",
+    "numpy.distutils",
+    "numpy.doc",
+    "numpy.conftest",
+    "numpy._core.tests",
+    "numpy._core._multiarray_tests",
+    "numpy.lib.tests",
+    "numpy.ma.tests",
+    "numpy.linalg.tests",
+    "numpy.fft",
+    "numpy.fft.tests",
+    "numpy.random.tests",
+    "numpy.polynomial",
+    "numpy.polynomial.tests",
+    "numpy.typing.tests",
+    # Unused fontTools converters, compilers, and GUI pens
+    "fontTools.cu2qu",
+    "fontTools.qu2cu",
+    "fontTools.feaLib.lexer",
+    "fontTools.feaLib.parser",
+    "fontTools.feaLib.builder",
+    "fontTools.pens.momentsPen",
+    "fontTools.pens.statisticsPen",
+    "fontTools.pens.reportLabPen",
+    "fontTools.pens.qtPen",
+    "fontTools.pens.quartzPen",
+    "fontTools.pens.wxPen",
+    "fontTools.pens.freetypePen",
+    "fontTools.pens.cairoPen",
+    "fontTools.varLib.avar",
+    "fontTools.varLib.instancer",
+    "fontTools.varLib.interpolatable",
+    "fontTools.varLib.plot",
+    "fontTools.ufoLib",
+    "fontTools.svgLib",
+    "fontTools.voltLib",
+    "fontTools.mtiLib",
+    "fontTools.t1Lib",
+    "fontTools.afmLib",
+    "fontTools.ttx",
+    "fontTools.fontBuilder",
+    # Unused Python stdlib / packaging modules
+    "unittest",
+    "doctest",
+    "pydoc",
+    "pydoc_data",
+    "test",
+    "lib2to3",
+    "ensurepip",
+    "venv",
+    "pip",
+    "setuptools",
+    "pkg_resources",
+    "distutils",
+    "wheel",
+    "sqlite3",
+    "_sqlite3",
+    "dbm",
+    "_dbm",
+    "_gdbm",
+    "xmlrpc",
+    "ftplib",
+    "imaplib",
+    "poplib",
+    "smtplib",
+    "telnetlib",
+    "nntplib",
+    "curses",
+    "_curses",
+    "_curses_panel",
+    "readline",
+    "asyncio",
 ]
 
 a = Analysis(  # noqa: F821
@@ -61,6 +387,18 @@ a = Analysis(  # noqa: F821
     optimize=0,
 )
 
+# Post-filter binaries and datas injected by PyInstaller/third-party hooks (e.g. pymupdf layout ONNX
+# models, mupdf-devel headers, Windows OpenCV ffmpeg plugin, unused Pillow codec libraries).
+before_bin = len(a.binaries)
+before_dat = len(a.datas)
+a.binaries[:] = [item for item in a.binaries if not _should_drop_binary(item[0], item[1])]
+a.datas[:] = [item for item in a.datas if not _should_drop_data(item[0], item[1])]
+print(
+    f"[pdf-patch.spec] filtered binaries: {before_bin} -> {len(a.binaries)} "
+    f"(-{before_bin - len(a.binaries)}); datas: {before_dat} -> {len(a.datas)} "
+    f"(-{before_dat - len(a.datas)})"
+)
+
 pyz = PYZ(a.pure)  # noqa: F821
 
 exe = EXE(  # noqa: F821
@@ -71,7 +409,7 @@ exe = EXE(  # noqa: F821
     name="pdf-patch",
     debug=False,
     bootloader_ignore_signals=False,
-    strip=False,
+    strip=IS_MACOS,
     upx=False,
     console=True,
     disable_windowed_traceback=False,
@@ -85,7 +423,7 @@ coll = COLLECT(  # noqa: F821
     exe,
     a.binaries,
     a.datas,
-    strip=False,
+    strip=IS_MACOS,
     upx=False,
     upx_exclude=[],
     name="pdf-patch",

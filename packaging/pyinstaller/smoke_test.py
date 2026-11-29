@@ -1,20 +1,33 @@
-"""Cross-platform smoke test for standalone PyInstaller pdf-patch bundles.
+"""Cross-platform end-to-end smoke test for standalone PyInstaller pdf-patch bundles.
 
 Checks:
-1. Required bundled assets (`ui.html` and Nanum fonts) are present next to the executable.
-2. `<exe> --help` exits 0 and mentions `ui`.
-3. `<exe> ui --no-browser` starts, prints a localhost URL with token, serves `/` with token
-   (200 HTML), serves `/api/info` with token (200 JSON, loaded=False), and rejects requests
-   missing the token or carrying an invalid Host header (403).
+1. Required bundled assets (`ui.html`, Nanum fonts, `LICENSE`) are present in the bundle.
+2. `<exe> --help` and `<exe> ocr-models --json` (reporting OCR extra not bundled).
+3. Runtime-generated native & scanned Korean form PDFs (via PyMuPDF in the runner's Python):
+   - `<exe> inspect <native.pdf> --json`
+   - `<exe> fields <native.pdf> -o fields.json`
+   - `<exe> fill <native.pdf> -o filled.pdf --set ...` (text extracted, original bytes prefix, XMP log)
+   - `<exe> edit <native.pdf> --page 1 --rect ... --text 2027 -o edited.pdf` (text replaced, prefix, XMP log)
+   - `<exe> fields <scan.pdf>` + `<exe> fill <scan.pdf> --erase ... --set ...` (scanned raster + hidden text + prefix)
+4. `<exe> ui --no-browser`:
+   - Starts and prints a localhost URL with per-run token
+   - Serves `/` with token (200 HTML) and `/api/info` with token (200 JSON, loaded=False)
+   - Rejects missing token and invalid `Host` header (403)
+   - `POST /api/upload` with token uploads the generated PDF (200 JSON, fields detected)
+   - `GET /api/page/1` returns a PNG preview
+   - `POST /api/value` fills a field (200 JSON, version >= 1)
+   - `GET /api/download` returns a PDF whose bytes start with the original PDF and contain the filled text
 """
 
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -22,10 +35,35 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import pymupdf
+
 URL_RE = re.compile(r"(http://127\.0\.0\.1:\d+/\?t=[A-Za-z0-9_-]+)")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _check_assets(exe: Path) -> None:
+def _run_cmd(cmd: list[str], *, timeout: int = 90) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"command failed (exit {proc.returncode}): {cmd}\n"
+            f"--- stdout ---\n{proc.stdout}\n"
+            f"--- stderr ---\n{proc.stderr}"
+        )
+    return proc
+
+
+def _check_assets(exe: Path) -> Path:
     bundle_dir = exe.parent
     candidates = [bundle_dir / "_internal" / "pdf_patch", bundle_dir / "pdf_patch"]
     pkg_dir = next((p for p in candidates if (p / "ui.html").is_file()), None)
@@ -35,44 +73,254 @@ def _check_assets(exe: Path) -> None:
     for font_name in ("NanumMyeongjo-Regular.ttf", "NanumGothic-Regular.ttf"):
         if not (fonts_dir / font_name).is_file():
             raise AssertionError(f"bundled font missing: {fonts_dir / font_name}")
+    license_ok = any((d / "LICENSE").is_file() for d in (bundle_dir, bundle_dir / "_internal"))
+    if not license_ok:
+        raise AssertionError(f"LICENSE file not found under {bundle_dir}")
     print(f"[ok] bundled assets verified in {pkg_dir}")
+    return pkg_dir
 
 
-def _check_help(exe: Path) -> None:
-    proc = subprocess.run(
-        [str(exe), "--help"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise AssertionError(f"--help exited {proc.returncode}: {proc.stderr}")
-    if "ui" not in proc.stdout:
-        raise AssertionError(f"--help output missing 'ui': {proc.stdout!r}")
+def _check_help_and_ocr_status(cmd_prefix: list[str]) -> None:
+    proc = _run_cmd([*cmd_prefix, "--help"], timeout=45)
+    for subcmd in ("fields", "fill", "edit", "ui"):
+        if subcmd not in proc.stdout:
+            raise AssertionError(f"--help output missing {subcmd!r}: {proc.stdout!r}")
     print("[ok] --help passed")
 
+    ocr_proc = _run_cmd([*cmd_prefix, "ocr-models", "--json"], timeout=45)
+    ocr_info = json.loads(ocr_proc.stdout)
+    if ocr_info.get("installed") is not False:
+        raise AssertionError(f"expected core bundle without OCR extra, got {ocr_info!r}")
+    print("[ok] ocr-models --json confirmed OCR extra is excluded")
 
-def _http_get(url: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, headers=headers or {})
+
+def _make_smoke_pdfs(tmpdir: Path, font_path: Path) -> tuple[Path, Path, list[float]]:
+    """Create a compact Korean native form PDF, its scanned JPEG variant, and the edit target rect."""
+    native_pdf = tmpdir / "smoke-form-native.pdf"
+    scan_pdf = tmpdir / "smoke-form-scan.pdf"
+
+    doc = pymupdf.open()
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, resp.read()
+        page = doc.new_page(width=595.0, height=420.0)
+        font = pymupdf.Font(fontfile=str(font_path))
+        page.insert_font(fontname="nm", fontfile=str(font_path))
+
+        # Heading with an isolated year token for `<exe> edit`
+        page.insert_text((190, 58), "2026 장학금 신청서", fontname="nm", fontsize=16)
+
+        # 3-row table: text cell, money gap ("금 ... 원"), and square checkbox
+        x0, x1 = 60.0, 535.0
+        col_mid = 150.0
+        y0, rh = 95.0, 32.0
+        page.draw_rect(pymupdf.Rect(x0, y0, x1, y0 + rh * 3), width=1.2)
+        for r in (1, 2):
+            page.draw_line((x0, y0 + r * rh), (x1, y0 + r * rh), width=0.7)
+        page.draw_line((col_mid, y0), (col_mid, y0 + rh * 3), width=0.7)
+
+        def put_label(row: int, text: str) -> None:
+            top = y0 + row * rh
+            w = font.text_length(text, fontsize=10.5)
+            page.insert_text(
+                (x0 + (col_mid - x0 - w) / 2, top + rh / 2 + 3.8),
+                text,
+                fontname="nm",
+                fontsize=10.5,
+            )
+
+        put_label(0, "성명")
+        put_label(1, "신청금액")
+        top1 = y0 + rh
+        page.insert_text((col_mid + 8, top1 + rh / 2 + 3.8), "금", fontname="nm", fontsize=10.5)
+        w_won = font.text_length("원", fontsize=10.5)
+        page.insert_text((x1 - 8 - w_won, top1 + rh / 2 + 3.8), "원", fontname="nm", fontsize=10.5)
+
+        put_label(2, "구분")
+        top2 = y0 + 2 * rh
+        bx = col_mid + 14
+        page.draw_rect(pymupdf.Rect(bx, top2 + 11, bx + 10, top2 + 21), width=0.7)
+        page.insert_text((bx + 14, top2 + rh / 2 + 3.8), "신규", fontname="nm", fontsize=10.5)
+
+        doc.save(str(native_pdf), garbage=3, deflate=True)
+
+        words = doc[0].get_text("words")
+        year_word = next((w for w in words if w[4] == "2026"), None)
+        if year_word is None:
+            raise AssertionError(f"failed to locate '2026' token in generated form: {words!r}")
+        edit_rect = [round(float(v), 2) for v in year_word[:4]]
+
+        pix = doc[0].get_pixmap(dpi=180, colorspace=pymupdf.csGRAY, alpha=False)
+        jpg_bytes = pix.tobytes("jpeg", jpg_quality=80)
+        sdoc = pymupdf.open()
+        try:
+            spage = sdoc.new_page(width=595.0, height=420.0)
+            spage.insert_image(spage.rect, stream=jpg_bytes)
+            sdoc.save(str(scan_pdf), garbage=3, deflate=True)
+        finally:
+            sdoc.close()
+    finally:
+        doc.close()
+
+    return native_pdf, scan_pdf, edit_rect
+
+
+def _assert_incremental_pdf(
+    src_bytes: bytes,
+    out_bytes: bytes,
+    *,
+    expect_text: list[str],
+    forbid_text: list[str] = (),
+    label: str,
+) -> None:
+    if not out_bytes.startswith(src_bytes):
+        raise AssertionError(f"{label}: output PDF does not preserve original bytes as a prefix")
+    if len(out_bytes) <= len(src_bytes):
+        raise AssertionError(f"{label}: output PDF has no incremental update appended")
+    with pymupdf.open(stream=out_bytes, filetype="pdf") as doc:
+        if doc.page_count < 1:
+            raise AssertionError(f"{label}: output PDF has no pages")
+        page = doc[0]
+        full_text = page.get_text("text")
+        for needle in expect_text:
+            if not page.search_for(needle) and needle not in full_text:
+                raise AssertionError(f"{label}: expected text {needle!r} not found in output; got {full_text!r}")
+        for banned in forbid_text:
+            if page.search_for(banned) or banned in full_text:
+                raise AssertionError(f"{label}: replaced text {banned!r} still present in output")
+        xmp = doc.get_xml_metadata() or ""
+        if "pdfpatch:Log" not in xmp:
+            raise AssertionError(f"{label}: XMP metadata missing pdfpatch:Log")
+
+
+def _check_cli_end_to_end(cmd_prefix: list[str], tmpdir: Path, native_pdf: Path, scan_pdf: Path, edit_rect: list[float]) -> None:
+    native_bytes = native_pdf.read_bytes()
+    scan_bytes = scan_pdf.read_bytes()
+
+    # 1. inspect
+    insp = _run_cmd([*cmd_prefix, "inspect", str(native_pdf), "--json"])
+    insp_data = json.loads(insp.stdout)
+    if insp_data.get("pages") != 1:
+        raise AssertionError(f"inspect returned unexpected pages: {insp_data!r}")
+    print("[ok] inspect --json passed")
+
+    # 2. fields (native)
+    fields_json = tmpdir / "fields-native.json"
+    _run_cmd([*cmd_prefix, "fields", str(native_pdf), "-o", str(fields_json)])
+    detected = json.loads(fields_json.read_text(encoding="utf-8"))
+    labels = {f.get("label") for f in detected}
+    if "성명" not in labels or "신규" not in labels:
+        raise AssertionError(f"native fields missing expected labels: {detected!r}")
+    print(f"[ok] fields (native) detected {len(detected)} fields")
+
+    # 3. fill (native: vector text + money gap + checkbox)
+    filled_pdf = tmpdir / "filled-native.pdf"
+    _run_cmd([
+        *cmd_prefix,
+        "fill",
+        str(native_pdf),
+        "-o",
+        str(filled_pdf),
+        "--set",
+        "성명=홍길동",
+        "--set",
+        "신청금액=2,500,000",
+        "--set",
+        "신규=v",
+    ])
+    _assert_incremental_pdf(
+        native_bytes,
+        filled_pdf.read_bytes(),
+        expect_text=["홍길동", "2,500,000"],
+        label="cli fill (native)",
+    )
+    print("[ok] fill (native) verified text + incremental prefix + XMP log")
+
+    # 4. edit (native single-line replacement)
+    edited_pdf = tmpdir / "edited-native.pdf"
+    edit_proc = _run_cmd([
+        *cmd_prefix,
+        "edit",
+        str(native_pdf),
+        "--page",
+        "1",
+        "--rect",
+        *(str(v) for v in edit_rect),
+        "--text",
+        "2027",
+        "-o",
+        str(edited_pdf),
+    ])
+    edit_report = json.loads(edit_proc.stdout)
+    if edit_report.get("page") != 1:
+        raise AssertionError(f"edit report unexpected: {edit_report!r}")
+    _assert_incremental_pdf(
+        native_bytes,
+        edited_pdf.read_bytes(),
+        expect_text=["2027"],
+        forbid_text=["2026"],
+        label="cli edit (native)",
+    )
+    print("[ok] edit (native) verified replacement + incremental prefix + XMP log")
+
+    # 5. fields + erase+fill (scanned JPEG: exercises cv2, PIL._imagingft, erase, JPEG re-encode, hidden text)
+    scan_fields_json = tmpdir / "fields-scan.json"
+    _run_cmd([*cmd_prefix, "fields", str(scan_pdf), "-o", str(scan_fields_json)])
+    scan_fields = json.loads(scan_fields_json.read_text(encoding="utf-8"))
+    cell = next((f for f in scan_fields if f.get("kind") == "cell"), None)
+    if cell is None:
+        raise AssertionError(f"scanned fields missing cell: {scan_fields!r}")
+    scan_filled_pdf = tmpdir / "filled-scan.pdf"
+    _run_cmd([
+        *cmd_prefix,
+        "fill",
+        str(scan_pdf),
+        "-o",
+        str(scan_filled_pdf),
+        "--erase",
+        cell["id"],
+        "--set",
+        f"{cell['id']}=홍길동",
+    ])
+    _assert_incremental_pdf(
+        scan_bytes,
+        scan_filled_pdf.read_bytes(),
+        expect_text=["홍길동"],
+        label="cli erase+fill (scanned)",
+    )
+    print("[ok] fields + erase+fill (scanned JPEG) verified hidden text + incremental prefix")
+
+
+def _http_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, str], bytes]:
+    hdrs = dict(headers or {})
+    if data is not None and not any(k.lower() == "content-length" for k in hdrs):
+        hdrs["Content-Length"] = str(len(data))
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, resp_hdrs, resp.read()
     except urllib.error.HTTPError as exc:
         with exc:
-            return exc.code, exc.read()
+            resp_hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            return exc.code, resp_hdrs, exc.read()
 
 
-def _check_ui_server(exe: Path) -> None:
+def _check_ui_server(cmd_prefix: list[str], native_pdf: Path) -> None:
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     proc = subprocess.Popen(
-        [str(exe), "ui", "--no-browser"],
+        [*cmd_prefix, "ui", "--no-browser"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=env,
     )
     lines: queue.Queue[str | None] = queue.Queue()
 
@@ -88,7 +336,7 @@ def _check_ui_server(exe: Path) -> None:
     seen: list[str] = []
     url: str | None = None
     try:
-        deadline = time.monotonic() + 45.0
+        deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
             remaining = max(0.1, deadline - time.monotonic())
             try:
@@ -110,30 +358,81 @@ def _check_ui_server(exe: Path) -> None:
         parsed = urllib.parse.urlparse(url)
         token = urllib.parse.parse_qs(parsed.query)["t"][0]
         base = f"{parsed.scheme}://{parsed.netloc}"
+        auth = {"X-Token": token}
 
-        code, html_bytes = _http_get(url)
+        # 1. Landing HTML + initial empty info + security checks
+        code, _, html_bytes = _http_request("GET", url)
         if code != 200:
             raise AssertionError(f"GET /?t=... returned {code}")
         html = html_bytes.decode("utf-8", errors="replace")
         if "pdf-patch" not in html or "PDF 열기" not in html:
             raise AssertionError("GET /?t=... body missing expected UI markup")
 
-        code, info_bytes = _http_get(f"{base}/api/info", {"X-Token": token})
+        code, _, info_bytes = _http_request("GET", f"{base}/api/info", headers=auth)
         if code != 200:
             raise AssertionError(f"GET /api/info with token returned {code}")
         info = json.loads(info_bytes.decode("utf-8"))
         if info.get("loaded") is not False:
             raise AssertionError(f"expected loaded=False on empty start, got {info!r}")
 
-        code, _ = _http_get(f"{base}/api/info")
+        code, _, _ = _http_request("GET", f"{base}/api/info")
         if code != 403:
             raise AssertionError(f"GET /api/info without token expected 403, got {code}")
 
-        code, _ = _http_get(f"{base}/api/info", {"X-Token": token, "Host": "evil.example"})
+        code, _, _ = _http_request("GET", f"{base}/api/info", headers={**auth, "Host": "evil.example"})
         if code != 403:
             raise AssertionError(f"GET /api/info with bad Host expected 403, got {code}")
 
-        print(f"[ok] ui server smoke test passed ({base})")
+        # 2. Upload generated PDF via /api/upload with token
+        pdf_bytes = native_pdf.read_bytes()
+        qname = urllib.parse.quote("신청서.pdf")
+        code, _, up_bytes = _http_request(
+            "POST",
+            f"{base}/api/upload?name={qname}",
+            headers={**auth, "Content-Type": "application/pdf"},
+            data=pdf_bytes,
+        )
+        if code != 200:
+            raise AssertionError(f"POST /api/upload returned {code}: {up_bytes.decode('utf-8', 'replace')}")
+        up_info = json.loads(up_bytes.decode("utf-8"))
+        if up_info.get("loaded") is not True or up_info.get("pages") != 1:
+            raise AssertionError(f"unexpected upload response: {up_info!r}")
+        name_field = next((f for f in up_info.get("fields", []) if f.get("label") == "성명"), None)
+        if name_field is None:
+            raise AssertionError(f"uploaded PDF missing '성명' field: {up_info.get('fields')!r}")
+
+        # 3. Render page 1 preview PNG
+        code, page_hdrs, png_bytes = _http_request("GET", f"{base}/api/page/1", headers=auth)
+        if code != 200 or not png_bytes.startswith(PNG_MAGIC):
+            raise AssertionError(f"GET /api/page/1 failed (status={code}, ctype={page_hdrs.get('content-type')})")
+
+        # 4. Fill the '성명' field via /api/value
+        payload = json.dumps({"id": name_field["id"], "value": "김영희"}).encode("utf-8")
+        code, _, val_bytes = _http_request(
+            "POST",
+            f"{base}/api/value",
+            headers={**auth, "Content-Type": "application/json"},
+            data=payload,
+        )
+        if code != 200:
+            raise AssertionError(f"POST /api/value returned {code}: {val_bytes.decode('utf-8', 'replace')}")
+        val_info = json.loads(val_bytes.decode("utf-8"))
+        if int(val_info.get("version", 0)) < 1:
+            raise AssertionError(f"unexpected /api/value response: {val_info!r}")
+
+        # 5. Download filled PDF via /api/download and verify incremental prefix + extracted text
+        code, dl_hdrs, dl_bytes = _http_request("GET", f"{base}/api/download", headers=auth)
+        if code != 200:
+            raise AssertionError(f"GET /api/download returned {code}: {dl_bytes.decode('utf-8', 'replace')}")
+        if dl_hdrs.get("content-type") != "application/pdf":
+            raise AssertionError(f"unexpected download Content-Type: {dl_hdrs.get('content-type')!r}")
+        _assert_incremental_pdf(
+            pdf_bytes,
+            dl_bytes,
+            expect_text=["김영희"],
+            label="ui upload+fill+download",
+        )
+        print(f"[ok] ui end-to-end smoke test passed (upload -> render -> fill -> download at {base})")
     finally:
         proc.terminate()
         try:
@@ -141,6 +440,7 @@ def _check_ui_server(exe: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+        thread.join(timeout=2)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -152,9 +452,17 @@ def main(argv: list[str] | None = None) -> int:
     if not exe.is_file():
         print(f"executable not found: {exe}", file=sys.stderr)
         return 2
-    _check_assets(exe)
-    _check_help(exe)
-    _check_ui_server(exe)
+
+    pkg_dir = _check_assets(exe)
+    cmd_prefix = [str(exe)]
+    _check_help_and_ocr_status(cmd_prefix)
+
+    serif_font = pkg_dir / "assets" / "fonts" / "NanumMyeongjo-Regular.ttf"
+    with tempfile.TemporaryDirectory(prefix="pdf-patch-smoke-") as td:
+        tmpdir = Path(td)
+        native_pdf, scan_pdf, edit_rect = _make_smoke_pdfs(tmpdir, serif_font)
+        _check_cli_end_to_end(cmd_prefix, tmpdir, native_pdf, scan_pdf, edit_rect)
+        _check_ui_server(cmd_prefix, native_pdf)
     return 0
 
 
