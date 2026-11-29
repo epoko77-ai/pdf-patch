@@ -107,12 +107,22 @@ class Placement:
         return pymupdf.Rect(min(p.x for p in pts), min(p.y for p in pts), max(p.x for p in pts), max(p.y for p in pts))
 
 
+def pdf_to_page_matrix(page: pymupdf.Page) -> pymupdf.Matrix:
+    """PDF user space -> unrotated page space (origin at the crop box's top-left, y down).
+
+    Same as ``page.transformation_matrix`` on unrotated pages; that property drops the crop-box
+    offset when ``/Rotate`` is set, which misplaced content on rotated, cropped pages.
+    """
+    cb, mb = page.cropbox, page.mediabox
+    return pymupdf.Matrix(1, 0, 0, -1, -cb.x0, mb.y1 - cb.y0)
+
+
 def page_matrix_to_cm(page: pymupdf.Page, m_page: pymupdf.Matrix) -> pymupdf.Matrix:
     """Convert an image matrix in page space (MuPDF, v down) to a PDF `cm` in user space.
 
     Valid for content appended at the top level of the page content (identity CTM).
     """
-    return _FLIP_V * m_page * ~page.transformation_matrix
+    return _FLIP_V * m_page * ~pdf_to_page_matrix(page)
 
 
 def placements(page: pymupdf.Page) -> list[Placement]:
