@@ -464,13 +464,13 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
 
 # ------------------------------------------------------------------ driver
 def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None = None,
-         erase: set[str] | None = None) -> list[dict]:
+         erase: set[str] | None = None, *, ocr: bool = False) -> list[dict]:
     """Fill `values` ({label or field id: text}); keys in `erase` are cleared first
     (scanned pages: own entries / guide text are erased, rules and paper grain kept).
-    An empty value with erase = erase only."""
+    An empty value with erase = erase only. Set ocr=True to detect labels on image-only scans."""
     with overlay.open_copy(src, dst) as doc:
         if fields is None:
-            fields = [f for pno in range(doc.page_count) for f in detect_fields(doc, pno)]
+            fields = [f for pno in range(doc.page_count) for f in detect_fields(doc, pno, ocr=ocr)]
         erase = set(erase or ())
         for k in erase:
             values.setdefault(k, "")

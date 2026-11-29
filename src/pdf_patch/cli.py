@@ -68,7 +68,12 @@ def _cmd_fields(args: argparse.Namespace) -> int:
         pages = range(doc.page_count) if not args.page else [args.page - 1]
         allf = []
         for pno in pages:
-            fs = fl.detect_fields(doc, pno)
+            try:
+                fs = fl.detect_fields(doc, pno, ocr=args.ocr)
+            except TypeError as exc:
+                if "ocr" not in str(exc):
+                    raise
+                fs = fl.detect_fields(doc, pno)
             allf.extend(fs)
             if args.preview:
                 stem, ext = os.path.splitext(args.preview)
@@ -102,7 +107,12 @@ def _cmd_fill(args: argparse.Namespace) -> int:
     if not values:
         print("nothing to fill: use --set LABEL_OR_ID=VALUE or --values file.json", file=sys.stderr)
         return 2
-    report = fl.fill(args.pdf, args.output, values, erase=erase)
+    try:
+        report = fl.fill(args.pdf, args.output, values, erase=erase, ocr=args.ocr)
+    except TypeError as exc:
+        if "ocr" not in str(exc):
+            raise
+        report = fl.fill(args.pdf, args.output, values, erase=erase)
     for r in report:
         print(f"{r['field']:<9} {r['label'][:10]:<10} {r.get('mode', r.get('skipped', '')):<12} "
               f"font={r['font']}{'' if r['font_exact'] else ' (fallback)'} size={r.get('size')}")
@@ -113,9 +123,59 @@ def _cmd_fill(args: argparse.Namespace) -> int:
 def _cmd_ui(args: argparse.Namespace) -> int:
     from . import ui
 
-    stem, ext = os.path.splitext(args.pdf)
-    out = args.output or (f"{stem}.filled.pdf" if ext.lower() == ".pdf" else f"{args.pdf}.filled.pdf")
-    ui.serve(args.pdf, out, open_browser=not args.no_browser)
+    if args.pdf:
+        out = args.output or ui.default_output_path(args.pdf)
+        ui.serve(args.pdf, out, open_browser=not args.no_browser, ocr=args.ocr)
+        return 0
+    if args.output:
+        print("ui: -o/--output requires a PDF path (without a file, use the browser Download button)", file=sys.stderr)
+        return 2
+    ui.serve(None, None, open_browser=not args.no_browser, ocr=args.ocr)
+    return 0
+
+
+def _cmd_ocr_models(args: argparse.Namespace) -> int:
+    from . import ocr
+
+    if args.fetch:
+        try:
+            results = ocr.fetch_models()
+        except (RuntimeError, OSError) as exc:
+            print(f"ocr-models --fetch failed: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            json.dump(results, sys.stdout, ensure_ascii=False, indent=1)
+            print()
+        else:
+            print(f"OCR models ready ({len(results)}/{len(results)} verified).")
+        return 0
+
+    status = ocr.model_status()
+    if args.json:
+        json.dump(status, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+        return 0
+    if not status["installed"]:
+        missing = ", ".join(status["missing_packages"])
+        print(f"OCR extra is not installed (missing: {missing}).")
+        print('Install with: pip install "pdf-patch[ocr]"')
+        return 0
+    print(f"OCR model directory: {status['model_dir']}")
+    n_ok = sum(1 for m in status["models"] if m["present"] and m["sha256_ok"] is not False)
+    n_tot = len(status["models"])
+    if status["ready"]:
+        print(f"Status: ready ({n_ok}/{n_tot} models present)")
+    else:
+        print(f"Status: incomplete ({n_ok}/{n_tot} models ready) — run `pdf-patch ocr-models --fetch`")
+    for m in status["models"]:
+        if m["present"]:
+            chk = "sha256 ok" if m["sha256_ok"] else ("sha256 MISMATCH" if m["sha256_ok"] is False else "no checksum")
+            state = f"present ({m['size']:,} bytes, {chk})"
+        else:
+            state = "MISSING"
+        print(f"  [{m['role']}] {m['name']}: {state}")
+        print(f"        path: {m['path']}")
+        print(f"        url : {m['url']}")
     return 0
 
 
@@ -151,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     fd.add_argument("--page", type=int, default=0)
     fd.add_argument("-o", "--output", help="write fields JSON")
     fd.add_argument("--preview", help="write a PNG with detected fields drawn")
+    fd.add_argument("--ocr", action="store_true", help="run local OCR on scanned pages without a text layer")
     fd.set_defaults(func=_cmd_fields)
     fi = sub.add_parser("fill", help="type values into fields (by label or field id)")
     fi.add_argument("pdf")
@@ -160,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     fi.add_argument("--erase", action="append", metavar="LABEL_OR_ID",
                     help="scanned pages: clear existing ink in this field first (own entry / guide text); "
                          "without a value it only erases")
+    fi.add_argument("--ocr", action="store_true", help="run local OCR on scanned pages without a text layer")
     fi.set_defaults(func=_cmd_fill)
     ed = sub.add_parser("edit", help="replace existing visible text on one baseline")
     ed.add_argument("pdf")
@@ -170,10 +232,15 @@ def main(argv: list[str] | None = None) -> int:
     ed.add_argument("--align", choices=("auto", "left", "right", "center"), default="auto")
     ed.set_defaults(func=_cmd_edit)
     u = sub.add_parser("ui", help="open the local fill/edit UI in a browser")
-    u.add_argument("pdf")
-    u.add_argument("-o", "--output")
+    u.add_argument("pdf", nargs="?", help="PDF file to open (omit to pick or drop a PDF in the browser)")
+    u.add_argument("-o", "--output", help="output path when started with a PDF file")
     u.add_argument("--no-browser", action="store_true")
+    u.add_argument("--ocr", action="store_true", help="run local OCR on scanned pages without a text layer")
     u.set_defaults(func=_cmd_ui)
+    om = sub.add_parser("ocr-models", help="check local OCR model files (or download with --fetch)")
+    om.add_argument("--fetch", action="store_true", help="download missing OCR models and verify size/SHA-256")
+    om.add_argument("--json", action="store_true", help="output status as JSON")
+    om.set_defaults(func=_cmd_ocr_models)
     args = ap.parse_args(argv)
     return args.func(args)
 

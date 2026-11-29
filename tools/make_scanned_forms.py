@@ -18,9 +18,12 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
-from make_forms import degrade, skew_rect
 from pdf_patch.fields import detect_fields
 from pdf_patch.overlay import insert_hidden_text, new_stream_object, place_image
+
+# Isolated Python omits the script's own directory from the module search path.
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from make_forms import degrade, skew_rect
 
 FORMS = [f"kr-form-{i:02d}" for i in (1, 2, 3, 4, 5, 6, 7, 8, 16, 20, 21, 22, 23)]
 
@@ -69,7 +72,7 @@ def main() -> None:
             doc = scan_page(native[0], seed=100 + i, skew=skew, **kw)
             name = f"{fid}-{tag}"
             doc.save(os.path.join(out, f"{name}.pdf"), garbage=3, deflate=True)
-            with open(os.path.join(out, f"{name}.fields.json"), "w") as fh:
+            with open(os.path.join(out, f"{name}.fields.json"), "w", encoding="utf-8") as fh:
                 json.dump([{**t, "rect": skew_rect(t["rect"], skew, W, H)} for t in truth], fh, ensure_ascii=False, indent=1)
         print(fid, len(truth), "fields")
 

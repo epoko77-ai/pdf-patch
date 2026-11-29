@@ -28,6 +28,9 @@ NAME_FILES = {
 
 
 def font_dirs() -> list[str]:
+    override = os.environ.get("PDF_PATCH_FONT_DIRS")
+    if override is not None:
+        return [os.path.abspath(os.path.expanduser(d)) for d in override.split(os.pathsep) if d]
     here = os.path.join(os.path.dirname(__file__), "assets", "fonts")
     home = os.path.expanduser("~")
     if sys.platform == "darwin":
@@ -54,9 +57,9 @@ def font_dirs() -> list[str]:
 
 
 @lru_cache(maxsize=1)
-def _index() -> dict[str, str]:
+def _index(directories: tuple[str, ...]) -> dict[str, str]:
     idx: dict[str, str] = {}
-    for d in font_dirs():
+    for d in directories:
         if not os.path.isdir(d):
             continue
         for root, _, files in os.walk(d):
@@ -66,8 +69,7 @@ def _index() -> dict[str, str]:
     return idx
 
 
-def _first(names: list[str]) -> str | None:
-    idx = _index()
+def _first(idx: dict[str, str], names: list[str]) -> str | None:
     for n in names:
         p = idx.get(n.lower())
         if p:
@@ -77,24 +79,31 @@ def _first(names: list[str]) -> str | None:
 
 def resolve(font_name: str, font_class: str) -> tuple[str, bool]:
     """Return (font file, exact) for a form font name and class ('serif'|'sans')."""
+    idx = _index(tuple(font_dirs()))
     low = (font_name or "").lower()
     norm = low.replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:
-        for fname, path in _index().items():
+        for fname, path in idx.items():
             if norm in fname.replace(" ", "").replace("-", ""):
                 return path, True
     for hint, files in NAME_FILES.items():
         if hint in low:
-            p = _first(files)
+            p = _first(idx, files)
             if p:
                 return p, True
-    p = _first(SERIF_FILES if font_class == "serif" else SANS_FILES)
+    p = _first(idx, SERIF_FILES if font_class == "serif" else SANS_FILES)
     if p:
         return p, False
-    p = _first(SANS_FILES if font_class == "serif" else SERIF_FILES)
+    p = _first(idx, SANS_FILES if font_class == "serif" else SERIF_FILES)
     if p:
         return p, False
     raise FileNotFoundError("no Korean font found; install Nanum fonts or put one in pdf_patch/assets/fonts")
+
+
+def nanum_fallback(font_class: str) -> str | None:
+    """Locate the bundled regular face in the active font directories."""
+    name = "NanumMyeongjo-Regular.ttf" if font_class == "serif" else "NanumGothic-Regular.ttf"
+    return _index(tuple(font_dirs())).get(name.lower())
 
 
 _SUBSETS: dict[tuple[str, str], object] = {}

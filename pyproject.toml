@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pypdfium2>=4.30", "pytest>=8"]
+ocr = ["rapidocr>=3", "onnxruntime>=1.18"]
 
 [project.scripts]
 pdf-patch = "pdf_patch.cli:main"

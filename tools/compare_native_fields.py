@@ -16,7 +16,7 @@ def main() -> int:
     parser.add_argument("--baseline", type=Path, default=Path("out/codex/native_fields_baseline.json"))
     parser.add_argument("--corpus", type=Path, default=Path("corpus/raw"))
     args = parser.parse_args()
-    expected = json.loads(args.baseline.read_text())
+    expected = json.loads(args.baseline.read_text(encoding="utf-8"))
     paths = {p.stem: p for p in args.corpus.glob("kr-form-*/*.pdf")}
     changed = total = 0
     for name in sorted(expected.keys() | paths.keys()):

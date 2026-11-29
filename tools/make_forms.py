@@ -26,7 +26,8 @@ A4 = (595.28, 841.89)
 
 
 def _form_face(font_class: str) -> tuple[str, pymupdf.Font]:
-    path, _ = resolve("", font_class)
+    family = "NanumGothic-Regular" if font_class == "sans" else "NanumMyeongjo-Regular"
+    path, _ = resolve(family, font_class)
     # Probe before measuring labels: the PDF and its ground truth must use the same face.
     try:
         subset_font(path, "신청")

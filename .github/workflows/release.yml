@@ -1,0 +1,121 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+            exe: dist/pdf-patch/pdf-patch
+            expected_arch: arm64
+          - os: windows-latest
+            target: windows-x64
+            exe: dist/pdf-patch/pdf-patch.exe
+            expected_arch: AMD64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Verify runner architecture
+        shell: bash
+        run: |
+          python -c "import platform; m = platform.machine(); print('machine:', m); assert m.lower() == '${{ matrix.expected_arch }}'.lower(), f'unexpected arch: {m}'"
+
+      - name: Install pdf-patch (core only, no OCR extra) and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      - name: Build one-folder bundle with PyInstaller
+        run: pyinstaller --noconfirm --clean packaging/pyinstaller/pdf-patch.spec
+
+      - name: Copy convenience launcher into bundle
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cp packaging/macos/pdf-patch.command dist/pdf-patch/pdf-patch.command
+            chmod +x dist/pdf-patch/pdf-patch.command
+          else
+            cp packaging/windows/pdf-patch.bat dist/pdf-patch/pdf-patch.bat
+          fi
+
+      - name: Smoke-test standalone executable
+        run: python packaging/pyinstaller/smoke_test.py "${{ matrix.exe }}"
+
+      - name: Package zip artifact (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+        run: |
+          ARCHIVE="pdf-patch-${TAG_NAME}-${{ matrix.target }}.zip"
+          (cd dist && zip -ry "../${ARCHIVE}" pdf-patch)
+          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - name: Package zip artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+        run: |
+          $archive = "pdf-patch-$($env:TAG_NAME)-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/pdf-patch -DestinationPath $archive -Force
+          "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-patch-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach zips to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

@@ -11,6 +11,7 @@ from PIL import Image
 
 from pdf_patch.fields import Field, detect_fields
 from pdf_patch.fill import fill
+from pdf_patch.fonts import subset_font
 from pdf_patch.ui import SCALE, Session
 
 
@@ -83,6 +84,34 @@ def test_detect_and_fill(forms_dir, tmp_path, variant, rotation):
             assert region.sum() > 8
             region[:] = False
         assert not changed.any()
+
+
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_date_gap_at_bottom_of_rotated_crop(tmp_path, korean_font, rotation):
+    src, dst = tmp_path / "date.pdf", tmp_path / "filled.pdf"
+    with pdf.open() as upright, pdf.open() as doc:
+        template = upright.new_page(width=160, height=300)
+        template.insert_font(fontname="Date", fontbuffer=subset_font(korean_font, "년월").buffer)
+        template.insert_text((20, 280), "년", fontname="Date", fontsize=12)
+        template.insert_text((70, 280), "월", fontname="Date", fontsize=12)
+        year, month = template.get_text("words")
+        expected = (year[2] + 2, year[1], month[0] - 2, month[3])
+        w, h = (300, 160) if rotation % 180 else (160, 300)
+        page = doc.new_page(width=w + 60, height=h + 60)
+        page.set_cropbox((17, 31, 17 + w, 31 + h))
+        page.show_pdf_page(page.rect, upright, 0, rotate=rotation)
+        page.set_rotation(rotation)
+        doc.save(src)
+
+    with pdf.open(src) as doc:
+        gap, = detect_fields(doc, 0)
+        assert (gap.kind, gap.label) == ("gap", "월")
+        box = pdf.Rect(gap.rect) * doc[0].rotation_matrix
+        assert tuple(box) == pytest.approx(expected, abs=.02)
+    fill(str(src), str(dst), {gap.id: "12"}, fields=[gap])
+    with pdf.open(dst) as doc:
+        origin, _ = displayed_span(doc[0], "12")
+        assert origin.y == pytest.approx(280, abs=.02)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])

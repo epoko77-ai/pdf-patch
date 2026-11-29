@@ -10,7 +10,27 @@ PDF가 스캔본(이미지 전용)인지, OCR 텍스트 레이어가 포함된 �
 
 ---
 
-## 설치
+## 설치 없이 실행(실행 파일)
+
+Python이나 개발 도구 없이 바로 사용할 수 있도록 macOS(Apple Silicon) 및 Windows(64비트)용 실행 파일 묶음(`.zip`)을 **GitHub Releases**에서 제공합니다. 신청서는 외부 웹사이트로 올라가지 않고 **내 컴퓨터 안에서만** 처리됩니다.
+
+1. GitHub Releases 페이지에서 내 PC에 맞는 압축 파일을 내려받아 원하는 폴더에 압축을 풉니다.
+   - **macOS (Apple Silicon / arm64)**: `pdf-patch-vX.Y.Z-macos-arm64.zip`
+   - **Windows (64비트 / x64)**: `pdf-patch-vX.Y.Z-windows-x64.zip`
+2. 압축을 푼 `pdf-patch` 폴더에서 실행 파일을 더블클릭합니다.
+   - **macOS**: `pdf-patch.command` 더블클릭 (또는 터미널에서 `./pdf-patch`)
+     - 처음 실행할 때 보안 경고(Gatekeeper)가 뜨면 `pdf-patch.command` 또는 `pdf-patch`를 **우클릭(Control+클릭) → 열기**로 실행하세요.
+   - **Windows**: `pdf-patch.exe` (또는 `pdf-patch.bat`) 더블클릭
+     - Windows SmartScreen 안내가 뜨면 **추가 정보 → 실행**을 누르세요.
+     - PDF 파일을 `pdf-patch.exe` 아이콘 위에 직접 끌어다 놓아 바로 열 수도 있습니다.
+3. 기본 브라우저에 시작 화면이 자동으로 열립니다. PDF 파일을 끌어다 놓거나 **PDF 열기** 버튼으로 선택한 뒤, 칸을 눌러 작성하고 **다운로드** 버튼으로 저장하세요.
+
+> - 실행 파일에는 **나눔명조·나눔고딕(SIL OFL 1.1)** 폰트가 내장되어 있어 별도 폰트 설치가 필요 없습니다.
+> - 용량 절감을 위해 선택 기능인 로컬 OCR(`--ocr`)은 기본 실행 파일에 포함되지 않습니다. 텍스트 레이어가 전혀 없는 순수 스캔본에서 한글 라벨 인식이 필요하면 아래 **직접 설치**의 `pip install "pdf-patch[ocr]"`를 사용해 주세요.
+
+---
+
+## 직접 설치
 
 Python **3.11 이상**이 필요합니다 (macOS / Windows 지원).
 
@@ -20,22 +40,37 @@ Python **3.11 이상**이 필요합니다 (macOS / Windows 지원).
 # 저장소를 내려받은 뒤 로컬에서 설치
 pip install .
 
+# 텍스트 레이어가 없는 스캔본용 로컬 OCR(RapidOCR + ONNX Runtime)까지 함께 설치
+pip install "pdf-patch[ocr]"
+
 # 개발·테스트 의존성(pytest, pypdfium2)까지 함께 설치
 pip install -e ".[dev]"
 ```
 
 > PyPI 배포 후에는 `pip install pdf-patch`로 바로 설치할 수 있습니다.
 
-### `uvx`로 설치 없이 실행
+### 더블클릭 런처 (소스 설치용)
+
+소스 저장소에서 `.venv` 가상환경에 설치하거나 `pip`로 설치한 뒤에는 매번 터미널 명령을 치지 않고 런처를 더블클릭해 UI를 열 수 있습니다.
+
+- **macOS**: [`packaging/macos/pdf-patch.command`](packaging/macos/pdf-patch.command) (실행 권한이 없다면 최초 1회 `chmod +x packaging/macos/pdf-patch.command`)
+- **Windows**: [`packaging/windows/pdf-patch.bat`](packaging/windows/pdf-patch.bat)
+
+런처는 저장소의 `.venv`와 시스템 `PATH`에서 `pdf-patch`를 자동으로 찾아 `pdf-patch ui`를 실행하며, 설치되어 있지 않으면 해결 방법을 한국어로 안내합니다.
+
+### `uvx`로 바로 실행
 
 [uv](https://docs.astral.sh/uv/)가 설치되어 있다면 별도 가상환경 없이 바로 실행할 수 있습니다.
 
 ```bash
-# 로컬 저장소에서 바로 UI 실행
+# 로컬 저장소에서 바로 UI 시작 화면 열기
+uvx --from . pdf-patch ui
+
+# 특정 PDF 파일을 바로 열기
 uvx --from . pdf-patch ui 신청서.pdf
 
 # (PyPI 배포 후)
-uvx pdf-patch ui 신청서.pdf
+uvx pdf-patch ui
 ```
 
 ### 한글 폰트 안내
@@ -50,15 +85,26 @@ uvx pdf-patch ui 신청서.pdf
 
 ### 1. 브라우저 UI로 작성하기 (`ui`) — 가장 쉬운 방법
 
+파일 인자 없이 실행하면 브라우저에 시작 화면이 열립니다. PDF 파일을 끌어다 놓거나 **PDF 열기** 버튼으로 열어 작성하세요.
+
 ```bash
+# 시작 화면 열기 (브라우저에서 드래그 앤 드롭 또는 PDF 열기)
+pdf-patch ui
+
+# 특정 파일 경로를 지정해 바로 열기
 pdf-patch ui 신청서.pdf
 ```
 
-기본 브라우저에 로컬 화면이 열립니다. 감지된 칸을 클릭해 값을 입력하고 `Enter`를 누르면 페이지 미리보기가 바로 갱신됩니다. 작성이 끝나면 상단 **저장** 버튼을 누르세요.
+기본 브라우저에 로컬 화면이 열립니다. 감지된 칸을 클릭해 값을 입력하고 `Enter`(또는 **적용**)를 누르면 페이지 미리보기가 바로 갱신됩니다.
 
-- 기본 출력 파일: `신청서.filled.pdf` (원본 파일은 절대 덮어쓰지 않습니다)
+- **다른 파일로 전환**: 서버를 재시작하지 않고 상단 **다른 PDF 열기** 버튼을 누르거나 새 PDF를 브라우저 창에 끌어다 놓아 바로 전환할 수 있습니다.
+- **저장 방법**:
+  - **다운로드**: 브라우저에서 `<파일명>.filled.pdf`로 바로 내려받기 (언제나 사용 가능)
+  - **원본 옆에 저장**: `pdf-patch ui 신청서.pdf`처럼 파일 경로를 지정해 실행한 경우 원본 옆에 `신청서.filled.pdf`(또는 `-o` 지정 경로)와 `.pdfpatch.json` 레시피를 바로 저장 (원본 파일은 절대 덮어쓰지 않습니다)
+- **여러 페이지 이동**: 2페이지 이상 PDF에서는 왼쪽 페이지 썸네일 목록과 상단 `◀ / ▶` 버튼으로 원하는 페이지로 바로 이동할 수 있습니다.
+- **보안·업로드 제한**: 서버는 `127.0.0.1`에만 열리고 일회용 토큰과 `Host` 헤더를 검사합니다. 브라우저에서 연 PDF는 최대 100 MB, PDF 파일(`application/pdf`, `%PDF-` 헤더)만 허용되며 세션 임시 폴더에만 보관된 뒤 종료 시 자동 삭제됩니다.
 - 출력 경로 지정: `pdf-patch ui 신청서.pdf -o 작성완료.pdf`
-- 브라우저 자동 실행 끄기: `pdf-patch ui 신청서.pdf --no-browser`
+- 브라우저 자동 실행 끄기: `pdf-patch ui --no-browser` (또는 `pdf-patch ui 신청서.pdf --no-browser`)
 
 UI의 단계별 사용법과 **「기존 글자 지우고 쓰기」** 기능은 [사용자 가이드 (`docs/USER-GUIDE.md`)](docs/USER-GUIDE.md)를 참고하세요.
 
@@ -140,6 +186,29 @@ pdf-patch inspect 신청서.pdf
 pdf-patch region 신청서.pdf --page 1 --rect 140 120 300 150
 ```
 
+### 5. 텍스트 레이어가 없는 스캔본용 로컬 OCR (`--ocr`, 선택 기능)
+
+스캔한 신청서 PDF에 **숨은 OCR 텍스트 레이어가 전혀 없을 때**(`pdf-patch inspect`에서 `scan`으로 표시) `--ocr` 옵션을 켜면, `fields`·`fill`·`ui`가 내 컴퓨터에서 직접 한글 라벨(`성명`, `주민등록번호`, `년/월/일`, `[ ] 동의`, `(서명 또는 인)` 등)을 읽어 칸 이름과 체크박스·날짜 빈칸을 자동으로 찾습니다.
+
+- **언제 쓰나요?**: 텍스트 레이어가 없는 순수 이미지 스캔본에서 라벨 이름(`--set 성명=홍길동`)으로 채우거나 UI에 항목명을 표시하고 싶을 때 사용합니다. 디지털 PDF나 이미 텍스트 레이어가 있는 스캔본(`scan+ocr`)에는 필요하지 않으며, `--ocr`을 켜 두어도 텍스트가 있는 페이지에서는 OCR을 실행하지 않습니다.
+- **설치**: 기본 설치에는 포함되지 않는 선택 기능입니다.
+  ```bash
+  pip install "pdf-patch[ocr]"
+  ```
+- **모델 확인 및 다운로드 (`ocr-models`)**: `pdf-patch`는 실행 도중 자동으로 인터넷에서 모델을 내려받지 않습니다. 아래 명령으로 모델 저장 위치와 존재 여부를 확인하고, 필요할 때 사용자가 직접 `--fetch`로 다운로드하세요(출처 URL 표시 및 파일 크기·SHA-256 검증).
+  ```bash
+  pdf-patch ocr-models            # 모델 경로와 설치 여부 확인
+  pdf-patch ocr-models --fetch    # 최초 1회: ONNX 모델 다운로드 및 체크섬 검증
+  ```
+- **사용 예시**:
+  ```bash
+  pdf-patch fields 스캔신청서.pdf --ocr
+  pdf-patch fill 스캔신청서.pdf -o 작성완료.pdf --ocr --set 성명=홍길동 --set 주민등록번호=900101-1234567
+  pdf-patch ui 스캔신청서.pdf --ocr
+  ```
+- **속도**: CPU 기준 페이지당 약 1~3초(일반 노트북 CPU 약 3초, Apple Silicon 약 1초)가 걸리며, 같은 파일·페이지 결과는 메모리에 캐시됩니다.
+- **개인정보 보호**: 모델을 내려받은 뒤에는 네트워크 연결 없이 **100% 로컬(오프라인)** 으로만 실행되므로 문서 이미지가 외부 서버로 전송되지 않습니다.
+
 ---
 
 ## 현재 한계
@@ -161,7 +230,7 @@ pdf-patch region 신청서.pdf --page 1 --rect 140 120 300 150
   - 모든 출력은 입력 파일의 바이트를 그대로 앞부분에 유지하는 **증분 저장(incremental update)** 으로 생성되므로 원본 리비전이 파일 안에 보존됩니다.
   - 수정된 페이지, 영역 좌표, 작업 모드, 도구 버전, 시각이 PDF의 XMP 메타데이터(`pdfpatch:Log`)에 자동으로 기록됩니다. (개인정보 보호를 위해 삭제·입력한 문자열 자체는 기록하지 않습니다.)
 - **100% 로컬 처리 & 결정적 렌더링**
-  - 네트워크 통신을 전혀 하지 않으며, 문서가 외부 서버로 전송되지 않습니다.
+  - 일반 실행 중에는 네트워크 통신을 전혀 하지 않으며, 문서가 외부 서버로 전송되지 않습니다. (선택 기능인 OCR 모델 역시 사용자가 `pdf-patch ocr-models --fetch`를 직접 실행할 때만 내려받으며, 이후 OCR 실행은 100% 오프라인·로컬로만 처리됩니다.)
   - 생성형 AI 모델로 글자를 만들어내지 않고, 실제 폰트 글리프를 결정적으로 렌더링합니다.
 - **정당한 권한이 있는 문서만 수정하세요.**
   - 이 도구는 시각적 자연스러움을 목표로 하며, 포렌식 분석 회피나 위변조는 목적 외입니다. 본인이 작성·정정할 권한이 있는 신청서와 문서에만 사용하세요.
@@ -170,7 +239,7 @@ pdf-patch region 신청서.pdf --page 1 --rect 140 120 300 150
 
 ## 문서
 
-- [사용자 가이드 (`docs/USER-GUIDE.md`)](docs/USER-GUIDE.md) — UI 단계별 안내, 「기존 글자 지우고 쓰기」, 라벨 vs 필드 ID, 글꼴/대체 서체, macOS vs Windows 차이
+- [사용자 가이드 (`docs/USER-GUIDE.md`)](docs/USER-GUIDE.md) — UI 단계별 안내, 「기존 글자 지우고 쓰기」, 라벨 vs 필드 ID, 스캔본 로컬 OCR(`--ocr`), 글꼴/대체 서체, macOS vs Windows 차이
 - [설계 문서 (`docs/DESIGN.md`)](docs/DESIGN.md) — 아키텍처 및 기술 의사결정
 - [특허 검토 메모 (`docs/PATENT-NOTES.md`)](docs/PATENT-NOTES.md) — 글리프 재사용 관련 설계 가드레일
 

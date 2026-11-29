@@ -465,12 +465,15 @@ def _remove(page: pymupdf.Page, picked: list) -> tuple[bytes, list[_Glyph]]:
     return _splice(data, changes), ordered
 
 
-def _subset(page: pymupdf.Page, family: str, text: str) -> tuple[_Font, list[int], str, bool]:
-    path, exact = fonts.resolve(family, fields.font_class(family))
+class _FontEncodingError(ValueError):
+    """The face cannot provide every requested glyph in a PDF."""
+
+
+def _encoded_subset(path: str, text: str) -> tuple[bytes, list[int]]:
     with TTFont(path, fontNumber=0) as tt:
         missing = set(map(ord, text)) - (tt.getBestCmap() or {}).keys()
         if missing:
-            raise ValueError("installed font lacks " + ", ".join(f"U+{u:04X}" for u in sorted(missing)))
+            raise _FontEncodingError("installed font lacks " + ", ".join(f"U+{u:04X}" for u in sorted(missing)))
         options = subset.Options()
         options.drop_tables.append("meta")
         sub = subset.Subsetter(options=options)
@@ -486,16 +489,37 @@ def _subset(page: pymupdf.Page, family: str, text: str) -> tuple[_Font, list[int
             cff.fontNames[0] = prefix + cff.fontNames[0]
         buf = io.BytesIO()
         tt.save(buf)
+    data = buf.getvalue()
+    # A Unicode cmap entry can still point to an empty outline or lose its
+    # mapping in PDF. Check the actual embedding before adding it to the edit.
+    with pymupdf.open() as probe:
+        page = probe.new_page()
+        page.insert_font(fontname="Probe", fontbuffer=data)
+        font = _Font.load(page, page.get_fonts()[0])
+        codes = font.codes(text, [])
+        if codes is None:
+            raise _FontEncodingError("installed subset cannot encode the replacement")
+    return data, codes
+
+
+def _subset(page: pymupdf.Page, family: str, text: str) -> tuple[_Font, list[int], str, bool]:
+    font_class = fields.font_class(family)
+    path, exact = fonts.resolve(family, font_class)
+    try:
+        data, codes = _encoded_subset(path, text)
+    except _FontEncodingError:
+        fallback = fonts.nanum_fallback(font_class)
+        if fallback is None or os.path.samefile(fallback, path):
+            raise
+        path, exact = fallback, False
+        data, codes = _encoded_subset(path, text)
     existing = {f[4] for f in page.get_fonts()}
     index = 1
     while f"PatchFont{index}" in existing:
         index += 1
     name = f"PatchFont{index}"
-    page.insert_font(fontname=name, fontbuffer=buf.getvalue())
+    page.insert_font(fontname=name, fontbuffer=data)
     font = _Font.load(page, next(f for f in page.get_fonts() if f[4] == name))
-    codes = font.codes(text, [])
-    if codes is None:
-        raise ValueError("installed subset cannot encode the replacement")
     return font, codes, Path(path).name, exact
 
 

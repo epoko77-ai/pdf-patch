@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -75,6 +76,44 @@ def test_subset_form(forms_dir, tmp_path, old, new, strategy):
             with TTFont(io.BytesIO(doc.extract_font(xref)[3])) as embedded:
                 assert set(embedded.getBestCmap()) == set(map(ord, new))
                 assert embedded["maxp"].numGlyphs < 40
+
+
+@pytest.mark.parametrize("builtin,family,nanum,blank", [
+    ("helv", "Helvetica", "NanumGothic-Regular.ttf", True),
+    ("tiro", "Times-Roman", "NanumMyeongjo-Regular.ttf", False),
+])
+def test_unencodable_installed_font_uses_same_class_nanum(tmp_path, monkeypatch, builtin, family, nanum, blank):
+    bundled = ROOT / "src/pdf_patch/assets/fonts"
+    installed = tmp_path / "fonts"
+    installed.mkdir()
+    # Both candidates match the PDF family by filename. One maps 김 to an
+    # empty outline, the other has no entry for it in the Unicode cmap.
+    new = "김"
+    buf = subset_font(str(bundled / nanum), new if blank else "A").buffer
+    with TTFont(io.BytesIO(buf)) as tt:
+        if blank:
+            cmap = tt.getBestCmap()
+            tt["glyf"][cmap[ord(new)]] = tt["glyf"][cmap[ord(" ")]]
+        tt.save(installed / (family + ".ttf"))
+    src, dst = tmp_path / "form.pdf", tmp_path / "edited.pdf"
+    with pdf.open() as doc:
+        page = doc.new_page(width=200, height=120)
+        page.insert_text((30, 65), "OLD", fontname=builtin, fontsize=14)
+        rect = _word(page, "OLD")
+        doc.save(src)
+
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", str(installed))
+    error = "installed subset cannot encode" if blank else "installed font lacks U\\+AE40"
+    with pytest.raises(ValueError, match=error):
+        edit_text(str(src), str(dst), 1, rect, new)
+    assert not dst.exists()
+
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", os.pathsep.join(map(str, (installed, bundled))))
+    report = edit_text(str(src), str(dst), 1, rect, new)
+    assert report["strategy"] == "installed" and report["font"] == nanum and not report["font_exact"]
+    _check(src, dst, rect, "OLD", new)
+    with pdf.open(dst) as doc:
+        assert len(doc[0].get_fonts()) == 2  # original and successful fallback
 
 
 @pytest.mark.parametrize("index,old,new,strategy", [

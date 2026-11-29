@@ -6,8 +6,8 @@ extract long horizontal/vertical strokes morphologically, then
   - gap       : large bounded gap inside a cell ("금 ______ 원") or before 년/월/일
   - underline : horizontal rule that is not a table border, with room above it
   - checkbox  : small isolated square or empty printed bracket pair
-Text knowledge comes from the PDF's own text (visible or OCR layer) when present; scans
-without a text layer fall back to ink analysis.
+Text comes from the PDF when present, or optionally from local OCR on image-only
+scans. Ink analysis also works without either word source.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from io import BytesIO
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -24,7 +25,7 @@ import pymupdf
 from PIL import ImageFont
 
 from .geometry import page_box, rect_to_displayed
-from .inspector import Span, text_spans
+from .inspector import Span, _coverage_union, text_spans
 
 S = 3.0  # analysis resolution, pixels per point (216 dpi)
 DATE_TOKENS = ("년", "월", "일", "원")
@@ -109,15 +110,19 @@ def _scan_angle(gray: np.ndarray) -> float:
 
 def _scan_rules(gray: np.ndarray, bilevel: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Connect collinear rule fragments after removing short strokes of text."""
-    def along_rows(image: np.ndarray, bridge: int) -> np.ndarray:
+    def along_rows(image: np.ndarray, bridge: int, seed_length: int) -> np.ndarray:
         dark = (image < cv2.subtract(cv2.blur(image, (1, 17)), 8)).astype(np.uint8)
-        seeds = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((1, 31), np.uint8))
+        seeds = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((1, seed_length), np.uint8))
         seeds = cv2.dilate(seeds, np.ones((3, 1), np.uint8))
         joined = cv2.morphologyEx(seeds, cv2.MORPH_CLOSE, np.ones((1, bridge), np.uint8),
                                   borderType=cv2.BORDER_CONSTANT, borderValue=0)
         return cv2.morphologyEx(joined, cv2.MORPH_OPEN, np.ones((1, 45), np.uint8))
 
-    return along_rows(gray, 147 if bilevel else 15), along_rows(gray.T, 51 if bilevel else 15).T.copy()
+    # Consecutive Hangul labels often have aligned vertical stems. Require a
+    # taller divider in gray scans, where the rules survive between glyphs.
+    horizontal = along_rows(gray, 147 if bilevel else 15, 31)
+    vertical = along_rows(gray.T, 51 if bilevel else 15, 31 if bilevel else 39)
+    return horizontal, vertical.T.copy()
 
 
 def _rect_pt(x, y, w, h) -> list[float]:
@@ -134,15 +139,21 @@ def _words_in(words, r: pymupdf.Rect):
     return out
 
 
-def _style_spans(page: pymupdf.Page, visibility: list[Span], to_analysis: pymupdf.Matrix) -> tuple[list[dict], list[pymupdf.Rect]]:
-    blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
+def _displayed_textpage(page: pymupdf.Page) -> pymupdf.TextPage:
+    # Measure upright runs before MuPDF builds their boxes. Rotating an already
+    # measured, reversed run can leave its ascender below the displayed baseline.
+    return page.get_textpage(matrix=page.rotation_matrix, clip=page.rect, flags=pymupdf.TEXTFLAGS_WORDS)
+
+
+def _style_spans(textpage: pymupdf.TextPage, visibility: list[Span], to_analysis: pymupdf.Matrix,
+                 deskew: pymupdf.Matrix = pymupdf.Identity) -> tuple[list[dict], list[pymupdf.Rect]]:
+    blocks = textpage.extractDICT()["blocks"]
     spans = [sp for b in blocks for line in b.get("lines", []) for sp in line["spans"] if sp["text"].strip()]
-    hidden = [pymupdf.Rect(s.bbox) for s in visibility if s.visibility != "visible"]
-    if to_analysis != pymupdf.Identity:
+    hidden = [pymupdf.Rect(s.bbox) * to_analysis for s in visibility if s.visibility != "visible"]
+    if deskew != pymupdf.Identity:
         for sp in spans:
-            sp["bbox"] = list(pymupdf.Rect(sp["bbox"]) * to_analysis)
-            sp["origin"] = list(pymupdf.Point(sp["origin"]) * to_analysis)
-        hidden = [r * to_analysis for r in hidden]
+            sp["bbox"] = list(pymupdf.Rect(sp["bbox"]) * deskew)
+            sp["origin"] = list(pymupdf.Point(sp["origin"]) * deskew)
     return spans, hidden
 
 
@@ -165,18 +176,32 @@ def _field_to_page(f: Field, page: pymupdf.Page, to_page: pymupdf.Matrix) -> Non
 
 
 # ------------------------------------------------------------------ detection
-def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
+def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list[Field]:
+    """Detect fields, optionally recognizing words on image-only scans."""
     page = doc[pno]
-    words = [w for w in page.get_text("words") if w[4].strip()]
+    textpage = _displayed_textpage(page)
+    words = [w for w in textpage.extractWORDS() if w[4].strip()]
     pr = page_box(page)
     images = page.get_image_info()
-    img_area = sum(abs(pymupdf.Rect(i["bbox"]) & pr) for i in images)
+    image_rects = [pymupdf.Rect(i["bbox"]) for i in images]
+    img_area = sum(abs(r & pr) for r in image_rects)
     scanned = img_area >= 0.85 * abs(pr)
+    if scanned and len(images) > 1:
+        scanned = _coverage_union(image_rects, pr) >= 0.85
     gray = render_gray(page)
-    to_analysis = page.rotation_matrix
+    deskew = pymupdf.Identity
     # A full-page image can also be a background under born-digital form text.
     visibility = text_spans(page)
     scan_layout = scanned and not any(span.visibility == "visible" for span in visibility)
+    recognized = False
+    if ocr and scan_layout and not words:
+        try:
+            from .ocr import page_words
+        except ImportError:
+            pass
+        else:
+            words = [w for w in page_words(page) if w[4].strip()]
+            recognized = bool(words)
     use_words = not scanned or scan_layout
     bilevel = scan_layout and all(i["bpc"] == 1 for i in images)
     if scan_layout:
@@ -186,14 +211,17 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
             affine = cv2.getRotationMatrix2D((W / 2, H / 2), angle, 1)
             gray = cv2.warpAffine(gray, affine, (W, H), borderMode=cv2.BORDER_REPLICATE)
             a, b, tx, c, d, ty = affine.ravel()
-            to_analysis = to_analysis * pymupdf.Matrix(a, c, b, d, tx / S, ty / S)
+            deskew = pymupdf.Matrix(a, c, b, d, tx / S, ty / S)
         hmask, vmask = _scan_rules(gray, bilevel)
     else:
         paper_level = float(np.median(gray))
         faint = (gray < paper_level - 25).astype(np.uint8)
         hmask, vmask = line_masks(faint)
-    if to_analysis != pymupdf.Identity:
-        words = [(*tuple(pymupdf.Rect(w[:4]) * to_analysis), *w[4:]) for w in words]
+    to_analysis = page.rotation_matrix * deskew
+    # Local OCR returns unrotated crop coordinates. PDF words are already displayed.
+    word_matrix = to_analysis if recognized else deskew
+    if word_matrix != pymupdf.Identity:
+        words = [(*tuple(pymupdf.Rect(w[:4]) * word_matrix), *w[4:]) for w in words]
     ink = _ink(gray)
     checkbox_ink = ink
     shade_limit = 232
@@ -228,13 +256,25 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
         if (w >= 14 * S and 9 * S <= h <= 160 * S) or sideways_cell:
             cells.append(r)
 
-    brackets = bracket_checkboxes(page, to_analysis) if words else []
+    brackets = bracket_checkboxes(page, deskew, textpage=textpage) if words and not recognized else []
     if scan_layout:
         brackets.extend(_ink_brackets(checkbox_ink))
+    ink_brackets = brackets
     brackets = [b for b in brackets if any(r.contains(pymupdf.Rect(b)) for r in regions)
                 or (bilevel and _between_rules(b, hmask, 220) and
                     any((abs(other[0] - b[0]) > 10 and abs(other[1] - b[1]) < 3) or
                         (abs(other[0] - b[0]) < 4 and 8 < abs(other[1] - b[1]) < 52) for other in brackets))]
+    if recognized:
+        for box in _word_brackets(words):
+            # A line recognizer can place brackets several points into their
+            # caption. Prefer the printed strokes when both sources see a box.
+            r = pymupdf.Rect(box)
+            nearby = [b for b in ink_brackets if abs((b[1] + b[3] - r.y0 - r.y1) / 2) < r.height * .6
+                      and abs((b[0] + b[2] - r.x0 - r.x1) / 2) < r.height * 1.5]
+            if nearby:
+                box = min(nearby, key=lambda b: abs(b[0] - r.x0))
+            if box not in brackets:
+                brackets.append(box)
     checkbox_rects = find_checkboxes(ink, lines, words) + brackets
     for r in checkbox_rects:
         fb = Field("", pno + 1, "checkbox", [round(v, 2) for v in r], confidence=0.8)
@@ -257,8 +297,10 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
             continue
         if wds and use_words:
             gaps = gaps_from_words(pno, r, wds)
-            out.extend(gaps or label_in_cell(pno, r, pymupdf.Rect(_union([pymupdf.Rect(w_[:4]) for w_ in wds])), "".join(w_[4] for w_ in wds)))
-            continue
+            if not recognized or sub.mean() < 0.002:
+                out.extend(gaps or label_in_cell(pno, r, _union([pymupdf.Rect(w_[:4]) for w_ in wds]), "".join(w_[4] for w_ in wds)))
+                continue
+            out.extend(f for f in gaps if _clear_gap(f, text_ink))
         if sub.mean() < 0.002:
             out.append(Field("", pno + 1, "cell", [round(v, 2) for v in r]))
             continue
@@ -270,9 +312,16 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
         if gaps:
             out.extend(gaps)
         else:
+            if recognized:
+                # Numbered lists of required documents often leave their right
+                # half blank. That whitespace belongs to the printed list.
+                markers = [w[1] for w in wds if re.match(r"^\d{1,2}[.)]", w[4])]
+                if len(markers) >= 2 and max(markers) - min(markers) > 5:
+                    continue
             ys, xs = np.nonzero(sub)
             ib = pymupdf.Rect((xi + xs.min()) / S, (yi + ys.min()) / S, (xi + xs.max() + 1) / S, (yi + ys.max() + 1) / S)
-            out.extend(label_in_cell(pno, r, ib, ""))
+            label = "".join(w[4] for w in wds) if recognized else ""
+            out.extend(label_in_cell(pno, r, ib, label))
 
     # --- underlines: horizontal rules that are not table edges and not text strokes
     nh, _, hst, _ = cv2.connectedComponentsWithStats(hmask, connectivity=8)
@@ -298,13 +347,13 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
 
     # --- date gaps on free text lines: from text when present, else from ink
     if words and use_words:
-        out.extend(date_gaps(pno, words, cells))
+        out.extend(f for f in date_gaps(pno, words, cells) if not recognized or _clear_gap(f, text_ink))
     if scan_layout:
         free = [b for b in ink_boxes if not any(c.contains((b.tl + b.br) / 2) for c in cells)]
         for f in _scan_text_gaps(pno, free, text_ink):
-            # OCR can cover only part of a page. Prefer its semantic result on
-            # rows it covers, and use raster date patterns on the remaining rows.
-            if not any(f.rect[1] - 2 <= (w[1] + w[3]) / 2 <= f.rect[3] + 2 for w in words):
+            # Respect rows in an embedded layer. Local OCR can miss a single
+            # unit in an otherwise recognized row, so also retain its ink gaps.
+            if recognized or not any(f.rect[1] - 2 <= (w[1] + w[3]) / 2 <= f.rect[3] + 2 for w in words):
                 out.append(f)
     elif not (words and use_words):
         out.extend(date_gaps_ink(pno, text_ink, cells))
@@ -321,7 +370,9 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
         out = [f for row in rows for f in sorted(row, key=lambda f: order_box(f)[0])]
     else:
         out.sort(key=lambda f: (round(f.rect[1] / 6), f.rect[0]))
-    spans, hidden_boxes = _style_spans(page, visibility, to_analysis)
+    spans, hidden_boxes = _style_spans(textpage, visibility, to_analysis, deskew)
+    if recognized:
+        words = [w for w in words if w[4].strip("[]［］ ")]
     for i, f in enumerate(out):
         f.id = f"p{pno + 1}-f{i + 1:02d}"
         if not f.label and f.kind == "gap" and words:
@@ -343,8 +394,15 @@ def dedupe(fields: list[Field]) -> list[Field]:
         r = pymupdf.Rect(f.rect)
         dup = False
         for k in keep:
-            inter = r & pymupdf.Rect(k.rect)
-            if not inter.is_empty and abs(inter) >= 0.6 * min(abs(r), abs(pymupdf.Rect(k.rect))):
+            other = pymupdf.Rect(k.rect)
+            inter = r & other
+            if inter.is_empty:
+                continue
+            # OCR and ink can describe the same unit gap with different height
+            # and width. Their centres still locate the same writing position.
+            same_gap = (k.kind == f.kind == "gap" and k.label == f.label and f.label
+                        and r.contains((other.tl + other.br) / 2) and other.contains((r.tl + r.br) / 2))
+            if same_gap or abs(inter) >= 0.6 * min(abs(r), abs(other)):
                 dup = True
                 break
         if not dup:
@@ -397,7 +455,13 @@ def _scan_underline(gray, ink, hmask, rules, box) -> bool:
         # Faxing can remove every perpendicular divider while leaving full-width rules.
         matches = ((abs(rules[:, 0] - x) < 6 * S) & (abs(rules[:, 0] + rules[:, 2] - x - w) < 6 * S)
                    & (abs(rules[:, 1] - y) > 2 * S))
-        if matches.any():
+        # A partially erased edge may align at only one end. Look for two
+        # neighboring rules with the same span before rejecting an underline.
+        aligned = (abs(rules[:, 0] - x) < 3 * S) | (abs(rules[:, 0] + rules[:, 2] - x - w) < 3 * S)
+        overlap = np.minimum(x + w, rules[:, 0] + rules[:, 2]) - np.maximum(x, rules[:, 0])
+        distance = abs(rules[:, 1] - y)
+        repeated = aligned & (2 * S < distance) & (distance < 220 * S) & (overlap > 0.85 * np.maximum(w, rules[:, 2]))
+        if matches.any() or np.count_nonzero(repeated) >= 2:
             return False
     ly = (y + h / 2) / S
     return not _between_rules([x / S, ly, (x + w) / S, ly], hmask)
@@ -476,16 +540,35 @@ def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes) -> lis
     # Two left-aligned rows are evidence of a column. A heading and body text with
     # the same page margin alone are insufficient: require a second column beside it.
     labels = [label for row in rows for label in row]
+    if len(rows) == 1 and band.height >= 22 and band.width >= 200:
+        # A lone short label centred vertically at the left of a tall ruled
+        # band anchors a writing area even when the fax has lost its divider.
+        label = _union(labels)
+        if (8 <= label.width < .3 * band.width and label.x1 < band.x0 + .35 * band.width
+                and label.height < .65 * band.height
+                and abs(label.y0 + label.y1 - band.y0 - band.y1) < .4 * band.height):
+            r = pymupdf.Rect(label.x1 + 5, band.y0 + 1, band.x1 - 3, band.y1 - 1)
+            if not any(c.intersects(r) for c in cells) and not any(r.intersects(b) for b in checkboxes):
+                return [Field("", pno + 1, "cell", [round(v, 2) for v in r], confidence=0.5)]
     anchors = []
     for row in rows:
         for b in row:
-            if b.x0 < band.x0 + 14 or not 10 <= b.width <= 0.38 * band.width:
+            if not 10 <= b.width <= 0.38 * band.width:
                 continue
             if any(abs(b.x0 - x) < 3 for x in anchors):
                 continue
-            if any(c.width >= 10 and abs(c.x0 - b.x0) < 3 and 10 < abs(b.y0 - c.y0) < 65
-                   for c in labels):
+            for other in rows:
+                if not any(c.width >= 10 and abs(c.x0 - b.x0) < 3 and 10 < abs(b.y0 - c.y0) < 65
+                           for c in other):
+                    continue
+                # A flush-left label can sit at the actual table margin. Require
+                # a second label column repeating on both rows to exclude prose.
+                if b.x0 < band.x0 + 14 and not any(
+                        a.x0 - b.x1 >= 44 and abs(a.x0 - c.x0) < 3
+                        for a in row for c in other):
+                    continue
                 anchors.append(b.x0)
+                break
     anchors = [x for x in anchors if any(any(abs(b.x0 - x) < 3 for b in row) and
                any(abs(c.x0 - x) > 60 and c.width >= 8 and c.x0 > band.x0 + 12 for c in row)
                for row in rows)]
@@ -509,7 +592,7 @@ def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes) -> lis
             continue
         for i, label in enumerate(row):
             aligned = any(abs(label.x0 - x) < 3 for x in anchors)
-            if label.width < 7 or (not stub and (label.x0 < band.x0 + 12 or (not aligned and not i))):
+            if label.width < 7 or (not stub and not aligned and (not i or label.x0 < band.x0 + 12)):
                 continue
             if any(c.contains((label.tl + label.br) / 2) for c in cells):
                 continue
@@ -530,6 +613,8 @@ def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes) -> lis
                 continue
             rect = pymupdf.Rect(label.x1 + 4, max(band.y0 + 1, label.y0 - 2),
                                 right, min(band.y1 - 1, label.y1 + 6))
+            if any(rect.contains((b.tl + b.br) / 2) for b in parts):
+                continue  # text from an offset or multi-line neighboring row occupies the proposed field
             if any((rect & c).get_area() > 0.4 * rect.get_area() for c in cells):
                 continue
             out.append(Field("", pno + 1, "cell", [round(v, 2) for v in rect], confidence=0.5))
@@ -622,10 +707,11 @@ def label_in_cell(pno: int, cell: pymupdf.Rect, text_box: pymupdf.Rect, label: s
     return []
 
 
-def bracket_checkboxes(page: pymupdf.Page, to_analysis: pymupdf.Matrix = pymupdf.Identity) -> list[list[float]]:
+def bracket_checkboxes(page: pymupdf.Page, to_analysis: pymupdf.Matrix = pymupdf.Identity,
+                       *, textpage: pymupdf.TextPage | None = None) -> list[list[float]]:
     """'[ ]동의 [ ]미동의' — bracket pairs with only blanks between, common on Korean forms."""
     out = []
-    raw = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+    raw = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES, textpage=textpage)
     for b in raw["blocks"]:
         for ln in b.get("lines", []):
             chars = [c for sp in ln["spans"] for c in sp["chars"]]
@@ -643,6 +729,44 @@ def bracket_checkboxes(page: pymupdf.Page, to_analysis: pymupdf.Matrix = pymupdf
                     if cj.strip():
                         break
     return out
+
+
+def _word_brackets(words) -> list[list[float]]:
+    """Locate empty bracket pairs when OCR supplies word boxes but no character boxes."""
+    boxes = []
+    for row in _group_rows(words, lambda w: w[1], lambda w: w[3], 3.0):
+        row.sort(key=lambda w: w[0])
+        opening = None
+        for n, (x0, y0, x1, y1, text, *_) in enumerate(row):
+            # Use exact word edges for standalone brackets. Within a word, use
+            # narrower advances for ASCII than for the neighboring Korean text.
+            widths = [0.5 if c.isascii() else 1.0 for c in text]
+            scale = (x1 - x0) / sum(widths)
+            left = x0
+            for i, (ch, width) in enumerate(zip(text, widths)):
+                right = left + scale * width
+                if ch in "[［":
+                    opening = pymupdf.Rect(left, y0, right, y1)
+                elif ch in "]］" and opening is not None:
+                    caption = text[i + 1:].lstrip()
+                    if not caption and n + 1 < len(row) and row[n + 1][0] - right < y1 - y0:
+                        caption = row[n + 1][4]
+                    # "[ ]에는 ... 표를 합니다" illustrates the mark in instructions.
+                    if (left - opening.x1 <= 20 and right > opening.x0
+                            and not caption.startswith(("에는", "안에"))):
+                        boxes.append(list(opening | pymupdf.Rect(left, y0, right, y1)))
+                    opening = None
+                elif not ch.isspace():
+                    opening = None
+                left = right
+    return boxes
+
+
+def _clear_gap(f: Field, ink: np.ndarray) -> bool:
+    """Incomplete OCR can skip a printed unit and propose writing across it."""
+    x0, y0, x1, y1 = (round(v * S) for v in f.rect)
+    area = ink[max(0, y0):y1, max(0, x0):x1]
+    return bool(area.size and (area.sum(axis=0) >= 2).mean() < 0.05)
 
 
 def gaps_from_words(pno: int, cell: pymupdf.Rect, wds) -> list[Field]:
@@ -763,21 +887,31 @@ def _glyph_profile(mask: np.ndarray) -> np.ndarray:
 
 
 @lru_cache(maxsize=1)
-def _unit_profiles() -> tuple[np.ndarray, ...]:
-    """Fixed calendar glyphs from MuPDF's bundled font, independent of the document."""
-    font = ImageFont.truetype(BytesIO(pymupdf.Font("korea").buffer), 48)
+def _unit_profiles() -> list[list[np.ndarray]]:
+    """Reference shapes for calendar units in the bundled print faces."""
+    fonts = [ImageFont.truetype(BytesIO(pymupdf.Font("korea").buffer), 48)]
+    directory = Path(__file__).parent / "assets" / "fonts"
+    for name in ("NanumMyeongjo-Regular.ttf", "NanumGothic-Regular.ttf"):
+        if (directory / name).is_file():
+            fonts.append(ImageFont.truetype(directory / name, 48))
     profiles = []
-    for token in "년월일시분":
-        mask = font.getmask(token, mode="L")
-        profiles.append(_glyph_profile(np.asarray(mask).reshape(mask.size[::-1]) > 96))
-    return tuple(profiles)
+    for font in fonts:
+        face = []
+        for token in "년월일시분":
+            mask = font.getmask(token, mode="L")
+            face.append(_glyph_profile(np.asarray(mask).reshape(mask.size[::-1]) > 96))
+        profiles.append(face)
+    return profiles
 
 
 def _resembles_unit(ink: np.ndarray, box: pymupdf.Rect, unit_index: int) -> bool:
     x0, y0, x1, y1 = (round(v * S) for v in box)
     glyph = _glyph_profile(ink[max(0, y0):y1, max(0, x0):x1])
-    scores = [cv2.matchTemplate(glyph, ref, cv2.TM_CCOEFF_NORMED)[0, 0] for ref in _unit_profiles()]
-    return scores[unit_index] > 0.25 and scores[unit_index] >= max(scores) - 0.14
+    for face in _unit_profiles():
+        scores = [cv2.matchTemplate(glyph, ref, cv2.TM_CCOEFF_NORMED)[0, 0] for ref in face]
+        if scores[unit_index] > 0.25 and scores[unit_index] >= max(scores) - 0.14:
+            return True
+    return False
 
 
 def _scan_text_gaps(pno: int, boxes: list[pymupdf.Rect], ink: np.ndarray,
@@ -826,7 +960,10 @@ def _scan_text_gaps(pno: int, boxes: list[pymupdf.Rect], ink: np.ndarray,
             gaps = [(a, b) for a, b in zip(row, row[1:]) if b.x0 - a.x1 >= 40]
             if len(gaps) == 1:
                 a, b = gaps[0]
-                if a.width > 1.5 * height and len(row) <= 6:
+                # Widely tracked labels such as "성 명" often form two ink boxes.
+                before = row[:row.index(a)]
+                tracked = before and 0 <= a.x0 - before[-1].x1 <= 1.6 * height
+                if (a.width > 1.5 * height or tracked) and len(row) <= 6:
                     out.append(Field("", pno + 1, "gap", [a.x1 + 3, min(a.y0, b.y0) - 1, b.x0 - 3,
                                                           max(a.y1, b.y1) + 1], confidence=0.55))
             elif len(row) == 1 and row[0].width >= 2 * height and row[0].x0 > 0.35 * ink.shape[1] / S:
@@ -1034,7 +1171,7 @@ def infer_style_at(doc: pymupdf.Document, pno: int, pt: pymupdf.Point, fid: str)
     faint = (gray < float(np.median(gray)) - 25).astype(np.uint8)
     hmask, vmask = line_masks(faint)
     lines = cv2.dilate(hmask | vmask, np.ones((3, 3), np.uint8))
-    spans, hidden = _style_spans(page, text_spans(page), page.rotation_matrix)
+    spans, hidden = _style_spans(_displayed_textpage(page), text_spans(page), page.rotation_matrix)
     f = Field(fid, pno + 1, "free", [round(pt.x, 2), round(pt.y - 7, 2), round(pt.x + 220, 2), round(pt.y + 7, 2)])
     f.style = infer_style(f, spans, hidden, gray, ink, lines)
     size = float(f.style.get("size_pt") or 10.0)
