@@ -94,6 +94,13 @@ export class Journey {
     const switcher = page.locator('#switch-pdf');
     await choose(page, await switcher.isVisible() ? '#switch-pdf' : '#open-pdf', src);
     await this.loaded(path.basename(src));
+    if (!this.evidence) {
+      const coach = page.locator('#coach');
+      await coach.waitFor();
+      assert.match(await coach.innerText(), /글자를 누르면 고치고, 빈칸을 누르면 채웁니다/);
+      await page.locator('#dismiss-coach').click();
+    }
+    assert.ok(!await page.locator('#coach').isVisible(), 'coach repeated after dismissal');
     const regions = { ...this.plan.targets };
     if ([5, 6, 8].includes(this.result.item)) regions.applicant = [134, 170, 538, 246];
     if (this.result.item === 6) regions.signature = [335, 505, 540, 550];

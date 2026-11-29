@@ -4,7 +4,7 @@ const cacheName = 'pdf-patch:' + new URL('../../', base).href + ':' + base.pathn
 let manifest;
 async function readGroup({ group, persist }) {
   if (group !== 'core' && group !== 'ocr') throw Error('Unknown asset group');
-  manifest ??= await (await fetch(new URL('manifest.json', base), { redirect: 'error', mode: 'same-origin' })).json();
+  manifest ??= await (await fetch(new URL('manifest.json', base), { cache: 'no-store', redirect: 'error', mode: 'same-origin' })).json();
   let cache = persist && await caches.open(cacheName).catch(() => null);
   const entries = Object.entries(manifest.assets).filter(([, item]) => item.group === group);
   const buffers = {};

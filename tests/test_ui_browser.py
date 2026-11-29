@@ -1,6 +1,8 @@
 """End-to-end Chromium smoke test for environments with Playwright and loopback access."""
 
 import os
+import shutil
+import subprocess
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -45,7 +47,18 @@ def test_sample_language_download_and_receipt(tmp_path):
             page.goto(f"http://127.0.0.1:{port}/?t=browser-test")
             page.locator("#sample").wait_for()
             page.screenshot(path=folder / "start.png")
+            assert page.locator("#start-view button:visible").count() == 2
             page.click("#sample")
+            page.locator("#coach").wait_for()
+            assert page.locator("#doc-name").inner_text() == samples.SAMPLES["scan"]
+            assert not page.locator("#tools").is_visible()
+            page.click("#dismiss-coach")
+            page.reload()
+            page.locator("#workspace").wait_for()
+            assert not page.locator("#coach").is_visible()
+            page.set_input_files("#file-input", src)
+            pw.expect(page.locator("#doc-name")).to_have_text(src.name)
+            page.locator('.f[data-id="p1-f01"] button').click()
             for index, (field, value) in enumerate(zip(("p1-f01", "p1-f02", "p1-f03"),
                                                         ("Mina", "2000-01-01", "Seoul")), 1):
                 page.wait_for_function("(id) => document.querySelector('#field-list').value === id", arg=field)
@@ -60,6 +73,7 @@ def test_sample_language_download_and_receipt(tmp_path):
                     y = page.evaluate("window.scrollY")
                     assert y > 0
                     for lang, arrow in (("en", "ArrowDown"), ("ko", "ArrowUp"), ("en", "ArrowDown")):
+                        page.click("#advanced > summary")
                         page.click("#language")
                         y = page.evaluate("window.scrollY")
                         page.keyboard.press(arrow)
@@ -68,10 +82,12 @@ def test_sample_language_download_and_receipt(tmp_path):
                         assert page.evaluate("window.scrollY") == y
                         assert page.locator("#entry").is_visible() and page.input_value("#entry") == value
                         assert page.input_value("#field-list") == field
-                        assert page.locator("#entry:focus").count() == 1
+                        pw.expect(page.locator("#entry")).to_be_focused()
                     page.screenshot(path=folder / "fill.png")
                 page.press("#entry", "Enter")
                 page.wait_for_function("(n) => document.querySelectorAll('.f.filled').length === n", arg=index)
+            page.click("#advanced > summary")
+            page.click("#to-tools")
             assert page.locator("#progress").inner_text() == "Fields filled 3/10"
             page.click("#mark")
             assert page.input_value("#mark-target") == page.locator(".f.sign").get_attribute("data-id")
@@ -100,7 +116,8 @@ def test_sample_language_download_and_receipt(tmp_path):
             dest = tmp_path / "filled.pdf"
             result.value.save_as(dest)
             assert dest.read_bytes().startswith(src.read_bytes())
-            page.click('.modes [data-mode="3"]')
+            page.click("#advanced > summary")
+            page.click('#advanced [data-mode="3"]')
             for pdf, verdict in [(submitted, "PASS"), (fail, "FAIL")]:
                 page.set_input_files("#submission-file", pdf)
                 page.wait_for_function("(v) => document.querySelector('#verdict').textContent === v", arg=verdict)
@@ -112,3 +129,12 @@ def test_sample_language_download_and_receipt(tmp_path):
             thread.join()
             httpd.server_close()
             session.close()
+
+
+def test_browser_release_updates():
+    """Exercise the installed worker and page across two releases without a server."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required for the service-worker lifecycle test")
+    script = Path(__file__).resolve().parents[1] / "tools/acceptance/updates.test.mjs"
+    subprocess.run([node, "--experimental-vm-modules", "--test", str(script)], check=True, timeout=30)

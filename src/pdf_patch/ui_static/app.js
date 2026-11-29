@@ -36,6 +36,9 @@ function setImage(img, path) {
 }
 
 let mode = 0;
+let fieldListOpen = false;
+let drawingScreen = false;
+let coachSeen = !!preference("pdf-patch.coach-seen", "");
 let proposals = new Map(),
   designDoc = -1,
   applicantPreview = false;
@@ -138,35 +141,57 @@ function downloadFilename(name) {
 function updateHeaderControls() {
   const loaded = !!(info && info.loaded);
   $("ocr-option").hidden = mode === 4 || info?.allow_ocr === false;
-  const work = loaded && (mode === 1 || mode === 2);
-  $("start-view").hidden = !(mode === 0 || (!loaded && (mode === 1 || mode === 2)));
-  $("workspace").hidden = !work;
+  const edit = loaded && mode === 1;
+  const work = edit || (loaded && mode === 2);
+  $("start-view").hidden = loaded || ![0, 1].includes(mode);
+  $("workspace").hidden = !work && mode !== 2;
+  $("workspace-body").hidden = !work;
   $("agency-heading").hidden = mode !== 2;
-  $("role-intro").hidden = loaded || ![1, 2].includes(mode);
-  $("role-intro").textContent = t(mode === 2 ? "ui.designIntro" : "ui.editHint");
-  $("edit-hint").textContent = t(mode === 2 || info?.issued ? "ui.placeHint" : "ui.editHint");
+  for (const item of document.querySelectorAll("#advanced [data-mode]")) {
+    if (Number(item.dataset.mode) === mode) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  }
   $("receipt").hidden = mode !== 3;
   $("machine").hidden = mode !== 4;
   $("batch-panel").hidden = mode !== 5;
-  $("doc-name").hidden = $("switch-pdf").hidden = $("toggle").hidden = !work;
+  $("editor-actions").hidden = !edit;
+  $("back-editor").hidden = mode < 2 && !drawingScreen;
+  $("doc-name").hidden = !loaded;
+  $("doc-name").textContent = $("doc-name").title = info?.filename || "";
   $("resume-offer").hidden = !work || !info.can_resume;
-  $("download").hidden = mode !== 1 || info?.can_resume;
-  $("save").hidden = mode !== 1 || !info?.can_save_local || info.can_resume;
-  $("download").classList.toggle("primary", !info?.can_save_local);
-  $("page-nav").hidden = !work;
-  document.querySelectorAll(".modes button").forEach((b) => {
-    if (+b.dataset.mode === mode) b.setAttribute("aria-current", "page");
-    else b.removeAttribute("aria-current");
-  });
+  $("download").disabled = !!info?.can_resume;
+  $("save").hidden = !edit || !info.can_save_local || info.can_resume;
+  $("page-nav").hidden = !work || info.pages <= 1;
+  $("tools").hidden = !work || (mode === 1 && !fieldListOpen);
+  $("to-tools").hidden = !edit;
+  $("to-tools").setAttribute("aria-expanded", String(fieldListOpen));
+  $("toggle").hidden = !work;
+  $("start-draw").hidden = !edit || info.issued;
+  $("draw-instruction").hidden = !drawingScreen;
+  $("recipe").hidden = !edit;
+  $("design-steps").hidden = !loaded;
+  if (!loaded) $("design-empty").hidden = true;
   if (work) refreshTools();
-  if (loaded) {
-    $("doc-name").textContent = info.filename || "";
-    $("doc-name").title = info.filename || "";
+}
+
+function dismissCoach() {
+  $("coach").hidden = true;
+}
+$("dismiss-coach").onclick = () => {
+  dismissCoach();
+  $("pages").querySelector(".field-target:enabled")?.focus({ preventScroll: true });
+};
+$("pages").addEventListener("pointerdown", dismissCoach);
+$("pages").addEventListener("focusin", dismissCoach);
+function showCoach() {
+  if (coachSeen || mode !== 1 || !info?.loaded) return;
+  coachSeen = true;
+  remember("pdf-patch.coach-seen", "1");
+  if (!window.pdfPatchTransport) {
+    // A host-only hint reaches /api/info on the next randomly assigned desktop port.
+    try { document.cookie = "pdf-patch.coach-seen=1; Path=/api/info; Max-Age=34560000; SameSite=Strict"; } catch {}
   }
-  if (info && info.max_upload_bytes) {
-    const mb = Math.max(1, Math.round(info.max_upload_bytes / (1024 * 1024)));
-    $("upload-limit-note").textContent = t("ui.limit", { mb });
-  }
+  $("coach").hidden = false;
 }
 
 function updateActivePage(p) {
@@ -343,6 +368,8 @@ function renderDocument() {
   recognition = { doc: info.doc_id, seen: new Set(), labels: {}, running: false };
   $("ocr-progress").hidden = true;
   if (designDoc !== info.doc_id) {
+    fieldListOpen = drawingScreen = false;
+    dismissCoach();
     proposals = new Map();
     designDoc = info.doc_id;
     designDirty = false;
@@ -363,7 +390,7 @@ function renderDocument() {
   thumbs.innerHTML = "";
   if (!info || !info.loaded) {
     thumbs.hidden = true;
-    setStatus(t("ui.begin"));
+    setStatus("");
     return;
   }
 
@@ -371,7 +398,7 @@ function renderDocument() {
     $("batch-add-fields").hidden = !info?.loaded || info.fields.length > 0 || info.issued;
     refreshFieldNames();
     recognizePages();
-    documentStatus();
+    setStatus("");
     return;
   }
   if (mode === 4) {
@@ -434,18 +461,10 @@ function renderDocument() {
   setupObserver();
 
   translatePages();
-  documentStatus();
+  setStatus("");
+  showCoach();
   window.scrollTo(0, 0);
   recognizePages();
-}
-
-function documentStatus() {
-  if (!info?.loaded) {
-    setStatus(t("ui.begin"));
-    return;
-  }
-  const output = info.can_save_local ? t("ui.output", { path: info.out }) : "";
-  setStatus(t("ui.docStatus", { file: info.filename, pages: info.pages, count: info.fields.length, output }));
 }
 
 function translatePages() {
@@ -751,6 +770,10 @@ function stopDrawing() {
   }
   document.body.classList.remove("draw-mode");
   $("draw").setAttribute("aria-pressed", "false");
+  if (drawingScreen) {
+    drawingScreen = false;
+    updateHeaderControls();
+  }
 }
 
 function bindPlacement(page, number) {
@@ -1016,8 +1039,11 @@ $("resize").onclick = () =>
     setStatus(t("ui.applied"));
   });
 $("to-tools").onclick = () => {
-  $("field-list").focus();
-  $("tools").scrollIntoView({ block: "start" });
+  fieldListOpen = !fieldListOpen;
+  updateHeaderControls();
+  if (fieldListOpen) $("field-list").focus();
+  else $("advanced").querySelector("summary").focus({ preventScroll: true });
+  positionEditor();
 };
 $("manual-form").onsubmit = (e) => {
   e.preventDefault();
@@ -1087,13 +1113,13 @@ function moveEditor(offset, tab = false) {
       openEditor(next, fieldElement(next.id));
       if (offset) fieldElement(next.id)?.scrollIntoView({ block: "nearest" });
     } else {
-      $("field-list").focus({ preventScroll: true });
+      ($("tools").hidden ? $("download") : $("field-list")).focus({ preventScroll: true });
     }
   });
 }
 
 document.addEventListener("keydown", (e) => {
-  if (modal || ![1, 2].includes(mode) || !info?.loaded || busy || uploading || e.isComposing || e.keyCode === 229)
+  if ($("dialog").open || ![1, 2].includes(mode) || !info?.loaded || busy || uploading || e.isComposing || e.keyCode === 229)
     return;
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
     if (e.target.matches("input, textarea, select")) return;
@@ -1157,7 +1183,6 @@ window.addEventListener("drop", (e) => {
 
 function translate() {
   document.documentElement.lang = lang;
-  $("language").textContent = t("ui." + lang);
   for (const option of languageOptions)
     option.setAttribute("aria-pressed", String(option.value === lang));
   document.querySelectorAll("[data-i18n]").forEach((el) => {
@@ -1178,7 +1203,7 @@ function translate() {
   translateExtra();
   if (mode === 5) batchPanel.translate();
   if (mode === 4) machineReadableReview.enter();
-  else if (info) documentStatus();
+  else if (info) setStatus("");
   else setStatus(t("ui.loading"));
 }
 
@@ -1190,6 +1215,7 @@ function changeLanguage(value) {
   lang = value;
   remember("pdf-patch.lang", lang);
   translate();
+  document.dispatchEvent(new Event("pdf-patch-language"));
   const restore = () => {
     window.scrollTo(x, y);
     $("tools").scrollTop = sidebar;
@@ -1202,32 +1228,36 @@ const languagePicker = $("language-picker");
 const languageOptions = [...languagePicker.querySelectorAll("button")];
 for (const option of languageOptions) {
   option.onclick = () => {
-    languagePicker.open = false;
     changeLanguage(option.value);
-    const entry = editor ? $(fieldKind(editor) === "checkbox" ? "check-entry" : "entry")
-      : document.querySelector(".printed-entry");
-    (entry || $("language")).focus({ preventScroll: true });
+    $("dialog").close();
   };
 }
 languagePicker.onkeydown = (e) => {
-  if (e.key === "Escape" && languagePicker.open) {
+  if (["ArrowDown", "ArrowUp"].includes(e.key)) {
     e.preventDefault();
-    e.stopPropagation();
-    languagePicker.open = false;
-    $("language").focus({ preventScroll: true });
-  } else if (["ArrowDown", "ArrowUp"].includes(e.key)) {
-    e.preventDefault();
-    languagePicker.open = true;
-    const current = languageOptions.findIndex(option => option.value === (e.target.value || lang));
+    const current = languageOptions.indexOf(document.activeElement);
     const next = Math.max(0, Math.min(languageOptions.length - 1, current + (e.key === "ArrowDown" ? 1 : -1)));
     languageOptions[next].focus({ preventScroll: true });
   }
 };
-document.addEventListener("pointerdown", (e) => {
-  if (!languagePicker.contains(e.target)) languagePicker.open = false;
+
+const advanced = $("advanced");
+advanced.addEventListener("click", e => {
+  if (e.target.closest("button")) advanced.open = false;
 });
-languagePicker.onfocusout = (e) => {
-  if (!languagePicker.contains(e.relatedTarget)) languagePicker.open = false;
+advanced.onkeydown = e => {
+  if (e.key === "Escape" && advanced.open) {
+    e.preventDefault();
+    e.stopPropagation();
+    advanced.open = false;
+    advanced.querySelector("summary").focus();
+  }
+};
+document.addEventListener("pointerdown", e => {
+  if (!advanced.contains(e.target)) advanced.open = false;
+});
+advanced.onfocusout = e => {
+  if (e.relatedTarget && !advanced.contains(e.relatedTarget)) advanced.open = false;
 };
 
 window.addEventListener("resize", positionEditor);
@@ -1362,7 +1392,6 @@ function refreshTools() {
   $("mark").disabled = !info.fields.some(f => !locked(f));
   $("style-btn").disabled = !canEdit;
   $("undo").hidden = $("redo").hidden = applicantPreview;
-  $("save-recipe").closest("details").hidden = mode !== 1;
   $("today").hidden = !canEdit || design || !(fieldKind(f) === "date" || /^[년월일]$/.test(f.label));
   $("amount").hidden = !canEdit || design || !/금액|합계|총액|원|amount/i.test(f.label + f.context);
   $("amount").disabled = !!f?.rule && f.rule.kind === "number";
@@ -1514,6 +1543,8 @@ async function goMode(next) {
   stopDrawing();
 
   if (mode !== next) applicantPreview = false;
+  drawingScreen = false;
+  dismissCoach();
   mode = next;
   if (info?.loaded && ![4, 5].includes(mode) && pageEl(1)) {
     listFields();
@@ -1532,14 +1563,10 @@ async function goMode(next) {
     if (pageEl(1)) recognizePages();
     else renderDocument();
   }
-  setStatus(
-    t(
-      !info?.loaded && [1, 2].includes(mode)
-        ? "ui.chooseOrSample"
-        : "ui." + ["home", "editFillTab", "designMode", "verifyMode", "machineMode", "batchMode"][mode],
-    ),
-  );
+  showCoach();
+  setStatus("");
   window.scrollTo(0, 0);
+  (mode >= 2 ? $("back-editor") : advanced.querySelector("summary")).focus({ preventScroll: true });
 }
 
 for (const el of document.querySelectorAll("[data-mode]")) el.onclick = () => action(() => goMode(+el.dataset.mode));
@@ -1550,21 +1577,28 @@ async function sample(kind) {
   info = await post("sample", { kind });
   if (![2, 4, 5].includes(mode)) mode = 1;
   renderDocument();
-  if (mode === 1 && selectedField()) openEditor(selectedField());
 }
 $("resume").onclick = () => action(async () => {
   info = await post("resume");
   renderDocument();
 });
-$("batch-add-fields").onclick = () => action(async () => {
+async function startDrawing() {
   await goMode(1);
+  drawingScreen = true;
+  updateHeaderControls();
   $("draw").click();
-});
+}
+$("back-editor").onclick = () => action(() => goMode(1));
+$("start-draw").onclick = $("batch-add-fields").onclick = () => action(startDrawing);
+$("design-open").onclick = pickFile;
 $("design-sample").onclick = () => action(() => sample("native"));
-$("sample").onclick = () => action(() => sample("native"));
-$("scan-sample").onclick = () => action(() => sample("scan"));
+$("sample").onclick = () => action(() => sample("scan"));
 
+const settings = ["language", "theme", "recipe"];
 const titles = {
+  language: "language",
+  theme: "themeMenu",
+  recipe: "recipe",
   style: "style",
   mark: "mark",
   profile: "personal",
@@ -1574,15 +1608,32 @@ const titles = {
 };
 function openDialog(name) {
   modal = name;
+  $("dialog-close").dataset.i18n = settings.includes(name) ? "ui.backEditor" : "ui.close";
+  $("dialog-close").textContent = t($("dialog-close").dataset.i18n);
   for (const key of Object.keys(titles)) $("dialog-" + key).hidden = key !== name;
   $("dialog-status").textContent = "";
   $("dialog-title").textContent = t("ui." + titles[name]);
   if (!$("dialog").open) $("dialog").showModal();
   if (name === "palette") $("query").focus();
 }
-$("dialog-close").onclick = () => $("dialog").close();
+for (const name of settings) $(name).onclick = () => {
+  openDialog(name);
+  if (name === "language") languageOptions.find(option => option.value === lang)?.focus();
+};
+$("dialog-close").onclick = () => {
+  const backToEditor = settings.includes(modal) && mode >= 2;
+  $("dialog").close();
+  if (backToEditor) action(() => goMode(1));
+};
 $("dialog").addEventListener("close", () => {
+  if ($("dialog").open) return;
+  const restoreEntry = settings.includes(modal);
   modal = "";
+  if (restoreEntry) {
+    const entry = editor ? $(fieldKind(editor) === "checkbox" ? "check-entry" : "entry")
+      : document.querySelector(".printed-entry");
+    (entry || advanced.querySelector("summary")).focus({ preventScroll: true });
+  }
   matches = {};
   $("matches").replaceChildren();
   $("profile-value").value = "";
@@ -2310,18 +2361,20 @@ let themeChoice = preference("pdf-patch.theme", "");
 function applyTheme() {
   const dark = (themeChoice || (osTheme.matches ? "dark" : "light")) === "dark";
   document.documentElement.dataset.theme = dark ? "dark" : "light";
-  $("theme").setAttribute("aria-pressed", String(dark));
+  for (const option of $("dialog-theme").querySelectorAll("button"))
+    option.setAttribute("aria-pressed", String(option.value === themeChoice));
 }
-$("theme").onclick = () => {
-  themeChoice = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+for (const option of $("dialog-theme").querySelectorAll("button")) option.onclick = () => {
+  themeChoice = option.value;
   remember("pdf-patch.theme", themeChoice);
   applyTheme();
+  $("dialog").close();
 };
 osTheme.addEventListener("change", applyTheme);
 function renderCommands() {
   $("command-list").replaceChildren();
   const commands = [
-    ...document.querySelectorAll(".modes button"),
+    ...document.querySelectorAll("[data-mode]"),
     ...[
       "sample",
       "open-pdf",
@@ -2349,7 +2402,8 @@ function renderCommands() {
   const query = $("query").value.trim().toLocaleLowerCase();
   for (const command of commands) {
     if (
-      !command.getClientRects().length ||
+      (!command.getClientRects().length && !command.closest("#advanced-options")) ||
+      command.hidden ||
       command.disabled ||
       !command.textContent.toLocaleLowerCase().includes(query)
     )
@@ -2401,10 +2455,14 @@ if (window.pdfPatchTransport?.initialInfo) {
   renderDocument();
   window.pdfPatchTransport.activate?.(dropFile);
 } else {
-  setImage($("sample-cover"), "/api/sample-cover?t=" + encToken);
   translate();
   api("/api/info")
     .then((j) => {
+      if (j.coach_seen) {
+        coachSeen = true;
+        remember("pdf-patch.coach-seen", "1");
+      }
+      if (info?.loaded) return;
       info = j;
       renderDocument();
     })

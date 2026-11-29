@@ -8,6 +8,13 @@ try {
 document.documentElement.lang = /^ko(?:-|$)/i.test(shellLanguage) ? 'ko' : 'en';
 document.documentElement.dataset.theme = shellTheme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 
+navigator.serviceWorker?.addEventListener('message', event => {
+  if (event.data === 'pdf-patch:update-aware') {
+    event.ports[0]?.postMessage(true);
+    event.ports[0]?.close();
+  }
+});
+
 // A slow connection can leave the painted form interactive before its module arrives.
 const shellEvents = new AbortController();
 const shellListener = { capture: true, signal: shellEvents.signal };
@@ -30,9 +37,6 @@ document.addEventListener('change', e => {
   if (e.target.id === 'file-input' && e.target.files[0]) {
     const file = e.target.files[0];
     keep(upload => upload(file));
-  } else if (e.target.id === 'language') {
-    try { localStorage.setItem('pdf-patch.lang', e.target.value); } catch {}
-    document.documentElement.lang = e.target.value;
   } else if (e.target.id === 'auto-ocr') {
     try { localStorage.setItem('pdf-patch.auto-ocr', e.target.checked ? 'on' : 'off'); } catch {}
   }

@@ -1,9 +1,8 @@
-#personal, #save, body > header .badge { display: none !important }
-#network-help { display: inline-block; margin-inline: .5rem }
-#network-help summary { padding: .2rem .4rem; min-height: 0; color: var(--muted) }
-#network-help p { max-width: 55ch; padding-block: .4rem }
+#personal, #save { display: none !important }
+#advanced-options #network-help { padding: .25rem }
+#network-help summary { padding: .4rem .55rem; font-size: .91rem }
+#network-help p { max-width: 30ch; padding-block: .4rem }
 #offline-state { color: var(--good) }
-#load-meter { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem }
+#load-meter { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin: 0 }
 #load-progress { accent-color: var(--action); max-width: 100% }
 html[lang="ko"] [data-i18n] > [lang="en"], html[lang="en"] [data-i18n] > [lang="ko"] { display: none }
-#prepare-offline { font-size: inherit; min-height: 0; padding: .2rem .5rem }

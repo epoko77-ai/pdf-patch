@@ -55,7 +55,7 @@ def _crop(img, q):
     return np.rot90(cropped) if h >= 1.5*w else cropped
 
 
-async def recognize(page, dpi=200, *, confidence=False):
+async def recognize(page, dpi=200, *, confidence=False, region=False):
     scale = min(dpi / 72, 2400 / max(page.rect.width, page.rect.height, 1))
     img, left, top = ocr._page_image(page, scale)
     height, width = img.shape[:2]
@@ -71,13 +71,24 @@ async def recognize(page, dpi=200, *, confidence=False):
     output = await run_ocr_model("detector", tensor)
     prob = np.frombuffer(output.to_py(), np.float32).reshape(h, w)
     boxes = _boxes(prob, width, height)
+    if region and not boxes:
+        # The user already located the word. Tiny standalone words can miss the
+        # detector threshold but still form a valid single-line recognizer input.
+        gray = cv2.cvtColor(img[pad:height-pad if pad else height], cv2.COLOR_BGR2GRAY)
+        ys, xs = np.nonzero(gray < min(210, np.percentile(gray, 90) - 24))
+        if xs.size >= 4 and xs.max() > xs.min() and ys.max() > ys.min():
+            x0, x1 = max(0, xs.min()-2), min(width-1, xs.max()+2)
+            y0, y1 = max(0, ys.min()+pad-2), min(height-1, ys.max()+pad+2)
+            boxes = [np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])]
     crops = [_crop(img, q) for q in boxes]
     order = sorted(range(len(boxes)), key=lambda i: crops[i].shape[1] / crops[i].shape[0])
     texts = [("", [])] * len(boxes)
     for start in range(0, len(order), 6):
         indices = order[start:start + 6]
         widths = [48 * crops[i].shape[1] / crops[i].shape[0] for i in indices]
-        longest = max(320, int(max(widths)))
+        # ORT materializes steps × alphabet scores. Bound wide lines before
+        # allocation so a single detector box cannot exhaust the worker heap.
+        longest = min(2048, max(320, math.ceil(max(widths))))
         batch = np.zeros((len(indices), 3, 48, longest), np.float32)
         for j, (i, ratio_width) in enumerate(zip(indices, widths)):
             n = min(longest, math.ceil(ratio_width))

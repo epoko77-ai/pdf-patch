@@ -7,30 +7,38 @@
     <link rel="stylesheet" href="/ui/app.css" />
   </head>
   <body>
-    <header>
-      <button data-mode="0" class="brand">pdf-patch</button>
-      <span class="badge" data-i18n-title="ui.privacyTip" data-i18n="ui.local"></span>
-      <span class="sp"></span>
-      <label id="ocr-option"
-        ><input type="checkbox" id="auto-ocr" checked /> <span data-i18n="ui.autoOcr"></span
-      ></label>
-      <details id="language-picker">
-        <summary id="language" data-i18n-title="ui.language"></summary>
-        <div>
-          <button type="button" value="ko" lang="ko" data-i18n="ui.ko"></button>
-          <button type="button" value="en" lang="en" data-i18n="ui.en"></button>
+    <header class="toolbar">
+      <span class="brand">pdf-patch</span>
+      <button type="button" id="back-editor" hidden data-i18n="ui.backEditor"></button>
+      <span id="doc-name" hidden></span>
+      <div id="editor-actions" hidden>
+        <button id="switch-pdf" type="button" data-i18n="ui.toolbarOpen"></button>
+        <button id="mark" type="button" data-i18n="ui.mark"></button>
+        <button id="undo" type="button" data-i18n-title="ui.undo" data-i18n-aria-label="ui.undo"><span data-i18n="ui.undo"></span></button>
+        <button id="redo" type="button" data-i18n-title="ui.redo" data-i18n-aria-label="ui.redo"><span data-i18n="ui.redo"></span></button>
+        <button id="download" type="button" class="primary" data-i18n-aria-label="ui.saveDownload" data-i18n-title="ui.saveDownload">
+          <span class="wide-label" data-i18n="ui.saveDownload"></span><span class="short-label" data-i18n="ui.saveShort"></span>
+        </button>
+      </div>
+      <details id="advanced">
+        <summary data-i18n="ui.advanced"></summary>
+        <div id="advanced-options">
+          <button type="button" data-mode="2" data-i18n="ui.designMenu"></button>
+          <button type="button" data-mode="3" data-i18n="ui.verifyMode"></button>
+          <button type="button" data-mode="4" data-i18n="ui.machineMode"></button>
+          <button type="button" data-mode="5" data-i18n="ui.batchMode"></button>
+          <button type="button" id="start-draw" hidden data-i18n="ui.drawField"></button>
+          <button type="button" id="recipe" hidden data-i18n="ui.recipe"></button>
+          <button type="button" id="to-tools" hidden aria-controls="tools" aria-expanded="false" data-i18n="ui.fieldList"></button>
+          <button type="button" id="toggle" hidden aria-pressed="false" data-i18n="ui.hide"></button>
+          <button type="button" id="save" hidden data-i18n="ui.save"></button>
+          <button type="button" id="language" data-i18n="ui.languageMenu"></button>
+          <button type="button" id="theme" data-i18n="ui.themeMenu"></button>
+          <label id="ocr-option"><input type="checkbox" id="auto-ocr" checked /><span data-i18n="ui.autoOcr"></span></label>
+          <button type="button" id="commands" data-i18n="ui.commands"></button>
         </div>
       </details>
-      <button type="button" id="theme" data-i18n="ui.theme"></button
-      ><button type="button" id="commands" data-i18n="ui.commands"></button>
     </header>
-    <nav class="modes" data-i18n-aria-label="ui.modes">
-      <button data-mode="0" data-i18n="ui.home"></button><button data-mode="1" data-i18n="ui.editFillTab"></button
-      ><button data-mode="2" data-i18n="ui.designMode"></button
-      ><button data-mode="3" data-i18n="ui.verifyMode"></button
-      ><button data-mode="4" data-i18n="ui.machineMode"></button
-      ><button data-mode="5" data-i18n="ui.batchMode"></button>
-    </nav>
     <div id="feedback">
       <p id="ocr-progress" role="status" hidden data-i18n="ui.ocrBusy"></p>
       <div id="status" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -38,43 +46,24 @@
 
     <input id="file-input" type="file" accept="application/pdf,.pdf" hidden data-i18n-aria-label="ui.choose" />
 
-    <section id="start-view" class="wrap" hidden>
-      <figure class="hero-paper">
-        <img id="sample-cover" alt="" />
-        <figcaption data-i18n="ui.sampleCaption"></figcaption>
-      </figure>
-      <div class="hero-copy">
-        <p id="role-intro" hidden></p>
-        <h1 data-i18n="ui.hero"></h1>
-        <p data-i18n="ui.subtitle"></p>
-        <div id="drop-zone" class="drop-zone">
-          <strong data-i18n="ui.openHint"></strong
-          ><button type="button" id="open-pdf" class="primary" data-i18n="ui.open"></button
-          ><small id="upload-limit-note"></small>
-        </div>
-        <div class="actions">
-          <button type="button" id="sample" data-i18n="ui.sample"></button
-          ><button type="button" id="scan-sample" data-i18n="ui.scanSample"></button>
-        </div>
-        <p data-i18n="ui.localFile"></p>
-        <div id="start-error" role="alert" hidden></div>
-        <div class="cards">
-          <button class="card" data-mode="1">
-            <strong data-i18n="ui.fillMode"></strong><small data-i18n="ui.fillModeHelp"></small></button
-          ><button class="card" data-mode="2">
-            <strong data-i18n="ui.designMode"></strong><small data-i18n="ui.designModeHelp"></small></button
-          ><button class="card" data-mode="3">
-            <strong data-i18n="ui.verifyMode"></strong><small data-i18n="ui.verifyModeHelp"></small></button
-          ><button class="card" data-mode="4">
-            <strong data-i18n="ui.machineMode"></strong><small data-i18n="ui.machineModeHelp"></small>
-          </button>
-        </div>
+    <section id="start-view" class="wrap" hidden aria-labelledby="start-title">
+      <h1 id="start-title" class="visually-hidden" data-i18n="ui.open"></h1>
+      <div id="drop-zone" class="drop-zone">
+        <button type="button" id="open-pdf" aria-labelledby="start-title" aria-describedby="drop-hint">
+          <span class="paper-icon" aria-hidden="true"></span>
+          <strong data-i18n="ui.open"></strong>
+          <small id="drop-hint" data-i18n="ui.dropPdf"></small>
+        </button>
       </div>
+      <button type="button" id="sample" data-i18n="ui.sample"></button>
+      <p class="privacy-note" data-i18n="ui.localFile"></p>
+      <div id="start-error" role="alert" hidden></div>
     </section>
     <div id="workspace" hidden>
       <div class="agency-heading" id="agency-heading" hidden>
         <h1 data-i18n="ui.designMode"></h1>
         <p data-i18n="ui.designIntro"></p>
+        <button type="button" id="design-open" data-i18n="ui.open"></button>
         <button type="button" id="design-sample" data-i18n="ui.sample"></button>
         <p id="design-empty" hidden data-i18n="ui.addDesignField"></p>
         <p id="design-issued" hidden data-i18n="ui.alreadyIssued"></p>
@@ -90,8 +79,16 @@
         <span data-i18n="ui.resumeHelp"></span>
         <button id="resume" class="primary" type="button" data-i18n="ui.resume"></button>
       </div>
-      <div class="doc-bar">
-        <span id="doc-name" hidden></span>
+      <div id="entry-guide" hidden>
+        <p id="entry-prompt"></p>
+        <p id="entry-error" role="alert" hidden></p>
+        <p id="entry-keys" data-i18n="ui.inlinePrompt"></p>
+        <div class="actions">
+          <button type="submit" form="editor" id="apply-entry" class="primary" data-i18n="ui.apply"></button
+          ><button type="button" id="cancel" data-i18n="ui.cancel"></button>
+        </div>
+      </div>
+      <div id="page-controls">
         <nav id="page-nav" class="page-nav" data-i18n-aria-label="ui.nav" hidden>
           <button id="prev-page" type="button" data-i18n-aria-label="ui.previous" data-i18n-title="ui.previous">
             ◀
@@ -99,25 +96,18 @@
           <span id="page-indicator">1 / 1</span>
           <button id="next-page" type="button" data-i18n-aria-label="ui.next" data-i18n-title="ui.next">▶</button>
         </nav>
-        <button id="switch-pdf" type="button" hidden data-i18n="ui.switch"></button>
-        <button id="to-tools" type="button" data-i18n="ui.tools"></button>
-        <button id="toggle" type="button" aria-pressed="false" hidden data-i18n="ui.hide"></button>
-        <button id="download" type="button" hidden data-i18n="ui.download"></button>
-        <button id="save" type="button" class="primary" hidden data-i18n="ui.save"></button>
+        <p id="draw-instruction" hidden data-i18n="ui.drawHint"></p>
       </div>
-      <div class="subbar">
-        <span id="edit-hint"></span>
-        <span class="legend" data-i18n-aria-label="ui.legend">
-          <span><i class="dot cell"></i><span data-i18n="ui.cell"></span></span>
-          <span><i class="dot gap"></i><span data-i18n="ui.gap"></span></span>
-          <span><i class="dot line"></i><span data-i18n="ui.lineFree"></span></span>
-          <span><i class="dot box"></i><span data-i18n="ui.checkbox"></span></span>
-        </span>
-      </div>
-      <div class="workspace-body">
+      <div id="workspace-body" class="workspace-body">
         <aside id="thumbs" data-i18n-aria-label="ui.thumbs" hidden></aside>
-        <main id="pages" data-i18n-aria-label="ui.pages"></main>
-        <aside id="tools" data-i18n-aria-label="ui.tools">
+        <main id="paper-area" data-i18n-aria-label="ui.pages">
+          <div id="coach" role="note" hidden>
+            <span data-i18n="ui.coach"></span>
+            <button type="button" id="dismiss-coach" data-i18n="ui.gotIt"></button>
+          </div>
+          <div id="pages"></div>
+        </main>
+        <aside id="tools" hidden data-i18n-aria-label="ui.tools">
           <div id="fill-summary">
             <h2 data-i18n="ui.currentField"></h2>
             <p id="progress"></p>
@@ -131,15 +121,6 @@
           <div class="tool-actions">
             <button id="open-field" type="button" data-i18n="ui.edit"></button>
             <button id="delete-field" type="button" data-i18n="ui.delete"></button>
-          </div>
-          <div id="entry-guide" hidden>
-            <p id="entry-prompt"></p>
-            <p id="entry-error" role="alert" hidden></p>
-            <p id="entry-keys" data-i18n="ui.inlinePrompt"></p>
-            <div class="actions">
-              <button type="submit" form="editor" id="apply-entry" class="primary" data-i18n="ui.apply"></button
-              ><button type="button" id="cancel" data-i18n="ui.cancel"></button>
-            </div>
           </div>
           <section id="issuer" hidden>
             <div class="actions">
@@ -176,16 +157,11 @@
           </section>
           <div class="actions">
             <button type="button" id="style-btn" data-i18n="ui.style"></button
-            ><button type="button" id="mark" data-i18n="ui.mark"></button
             ><button type="button" id="personal" data-i18n="ui.personal"></button>
           </div>
           <div class="actions" id="helpers">
             <button type="button" id="today" data-i18n="ui.today"></button
             ><button type="button" id="amount" aria-pressed="false" data-i18n="ui.amountWords"></button>
-          </div>
-          <div class="tool-actions">
-            <button id="undo" type="button" data-i18n="ui.undo"></button>
-            <button id="redo" type="button" data-i18n="ui.redo"></button>
           </div>
           <button id="draw" type="button" aria-pressed="false" data-i18n="ui.draw"></button>
           <details id="manual">
@@ -211,14 +187,6 @@
               <button type="submit" data-i18n="ui.add"></button>
               <button type="button" id="resize" data-i18n="ui.resize"></button>
             </form>
-          </details>
-          <details>
-            <summary data-i18n="ui.recipe"></summary>
-            <div class="tool-actions">
-              <button id="save-recipe" type="button" data-i18n="ui.saveRecipe"></button
-              ><button id="load-recipe" type="button" data-i18n="ui.loadRecipe"></button>
-            </div>
-            <input id="recipe-file" type="file" accept=".json,application/json" hidden />
           </details>
         </aside>
       </div>
@@ -429,6 +397,24 @@
         <button type="button" id="dialog-close" data-i18n="ui.close"></button>
       </div>
       <p id="dialog-status" role="status"></p>
+      <section id="dialog-language" hidden>
+        <div id="language-picker" class="actions">
+          <button type="button" value="ko" lang="ko" data-i18n="ui.ko"></button>
+          <button type="button" value="en" lang="en" data-i18n="ui.en"></button>
+        </div>
+      </section>
+      <section id="dialog-theme" class="actions" hidden>
+        <button type="button" value="light" data-i18n="ui.light"></button>
+        <button type="button" value="dark" data-i18n="ui.dark"></button>
+        <button type="button" value="" data-i18n="ui.systemTheme"></button>
+      </section>
+      <section id="dialog-recipe" hidden>
+        <div class="tool-actions">
+          <button id="save-recipe" type="button" data-i18n="ui.saveRecipe"></button
+          ><button id="load-recipe" type="button" data-i18n="ui.loadRecipe"></button>
+        </div>
+        <input id="recipe-file" type="file" accept=".json,application/json" hidden />
+      </section>
       <section id="dialog-style" hidden>
         <label id="erase-label"><input id="erase-entry" type="checkbox" /> <span data-i18n="ui.erase"></span></label>
         <fieldset>

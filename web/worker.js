@@ -80,7 +80,20 @@ self.onmessage = ({ data }) => {
       const result = await handle(data);
       self.postMessage({ id: data.id, ...result }, result.bytes ? [result.bytes] : []);
     } catch (e) {
-      self.postMessage({ id: data.id, error: String(e.message ?? e) });
+      if (data.op === 'request' && ['/api/edit-text', '/api/words', '/api/read-region'].includes(data.path.split('?')[0])) {
+        // Native/WASM failures can escape Python's handler entirely. Preserve the
+        // HTTP contract so the open input can display the failure in its language.
+        const memory = /out of memory|allocation|memory access/i.test(String(e.message ?? e));
+        const message_ko = memory ? '페이지를 처리할 메모리가 부족합니다.' : '편집 요청을 처리하지 못했습니다.';
+        const message_en = memory ? 'Insufficient memory to process the page.' : 'The edit request failed.';
+        const korean = !String(data.headers?.['accept-language'] ?? data.headers?.['Accept-Language'] ?? 'ko').startsWith('en');
+        const suggestion = korean ? 'PDF를 다시 열거나 데스크톱 버전을 사용하세요.' : 'Reopen the PDF or use the desktop edition.';
+        const bytes = new TextEncoder().encode(JSON.stringify({ code: memory ? 'edit_memory' : 'edit_failed',
+          message_ko, message_en, suggestion, error: (korean ? message_ko : message_en) + ' ' + suggestion })).buffer;
+        self.postMessage({ id: data.id, status: 500, headers: { 'Content-Type': 'application/json' }, bytes }, [bytes]);
+      } else {
+        self.postMessage({ id: data.id, error: String(e.message ?? e) });
+      }
     }
   });
 };

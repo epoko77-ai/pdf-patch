@@ -18,7 +18,7 @@ from uuid import uuid4
 import numpy as np
 import pymupdf
 from fontTools import subset
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, TTLibError
 from pymupdf import mupdf
 
 from . import fields, fonts, overlay, provenance, pdfsec
@@ -59,7 +59,14 @@ class _Font:
     def load(cls, page: pymupdf.Page, info: tuple) -> _Font:
         xref, _, kind, family, name, encoding = info[:6]
         pdf = pymupdf._as_pdf_document(page.parent)
-        obj = mupdf.pdf_new_indirect(pdf, xref, 0)
+        if xref:
+            obj = mupdf.pdf_new_indirect(pdf, xref, 0)
+        else:
+            # Direct font dictionaries have xref 0 in get_fonts(). Loading the
+            # null indirect object silently gives MuPDF's proportional fallback,
+            # which introduces extraction gaps in monospaced text.
+            resources = mupdf.pdf_page_resources(pymupdf._as_pdf_page(page.this))
+            obj = resources.pdf_dict_gets("Font").pdf_dict_gets(name)
         with _resource_stack(page) as resources:
             desc = mupdf.PdfFontDesc(mupdf.ll_pdf_load_font(pdf.m_internal, resources.m_internal,
                                                           obj.m_internal))
@@ -151,6 +158,8 @@ class _Font:
                     take(u, gid)
         # MuPDF has already parsed bfchar, bfrange (including arrays), and usecmap.
         # Its font descriptor's ToUnicode maps *CIDs*, after the Encoding CMap.
+        if self.length != 1 and not fd.to_unicode:
+            return {chr(u): code for u, code in found.items()}
         for code in range(256 if self.length == 1 else 65536):
             if wanted == found.keys():
                 break
@@ -199,13 +208,14 @@ def _selection(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[list, list, list
                 seen.add(key)
     if not picked:
         raise ValueError("no visible native characters in the rectangle")
-    picked.sort(key=lambda item: item[0][2][0])
     main = max(picked, key=lambda item: item[1]["size"])
+    dx, dy = main[1]["dir"]
+    picked.sort(key=lambda item: dx * item[0][2][0] + dy * item[0][2][1])
     for c, span in picked:
-        dy = abs(c[2][1] - main[0][2][1])
+        offset = abs(dx * (c[2][1] - main[0][2][1]) - dy * (c[2][0] - main[0][2][0]))
         # Superscript reference numbers can belong to the same extracted word.
         limit = (.7 if span["size"] < .85 * main[1]["size"] else .2) * main[1]["size"]
-        if span["dir"] != (1., 0.) or span["wmode"] or dy > limit:
+        if math.dist(span["dir"], (dx, dy)) > .01 or span["wmode"] or offset > limit:
             raise ValueError("select a single horizontal line")
     return picked, neighbours, spans
 
@@ -426,14 +436,19 @@ def _remove(page: pymupdf.Page, picked: list) -> tuple[bytes, list[_Glyph]]:
     doc = page.parent
     families = {s["font"] for _, s in picked}
     res = {}
-    if "" in families:
-        raise ValueError("selected text has no usable source font (missing or invalid PDF font resource)")
     for info in page.get_fonts(full=True):
         if info[-1]:
             continue
-        if info[2] == "Type0" and doc.xref_get_key(info[0], "DescendantFonts")[0] == "null":
-            continue
-        font = _Font.load(page, info)
+        if info[0] and info[2] == "Type0" and doc.xref_get_key(info[0], "DescendantFonts")[0] == "null":
+            if "" not in families or not hasattr(mupdf, "ll_pdf_load_hail_mary_font"):
+                continue
+            # MuPDF interprets a broken CID font using this simple font. Its
+            # widths identify the painted bytes without normalizing the page.
+            pdf = pymupdf._as_pdf_document(doc)
+            desc = mupdf.PdfFontDesc(mupdf.ll_pdf_load_hail_mary_font(pdf.m_internal))
+            font = _Font(info[0], info[4], "", "substitute", 1, desc, False)
+        else:
+            font = _Font.load(page, info)
         if font.family in families:
             res[font.name] = font
     selected = {(s["font"], c[1]) for c, s in picked}
@@ -456,12 +471,25 @@ def _remove(page: pymupdf.Page, picked: list) -> tuple[bytes, list[_Glyph]]:
         scratch.insert_pdf(doc, from_page=page.number, to_page=page.number, annots=False, links=False)
         source = scratch.tobytes()
     control = _survivors(source, tag, tagged, [pymupdf.Rect(-10, -10, -9, -9)])
-    removed = control - _survivors(source, tag, tagged, boxes)
-    glyphs = [part for show in shows for part in show.parts
-              if isinstance(part, _Glyph) and part.marker in removed]
     expected = Counter((s["font"], c[1]) for c, s in picked)
-    actual = Counter((g.font.family, g.font.desc.pdf_font_cid_to_gid(g.font.cid(g.code))) for g in glyphs)
-    if actual != expected:
+    for fraction in (None, .5, .7, .3):
+        if fraction is not None:
+            # A neighbouring .notdef often overlaps a tightly tracked visible
+            # letter. Probe a narrow interior strip; keep exact glyph-count and
+            # downstream survivor-position checks for every candidate.
+            boxes = []
+            for c, _ in picked:
+                r = pymupdf.Rect(c[3])
+                x = r.x0 + fraction * r.width
+                boxes.append(pymupdf.Rect(x - .02*r.width, r.y0 + .45*r.height,
+                                          x + .02*r.width, r.y1 - .45*r.height))
+        removed = control - _survivors(source, tag, tagged, boxes)
+        glyphs = [part for show in shows for part in show.parts
+                  if isinstance(part, _Glyph) and part.marker in removed]
+        actual = Counter((g.font.family, g.font.desc.pdf_font_cid_to_gid(g.font.cid(g.code))) for g in glyphs)
+        if actual == expected:
+            break
+    else:
         raise ValueError("the character boxes do not isolate the selected visible glyphs")
     changes = ((s, s.edited(removed)) for s in shows
                if any(isinstance(g, _Glyph) and g.marker in removed for g in s.parts))
@@ -486,6 +514,7 @@ def _encoded_subset(path: str, number: int, text: str) -> tuple[bytes, dict[str,
         sub = subset.Subsetter(options=options)
         sub.populate(text=text)
         sub.subset(tt)
+        fonts._distinct_glyph_ids(tt)
         # PDF subset names must distinguish separate glyph sets of the same face.
         prefix = "".join(chr(65 + b % 26) for b in uuid4().bytes[:6]) + "+"
         for entry in tt["name"].names:
@@ -673,7 +702,11 @@ def _fallback(pg, family, font_class, samples, missing):
         candidates = []
         faces = dict.fromkeys(face for path in group for face in fonts.style_faces(path))
         for path, number in faces:
-            fit, cost = _fit_face(samples, fonts.face_ink(path, number, samples))
+            try:
+                fit, cost = _fit_face(samples, fonts.face_ink(path, number, samples))
+            except (OSError, TTLibError):
+                # A system face can be indexed yet fail FreeType rasterization.
+                continue
             candidates.append((cost, path, number, fit))
         for _, path, number, fit in sorted(candidates, key=lambda item: item[0]):
             with TTFont(fonts._source(path), fontNumber=number, lazy=True) as tt:
@@ -711,7 +744,11 @@ def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
         family = fields.fix_mojibake(font.family)
         observed = [(c[0], c[1]) for s in spans if s["font"] == font.family for c in s["chars"]]
         unique = "".join(dict.fromkeys(letters))
-        codes = font.codes(unique, observed)
+        # The indexed source operands are direct evidence even with a partial ToUnicode.
+        known = {chr(c[0]): g.code for (c, _), g in zip(picked, glyphs)
+                 if g.font.xref == font.xref and c[1] > 0}
+        codes = {ch: known[ch] for ch in unique if ch in known}
+        codes.update(font.codes("".join(ch for ch in unique if ch not in codes), observed))
         if len(codes) < len(unique) and font.identity_gid and not font.desc.m_internal.to_unicode:
             for sibling in pg.parent:
                 same_family = {f[0] for f in sibling.get_fonts() if
@@ -719,7 +756,9 @@ def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
                 if sibling.number != pg.number and same_family == {font.xref}:
                     observed.extend((c[0], c[1]) for s in sibling.get_texttrace()
                                     if s["font"] == font.family for c in s["chars"])
-            codes = font.codes(unique, observed)
+            codes.update(font.codes("".join(ch for ch in unique if ch not in codes), observed))
+        if font.kind == "substitute":
+            codes.clear()  # The broken PDF font cannot be used for new text.
         mapping = {ch: _Letter(font, code, family) for ch, code in codes.items()}
         missing = [ch for ch in unique if ch not in codes]
         if missing:
@@ -859,6 +898,10 @@ def _check_removal(pg, before, picked, glyphs):
         for paint in _paints(before, char, span, glyph.state.render):
             removed.add((id(paint), char))
 
+    _check_survivors(pg, before, removed)
+
+
+def _check_survivors(pg, before, removed):
     def origins(spans, skip):
         result = defaultdict(list)
         for span in spans:
@@ -879,6 +922,61 @@ def _check_removal(pg, before, picked, glyphs):
     raise ValueError("removing the selection would change neighbouring text")
 
 
+def _edit_with_redaction(pg, picked, spans, rect, text, align):
+    """Remove an isolated run from interpreted content, including nested Form instances."""
+    doc = pg.parent
+    char, style = max(picked, key=lambda item: item[1]["size"])
+    direction = pymupdf.Point(style["dir"])
+    start = pymupdf.Point(picked[0][0][2])
+    old = pymupdf.Rect(picked[0][0][3])
+    boxes = []
+    removed = set()
+    for c, source in picked:
+        box = pymupdf.Rect(c[3])
+        old |= box
+        boxes.append(box + (box.width * .42, box.height * .42, -box.width * .42, -box.height * .42))
+        for paint in spans:
+            if paint["font"] == source["font"] and paint["type"] == source["type"] and c in paint["chars"]:
+                removed.add((id(paint), c))
+
+    # Redaction instantiates shared Forms per invocation. Detach all annotations so
+    # pending user redactions cannot be applied and links remain on the original objects.
+    annotations = doc.xref_get_key(pg.xref, "Annots")[1]
+    doc.xref_set_key(pg.xref, "Annots", "[]")
+    try:
+        _redact(pg, boxes)
+    finally:
+        doc.xref_set_key(pg.xref, "Annots", annotations)
+    _check_survivors(pg, spans, removed)
+    _local_resources(pg)
+
+    family = fields.fix_mojibake(style["font"])
+    size = style["size"]
+    chain = fonts.resolve(family, fields.font_class(family)) if text else None
+    if text:
+        runs = [(run, fonts.subset_font(run.path, run.text)) for run in chain.runs(text)]
+        advances = [face.text_length(run.text, fontsize=size * run.scale) for run, face in runs]
+        width = abs(direction.x) * old.width + abs(direction.y) * old.height
+        scale = min(1., width / max(sum(advances), .001))
+        if align == "auto":
+            align = "right" if re.fullmatch(r"[\d,.\-]+", text) else "left"
+        offset = (width - sum(advances) * scale) * {"left": 0, "right": 1, "center": .5}[align]
+        pivot = start + direction * offset
+        angle = math.degrees(math.atan2(-direction.y, direction.x))
+        transform = pymupdf.Matrix(scale, 1) * pymupdf.Matrix(angle)
+        writer = pymupdf.TextWriter(pg.rect)
+        pen = pivot
+        for (run, face), advance in zip(runs, advances):
+            writer.append(pen, run.text, font=face, fontsize=size * run.scale)
+            pen = pen + (advance, 0)
+        color = style["color"]
+        writer.write_text(pg, color=(color,) if isinstance(color, (float, int)) else color,
+                          opacity=style["opacity"], morph=(pivot, transform))
+    return {"page": pg.number + 1, "strategy": "installed", "font": Path(chain.primary).name if chain else "",
+            "font_exact": bool(chain and chain.exact), "removed": len(picked), "overflow": False,
+            "align": align, "size": size, "extra_width_pt": 0.}
+
+
 def _edit(doc, number, rect, text, align):
     if not 1 <= number <= len(doc):
         raise ValueError("page number outside document")
@@ -890,7 +988,19 @@ def _edit(doc, number, rect, text, align):
     old = pymupdf.Rect(picked[0][0][3])
     for char, _ in picked:
         old |= char[3]
-    data, glyphs = _remove(pg, picked)
+    try:
+        if picked[0][1]["dir"] != (1., 0.):
+            raise ValueError("rotated writing direction")
+        data, glyphs = _remove(pg, picked)
+    except (ValueError, RuntimeError):
+        # The marker path addresses top-level text operators. MuPDF's interpreter
+        # can also isolate nested Forms and composite encodings it cannot index.
+        try:
+            report = _edit_with_redaction(pg, picked, spans, rect, text, align)
+        finally:
+            pg.set_rotation(rotation)
+        provenance.write_log(doc, [provenance.log_entry(page=number, rect=rect, mode="edit-native")])
+        return report
     original = overlay.new_stream_object(doc, "<<>>", b"q\n" + data + b"\nQ\n", compress=True)
     pg.set_contents(original)
     _check_removal(pg, spans, picked, glyphs)
@@ -899,6 +1009,14 @@ def _edit(doc, number, rect, text, align):
     primary = Counter(g.font.name for g in glyphs).most_common(1)[0][0]
     primary_index = next(i for i, g in enumerate(glyphs) if g.font.name == primary)
     indices = list(range(len(text))) if same_length else [primary_index] * len(text)
+    if not same_length:
+        # Keep styles of an unchanged prefix or suffix when a multi-span word grows.
+        source = "".join(chr(c[0]) for c, _ in picked)
+        prefix = len(os.path.commonprefix((source, text)))
+        suffix = len(os.path.commonprefix((source[prefix:][::-1], text[prefix:][::-1])))
+        indices[:prefix] = range(prefix)
+        if suffix:
+            indices[-suffix:] = range(len(picked) - suffix, len(picked))
 
     chosen = _replacement_fonts(pg, picked, glyphs, indices, text, spans)
     char, style = picked[primary_index]
@@ -926,7 +1044,64 @@ def _edit(doc, number, rect, text, align):
             "overflow": extra_width > 0., "extra_width_pt": extra_width}
 
 
-def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto") -> dict:
+class EditNotApplied(ValueError):
+    """The candidate revision failed local render or text readback."""
+
+
+def _readback_box(page, rect, text):
+    """Locate a case-sensitive match anchored at the edited run, including extensions."""
+    flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    best, area = None, 0.
+    for block in page.get_text("rawdict", flags=flags)["blocks"]:
+        for line in block.get("lines", ()):
+            chars = [c for span in line["spans"] for c in span["chars"]]
+            if not text:
+                for c in chars:
+                    box = pymupdf.Rect(c["bbox"])
+                    if c["c"].strip() and (box.tl + box.br) * .5 in rect:
+                        return None
+                continue
+            # MuPDF can represent a ligature as multiple code points in one char.
+            line_text = "".join(c["c"] for c in chars)
+            if text not in line_text:
+                continue
+            boxes = [pymupdf.Rect(c["bbox"]) for c in chars for _ in c["c"]]
+            pos = line_text.find(text)
+            while pos >= 0:
+                region = pymupdf.Rect(boxes[pos])
+                for box in boxes[pos + 1:pos + len(text)]:
+                    region |= box
+                overlap = abs(region & rect)
+                if overlap > area and overlap >= .25 * min(abs(region), abs(rect)):
+                    best, area = region, overlap
+                pos = line_text.find(text, pos + 1)
+    return best if text else rect
+
+
+def verify_edit(before, page, rect, text, *, allow_identity=False, refresh_images=False) -> bool:
+    """Compare the previous display list and the edited run in displayed coordinates."""
+    box = _readback_box(page, rect, text.strip())
+    if box is None:
+        raise EditNotApplied("replacement text could not be read back at the selection")
+    clip = ((rect | box) * page.rotation_matrix) & page.rect
+    scale = min(2., 2048 / max(clip.width, clip.height, 1))
+    params = dict(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, clip=clip, alpha=False)
+    previous = before.get_pixmap(**params).samples
+    if previous == page.get_pixmap(**params).samples:
+        if refresh_images:
+            # An in-place XObject write can leave an old decoded image in MuPDF's
+            # store. Retry the render against the new samples before rejecting it.
+            pymupdf.TOOLS.store_shrink(100)
+            if previous != page.get_pixmap(**params).samples:
+                return True
+        if not allow_identity:
+            raise EditNotApplied("the edited region rendered identically")
+        return False
+    return True
+
+
+def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
+                       allow_identity: bool = False) -> dict:
     """Edit one horizontal run on the current revision and append its provenance."""
     rect = pymupdf.Rect(rect)
     if rect.is_empty or rect.is_infinite or not all(map(math.isfinite, rect)):
@@ -935,7 +1110,21 @@ def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *,
         raise ValueError("unknown alignment")
     if any(ord(c) < 32 for c in new_text):
         raise ValueError("replacement must be a single line")
-    return _edit(doc, page, rect, new_text, align)
+    if not 1 <= page <= len(doc):
+        raise ValueError("page number outside document")
+    pg = doc[page - 1]
+    rotation = pg.rotation
+    before = pg.get_displaylist()
+    if allow_identity:
+        picked, _, _ = _selection(pg, rect)
+        allow_identity = new_text == "".join(chr(c[0]) for c, _ in picked)
+    try:
+        report = _edit(doc, page, rect, new_text, align)
+    finally:
+        if pg.rotation != rotation:
+            pg.set_rotation(rotation)
+    report["changed"] = verify_edit(before, doc[page - 1], rect, new_text, allow_identity=allow_identity)
+    return report
 
 
 def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str = "auto") -> dict:
@@ -950,7 +1139,7 @@ def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str 
     with tempfile.TemporaryDirectory(dir=Path(dst).parent) as tmp:
         staged = os.path.join(tmp, "edit.pdf")
         with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
-            report = edit_text_document(doc, page, rect, new_text, align=align)
+            report = edit_text_document(doc, page, rect, new_text, align=align, allow_identity=True)
             overlay.save_incremental(doc)
         os.replace(staged, dst)
     return report

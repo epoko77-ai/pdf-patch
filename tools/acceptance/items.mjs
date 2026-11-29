@@ -77,12 +77,21 @@ async function combined(j) {
   await j.step('Inspect all three changes in one download', () => j.save('combined', [filled, edited, marked]));
 }
 
+async function advanced(j, selector) {
+  await j.page.locator('#advanced > summary').click();
+  await j.page.locator('#advanced-options ' + selector).click();
+}
+
 async function mode(j, n) {
-  const nav = j.page.locator('.modes [data-mode="' + n + '"]');
-  await nav.click();
-  await j.page.waitForFunction(n =>
-    document.querySelector('.modes [aria-current="page"]')?.dataset.mode === String(n),
-  n, { timeout: j.timeout });
+  await advanced(j, '[data-mode="' + n + '"]');
+  await j.page.locator({ 2: '#agency-heading', 3: '#receipt', 4: '#machine', 5: '#batch-panel' }[n]).waitFor();
+  assert.equal(await j.page.locator('#advanced [aria-current="page"]').getAttribute('data-mode'), String(n));
+  assert.ok(await j.page.locator('#back-editor').isVisible(), 'missing return to editor');
+}
+
+async function back(j) {
+  await j.page.locator('#back-editor').click();
+  await j.page.locator('#back-editor').waitFor({ state: 'hidden' });
 }
 
 async function receipt(j) {
@@ -134,18 +143,37 @@ async function hasAction(j, screen, selector) {
 
 async function stateAndNavigation(j) {
   const page = j.page;
+  await hasAction(j, 'Home', '#start-view #open-pdf');
+  await hasAction(j, 'Try scanned sample', '#start-view #sample');
+  assert.equal(await page.locator('#start-view button:visible').count(), 2);
   for (const [n, name, selector] of [
-    [0, 'Home', '#start-view #open-pdf'], [1, 'Edit & fill', '#start-view #sample'],
-    [2, 'Design', '#start-view #sample'], [3, 'Receipt', '#receipt #verify-sample'],
+    [2, 'Design', '#agency-heading #design-sample'], [3, 'Receipt', '#receipt #verify-sample'],
     [4, 'Machine review', '#machine #review-open'], [5, 'Batch', '#batch-panel #batch-open'],
   ]) {
     await j.attempt('Next step on ' + name, async () => {
       await mode(j, n);
       await hasAction(j, name, selector);
+      await back(j);
+      await page.locator('#open-pdf').waitFor();
     });
   }
-  await mode(j, 0);
   await j.step('Open the form and select applicant name', () => j.open(1));
+  await hasAction(j, 'Edit & fill', '#editor-actions #download');
+  assert.ok(!await page.locator('#tools').isVisible());
+  for (const expanded of [true, false]) {
+    await advanced(j, '#to-tools');
+    assert.equal(await page.locator('#tools').isVisible(), expanded);
+  }
+  await advanced(j, '#start-draw');
+  await hasAction(j, 'Draw a field', '#back-editor');
+  assert.ok(await page.locator('body').evaluate(el => el.classList.contains('draw-mode')));
+  await back(j);
+  for (const [name, selector] of [['recipe', '#save-recipe'], ['theme', '#dialog-theme button']]) {
+    await advanced(j, '#' + name);
+    await hasAction(j, name, selector);
+    await page.locator('#dialog-close').click();
+    await page.locator('#dialog').waitFor({ state: 'hidden' });
+  }
   const field = j.fieldAt(await j.offers(), fieldValues[0].at);
   const key = 'history-name', value = fieldValues[0].text;
   const initial = await j.readDigest(field.rect);
@@ -158,12 +186,13 @@ async function stateAndNavigation(j) {
   await j.step('Keep the in-progress entry across KO → EN → KO', async () => {
     const originalLabel = await page.locator('#download').innerText();
     for (const lang of ['en', 'ko']) {
-      await page.locator('#language').click();
+      await advanced(j, '#language');
       await page.keyboard.press(lang === 'en' ? 'ArrowDown' : 'ArrowUp');
       await page.keyboard.press('Enter');
       await page.waitForFunction(l => document.documentElement.lang === l, lang);
       assert.equal(await input.inputValue(), value, 'draft lost on language switch');
       assert.ok(await input.isVisible(), 'open entry closed on language switch');
+      await page.waitForFunction(() => document.activeElement === document.getElementById('entry'));
       assert.ok(await input.evaluate(el => el === document.activeElement), 'open entry lost keyboard focus');
       assert.equal(await page.locator('#field-list').inputValue(), field.id, 'selected field lost');
       assert.equal(await page.locator('#doc-name').innerText(), filenames[1]);

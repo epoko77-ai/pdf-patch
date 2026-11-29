@@ -1,0 +1,166 @@
+// Browser worker transport for sweep_oracle.py. Disk-backed release, sealed VM, real ORT.
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import readline from 'node:readline';
+import { Console } from 'node:console';
+import { installSite } from '../wasm_site.mjs';
+
+const site = path.resolve(process.argv[2]);
+const scope = 'https://pages.test/pdf-patch/';
+const disk = await installSite(site, scope, true);
+const release = disk.html.match(/src="\.\/(v\/[a-f0-9]+)\/app\.mjs"/)[1];
+const dir = path.join(site, release);
+const base = scope + release + '/';
+const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json')));
+const context = vm.createContext({
+  console: new Console(process.stderr), atob, btoa, URL, Blob, Request, Response, TextEncoder,
+  TextDecoder, MessageChannel, setTimeout, clearTimeout, performance, crypto: globalThis.crypto,
+  navigator: { userAgent: 'VM worker sweep' }, location: new URL('worker.js', base),
+}, { codeGeneration: { strings: false, wasm: true } });
+vm.runInContext('this.self = this; this.WorkerGlobalScope = class { static [Symbol.hasInstance](v) { return v === self; } }', context);
+
+const modules = new Map();
+async function moduleAt(url) {
+  if (modules.has(url)) return modules.get(url);
+  const module = new vm.SourceTextModule(disk.script(url), { context, identifier: url,
+    initializeImportMeta(meta) { meta.url = url; }, importModuleDynamically: moduleAt });
+  modules.set(url, module);
+  await module.link((name, from) => moduleAt(new URL(name, from.identifier).href));
+  await module.evaluate();
+  return module;
+}
+let py;
+context.importScripts = (...urls) => {
+  for (const url of urls) new vm.Script(disk.script(url), {
+    filename: url, importModuleDynamically: moduleAt,
+  }).runInContext(context);
+  if (urls.includes(base + 'runtime/pyodide.js')) {
+    const load = context.loadPyodide;
+    context.loadPyodide = async options => (py = await load(options));
+  }
+};
+function assets(group) {
+  return Object.fromEntries(Object.entries(manifest.assets).filter(([, v]) => v.group === group)
+    .map(([name]) => [name, Uint8Array.from(fs.readFileSync(path.join(dir, name))).buffer]));
+}
+let reply;
+context.postMessage = data => {
+  if (data.ocr === 'assets') data.port.postMessage({ buffers: assets('ocr') });
+  else if (!data.ocr) reply(data);
+};
+function post(message) {
+  return new Promise(resolve => { reply = resolve; context.onmessage({ data: message }); });
+}
+context.importScripts(base + 'worker.js');
+const boot = await post({ op: 'boot', buffers: assets('core'), wheel: manifest.pymupdf });
+if (boot.error) throw Error(boot.error);
+// The desktop handler localizes unknown exceptions. Observe the original reason
+// without changing dispatch, the returned status, or the response body.
+py.runPython(`
+import editor, inspect
+_original_error = inspect.getattr_static(editor.Handler, "_error")
+_sweep_exception = ""
+def _observe_error(self, exc):
+    global _sweep_exception
+    _sweep_exception = type(exc).__name__ + ": " + str(exc)
+    return _original_error.__get__(self, type(self))(exc)
+editor.Handler._error = _observe_error
+`);
+async function api(route, body, file) {
+  const bytes = file ? fs.readFileSync(file) : Buffer.from(JSON.stringify(body ?? {}));
+  py.runPython('_sweep_exception = ""');
+  const r = await post({ op: 'request', method: body === undefined && !file ? 'GET' : 'POST',
+    path: '/api/' + route, headers: { 'content-type': file ? 'application/pdf' : 'application/json',
+      'accept-language': 'en' }, bytes });
+  const data = Buffer.from(r.bytes ?? []);
+  const response = r.error ? { error: r.error } : route === 'download' && r.status === 200
+    ? { pdf: data.toString('base64') } : JSON.parse(data);
+  if (r.status !== 200) {
+    const diagnostic = py.runPython('_sweep_exception');
+    throw Object.assign(Error(diagnostic || response.error), { status: r.status, response });
+  }
+  return response;
+}
+
+// Run the release's actual pointer, focus, regional OCR and Enter handlers in
+// a separate page realm. Geometry is in PDF points (a 1:1 displayed sheet).
+let info, input, printed, lastAction, applied, selected, actionStarted;
+const document = {
+  body: { classList: { contains: () => false } },
+  createElement(tag) {
+    return { tagName: tag.toUpperCase(), style: {}, setAttribute() {}, select() {}, remove() {},
+      focus() { document.activeElement = this; } };
+  },
+};
+const ui = vm.createContext({ document, setTimeout, clearTimeout });
+const mod = new vm.SourceTextModule(disk.script(base + 'ui/printed.js'), { context: ui });
+await mod.link(() => { throw Error('Unexpected printed editor dependency'); });
+await mod.evaluate();
+const observations = new Map();
+function recordAction(fn) {
+  lastAction = fn();
+  actionStarted?.();
+}
+async function click({ page, at }) {
+  printed?.close();
+  input = applied = selected = null;
+  const handlers = {};
+  const [width, height] = info.sizes[page - 1];
+  const sheet = { isConnected: true, closest() { return null; },
+    getBoundingClientRect() { return { left: 0, top: 0, width, height }; },
+    append(el) { if (el.tagName === 'INPUT') input = el; },
+    addEventListener(event, handler) { handlers[event] = handler; } };
+  printed = mod.namespace.createPrinted({ state: () => ({ info, mode: 1 }), t: key => key,
+    action: recordAction, commitEditor: async () => {}, openField() {}, status() {},
+    changed(result) { applied = result; },
+    async post(route, body) {
+      if (route === 'edit-text') {
+        selected = body;
+        return api(route, { ...body, doc_id: info.doc_id, version: info.version });
+      }
+      // Each case starts from the identical uploaded document after undo.
+      const key = JSON.stringify([info.doc_id, route, body]);
+      if (!observations.has(key)) observations.set(key, await api(route, body));
+      return observations.get(key);
+    },
+  });
+  printed.bind(sheet, page);
+  const e = { detail: 1, button: 0, target: sheet, clientX: at[0], clientY: at[1], stopPropagation() {} };
+  const opening = new Promise(resolve => { actionStarted = resolve; });
+  handlers.pointerdown(e);
+  handlers.click(e);
+  await opening;
+  actionStarted = null;
+  await lastAction;
+  if (!input) throw Error('no click target');
+  while (input.readOnly) await new Promise(resolve => setTimeout(resolve, 5));
+  const x = parseFloat(input.style.left) * width / 100, y = parseFloat(input.style.top) * height / 100;
+  return { text: input.value, rect: [x, y, x + parseFloat(input.style.width) * width / 100,
+    y + parseFloat(input.style.height) * height / 100] };
+}
+async function enter(value) {
+  input.value = value;
+  lastAction = null;
+  input.onkeydown({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
+  if (!lastAction) throw Error('Enter did not start the edit');
+  await lastAction;
+  if (!applied || !selected) throw Error('Enter closed the input without applying the edit');
+  return { ...applied, submitted_rect: selected.rect };
+}
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  try {
+    const { route, body, file } = JSON.parse(line);
+    let response;
+    if (route === '$click') response = await click(body);
+    else if (route === '$enter') response = await enter(body.value);
+    else response = await api(route, body, file);
+    if (route === 'upload') observations.clear();
+    if (response.doc_id !== undefined) info = response;
+    process.stdout.write(JSON.stringify({ status: 200, response }) + '\n');
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ status: error.status ?? 500, exception: error.message,
+      response: error.response ?? { error: error.message } }) + '\n');
+  }
+}
+process.exit(0);

@@ -29,14 +29,56 @@ function offlineStatus(key) {
   offlineButton.hidden = key !== 'web.partial';
 }
 
+async function cacheStatus(sw) {
+  const { port1, port2 } = new MessageChannel();
+  let timer;
+  try {
+    return await new Promise(resolve => {
+      port1.onmessage = e => resolve(e.data);
+      timer = setTimeout(resolve, 3000);
+      sw.postMessage('status', [port2]);
+    });
+  } finally { clearTimeout(timer); port1.close(); }
+}
+
 async function connectCache() {
-  if (!navigator.serviceWorker) return null;
+  const serviceWorker = navigator.serviceWorker;
+  if (!serviceWorker) return null;
   const url = new URL('sw.js', scope);
-  const controller = navigator.serviceWorker.controller;
-  if (controller?.scriptURL === url.href) return controller;
-  const reg = await navigator.serviceWorker.register(url);
-  const sw = reg.active || reg.installing || reg.waiting;
+  let reloading = false;
+  async function checkController() {
+    const controller = serviceWorker.controller;
+    if (controller?.scriptURL !== url.href) return;
+    service = controller;
+    const status = await cacheStatus(controller).catch(() => null);
+    // A tab with a document keeps its in-memory edits until its next navigation.
+    if (!status?.version || status.version === version || booting || reloading) return;
+    reloading = true;
+    const marker = 'pdf-patch.reload:' + scope.pathname;
+    try {
+      if (sessionStorage.getItem(marker) === status.version) return;
+      sessionStorage.setItem(marker, status.version);
+    } catch {}
+    location.reload();
+  }
+  serviceWorker.addEventListener('controllerchange', checkController);
+  const previous = serviceWorker.controller;
+  let reg;
+  try {
+    reg = await serviceWorker.register(url, { updateViaCache: 'none' });
+  } catch (error) {
+    if (previous?.scriptURL === url.href) return previous;
+    throw error;
+  }
+  // A fresh network index may already reference the installing release.
+  const sw = reg.installing || reg.waiting || reg.active;
   if (!sw) return null;
+  if (sw === reg.active) {
+    reg.update().then(() => {
+      if (!reg.installing && !reg.waiting) return checkController();
+    }).catch(() => {});
+    return reg.active;
+  }
   if (sw.state !== 'activated') await new Promise((resolve, reject) => {
     function changed() {
       if (sw.state === 'activated') resolve();
@@ -50,19 +92,7 @@ async function connectCache() {
 
 let service;
 async function checkCache() {
-  let reply;
-  if (service) {
-    const { port1, port2 } = new MessageChannel();
-    let timer;
-    try {
-      reply = await new Promise(resolve => {
-        port1.onmessage = e => resolve(e.data);
-        timer = setTimeout(resolve, 3000);
-        service.postMessage('status', [port2]);
-      });
-    } catch { service = null; }
-    finally { clearTimeout(timer); port1.close(); }
-  }
+  const reply = service && await cacheStatus(service).catch(() => null);
   const available = reply?.version === version && !!reply.cacheName;
   offlineStatus(available ? (reply.complete ? 'web.offline' : 'web.partial') : 'web.temporary');
   return available;
@@ -192,10 +222,11 @@ offlineButton.onclick = async () => {
     if (!failed) caption.textContent = words()['web.offlineFailed'];
   } finally { saving = null; offlineButton.disabled = false; }
 };
-el('privacy-badge').onclick = () => { el('network-help').open = true; };
-el('language').addEventListener('change', () => queueMicrotask(() => {
+el('advanced-options').append(el('network-help'));
+el('network-help').hidden = false;
+document.addEventListener('pdf-patch-language', () => {
   if (lastProgress && !meter.hidden && !failed) loading(...lastProgress);
-}));
+});
 window.pdfPatchTransport = Object.freeze({ request, setImage, activate: window.activatePdfPatchShell,
   initialInfo: { loaded: false, fields: [], doc_id: 0, version: 0, max_upload_bytes: 100 * 1024 * 1024 } });
 await import('./ui/app.js');

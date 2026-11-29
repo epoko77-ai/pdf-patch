@@ -322,7 +322,8 @@ def test_browser_edit_and_demo(engine):
             with page.expect_download() as downloaded:
                 page.click("#download")
             assert_edit(source, Path(downloaded.value.path()).read_bytes(), box)
-            page.click('.modes [data-mode="3"]')
+            page.click("#advanced > summary")
+            page.click('#advanced [data-mode="3"]')
             page.click("#verify-sample")
             page.locator("#receipt-sheet .region").first.wait_for()
             assert page.inner_text("#verdict") == "FAIL"

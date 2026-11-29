@@ -264,7 +264,8 @@ def test_keyboard_review_in_chromium(monkeypatch):
 
             page.route("**/*", respond)
             page.goto(f"http://127.0.0.1:{PORT}/?t={TOKEN}")
-            page.click('.modes [data-mode="4"]')
+            page.click("#advanced > summary")
+            page.click('#advanced [data-mode="4"]')
             page.set_input_files("#file-input", {"name": "review.pdf", "mimeType": "application/pdf", "buffer": source})
             page.click("#review-scan")
             page.locator("#review-queue:focus").wait_for()
@@ -283,6 +284,7 @@ def test_keyboard_review_in_chromium(monkeypatch):
             page.locator("#review-text").fill("KEYBOARD")
             page.keyboard.press("Enter")
             pw.expect(remaining).to_have_text("2 remaining of 3")
+            page.click("#advanced > summary")
             page.click("#language")
             page.click('#language-picker button[value="ko"]')
             assert "남은 검토" in page.locator("#review-remaining").inner_text()

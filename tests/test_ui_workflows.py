@@ -77,6 +77,21 @@ def test_ui_resources_and_messages(client):
     client("/api/ocr", {"page": 1, "doc_id": 1}, code=400)
 
 
+def test_desktop_coach_preference_on_another_port():
+    session = ui.Session()
+    try:
+        for port in (PORT, PORT + 1):
+            handler = ui.make_handler(session, TOKEN, port)
+            headers = {"X-Token": TOKEN, "Host": f"127.0.0.1:{port}"}
+            if port != PORT:
+                headers["Cookie"] = "pdf-patch.coach-seen=1"
+            status, _, result = _dispatch(handler, "GET", "/api/info", headers=headers)
+            assert status == 200
+            assert bool(json.loads(result).get("coach_seen")) == (port != PORT)
+    finally:
+        session.close()
+
+
 def test_bundled_samples_three_entries_and_original(client):
     form = client("/api/sample", {"kind": "native"})
     source = files(samples).joinpath(samples.SAMPLES["native"]).read_bytes()

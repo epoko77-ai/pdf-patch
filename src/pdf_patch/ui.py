@@ -2129,7 +2129,12 @@ def make_handler(session: Session, token: str, port: int):
                     png = doc[page - 1].get_pixmap(matrix=pymupdf.Matrix(SCALE, SCALE)).tobytes("png")
                 return self._send(200, png, "image/png")
             if u.path == "/api/info":
-                return self._json(session.info())
+                info = session.info()
+                # Desktop launches use fresh ports. Only this boolean preference crosses origins.
+                cookies = self.headers.get("Cookie", "").split(";")
+                if any(cookie.strip() == "pdf-patch.coach-seen=1" for cookie in cookies):
+                    info["coach_seen"] = True
+                return self._json(info)
             if u.path == "/api/recipe":
                 try:
                     return self._json(session.recipe())

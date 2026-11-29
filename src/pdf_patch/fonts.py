@@ -103,6 +103,14 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
     p = _first(idx, SANS_FILES if font_class == "serif" else SERIF_FILES)
     if p:
         return p, False
+    bundled = ["FormSerifKR", "FormSansKR"]
+    if font_class != "serif":
+        bundled.reverse()
+    compact = _first(idx, [name + ext for name in bundled for ext in (".ttf", ".ttf.xz")])
+    if compact:
+        return compact, False
+    if sys.platform == "emscripten":
+        return "korea", False
     raise FileNotFoundError("no Korean font found; install Nanum fonts or put one in pdf_patch/assets/fonts")
 
 
@@ -172,6 +180,8 @@ def resolve(font_name: str, font_class: str) -> FontChain:
         korean.reverse()
     paths = [primary, nanum_fallback(font_class)]
     paths.extend(_first(idx, [name + ".ttf.xz", name + ".ttf"]) for name in [*korean, "FormLatin", "FormSymbols"])
+    if any(p and Path(p).name.startswith("Form") for p in paths):
+        paths.append("korea")  # MuPDF's packaged face also covers legacy CJK punctuation.
     return FontChain(tuple(dict.fromkeys(p for p in paths if p)), exact)
 
 
@@ -269,7 +279,12 @@ def face_ink(path: str, number: int, letters: Iterable[str]) -> dict[str, Ink]:
         for ch in letters:
             if ord(ch) not in cmap:
                 continue
-            mask, (_, top) = face.getmask2(ch, mode="L", anchor="ls")
+            try:
+                mask, (_, top) = face.getmask2(ch, mode="L", anchor="ls")
+            except OSError:
+                # Some FreeType builds cannot rasterize an individual reference
+                # glyph. Other samples and MuPDF's subset check remain usable.
+                continue
             a = np.asarray(mask, dtype=np.uint8).reshape(mask.size[::-1])
             ink = measure_ink(a, top, face.getlength(ch) / STYLE_EM)
             if ink:
@@ -285,6 +300,9 @@ def _unpack(path: str) -> bytes:
 
 
 def _source(path: str):
+    if path == "korea":
+        import pymupdf
+        return io.BytesIO(pymupdf.Font("korea").buffer)
     return io.BytesIO(_unpack(path)) if path.endswith(".ttf.xz") else path
 
 

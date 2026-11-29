@@ -1657,8 +1657,34 @@ def edit_printed_document(
         raise ValueError("font_class must be 'serif' or 'sans'")
     if any(ord(c) < 32 for c in new_text):
         raise ValueError("replacement must be a single line")
-    return _edit_printed_doc(doc, page, r, new_text, align=align, use_ocr=ocr,
-                             font_class=font_class, layer_rect=layer_rect)
+    from .native_edit import verify_edit
+
+    if not 1 <= page <= len(doc):
+        raise ValueError("page number outside document")
+    pg = doc[page - 1]
+    before = pg.get_displaylist()
+    rotation = pg.rotation
+    display = rect_to_displayed(pg, r)
+    if display.height > 3 * display.width and len(new_text) > 1:
+        # The OCR reader straightens tall crops counterclockwise. Work in that
+        # same frame so a vertical barcode label gets a readable replacement.
+        down = True
+        for span in pg.get_texttrace():
+            if not r.intersects(span["bbox"]):
+                continue
+            vector = pymupdf.Point(span["dir"]) * pg.rotation_matrix - pymupdf.Point(0, 0) * pg.rotation_matrix
+            if abs(vector.y) > 2 * abs(vector.x):
+                down = vector.y > 0
+                break
+        pg.set_rotation((rotation + (270 if down else 90)) % 360)
+    try:
+        report = _edit_printed_doc(doc, page, r, new_text, align=align, use_ocr=ocr,
+                                   font_class=font_class, layer_rect=layer_rect)
+    finally:
+        if pg.rotation != rotation:
+            pg.set_rotation(rotation)
+    verify_edit(before, doc[page - 1], r, new_text, refresh_images=True)
+    return report
 
 
 def edit_printed(
