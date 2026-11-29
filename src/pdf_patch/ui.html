@@ -77,6 +77,10 @@
           <li><span data-i18n="ui.distribute"></span></li>
         </ol>
       </div>
+      <div id="resume-offer" hidden>
+        <span data-i18n="ui.resumeHelp"></span>
+        <button id="resume" class="primary" type="button" data-i18n="ui.resume"></button>
+      </div>
       <div class="doc-bar">
         <span id="doc-name" hidden></span>
         <nav id="page-nav" class="page-nav" data-i18n-aria-label="ui.nav" hidden>
@@ -118,6 +122,15 @@
           <div class="tool-actions">
             <button id="open-field" type="button" data-i18n="ui.edit"></button>
             <button id="delete-field" type="button" data-i18n="ui.delete"></button>
+          </div>
+          <div id="entry-guide" hidden>
+            <p id="entry-prompt"></p>
+            <p id="entry-error" role="alert" hidden></p>
+            <p id="entry-keys" data-i18n="ui.inlinePrompt"></p>
+            <div class="actions">
+              <button type="submit" form="editor" id="apply-entry" class="primary" data-i18n="ui.apply"></button
+              ><button type="button" id="cancel" data-i18n="ui.cancel"></button>
+            </div>
           </div>
           <section id="issuer" hidden>
             <div class="actions">
@@ -208,13 +221,6 @@
         ><input id="entry" type="text" autocomplete="off" enterkeyhint="next" aria-describedby="entry-prompt entry-keys entry-error"
       /></label>
       <label id="check-label"><input type="checkbox" id="check-entry" /><span data-i18n="ui.check"></span></label>
-      <p id="entry-prompt"></p>
-      <p id="entry-error" role="alert" hidden></p>
-      <p id="entry-keys" data-i18n="ui.inlinePrompt"></p>
-      <div class="actions">
-        <button type="submit" class="primary" data-i18n="ui.apply"></button
-        ><button type="button" id="cancel" data-i18n="ui.cancel"></button>
-      </div>
     </form>
     <section id="receipt" class="wrap" hidden>
       <h1 data-i18n="ui.verifyMode"></h1>
@@ -262,8 +268,7 @@
     <dialog id="dialog" aria-labelledby="dialog-title">
       <div class="dialog-head">
         <h2 id="dialog-title"></h2>
-        <button type="button" id="dialog-lang" data-i18n="ui.language"></button
-        ><button type="button" id="dialog-close" data-i18n="ui.close"></button>
+        <button type="button" id="dialog-close" data-i18n="ui.close"></button>
       </div>
       <p id="dialog-status" role="status"></p>
       <section id="dialog-style" hidden>
@@ -306,6 +311,7 @@
         <button type="button" id="apply-style" data-i18n="ui.apply"></button>
       </section>
       <section id="dialog-mark" hidden>
+        <label><span data-i18n="ui.markTarget"></span><select id="mark-target"></select></label>
         <label
           ><span data-i18n="ui.sealPhoto"></span
           ><input type="file" id="seal-file" accept="image/png,image/jpeg" /></label
@@ -329,6 +335,17 @@
         <div class="actions">
           <button type="button" id="clear-pen" data-i18n="ui.clearPen"></button
           ><button type="button" id="place-pen" data-i18n="ui.placePen"></button>
+        </div>
+        <div id="placement" hidden>
+          <p data-i18n="ui.placementHint"></p>
+          <div id="placement-view">
+            <img id="placement-page" alt="" />
+            <div id="placement-box" tabindex="0" role="group" data-i18n-aria-label="ui.moveMark">
+              <img id="placement-art" alt="" />
+              <button id="placement-size" type="button" data-i18n-aria-label="ui.resizeMark"></button>
+            </div>
+          </div>
+          <button type="button" id="confirm-mark" class="primary" data-i18n="ui.apply"></button>
         </div>
       </section>
       <section id="dialog-profile" hidden>

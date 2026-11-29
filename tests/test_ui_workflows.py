@@ -38,7 +38,7 @@ def client():
         session.close()
 
 
-POST_ROUTES = ("upload", "sample", "seal", "stamp", "format", "profile/match", "profile/save", "profile/apply",
+POST_ROUTES = ("upload", "resume", "sample", "seal", "stamp", "format", "profile/match", "profile/save", "profile/apply",
                "check", "publish", "submission", "verify", "ocr", "value", "preview", "style", "free", "delete",
                "undo", "redo", "recipe", "save", "resize")
 GET_ROUTES = ("info", "sample-cover", "published", "submission-page/1", "page/1", "thumb/1", "recipe", "download")
@@ -168,6 +168,8 @@ def test_publish_verify_and_role_boundaries(client, tmp_path):
                        ("delete", {"id": name["id"]}), ("free", {"page": 1, "x": 1, "y": 1}),
                        ("style", {"id": name["id"], "override": {"dy": 1}})]:
         client("/api/"+path, body, code=400)
+    client("/api/stamp", {"id": name["id"], "display_rect": office["display_rect"],
+                          "strokes": [[[0, 0], [80, 20]]]}, code=400)
     client("/api/value", {"id": name["id"], "value": "Private Name"})
     good = client("/api/download")
     assert good.startswith(issued)
@@ -192,6 +194,14 @@ def test_publish_verify_and_role_boundaries(client, tmp_path):
     reopened = client("/api/upload", good, mime="application/pdf")
     assert reopened["prefilled"] == [name["id"]]
     assert not client("/api/check", {})["issues"]
+    assert reopened["can_resume"]
+    restored = client("/api/resume", {})
+    assert restored["values"] == {name["id"]: "Private Name"}
+    client("/api/value", {"id": name["id"], "value": "New Name"})
+    rebuilt = client("/api/download")
+    assert rebuilt.startswith(issued)
+    result = client("/api/verify", client("/api/submission", rebuilt, mime="application/pdf"))
+    assert result["ok"] and result["revisions"]["post_policy_count"] == 1
 
 
 def test_exclusive_checkboxes_survive_issue_and_reopen(client):
@@ -221,3 +231,20 @@ def test_manual_resize_undo_and_recipe(client):
     client("/api/redo", {})
     recipe = client("/api/recipe")
     assert next(f for f in recipe["unfilled_fields"] if f["id"] == fid)["rect"] == new
+
+
+def test_legacy_issued_recipe_with_geometric_signature(client):
+    state = client("/api/sample", {"kind": "native"})
+    sign, = [f for f in state["fields"] if f["kind"] == "sign"]
+    rows = [{"id": sign["id"], "name": "Signature", "kind": "text", "required": False, "role": "applicant"}]
+    issued = client("/api/publish", {"issuer": "Test", "fields": rows})
+    client("/api/upload", client("/api/published?id=" + issued["publication"]), mime="application/pdf")
+    recipe = client("/api/recipe")
+    recipe.pop("operations")
+    record = next(f for f in recipe["unfilled_fields"] if f["id"] == sign["id"])
+    record["kind"] = "underline"
+    record["style"].pop("sign_marker")
+    recipe["marks"] = {sign["id"]: {"strokes": [[[2, 3], [6, 1]]]}}
+    restored = client("/api/recipe", {"recipe": recipe})
+    assert restored["marked"] == [sign["id"]]
+    assert next(f for f in restored["fields"] if f["id"] == sign["id"])["kind"] == "sign"

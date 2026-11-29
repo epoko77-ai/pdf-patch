@@ -49,6 +49,11 @@ def test_sample_language_download_and_receipt(tmp_path):
             for index, (field, value) in enumerate(zip(("p1-f01", "p1-f02", "p1-f03"),
                                                         ("Mina", "2000-01-01", "Seoul")), 1):
                 page.wait_for_function("(id) => document.querySelector('#field-list').value === id", arg=field)
+                bounds = page.locator(".f.selected").bounding_box()
+                entry = page.locator("#entry").bounding_box()
+                assert max(abs(bounds[k] - entry[k]) for k in bounds) < 1
+                hint = ("성명", "1990. 1. 2.", "주소")[index - 1]
+                assert hint in page.locator("#entry-prompt").inner_text()
                 page.fill("#entry", value)
                 if index == 3:
                     page.evaluate("window.scrollTo(0, 300)")
@@ -60,6 +65,29 @@ def test_sample_language_download_and_receipt(tmp_path):
                     page.screenshot(path=folder / "fill.png")
                 page.press("#entry", "Enter")
                 page.wait_for_function("(n) => document.querySelectorAll('.f.filled').length === n", arg=index)
+            assert page.locator("#progress").inner_text() == "Fields filled 3/10"
+            page.click("#mark")
+            assert page.input_value("#mark-target") == page.locator(".f.sign").get_attribute("data-id")
+            assert not page.locator("dialog #dialog-lang").count()
+            page.set_input_files("#seal-file", src.with_name(samples.SEAL))
+            box = page.locator("#placement-box")
+            box.wait_for()
+            coords = box.bounding_box()
+            x, y = coords["x"] + coords["width"]/2, coords["y"] + coords["height"]/2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x - 15, y)
+            page.mouse.up()
+            assert box.bounding_box()["x"] == pytest.approx(coords["x"] - 15, abs=1)
+            grip = page.locator("#placement-size").bounding_box()
+            x, y = grip["x"] + grip["width"]/2, grip["y"] + grip["height"]/2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + 6, y + 6)
+            page.mouse.up()
+            assert box.bounding_box()["width"] > coords["width"] + 3
+            page.click("#confirm-mark")
+            page.locator("#dialog").wait_for(state="hidden")
             with page.expect_download() as result:
                 page.click("#download")
             dest = tmp_path / "filled.pdf"

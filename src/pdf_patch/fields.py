@@ -212,8 +212,40 @@ def _field_to_page(f: Field, page: pymupdf.Page, to_page: pymupdf.Matrix) -> Non
 
 
 # ------------------------------------------------------------------ detection
-def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list[Field]:
-    """Detect fields, optionally recognizing words on image-only scans."""
+def _sign_markers(words) -> list[tuple[pymupdf.Rect, pymupdf.Rect]]:
+    """Locate the marker next to the blank and the final seal glyph within it."""
+    markers = []
+    tokens = ("(서명또는인)", "(서명)", "(날인)", "(인)", "서명", "날인")
+    for row in _group_rows(words, lambda w: w[1], lambda w: w[3], 3):
+        row.sort(key=lambda w: w[0])
+        for i, word in enumerate(row):
+            # PDF/OCR can split the marker at spaces or join the entire phrase.
+            label = ""
+            last = word
+            for part in row[i:i + 8]:
+                if part[0] - last[2] > 1.5 * (part[3] - part[1]):
+                    break
+                label += part[4].replace(" ", "").replace("（", "(").replace("）", ")")
+                last = part
+                if label in tokens:
+                    marker = pymupdf.Rect(word[:4]) | pymupdf.Rect(part[:4])
+                    anchor = pymupdf.Rect(part[:4])
+                    if label == "(서명또는인)":
+                        anchor.x0 = max(anchor.x0, anchor.x1 - 1.4 * anchor.height)
+                    markers.append((marker, anchor))
+                    break
+                if not any(s.startswith(label) for s in tokens):
+                    break
+    return markers
+
+
+def detect_applicant_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list[Field]:
+    """Name signature targets while preserving the geometric detector's public kinds."""
+    return detect_fields(doc, pno, ocr=ocr, signatures=True)
+
+
+def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False, signatures: bool = False) -> list[Field]:
+    """Detect geometric blanks. With signatures=True, identify signature targets as well."""
     page = doc[pno]
     textpage = _displayed_textpage(page)
     words = [w for w in textpage.extractWORDS() if w[4].strip()]
@@ -425,6 +457,7 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list
     spans, hidden_boxes = _style_spans(textpage, visibility, to_analysis, deskew)
     if recognized:
         words = [w for w in words if w[4].strip("[]［］ ")]
+    sign_markers = _sign_markers(words) if signatures else []
     for i, f in enumerate(out):
         f.id = f"p{pno + 1}-f{i + 1:02d}"
         if not f.label and f.kind == "gap" and words:
@@ -432,6 +465,25 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list
         f.context = row_context(f, words)
         f.label = f.label or guess_label(f, words) or f.context
         f.style = {**infer_style(f, spans, hidden_boxes, gray, ink, lines), **f.style}
+        if signatures and f.kind in ("gap", "underline", "cell"):
+            r = pymupdf.Rect(f.rect)
+            matches = [(m, anchor) for m, anchor in sign_markers
+                       if m.y0 < r.y1 and m.y1 > r.y0 and -3 <= m.x0 - r.x1 <= 20]
+            if matches:
+                _, anchor = min(matches, key=lambda pair: abs(pair[0].x0 - r.x1))
+                f.kind = "sign"
+                f.style["sign_marker"] = list(anchor * to_page)
+            elif re.fullmatch(r"[(（]?(서명|날인|인)[)）]?", f.label.replace(" ", "")):
+                f.kind = "sign"
+            elif scan_layout and not words and f.kind == "underline":
+                # A signature rule below date units, flanked by a signer label and
+                # a short ink marker. Both are needed on scans without a text layer.
+                after = [b for b in ink_boxes if -2 <= b.x0 - r.x1 <= 18 and b.y0 < r.y1 and b.y1 > r.y0]
+                before = any(-2 <= r.x0 - b.x1 <= 25 and b.y0 < r.y1 and b.y1 > r.y0 for b in ink_boxes)
+                date_above = any(g.label in ("년", "월", "일") and 0 < r.y0 - g.rect[3] < 90 for g in out[:i])
+                if after and before and date_above:
+                    f.kind = "sign"
+                    f.style["sign_marker"] = list(min(after, key=lambda b: b.x0) * to_page)
         _field_to_page(f, page, to_page)
     return restore_logged_fields(doc, pno, out)
 
@@ -472,7 +524,7 @@ def restore_logged_fields(doc: pymupdf.Document, pno: int, fields: list[Field]) 
     words = [w for w in page.get_text("words") if w[4].strip()]
     for lr in logged:
         outside = [w for w in words if not lr.contains((pymupdf.Rect(w[:4]).tl + pymupdf.Rect(w[:4]).br) / 2)]
-        hits = [f for f in fields if f.kind in ("cell", "gap", "underline", "free") and pymupdf.Rect(f.rect).intersects(lr)]
+        hits = [f for f in fields if f.kind in ("cell", "gap", "underline", "sign", "free") and pymupdf.Rect(f.rect).intersects(lr)]
         if hits:
             f = max(hits, key=lambda h: abs(pymupdf.Rect(h.rect) & lr))
             if abs(pymupdf.Rect(f.rect) & lr) >= 0.9 * abs(lr) and abs(pymupdf.Rect(f.rect)) <= 1.2 * abs(lr):

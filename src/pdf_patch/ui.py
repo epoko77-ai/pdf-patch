@@ -32,10 +32,10 @@ import pymupdf
 from PIL import Image
 
 from . import fill as filler
-from . import kformat, overlay, policy, profile, stamp, verify
+from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
-from .fields import Field, detect_fields, guess_label, infer_style_at, row_context, unit_after
+from .fields import Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
 from .geometry import page_box
 from .i18n import LANGUAGES, catalog, choose_language, diagnostic, language, tr
 
@@ -197,13 +197,6 @@ def _issued_groups(path: Path, digest: str) -> dict[str, str]:
     raise UIError(tr("vcode.policy_base_mismatch"))
 
 
-def _prefilled_names(path: str, embedded: policy.Policy | None) -> set[str]:
-    """Count entries already present in an issued PDF, including reopened submissions."""
-    if embedded is None:
-        return set()
-    return {field["name"] for field in verify.verify(path)["fields"] if field["filled"]}
-
-
 def _read_image(data: bytes) -> Image.Image:
     with Image.open(io.BytesIO(data), formats=("PNG", "JPEG")) as image:
         if image.width * image.height > 12_000_000:
@@ -227,6 +220,14 @@ def _artwork(record: dict):
             _number(x, 0, 600)
             _number(y, 0, 200)
     return stamp.signature_path(strokes)
+
+
+def _masked_value(value: str, rule: policy.PolicyField | None) -> str:
+    if policy.contains_full_rrn(value) or (rule and rule.kind == "rrn" and value):
+        value = re.sub(r"^(\d{6})[- ]?[\d*•●]{7}$", r"\1-*******", value)
+        if policy.contains_full_rrn(value):
+            raise UIError(tr("ui.maskId"))
+    return value
 
 
 def _format_value(kind: str, value: str) -> str:
@@ -337,7 +338,11 @@ class Session:
         self.rules: dict[str, policy.PolicyField] = {}
         self.groups: dict[str, str] = {}
         self.prefilled: set[str] = set()
-        self.marks: dict[str, dict] = {}
+        self.marks: dict[tuple[str, str], dict] = {}
+        self.ops: list[tuple[str, str]] = []  # (field ID, entry/seal/signature) in paint order
+        self.resume_audit: dict | None = None
+        self.resumed = False
+        self.input_path: str | None = None
         self.private: set[str] = set()
         self.seal: dict | None = None
         self.publication: str | None = None
@@ -362,22 +367,22 @@ class Session:
     def _cleanup_previous(self, old_src: str | None, old_preview: str | None, old_uploaded: bool) -> None:
         if old_preview and old_preview != old_src:
             _remove_quietly(old_preview)
-        if old_uploaded and old_src:
+        if old_src and (old_uploaded or os.path.dirname(old_src) == self.tmpdir):
             _remove_quietly(old_src)
 
     def _load_local(self, src: str, out: str) -> None:
         pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(src, eager_ocr=self._eager_ocr)
-        present = _prefilled_names(src, embedded)
+        audit = verify.verify(src) if embedded else None
         with self.lock:
             old_src, old_preview, old_uploaded = self.src, self.preview, self.uploaded
-            self.src = src
+            self.src = self.input_path = src
             self.out = out
             self.filename = sanitize_filename(os.path.basename(src))
             self.uploaded = False
             self.pages = pages
             self.sizes = sizes
             self.rotations = rotations
-            self._reset_edits(fields, scanned, image_only, embedded, groups, present)
+            self._reset_edits(fields, scanned, image_only, embedded, groups, audit)
             self.preview = src
             self.version = 0
             self.doc_id += 1
@@ -402,7 +407,7 @@ class Session:
         try:
             with open(tmp_src, "wb") as fh:
                 fh.write(data)
-            present = _prefilled_names(tmp_src, embedded)
+            audit = verify.verify(tmp_src) if embedded else None
         except Exception:
             _remove_quietly(tmp_src)
             raise
@@ -410,13 +415,14 @@ class Session:
         with self.lock:
             old_src, old_preview, old_uploaded = self.src, self.preview, self.uploaded
             self.src = tmp_src
+            self.input_path = None
             self.out = None  # browser uploads save via download, never beside a previous CLI path
             self.filename = sanitize_filename(filename)
             self.uploaded = True
             self.pages = pages
             self.sizes = sizes
             self.rotations = rotations
-            self._reset_edits(fields, scanned, image_only, embedded, groups, present)
+            self._reset_edits(fields, scanned, image_only, embedded, groups, audit)
             self.preview = tmp_src
             self.version = 0
             self.doc_id += 1
@@ -426,7 +432,9 @@ class Session:
 
     def _ui_field(self, f: Field) -> dict:
         rule = self.rules.get(f.id)
-        return {**f.to_dict(), "display_rect": list(pymupdf.Rect(f.rect) * self.rotations[f.page - 1]),
+        marker = f.style.get("sign_marker")
+        return {**f.to_dict(), "display_marker": list(pymupdf.Rect(marker) * self.rotations[f.page - 1]) if marker else None,
+                "display_rect": list(pymupdf.Rect(f.rect) * self.rotations[f.page - 1]),
                 "locked": self.policy is not None and rule is None, "rule": rule.to_dict() if rule else None,
                 "group": self.groups.get(rule.name, "") if rule else ""}
 
@@ -436,7 +444,9 @@ class Session:
             "doc_id": self.doc_id,
             "issued": self.policy is not None,
             "prefilled": sorted(self.prefilled),
-            "marked": list(self.marks),
+            "marked": list(dict.fromkeys(fid for fid, kind in self.marks)),
+            "can_resume": self.resume_audit is not None,
+            "can_download": self.preview is not None and self.preview != self.src,
             "filename": self.filename,
             "uploaded": self.uploaded,
             "can_save_local": bool(self.out and not self.uploaded),
@@ -478,7 +488,8 @@ class Session:
             raise UIError(tr("err.ocr")) from exc
 
     def _reset_edits(self, fields: list[Field], scanned: list[int], image_only: list[int],
-                     embedded: policy.Policy | None, groups: dict, present: set[str]) -> None:
+                     embedded: policy.Policy | None, groups: dict, audit: dict | None,
+                     rules: dict[str, policy.PolicyField] | None = None) -> None:
         for job in self._ocr_jobs.values():
             job.cancel()
         self._ocr_jobs.clear()
@@ -489,23 +500,14 @@ class Session:
                     self.ocr_pages = image_only
             except (ImportError, OSError, RuntimeError):
                 pass  # A missing native OCR library must still allow ordinary editing.
-        self.policy, self.groups, self.rules = embedded, groups, {}
-        self.prefilled = set()
-        if embedded:
-            for n, rule in enumerate(embedded.fields):
-                match = next((i for i, f in enumerate(fields) if f.page == rule.page and f.id not in self.rules
-                              and max(abs(a - b) for a, b in zip(rule.rect, f.rect)) < .05), None)
-                if match is None:
-                    match = len(fields)
-                    fields.append(Field(f"p{rule.page}-policy{n}", rule.page, "cell", rule.rect))
-                f = fields[match]
-                width, height = self.sizes[rule.page - 1]
-                page = pymupdf.Rect(0, 0, width, height) * ~self.rotations[rule.page - 1]
-                rect = list(pymupdf.Rect(rule.rect) & page)
-                kind = "checkbox" if rule.kind == "checkbox" else ("cell" if f.kind == "checkbox" else f.kind)
-                fields[match] = replace(f, label=rule.name, rect=rect, kind=kind)
-                self.rules[f.id] = rule
-            self.prefilled = {fid for fid, rule in self.rules.items() if rule.name in present}
+        self.policy, self.groups = embedded, groups
+        self.rules = self._match_rules(fields, embedded, self.sizes, self.rotations) if rules is None else rules
+        present = {f["name"] for f in audit["fields"] if f["filled"]} if audit else set()
+        self.prefilled = {fid for fid, rule in self.rules.items() if rule.name in present}
+        self.resume_audit = (audit if audit and audit["revisions"].get("policy_intact")
+                             and audit["revisions"]["post_policy_count"] else None)
+        self.resumed = False
+        self.ops = []
         self.marks, self.private, self.seal, self.publication = {}, set(), None, None
         self.detected = fields.copy()
         self.fields, self.scanned = fields, scanned
@@ -514,19 +516,75 @@ class Session:
         self._future.clear()
         self._free_seq = len(fields)
 
+    @staticmethod
+    def _match_rules(
+        fields: list[Field], embedded: policy.Policy | None, sizes: list, rotations: list,
+    ) -> dict[str, policy.PolicyField]:
+        rules = {}
+        if embedded is None:
+            return rules
+        for n, rule in enumerate(embedded.fields):
+            match = next((i for i, f in enumerate(fields) if f.page == rule.page and f.id not in rules
+                          and max(abs(a - b) for a, b in zip(rule.rect, f.rect)) < .05), None)
+            if match is None:
+                match = len(fields)
+                fields.append(Field(f"p{rule.page}-policy{n}", rule.page, "cell", rule.rect))
+            f = fields[match]
+            width, height = sizes[rule.page - 1]
+            page = pymupdf.Rect(0, 0, width, height) * ~rotations[rule.page - 1]
+            rect = list(pymupdf.Rect(rule.rect) & page)
+            kind = "checkbox" if rule.kind == "checkbox" else ("cell" if f.kind == "checkbox" else f.kind)
+            fields[match] = replace(f, label=rule.name, rect=rect, kind=kind)
+            rules[f.id] = rule
+        return rules
+
+    def resume(self) -> dict:
+        """Start a value-only draft on the clean issued bytes, retaining the local save destination."""
+        with self.lock:
+            if self.resume_audit is None:
+                raise UIError(tr("err.request"))
+            data, values = applicant.resume_values(self.src, self.resume_audit)
+            pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(
+                None, data, eager_ocr=self._eager_ocr)
+            rules = self._match_rules(fields, embedded, sizes, rotations)
+            entries = [applicant.Entry(f, _masked_value(values[rules[f.id].name], rules[f.id])) for f in fields
+                       if f.id in rules and rules[f.id].name in values]
+            next_doc = self.doc_id + 1
+            clean = str(Path(self.tmpdir) / f"issued-{next_doc}.pdf")
+            preview = str(Path(self.tmpdir) / f"preview-{next_doc}-1.pdf")
+            Path(clean).write_bytes(data)
+            try:
+                report = applicant.apply(clean, preview, entries)
+            except Exception:
+                _remove_quietly(clean)
+                raise
+            self._cleanup_previous(self.src, self.preview, self.uploaded)
+            self.src, self.preview = clean, preview
+            self.pages, self.sizes, self.rotations = pages, sizes, rotations
+            self._reset_edits(fields, scanned, image_only, embedded, groups, None, rules)
+            self.values = {entry.field.id: entry.value for entry in entries}
+            self.ops = [(fid, "entry") for fid in self.values]
+            self.private = set(self.values)  # A reopened PDF does not establish consent to export personal data.
+            self.resumed = True
+            self.doc_id, self.version, self.report = next_doc, 1, report
+            return self._info_unlocked()
+
     def _snapshot(self) -> tuple:
         # Fields and individual override dictionaries are replaced, never edited in place.
-        return self.fields.copy(), self.values.copy(), self.erase.copy(), self.overrides.copy(), self.marks.copy(), self.private.copy()
+        return (self.fields.copy(), self.values.copy(), self.erase.copy(), self.overrides.copy(),
+                self.marks.copy(), self.private.copy(), self.ops.copy())
 
     def _restore(self, state: tuple) -> None:
-        self.fields, self.values, self.erase, self.overrides, self.marks, self.private = state
+        self.fields, self.values, self.erase, self.overrides, self.marks, self.private, self.ops = state
 
     @contextmanager
     def _edit(self):
+        if self.resume_audit:
+            raise UIError(tr("ui.resumeFirst"))
         before = self._snapshot()
         try:
             yield
-            if before == self._snapshot() and list(before[1]) == list(self.values):
+            if before == self._snapshot():
                 return
             self._apply()
         except Exception:
@@ -572,10 +630,7 @@ class Session:
             raise UIError(tr("err.field")) from exc
         self._editable(field.id)
         rule = self.rules.get(field.id)
-        if policy.contains_full_rrn(value) or (rule and rule.kind == "rrn" and value):
-            value = re.sub(r"^(\d{6})[- ]?[\d*•●]{7}$", r"\1-*******", value)
-            if policy.contains_full_rrn(value):
-                raise UIError(tr("ui.maskId"))
+        value = _masked_value(value, rule)
         if value and rule:
             errors = policy.validate_value(rule, value)
             if errors:
@@ -585,8 +640,13 @@ class Session:
                 for other, pf in self.rules.items():
                     if other != field.id and self.groups.get(pf.name) == group:
                         self.values.pop(other, None)
+                        self._drop_op(other, "entry")
+                        self.erase.discard(other)
+                        self.private.discard(other)
         if value != self.values.get(field.id):
             self.private.discard(field.id)
+        if value != self.values.get(field.id) or erase != (field.id in self.erase):
+            self._drop_op(field.id, "entry")
         if override is not None:
             self._set_override(field, override)
         if erase:
@@ -595,9 +655,16 @@ class Session:
             self.erase.discard(field.id)
         if value or erase:
             self.values[field.id] = value
+            if (field.id, "entry") not in self.ops:
+                self.ops.append((field.id, "entry"))
         else:
+            self._drop_op(field.id, "entry")
             self.values.pop(field.id, None)
         return field
+
+    def _drop_op(self, fid: str, kind: str) -> None:
+        if (fid, kind) in self.ops:
+            self.ops.remove((fid, kind))
 
     def set_value(self, fid: str, value: str, erase: bool = False, override: dict | None = None) -> dict:
         with self.lock:
@@ -632,7 +699,8 @@ class Session:
             with self._edit():
                 self._allow_design()
                 self.fields.remove(self._field(fid))
-                self.marks.pop(fid, None)
+                self.ops = [op for op in self.ops if op[0] != fid]
+                self.marks = {op: rec for op, rec in self.marks.items() if op[0] != fid}
                 self.private.discard(fid)
                 self.values.pop(fid, None)
                 self.overrides.pop(fid, None)
@@ -695,40 +763,33 @@ class Session:
             state = self._snapshot()
             try:
                 field = self._set_entry(fid, value, erase, override)
-                fields = [f for f in self.fields if f.page == field.page]
-                ids = {f.id for f in fields}
-                # Overlapping fields (especially with erasure) must replay in commit order.
-                values = {fid: text for fid, text in self.values.items() if fid in ids}
+                ops = self._operations(page=field.page)
                 with tempfile.TemporaryDirectory(dir=self.tmpdir) as tmp:
-                    marks = {fid: rec for fid, rec in self.marks.items() if fid in ids}
                     path = self.src
-                    if values or marks:
+                    if ops:
                         path = os.path.join(tmp, "draft.pdf")
-                        self._compose(path, fields, values, marks)
+                        applicant.apply(self.src, path, ops)
                     with pymupdf.open(path) as doc:
                         return doc[field.page - 1].get_pixmap(matrix=pymupdf.Matrix(SCALE, SCALE), alpha=False).tobytes("png")
             finally:
                 self._restore(state)
 
-    def _compose(self, dst: str, fields: list[Field], values: dict, marks: dict) -> list:
-        """Replay all active edits from the original. Publish only a finished preview."""
-        with tempfile.TemporaryDirectory(dir=self.tmpdir) as tmp:
-            source = self.src
-            report = []
-            if values:
-                out = os.path.join(tmp, "text.pdf") if marks else dst
-                report = filler.fill(source, out, values.copy(), fields, self.erase & values.keys(),
-                                     overrides=self.overrides)
-                source = out
-            for n, (fid, record) in enumerate(marks.items(), 1):
-                f = self._editable(fid)
-                out = dst if n == len(marks) else os.path.join(tmp, f"mark-{n}.pdf")
-                stamp.place_stamp(source, out, _artwork(record), page=f.page, rect=f.rect)
-                source = out
-            return report
+    def _operations(self, page: int | None = None) -> list[applicant.Entry | applicant.Mark]:
+        fields = {f.id: f for f in self.fields}
+        result = []
+        for fid, kind in self.ops:
+            field = fields[fid]
+            if page and page != field.page:
+                continue
+            if kind == "entry":
+                result.append(applicant.Entry(field, self.values[fid], fid in self.erase, self.overrides.get(fid)))
+            else:
+                rec = self.marks[fid, kind]
+                result.append(applicant.Mark(field.page, rec.get("rect", field.rect), _artwork(rec)))
+        return result
 
     def _apply(self) -> None:
-        if not self.values and not self.marks:
+        if not self.ops and not self.resumed:
             old, self.preview, self.report = self.preview, self.src, []
             self.version += 1
             if old and old != self.src:
@@ -738,7 +799,7 @@ class Session:
         next_version = self.version + 1
         dst = os.path.join(self.tmpdir, f"preview-{self.doc_id}-{next_version}.pdf")
         try:
-            report = self._compose(dst, self.fields, self.values, self.marks)
+            report = applicant.apply(self.src, dst, self._operations())
         except Exception:
             _remove_quietly(dst)
             raise
@@ -777,11 +838,16 @@ class Session:
 
     def recipe(self) -> dict:
         with self.lock:
+            marks = {}
+            for (fid, _), rec in self.marks.items():
+                marks.setdefault(fid, []).append(rec)
             return {
                 "sha256": self._source_hash(),
-                "source": self.filename if self.uploaded else os.path.abspath(self.src),
+                "source": self.filename if self.uploaded or self.resumed else os.path.abspath(self.src),
                 "values": {k: v for k, v in self.values.items() if k not in self.private},
-                "marks": self.marks.copy(),
+                "marks": {fid: items[0] if len(items) == 1 else items for fid, items in marks.items()},
+                "operations": [{"id": fid, "kind": kind}
+                               for fid, kind in self.ops if kind != "entry" or fid not in self.private],
                 "erase": sorted(self.erase - self.private),
                 "overrides": self.overrides.copy(),
                 "fields": [f.to_dict() for f in self.fields if f.id in self.values],
@@ -790,7 +856,7 @@ class Session:
 
     def _recipe_field(self, record: dict) -> Field:
         page, fid, kind = record["page"], record["id"], record["kind"]
-        if type(page) is not int or not 1 <= page <= self.pages or kind not in ("cell", "gap", "underline", "checkbox", "free"):
+        if type(page) is not int or not 1 <= page <= self.pages or kind not in ("cell", "gap", "underline", "sign", "checkbox", "free"):
             raise UIError(tr("err.recipeField"))
         prefix = "u" if kind == "free" else "[fm]"
         if not re.fullmatch(rf"p{page}-{prefix}[0-9]{{1,10}}", fid):
@@ -809,6 +875,11 @@ class Session:
                              ("baseline_y", -max(w, h), max(w, h)), ("baseline_offset", -h, h)):
             if k in st:
                 style[k] = _number(st[k], low, high)
+        if "sign_marker" in st:
+            marker = st["sign_marker"]
+            if not isinstance(marker, list) or len(marker) != 4:
+                raise UIError(tr("err.recipeRect"))
+            style["sign_marker"] = [_number(v, -.02, max(w, h) + .02) for v in marker]
         if "color" in style:
             style["color"] = int(style["color"])
         return Field(fid, page, kind, list(box), str(record.get("label", "")), str(record.get("context", "")),
@@ -828,6 +899,11 @@ class Session:
                     if fid in restored:
                         raise UIError(tr("err.recipeDuplicate"))
                     f = detected.get(fid)
+                    if f and f.kind == "sign" and record["kind"] in ("underline", "gap", "cell"):
+                        # An older recipe has the same blank without its semantic kind or marker.
+                        record = {**record, "kind": "sign", "style": dict(record.get("style", {}))}
+                        if "sign_marker" in f.style:
+                            record["style"]["sign_marker"] = f.style["sign_marker"]
                     restored[fid] = f if f and record == f.to_dict() else self._recipe_field(record)
                 # Older recipes describe only filled fields. Retain the other detected blanks.
                 if "unfilled_fields" not in recipe:
@@ -835,11 +911,7 @@ class Session:
                 if self.policy and restored != detected:
                     raise UIError(tr("ui.locked"))
                 self.fields = list(restored.values())
-                self.private, self.marks = set(), {}
-                for fid, mark in recipe.get("marks", {}).items():
-                    self._editable(fid)
-                    _artwork(mark)
-                    self.marks[fid] = mark
+                self.private, self.marks, self.ops = set(), {}, []
                 self.values, self.erase, self.overrides = {}, set(), {}
                 for fid, value in recipe["values"].items():
                     self._field(fid)
@@ -851,6 +923,22 @@ class Session:
                     raise UIError(tr("err.recipeErase"))
                 for fid, override in recipe.get("overrides", {}).items():
                     self._set_override(self._editable(fid), override)
+                for fid, records in recipe.get("marks", {}).items():
+                    field = self._editable(fid)
+                    for rec in records if isinstance(records, list) else [records]:
+                        kind = "seal" if "png" in rec else "signature"
+                        if (fid, kind) in self.marks:
+                            raise UIError(tr("err.recipeDuplicate"))
+                        _artwork(rec)
+                        self._mark_rect(field, rec.get("rect"))
+                        self.marks[fid, kind] = rec
+                # Legacy recipes always painted text first, followed by the marks.
+                active = self.ops + list(self.marks)
+                order = ([(item["id"], item["kind"]) for item in recipe["operations"]]
+                         if "operations" in recipe else active)
+                if len(active) != len(order) or set(order) != set(active):
+                    raise UIError(tr("err.recipeValue"))
+                self.ops = order
             for f in self.fields:
                 if f.kind == "free":
                     self._free_seq = max(self._free_seq, int(f.id.split("-u")[1]))
@@ -867,8 +955,22 @@ class Session:
         self.seal = seal
         return seal
 
+    def _mark_rect(self, field: Field, rect: list | None) -> list[float]:
+        if rect is None:
+            return field.rect
+        w, h = self.sizes[field.page - 1]
+        rotation = self.rotations[field.page - 1]
+        if not isinstance(rect, list) or len(rect) != 4:
+            raise UIError(tr("err.corners"))
+        box = pymupdf.Rect([_number(v, -.01, max(w, h) + .01) for v in rect])
+        bounds = pymupdf.Rect(field.rect) if self.policy else pymupdf.Rect(0, 0, w, h) * ~rotation
+        if box.is_empty or not bounds.contains(box):
+            raise UIError(tr("err.recipeBounds"))
+        return list(box)
+
     def place_mark(self, body: dict) -> dict:
-        fid = self._editable(body["id"]).id
+        field = self._editable(body["id"])
+        fid = field.id
         if "strokes" in body:
             record = {"strokes": body["strokes"]}
             _artwork(record)
@@ -877,7 +979,19 @@ class Session:
         else:
             raise UIError(tr("ui.sealError"))
         with self._edit():
-            self.marks[fid] = record
+            if "display_rect" in body:
+                coords = body["display_rect"]
+                if not isinstance(coords, list) or len(coords) != 4:
+                    raise UIError(tr("err.corners"))
+                w, h = self.sizes[field.page - 1]
+                displayed = pymupdf.Rect([_number(v, 0, limit) for v, limit in zip(coords, (w, h, w, h))])
+                if displayed.is_empty:
+                    raise UIError(tr("err.tiny"))
+                record["rect"] = self._mark_rect(field, list(displayed * ~self.rotations[field.page - 1]))
+            kind = "signature" if "strokes" in record else "seal"
+            self._drop_op(fid, kind)
+            self.ops.append((fid, kind))
+            self.marks[fid, kind] = record
         return self.info()
 
     def match_profile(self) -> dict:
@@ -1049,11 +1163,11 @@ class Session:
                 raise UIError(tr("err.noEdits"))
             recipe_path = self.out + ".pdfpatch.json"
             for path in (self.out, recipe_path):
-                if os.path.exists(path) and os.path.samefile(self.src, path):
+                if os.path.exists(path) and any(os.path.samefile(src, path) for src in (self.src, self.input_path) if src):
                     raise UIError(tr("err.sameFile"))
             recipe = self.recipe()
             if self.preview == self.src:  # Only blank fields or their styles changed.
-                filler.fill(self.src, self.out, {}, fields=self.fields)
+                applicant.apply(self.src, self.out, [])
             else:
                 shutil.copyfile(self.preview, self.out)
             with open(recipe_path, "w", encoding="utf-8") as fh:
@@ -1303,6 +1417,8 @@ def make_handler(session: Session, token: str, port: int):
                     elif u.path == "/api/sample":
                         name = samples.SAMPLES[body["kind"]]
                         result = session.load_upload(files(samples).joinpath(name).read_bytes(), name)
+                    elif u.path == "/api/resume":
+                        result = session.resume()
                     elif u.path == "/api/stamp":
                         result = session.place_mark(body)
                     elif u.path == "/api/format":

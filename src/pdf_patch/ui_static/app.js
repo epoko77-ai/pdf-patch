@@ -125,8 +125,9 @@ function updateHeaderControls() {
   $("receipt").hidden = mode !== 3;
   $("machine").hidden = mode !== 4;
   $("doc-name").hidden = $("switch-pdf").hidden = $("toggle").hidden = !work;
-  $("download").hidden = mode !== 1;
-  $("save").hidden = mode !== 1 || !info?.can_save_local;
+  $("resume-offer").hidden = !work || !info.can_resume;
+  $("download").hidden = mode !== 1 || info?.can_resume;
+  $("save").hidden = mode !== 1 || !info?.can_save_local || info.can_resume;
   $("download").classList.toggle("primary", !info?.can_save_local);
   $("page-nav").hidden = !work;
   document.querySelectorAll(".modes button").forEach((b) => {
@@ -588,7 +589,8 @@ function closeEditor(restoreFocus = false) {
   fieldElement(editor.id)?.classList.remove("selected");
   const focus = editorReturnFocus === $("field-list") ? editorReturnFocus : fieldElement(editor.id);
   editor = null;
-  $("editor").hidden = true;
+  $("editor").hidden = $("entry-guide").hidden = true;
+  $("entry-guide").prepend($("entry-prompt"));
   amountDraft = null;
   if (restoreFocus) (focus?.querySelector("button") || focus || $("field-list")).focus({ preventScroll: true });
   editorReturnFocus = null;
@@ -611,7 +613,7 @@ function openEditor(f, trigger = null) {
   $("erase-entry").checked = info.erase.includes(f.id);
   draftStyle = { ...info.overrides[f.id] };
   showStyle();
-  $("editor").hidden = false;
+  $("editor").hidden = $("entry-guide").hidden = false;
   $("entry-error").hidden = true;
   $("entry").removeAttribute("aria-invalid");
   editorPrompt();
@@ -1013,6 +1015,7 @@ function draftInput(e) {
     if (value || key === "ink_darkness") draftStyle[key] = value;
     else delete draftStyle[key];
     showStyle();
+    positionEditor();
   }
   previewDraft();
 }
@@ -1032,7 +1035,7 @@ function moveEditor(offset, tab = false) {
     try {
       await commitEditor();
     } catch (error) {
-      if (tab) $("editor").querySelector("button").focus();
+      if (tab) $("apply-entry").focus();
       throw error;
     }
     if (next) {
@@ -1144,7 +1147,7 @@ function changeLanguage(value) {
   requestAnimationFrame(restore);
 }
 $("language").onchange = (e) => changeLanguage(e.target.value);
-$("dialog-lang").onclick = () => changeLanguage(lang === "ko" ? "en" : "ko");
+
 window.addEventListener("resize", positionEditor);
 const launchUrl = new URL(location.href);
 if (launchUrl.searchParams.get("ocr") === "1") {
@@ -1210,7 +1213,7 @@ function syncProposals() {
 
 function locked(f) {
   const rule = proposals.get(f.id);
-  return f.locked || (applicantPreview && (!rule?.accepted || rule.role === "office"));
+  return info.can_resume || f.locked || (applicantPreview && (!rule?.accepted || rule.role === "office"));
 }
 
 function filled(f) {
@@ -1223,6 +1226,8 @@ function fieldProgress() {
   const required = info.fields.filter(
     (f) => !locked(f) && (applicantPreview ? proposals.get(f.id)?.required : f.rule?.required),
   );
+  const editable = info.fields.filter(f => !f.locked && (!applicantPreview || !locked(f)));
+  if (!required.length) return t("ui.filledProgress", {done: editable.filter(filled).length, total: editable.length});
   return t("ui.progress", {
     done: required.filter(filled).length,
     total: required.length,
@@ -1254,7 +1259,8 @@ function refreshTools() {
   $("field-list").disabled = !info.fields.length;
   $("review").hidden = $("compare").hidden = applicantPreview;
   $("mark").hidden = $("personal").hidden = $("style-btn").hidden = mode !== 1;
-  $("mark").disabled = $("style-btn").disabled = !canEdit;
+  $("mark").disabled = !info.fields.some(f => !locked(f));
+  $("style-btn").disabled = !canEdit;
   $("undo").hidden = $("redo").hidden = applicantPreview;
   $("save-recipe").closest("details").hidden = mode !== 1;
   $("today").hidden = !canEdit || design || !(fieldKind(f) === "date" || /^[년월일]$/.test(f.label));
@@ -1325,21 +1331,66 @@ function selectField(f, trigger) {
 function editorPrompt() {
   if (!editor) return;
   const kind = fieldKind(editor);
-  const hints = {date:"dateHint", number:"numberHint", rrn:"maskId", checkbox:"check"};
-  $("entry-prompt").textContent = t("ui." + (hints[kind] || "textHint"));
+  const label = (editor.label || recognition?.labels[editor.id] || editor.context || "").replace(/\s+/g, "");
+  const named = [
+    [/생년월일|출생일|birth/i, "birthHint"],
+    [/성명|이름|name/i, "nameHint"],
+    [/이메일|전자우편|e-?mail/i, "emailHint"],
+    [/주소|address/i, "addressHint"],
+    [/전화|휴대|연락처|phone|mobile/i, "phoneHint"],
+    [/금액|합계|총액|^원$|amount/i, "amountHint"],
+  ];
+  const hints = { date: "dateHint", number: "numberHint", rrn: "maskId", checkbox: "check" };
+  let key = named.find(([pattern]) => pattern.test(label))?.[1];
+  if (kind === "checkbox" || kind === "rrn" || (key === "amountHint" && editor.rule?.kind === "number"))
+    key = hints[kind];
+  else if (editor.kind === "sign") key = "signHint";
+  else if (!key) key = /^[년월일]$/.test(label) ? "dateHint" : hints[kind];
+  const name = editor.label || recognition?.labels[editor.id] || editor.context;
+  $("entry-prompt").textContent = key
+    ? t("ui." + key)
+    : name
+      ? t("ui.labeledHint", { label: name })
+      : t("ui.textHint");
 }
 function positionEditor() {
   if (!editor || $("editor").hidden) return;
-  const f = editor,
-    paper = pageEl(f.page),
-    rect = f.display_rect;
+  const paper = pageEl(editor.page);
   if (!paper) return;
-  const [width, height] = info.sizes[f.page - 1];
+  const [w, h] = info.sizes[editor.page - 1];
+  const [l, top, r, b] = editor.display_rect;
+  const scale = paper.clientWidth / w;
   const box = $("editor");
-  box.style.left =
-    Math.max(0, Math.min(paper.clientWidth - box.offsetWidth, (rect[0] / width) * paper.clientWidth)) + "px";
-  box.style.top =
-    Math.max(0, Math.min(paper.clientHeight - box.offsetHeight, (rect[1] / height) * paper.clientHeight)) + "px";
+  Object.assign(box.style, { left: pct(l, w), top: pct(top, h), width: pct(r - l, w), height: pct(b - top, h) });
+  const size = Math.max(1, (editor.style.size_pt || 10) + (draftStyle.size_delta || 0));
+  Object.assign($("entry").style, {
+    fontSize: size * scale + "px",
+    fontFamily:
+      (draftStyle.font_class || editor.style.font_class) === "sans"
+        ? '"NanumGothic", "Malgun Gothic", sans-serif'
+        : '"NanumMyeongjo", "Batang", serif',
+    textAlign: draftStyle.align || (editor.kind === "gap" ? "center" : "left"),
+  });
+  // On a tightly ruled form, move the hint to the tools panel so the next row stays readable.
+  const hint = $("entry-prompt");
+  box.append(hint);
+  hint.classList.remove("inside");
+  const hintEnd = l + hint.offsetWidth / scale,
+    hintBottom = b + (hint.offsetHeight + 2) / scale;
+  const crowded =
+    hintBottom > h ||
+    info.fields.some(
+      (f) =>
+        f.id !== editor.id &&
+        f.page === editor.page &&
+        f.display_rect[0] < hintEnd &&
+        f.display_rect[2] > l &&
+        f.display_rect[1] < hintBottom &&
+        f.display_rect[3] > b,
+    );
+  if (crowded && hintEnd <= r && box.clientHeight > size * scale + 2 * hint.offsetHeight + 6)
+    hint.classList.add("inside");
+  else if (crowded || hintEnd > w) $("entry-guide").prepend(hint);
 }
 
 async function formatEntry(f, value) {
@@ -1390,6 +1441,10 @@ async function sample(kind) {
   renderDocument();
   if (mode === 1 && selectedField()) openEditor(selectedField());
 }
+$("resume").onclick = () => action(async () => {
+  info = await post("resume");
+  renderDocument();
+});
 $("sample").onclick = () => action(() => sample("native"));
 $("scan-sample").onclick = () => action(() => sample("scan"));
 
@@ -1417,6 +1472,10 @@ $("dialog").addEventListener("close", () => {
   $("profile-value").value = "";
   $("consent").checked = false;
   sealId = null;
+  placement = null;
+  $("placement").hidden = true;
+  $("placement-art").removeAttribute("src");
+  $("placement-page").removeAttribute("src");
   $("seal-file").value = "";
   $("seal-image").removeAttribute("src");
   $("seal-image").hidden = true;
@@ -1478,7 +1537,7 @@ function renderCheck() {
     count: activeCheck.length,
   });
   $("check-download").textContent = t(activeCheck.length ? "ui.downloadDraft" : "ui.download");
-  $("check-download").disabled = !Object.keys(info.values).length && !info.marked.length;
+  $("check-download").disabled = !info.can_download;
   $("check-items").replaceChildren();
   for (const issue of activeCheck) {
     const f = info.fields.find((f) => f.id === issue.id);
@@ -1581,65 +1640,229 @@ async function uploadBytes(path, file, type) {
   if (!r.ok) throw new Error(data.error || t("err.request"));
   return data;
 }
+let placement = null,
+  placementDrag = null;
+const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
+
 $("mark").onclick = () =>
   action(async () => {
     await commitEditor();
+    const fields = orderedRows()
+      .flat()
+      .filter((f) => !locked(f));
+    const selected = selectedField();
+    const signs = fields.filter((f) => f.kind === "sign" || /서명|날인|\(인\)|signature/i.test(f.label));
+    const target =
+      signs.find((f) => f === selected) ||
+      signs.find((f) => f.page === currentPage) ||
+      signs[0] ||
+      fields.find((f) => f === selected) ||
+      fields[0];
+    if (!target) return;
+    $("mark-target").replaceChildren(
+      ...fields.map((f) => new Option(t("ui.fieldOption", { name: fieldName(f), id: f.id }), f.id)),
+    );
+    $("mark-target").value = target.id;
     openDialog("mark");
     $("place-seal").disabled = true;
     resetPen();
   });
+
+function renderPlacement() {
+  const {
+    view: [x, y, w, h],
+    rect: [l, top, r, b],
+  } = placement;
+  Object.assign($("placement-box").style, {
+    left: pct(l - x, w),
+    top: pct(top - y, h),
+    width: pct(r - l, w),
+    height: pct(b - top, h),
+  });
+}
+
+function startPlacement(src, ratio, payload) {
+  const f = info.fields.find((f) => f.id === $("mark-target").value);
+  const [w, h] = info.sizes[f.page - 1],
+    [l, top, r, b] = f.display_rect;
+  const limit = info.issued ? f.display_rect : [0, 0, w, h];
+  const marker = f.display_marker;
+  const [ml, mt, mr, mb] = marker || f.display_rect;
+  const cx = (ml + mr) / 2,
+    cy = (mt + mb) / 2;
+  const line = marker ? mb - mt : f.style.size_pt || Math.min(b - top, 14);
+  // A real seal is pressed over "(인)" at about twice the text height; a signature runs a little smaller.
+  const factor = payload && payload.seal_id ? 2.0 : 1.6;
+  const height = Math.min(factor * line, limit[3] - limit[1], (limit[2] - limit[0]) / ratio, (r - l) / ratio);
+  const width = height * ratio;
+  const left = clamp(cx - width / 2, limit[0], limit[2] - width);
+  const y = clamp(cy - height / 2, limit[1], limit[3] - height);
+  // Keep the entire field and printed marker visible at a readable zoom.
+  const x0 = Math.max(0, Math.min(l, ml) - 30),
+    y0 = Math.max(0, Math.min(top, mt) - 32);
+  const x1 = Math.min(w, Math.max(r, mr) + 30),
+    y1 = Math.min(h, Math.max(b, mb) + 32);
+  const view = [x0, y0, x1 - x0, y1 - y0];
+  placement = {
+    f,
+    src,
+    ratio,
+    payload,
+    view,
+    rect: [left, y, left + width, y + height],
+    limit: [Math.max(x0, limit[0]), Math.max(y0, limit[1]), Math.min(x1, limit[2]), Math.min(y1, limit[3])],
+  };
+  $("placement").hidden = false;
+  $("placement-art").src = src;
+  $("placement-page").src = pageImgUrl(f.page);
+  $("placement-view").style.aspectRatio = view[2] + "/" + view[3];
+  Object.assign($("placement-page").style, {
+    width: pct(w, view[2]),
+    height: pct(h, view[3]),
+    left: pct(-x0, view[2]),
+    top: pct(-y0, view[3]),
+  });
+  renderPlacement();
+  $("placement").scrollIntoView({ block: "nearest" });
+}
+$("mark-target").onchange = () => {
+  if (placement) startPlacement(placement.src, placement.ratio, placement.payload);
+};
+
+function changePlacement(rect, dx, dy, resize) {
+  const [l, top, r, b] = rect,
+    [x0, y0, x1, y1] = placement.limit;
+  const width = r - l,
+    height = b - top;
+  if (resize) {
+    const maxWidth = Math.min(x1 - l, (y1 - top) * placement.ratio);
+    const newWidth = clamp(
+      width + (Math.abs(dx) >= Math.abs(dy) ? dx : dy * placement.ratio),
+      Math.min(3, maxWidth),
+      maxWidth,
+    );
+    placement.rect = [l, top, l + newWidth, top + newWidth / placement.ratio];
+  } else {
+    const x = clamp(l + dx, x0, x1 - width),
+      y = clamp(top + dy, y0, y1 - height);
+    placement.rect = [x, y, x + width, y + height];
+  }
+  renderPlacement();
+}
+const placementBox = $("placement-box");
+placementBox.onpointerdown = (e) => {
+  if (e.button !== 0 || placementDrag) return;
+  placementDrag = {
+    pointer: e.pointerId,
+    x: e.clientX,
+    y: e.clientY,
+    rect: [...placement.rect],
+    resize: e.target === $("placement-size"),
+  };
+  placementBox.setPointerCapture(e.pointerId);
+  e.preventDefault();
+};
+placementBox.onpointermove = (e) => {
+  if (placementDrag?.pointer !== e.pointerId) return;
+  const scale = placement.view[2] / $("placement-view").clientWidth;
+  changePlacement(
+    placementDrag.rect,
+    (e.clientX - placementDrag.x) * scale,
+    (e.clientY - placementDrag.y) * scale,
+    placementDrag.resize,
+  );
+};
+placementBox.onlostpointercapture = () => {
+  placementDrag = null;
+};
+placementBox.onkeydown = (e) => {
+  const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!delta) return;
+  e.preventDefault();
+  changePlacement(placement.rect, ...delta, e.target === $("placement-size"));
+};
+
+function previewSeal() {
+  const img = $("seal-image");
+  startPlacement(img.src, img.naturalWidth / img.naturalHeight, { seal_id: sealId });
+}
 $("seal-file").onchange = (e) =>
   action(async () => {
     const file = e.target.files[0];
     sealId = null;
-    $("place-seal").disabled = true;
-    $("seal-image").hidden = true;
+    placement = null;
+    $("placement").hidden = $("place-seal").disabled = $("seal-image").hidden = true;
     if (!file) return;
     if (file.size > 8 * 1024 * 1024) throw new Error(t("err.large", { mb: 8 }));
     const result = await uploadBytes("/api/seal?doc=" + info.doc_id, file, file.type);
     if (modal !== "mark") return;
     sealId = result.id;
     $("seal-image").src = "data:image/png;base64," + result.png;
-    $("seal-image").hidden = false;
+    await $("seal-image").decode();
+    if (modal !== "mark") return;
     $("place-seal").disabled = false;
+    previewSeal();
   });
-function putMark(payload) {
-  return action(async () => {
-    const f = selectedField();
-    info = await post("stamp", { id: f.id, ...payload });
+$("place-seal").onclick = previewSeal;
+$("confirm-mark").onclick = () =>
+  action(async () => {
+    const { f, rect, payload } = placement;
+    info = await post("stamp", { id: f.id, display_rect: rect, ...payload });
     $("dialog").close();
     listFields(f.id);
     refreshImages(f.page);
+    fieldElement(f.id)?.scrollIntoView({ block: "nearest" });
     setStatus(t("ui.applied"));
   });
-}
-$("place-seal").onclick = () => putMark({ seal_id: sealId });
 
 const canvas = $("signature");
 let strokes = [],
   pen = null,
   keyPoint = [44, 100],
   keyDraw = false;
+function drawStrokes(ctx) {
+  // Same cubic control points and two-unit pen width as stamp.signature_path.
+  const points = [];
+  for (const line of strokes) {
+    ctx.beginPath();
+    ctx.moveTo(...line[0]);
+    points.push(line[0]);
+    for (let i = 1; i < line.length; i++) {
+      const a = line[i - 1],
+        b = line[i],
+        prev = line[Math.max(0, i - 2)],
+        next = line[Math.min(line.length - 1, i + 1)];
+      const c = a.map((v, j) => v + (b[j] - prev[j]) / 6),
+        d = b.map((v, j) => v - (next[j] - a[j]) / 6);
+      ctx.bezierCurveTo(...c, ...d, ...b);
+      points.push(c, d, b);
+    }
+    if (line.length === 1) ctx.lineTo(line[0][0] + 0.01, line[0][1] + 0.01);
+    ctx.stroke();
+  }
+  return points;
+}
 function paintPen() {
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.lineWidth = 2;
   ctx.lineCap = ctx.lineJoin = "round";
   ctx.strokeStyle = "#2d2926";
-  for (const line of strokes) {
-    ctx.beginPath();
-    ctx.moveTo(...line[0]);
-    for (const point of line.slice(1)) ctx.lineTo(...point);
-    if (line.length === 1) ctx.lineTo(line[0][0] + 0.01, line[0][1] + 0.01);
-    ctx.stroke();
-  }
+  drawStrokes(ctx);
   if (document.activeElement === canvas) {
     ctx.strokeStyle = "#814000";
     ctx.strokeRect(keyPoint[0] - 4, keyPoint[1] - 4, 8, 8);
   }
   $("place-pen").disabled = !strokes.length;
 }
+function invalidatePenPreview() {
+  if (placement?.payload.strokes) {
+    placement = null;
+    $("placement").hidden = true;
+  }
+}
 function resetPen() {
+  invalidatePenPreview();
   strokes = [];
   pen = null;
   keyPoint = [44, 100];
@@ -1656,6 +1879,7 @@ function penPoint(e) {
 }
 canvas.onpointerdown = (e) => {
   if (pen !== null || e.button !== 0) return;
+  invalidatePenPreview();
   pen = e.pointerId;
   canvas.setPointerCapture(pen);
   strokes.push([penPoint(e)]);
@@ -1681,12 +1905,30 @@ canvas.onkeydown = (e) => {
     keyPoint = keyPoint.map((v, i) => Math.max(0, Math.min(i ? 200 : 600, v + delta[i] * step)));
     if (keyDraw) strokes.at(-1).push([...keyPoint]);
   } else return;
+  invalidatePenPreview();
   e.preventDefault();
   $("pen-feedback").textContent = t(keyDraw ? "ui.penDown" : "ui.penUp", { x: keyPoint[0], y: keyPoint[1] });
   paintPen();
 };
 $("clear-pen").onclick = resetPen;
-$("place-pen").onclick = () => putMark({ strokes });
+$("place-pen").onclick = () => {
+  const art = document.createElement("canvas");
+  const ctx = art.getContext("2d");
+  const points = drawStrokes(ctx);
+  const xs = points.map((p) => p[0]),
+    ys = points.map((p) => p[1]);
+  const x = Math.min(...xs) - 1,
+    y = Math.min(...ys) - 1;
+  const w = Math.max(...xs) + 1 - x,
+    h = Math.max(...ys) + 1 - y;
+  art.width = Math.ceil(w);
+  art.height = Math.ceil(h);
+  ctx.translate(-x, -y);
+  ctx.lineWidth = 2;
+  ctx.lineCap = ctx.lineJoin = "round";
+  drawStrokes(ctx);
+  startPlacement(art.toDataURL(), w / h, { strokes: structuredClone(strokes) });
+};
 
 const profileLabels = [
   "name",
@@ -1981,7 +2223,7 @@ document.addEventListener("keydown", (e) => {
 function translateExtra() {
   editorPrompt();
   if (!$("entry-error").hidden) $("entry-error").textContent = t("ui.badFormat");
-  $("dialog-lang").textContent = lang === "ko" ? "English" : "한국어";
+
   if (modal) $("dialog-title").textContent = t("ui." + titles[modal]);
   if (modal === "palette") renderCommands();
   if (modal === "profile") showProfile();

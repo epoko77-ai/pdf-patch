@@ -126,7 +126,7 @@ def signature_path(strokes: list, *, width: float = 2.) -> SignaturePath:
     return SignaturePath(paths, width, bounds)
 
 
-def _place_stencil(doc: pymupdf.Document, page: pymupdf.Page, seal: Image.Image, unit: pymupdf.Matrix) -> None:
+def _place_stencil(doc: pymupdf.Document, page: pymupdf.Page, seal: Image.Image, unit: pymupdf.Matrix) -> int:
     """Paint a one-ink seal as a stencil mask in its ink colour.
 
     A soft-masked (/SMask) image makes renderers composite the whole page through a transparency group, which
@@ -154,6 +154,7 @@ def _place_stencil(doc: pymupdf.Document, page: pymupdf.Page, seal: Image.Image,
     if not n:
         raise RuntimeError("unexpected stamp content stream")
     doc.update_stream(content, colored)
+    return xref
 
 
 def _fit(bounds: pymupdf.Rect, target: pymupdf.Rect) -> pymupdf.Matrix:
@@ -296,47 +297,59 @@ def _output(src: Path, dst: Path):
 def place_stamp(src: str | Path, dst: str | Path, artwork: Image.Image | SignaturePath, *,
                 page: int = 1, rect=None, field_id: str | None = None, ocr: bool = False) -> dict:
     """Fit a prepared RGBA seal or pen path upright in an unrotated field rectangle."""
+    with _output(Path(src), Path(dst)) as doc:
+        report, entry = stamp_document(doc, artwork, page=page, rect=rect, field_id=field_id, ocr=ocr)
+        overlay.write_raster_log(doc, [entry])
+    return report
+
+
+def stamp_document(doc: pymupdf.Document, artwork: Image.Image | SignaturePath, *, page: int = 1,
+                   rect=None, field_id: str | None = None, ocr: bool = False,
+                   applicant_stencils: set[int] | None = None) -> tuple[dict, dict]:
+    """Paint one mark and return its report and pending provenance entry."""
     if rect is not None and field_id is not None:
         raise ValueError("select one signature field or supply a rectangle")
-    with _output(Path(src), Path(dst)) as doc:
-        if not 1 <= page <= len(doc):
-            raise ValueError("page number outside document")
-        pg = doc[page - 1]
-        if rect is None:
-            rect = _sign_field(pg, detect_fields(doc, page - 1, ocr=ocr), field_id, ocr=ocr).rect
-        field = pymupdf.Rect(rect)
-        if not all(math.isfinite(v) for v in field) or field.is_empty or not page_box(pg).contains(field):
-            raise ValueError("invalid stamp rectangle")
-        display = rect_to_displayed(pg, field)
-        if isinstance(artwork, Image.Image):
-            if artwork.mode != "RGBA" or artwork.getchannel("A").getbbox() is None:
-                raise ValueError("expected transparent seal")
-            bounds = pymupdf.Rect(0, 0, *artwork.size)
-        else:
-            bounds = artwork.bounds
-        fitted = _fit(bounds, display)
-        target = bounds * fitted
-        unit = pymupdf.Matrix(target.width, 0, 0, target.height, target.x0, target.y0) * pg.derotation_matrix
-        drawings = placements(pg)
-        info = inspector.classify_region(doc, pg, field, plc=drawings)
-        entry = provenance.log_entry(page=page, rect=field, mode="stamp")
-        opaque_scan = (info.route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER)
-                       and info.top_image is not None and not info.top_image.smask)
-        if opaque_scan or is_scanned(pg):
-            layers = _scan_layers(doc, drawings, target * pg.derotation_matrix)
-            raster = (_scan_signature(artwork, target, max(max(p.dpi) for p in layers))
-                      if isinstance(artwork, SignaturePath) else artwork)
-            for p in layers:
-                _composite(doc, pg, raster, unit, p, field, entry)
-            route = "raster"
-        elif isinstance(artwork, SignaturePath):
-            _draw(pg, artwork, fitted * pg.derotation_matrix)
-            route = "vector"
-        else:
-            _place_stencil(doc, pg, artwork, unit)
-            route = "image"
-        overlay.write_raster_log(doc, [entry])
-    return {"page": page, "rect": list(field), "mode": route}
+    if not 1 <= page <= len(doc):
+        raise ValueError("page number outside document")
+    pg = doc[page - 1]
+    if rect is None:
+        rect = _sign_field(pg, detect_fields(doc, page - 1, ocr=ocr), field_id, ocr=ocr).rect
+    field = pymupdf.Rect(rect)
+    if not all(math.isfinite(v) for v in field) or field.is_empty or not page_box(pg).contains(field):
+        raise ValueError("invalid stamp rectangle")
+    display = rect_to_displayed(pg, field)
+    if isinstance(artwork, Image.Image):
+        if artwork.mode != "RGBA" or artwork.getchannel("A").getbbox() is None:
+            raise ValueError("expected transparent seal")
+        bounds = pymupdf.Rect(0, 0, *artwork.size)
+    else:
+        bounds = artwork.bounds
+    fitted = _fit(bounds, display)
+    target = bounds * fitted
+    unit = pymupdf.Matrix(target.width, 0, 0, target.height, target.x0, target.y0) * pg.derotation_matrix
+    drawings = placements(pg)
+    if applicant_stencils:
+        drawings = [p for p in drawings if p.xref not in applicant_stencils]
+    info = inspector.classify_region(doc, pg, field, plc=drawings)
+    entry = provenance.log_entry(page=page, rect=field, mode="stamp")
+    opaque_scan = (info.route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER)
+                   and info.top_image is not None and not info.top_image.smask)
+    if opaque_scan or is_scanned(pg):
+        layers = _scan_layers(doc, drawings, target * pg.derotation_matrix)
+        raster = (_scan_signature(artwork, target, max(max(p.dpi) for p in layers))
+                  if isinstance(artwork, SignaturePath) else artwork)
+        for p in layers:
+            _composite(doc, pg, raster, unit, p, field, entry)
+        route = "raster"
+    elif isinstance(artwork, SignaturePath):
+        _draw(pg, artwork, fitted * pg.derotation_matrix)
+        route = "vector"
+    else:
+        xref = _place_stencil(doc, pg, artwork, unit)
+        if applicant_stencils is not None:
+            applicant_stencils.add(xref)
+        route = "image"
+    return {"page": page, "rect": list(field), "mode": route}, entry
 
 
 def add_parser(sub) -> None:

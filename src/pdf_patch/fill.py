@@ -625,66 +625,74 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
     An empty value with erase = erase only. Per-field overrides use displayed points for
     size_delta, dx and dy, plus align, font_class and ink_darkness (0–100 percent)."""
     with overlay.open_copy(src, dst) as doc:
-        if fields is None:
-            fields = [f for pno in range(doc.page_count) for f in detect_fields(doc, pno, ocr=ocr)]
-        erase = set(erase or ())
-        for k in erase:
-            values.setdefault(k, "")
-        pairs = match_values(fields, values)
-        erase_ids = {f.id for (f, _), k in zip(pairs, values) if k in erase or f.id in erase}
-        report, log = [], []
-        caches: dict[int, dict] = {}
-        page_images: dict[int, list[Placement]] = {}
-        # Reuse one CJK subset per page across the searchable copies of raster
-        # entries. Only glyphs actually requested on that page go in the subset.
-        cjk_chars: dict[int, set[str]] = {}
-        for f, text in pairs:
-            if f.kind != "checkbox" and not text.isascii():
-                cjk_chars.setdefault(f.page, set()).update(text)
-        hidden_fonts: dict[int, pymupdf.Font] = {}
-        last_on_page = {f.page: i for i, (f, _) in enumerate(pairs)}
-        for i, (f, text) in enumerate(pairs):
-            page = doc[f.page - 1]
-            adjust = (overrides or {}).get(f.id, {})
-            if adjust:
-                st = f.style | adjust
-                if st.get("font_class") != f.style.get("font_class"):
-                    st["font_name"] = ""
-                f = replace(f, style=st)
-            st = f.style
-            font_file, exact = fonts.resolve(st.get("font_name", ""), st.get("font_class", "serif"))
-            if is_scanned(page):
-                if f.page not in page_images:
-                    if f.page in cjk_chars:
-                        # Finish fontTools' large temporary allocation before decoding the scan.
-                        hidden_fonts[f.page] = fonts.subset_font("korea", "".join(sorted(cjk_chars.pop(f.page))))
-                    page_images[f.page] = placements(page)  # resolves xrefs by hashing decoded images
-                res = write_raster(doc, page, f, text, font_file, caches.setdefault(f.page, {}),
-                                   erase=f.id in erase_ids, page_images=page_images[f.page],
-                                   hidden_font=hidden_fonts.get(f.page))
-            elif not text.strip():
-                res = {"skipped": "erase on born-digital pages: use `pdf-patch edit`"}
-            else:
-                res = write_vector(page, f, text, font_file)
-            report.append({"field": f.id, "label": f.label, "kind": f.kind, "font": os.path.basename(font_file), "font_exact": exact, **res})
-            log.append(provenance.log_entry(page=f.page, rect=f.rect, mode="erase+fill" if f.id in erase_ids else "fill"))
-            selections = [pymupdf.Rect(f.rect)]
-            if st.get("dx") or st.get("dy"):
-                dx, dy = st.get("dx", 0), st.get("dy", 0)
-                selections.append(rect_from_displayed(page, rect_to_displayed(page, f.rect) + (dx, dy, dx, dy)))
-            log[-1]["selections"] = selections
-            if i == last_on_page[f.page] and f.page in caches:
-                cache = caches.pop(f.page)
-                del page_images[f.page]
-                hidden_fonts.pop(f.page, None)
-                # Clone shared parents before re-pointing their masks. Drop each
-                # decoded image as soon as its last edit has been encoded.
-                for xref in sorted(cache, key=lambda x: cache[x]["is_mask"]):
-                    entry = cache.pop(xref)
-                    if entry.get("dirty"):
-                        dest, _ = overlay.reencode_for_page(doc, page, xref, entry["pixels"], patches=entry["patches"])
-                        overlay.log_image_changes(doc, dest, entry["placement"], [e for e in log if e["page"] == f.page])
-                    del entry
+        report, log = fill_document(doc, values, fields, erase, ocr=ocr, overrides=overrides)
         overlay.write_raster_log(doc, log)
         overlay.save_incremental(doc)
     return report
+
+
+def fill_document(doc: pymupdf.Document, values: dict[str, str], fields: list[Field] | None = None,
+                  erase: set[str] | None = None, *, ocr: bool = False,
+                  overrides: dict[str, dict] | None = None) -> tuple[list[dict], list[dict]]:
+    """Paint ordered entries and return their report and pending provenance entries."""
+    if fields is None:
+        fields = [f for pno in range(doc.page_count) for f in detect_fields(doc, pno, ocr=ocr)]
+    erase = set(erase or ())
+    for k in erase:
+        values.setdefault(k, "")
+    pairs = match_values(fields, values)
+    erase_ids = {f.id for (f, _), k in zip(pairs, values) if k in erase or f.id in erase}
+    report, log = [], []
+    caches: dict[int, dict] = {}
+    page_images: dict[int, list[Placement]] = {}
+    # Reuse one CJK subset per page across the searchable copies of raster
+    # entries. Only glyphs actually requested on that page go in the subset.
+    cjk_chars: dict[int, set[str]] = {}
+    for f, text in pairs:
+        if f.kind != "checkbox" and not text.isascii():
+            cjk_chars.setdefault(f.page, set()).update(text)
+    hidden_fonts: dict[int, pymupdf.Font] = {}
+    last_on_page = {f.page: i for i, (f, _) in enumerate(pairs)}
+    for i, (f, text) in enumerate(pairs):
+        page = doc[f.page - 1]
+        adjust = (overrides or {}).get(f.id, {})
+        if adjust:
+            st = f.style | adjust
+            if st.get("font_class") != f.style.get("font_class"):
+                st["font_name"] = ""
+            f = replace(f, style=st)
+        st = f.style
+        font_file, exact = fonts.resolve(st.get("font_name", ""), st.get("font_class", "serif"))
+        if is_scanned(page):
+            if f.page not in page_images:
+                if f.page in cjk_chars:
+                    # Finish fontTools' large temporary allocation before decoding the scan.
+                    hidden_fonts[f.page] = fonts.subset_font("korea", "".join(sorted(cjk_chars.pop(f.page))))
+                page_images[f.page] = placements(page)  # resolves xrefs by hashing decoded images
+            res = write_raster(doc, page, f, text, font_file, caches.setdefault(f.page, {}),
+                               erase=f.id in erase_ids, page_images=page_images[f.page],
+                               hidden_font=hidden_fonts.get(f.page))
+        elif not text.strip():
+            res = {"skipped": "erase on born-digital pages: use `pdf-patch edit`"}
+        else:
+            res = write_vector(page, f, text, font_file)
+        report.append({"field": f.id, "label": f.label, "kind": f.kind, "font": os.path.basename(font_file), "font_exact": exact, **res})
+        log.append(provenance.log_entry(page=f.page, rect=f.rect, mode="erase+fill" if f.id in erase_ids else "fill"))
+        selections = [pymupdf.Rect(f.rect)]
+        if st.get("dx") or st.get("dy"):
+            dx, dy = st.get("dx", 0), st.get("dy", 0)
+            selections.append(rect_from_displayed(page, rect_to_displayed(page, f.rect) + (dx, dy, dx, dy)))
+        log[-1]["selections"] = selections
+        if i == last_on_page[f.page] and f.page in caches:
+            cache = caches.pop(f.page)
+            del page_images[f.page]
+            hidden_fonts.pop(f.page, None)
+            # Clone shared parents before re-pointing their masks. Drop each
+            # decoded image as soon as its last edit has been encoded.
+            for xref in sorted(cache, key=lambda x: cache[x]["is_mask"]):
+                entry = cache.pop(xref)
+                if entry.get("dirty"):
+                    dest, _ = overlay.reencode_for_page(doc, page, xref, entry["pixels"], patches=entry["patches"])
+                    overlay.log_image_changes(doc, dest, entry["placement"], [e for e in log if e["page"] == f.page])
+                del entry
+    return report, log
