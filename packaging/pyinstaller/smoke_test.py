@@ -2,13 +2,14 @@
 
 Checks:
 1. Required bundled assets (`ui.html`, Nanum fonts, `LICENSE`) are present in the bundle.
-2. `<exe> --help` and `<exe> ocr-models --json` (reporting OCR extra not bundled).
+2. Offline model checksums and OCR of two raster-only inputs (a small label and the pytest form).
 3. Runtime-generated native & scanned Korean form PDFs (via PyMuPDF in the runner's Python):
    - `<exe> inspect <native.pdf> --json`
    - `<exe> fields <native.pdf> -o fields.json`
    - `<exe> fill <native.pdf> -o filled.pdf --set ...` (text extracted, original bytes prefix, XMP log)
    - `<exe> edit <native.pdf> --page 1 --rect ... --text 2027 -o edited.pdf` (text replaced, prefix, XMP log)
    - `<exe> fields <scan.pdf>` + `<exe> fill <scan.pdf> --erase ... --set ...` (scanned raster + hidden text + prefix)
+   - Create a policy, fill a permitted field and verify the resulting PDF.
 4. `<exe> ui --no-browser`:
    - Starts and prints a localhost URL with per-run token
    - Serves `/` with token (200 HTML) and `/api/info` with token (200 JSON, loaded=False)
@@ -21,6 +22,7 @@ Checks:
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import queue
@@ -33,17 +35,25 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pymupdf
+from PIL import Image, ImageDraw, ImageFont
 
 URL_RE = re.compile(r"(http://127\.0\.0\.1:\d+/\?t=[A-Za-z0-9_-]+)")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _run_cmd(cmd: list[str], *, timeout: int = 90) -> subprocess.CompletedProcess[str]:
+def _run_cmd(cmd: list[str], *, timeout: int = 90, model_dir: Path | None = None,
+             expected_code: int = 0) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    env.pop("PDF_PATCH_OCR_MODELS", None)
+    if model_dir is not None:
+        env["PDF_PATCH_OCR_MODELS"] = str(model_dir)
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -54,16 +64,16 @@ def _run_cmd(cmd: list[str], *, timeout: int = 90) -> subprocess.CompletedProces
         check=False,
         env=env,
     )
-    if proc.returncode != 0:
+    if proc.returncode != expected_code:
         raise AssertionError(
-            f"command failed (exit {proc.returncode}): {cmd}\n"
+            f"command returned {proc.returncode} (expected {expected_code}): {cmd}\n"
             f"--- stdout ---\n{proc.stdout}\n"
             f"--- stderr ---\n{proc.stderr}"
         )
     return proc
 
 
-def _check_assets(exe: Path) -> Path:
+def check_assets(exe: Path) -> Path:
     bundle_dir = exe.parent
     candidates = [bundle_dir / "_internal" / "pdf_patch", bundle_dir / "pdf_patch"]
     pkg_dir = next((p for p in candidates if (p / "ui.html").is_file()), None)
@@ -76,22 +86,109 @@ def _check_assets(exe: Path) -> Path:
     license_ok = any((d / "LICENSE").is_file() for d in (bundle_dir, bundle_dir / "_internal"))
     if not license_ok:
         raise AssertionError(f"LICENSE file not found under {bundle_dir}")
+    if sys.platform == "win32":
+        internal = pkg_dir.parent
+        for dll in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+            if not (internal / dll).is_file():
+                raise AssertionError(f"missing app-local x64 runtime: {dll}")
+        capi = internal / "onnxruntime" / "capi"
+        if not list(capi.glob("onnxruntime_pybind11_state*.pyd")) or not list(capi.glob("onnxruntime*.dll")):
+            raise AssertionError(f"missing ONNX Runtime Python extension or DLLs under {capi}")
     print(f"[ok] bundled assets verified in {pkg_dir}")
     return pkg_dir
 
 
-def _check_help_and_ocr_status(cmd_prefix: list[str]) -> None:
+def _check_help(cmd_prefix: list[str]) -> None:
+    start = time.perf_counter()
     proc = _run_cmd([*cmd_prefix, "--help"], timeout=45)
     for subcmd in ("fields", "fill", "edit", "ui"):
         if subcmd not in proc.stdout:
             raise AssertionError(f"--help output missing {subcmd!r}: {proc.stdout!r}")
-    print("[ok] --help passed")
+    print(f"[ok] --help passed ({time.perf_counter() - start:.3f}s from process launch)")
 
-    ocr_proc = _run_cmd([*cmd_prefix, "ocr-models", "--json"], timeout=45)
-    ocr_info = json.loads(ocr_proc.stdout)
-    if ocr_info.get("installed") is not False:
-        raise AssertionError(f"expected core bundle without OCR extra, got {ocr_info!r}")
-    print("[ok] ocr-models --json confirmed OCR extra is excluded")
+
+@contextmanager
+def _offline_commands(exe: Path) -> Iterator[list[str]]:
+    """Block outbound traffic from the actual executable, including native libraries."""
+    if sys.platform == "darwin":
+        yield ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", str(exe)]
+    elif sys.platform == "win32":
+        # A rule can be created successfully even when the active firewall is off.
+        _run_cmd(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", """
+            $ErrorActionPreference = 'Stop'
+            foreach ($network in Get-NetConnectionProfile) {
+                $profile = $network.NetworkCategory.ToString().Replace('DomainAuthenticated', 'Domain')
+                if ((Get-NetFirewallProfile -PolicyStore ActiveStore -Name $profile).Enabled -ne 'True') {
+                    throw "The $profile firewall profile must be enabled for the offline test."
+                }
+            }
+        """])
+        rule = f"name=pdf-patch-smoke-{uuid.uuid4()}"
+        firewall = ["netsh", "advfirewall", "firewall"]
+        _run_cmd([*firewall, "add", "rule", rule, "dir=out", "action=block", "profile=any", f"program={exe}"])
+        try:
+            yield [str(exe)]
+        finally:
+            _run_cmd([*firewall, "delete", "rule", rule])
+    else:
+        raise RuntimeError(f"No offline smoke-test sandbox configured for {sys.platform}")
+
+
+def _make_label_image_pdf(path: Path, font_path: Path) -> None:
+    """Wrap a 480 × 128 pixel Korean label and its empty cell in an image-only PDF."""
+    image = Image.new("L", (480, 128), 255)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((18, 22, 460, 106), outline=0, width=2)
+    draw.line((160, 22, 160, 106), fill=0, width=2)
+    draw.text((90, 64), "성명", font=ImageFont.truetype(str(font_path), 35), fill=0, anchor="mm")
+    png = io.BytesIO()
+    image.save(png, format="PNG")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=180, height=48)
+        page.insert_image(page.rect, stream=png.getvalue())
+        doc.save(path)
+
+
+def check_offline_ocr(exe: Path, pkg_dir: Path, scan: Path, work: Path) -> dict[str, float]:
+    """Check the shipped models and time first-page detection in fresh processes."""
+    model_dir = pkg_dir.parent / "rapidocr" / "models"
+    tiny = work / "tiny-label.pdf"
+    _make_label_image_pdf(tiny, pkg_dir / "assets/fonts/NanumMyeongjo-Regular.ttf")
+    timings = {}
+    with _offline_commands(exe) as cmd:
+        status = json.loads(_run_cmd([*cmd, "ocr-models", "--json"]).stdout)
+        models = status.get("models", [])
+        if not (status["installed"] and status["ready"] and sorted(m["role"] for m in models) == ["det", "rec"]
+                and all(m["sha256_ok"] is True for m in models)):
+            raise AssertionError(f"Expected two SHA-256-verified models inside the bundle: {status!r}")
+        if {Path(m["path"]).resolve() for m in models} != set(model_dir.glob("*.onnx")):
+            raise AssertionError(f"Expected only the bundled ONNX models in {model_dir}: {models!r}")
+        print(f"[ok] two bundled models verified ({sum(m['size'] for m in models):,} bytes)")
+        with tempfile.TemporaryDirectory(dir=work) as empty:
+            missing = _run_cmd([*cmd, "ocr-models", "--fetch", "--json"], model_dir=Path(empty), expected_code=1)
+        if "Re-extract" not in missing.stderr:
+            raise AssertionError(f"Missing models should direct users to restore the archive: {missing.stderr}")
+        for pdf in (tiny, scan):
+            with pymupdf.open(pdf) as doc:
+                if doc[0].get_text("words") or not doc[0].get_image_info():
+                    raise AssertionError(f"Expected a scan without a text layer: {pdf}")
+        for name, pdf, use_ocr, expected in (
+            ("tiny_ocr", tiny, True, {"성명"}),
+            ("form_without_ocr", scan, False, set()),
+            ("form_with_ocr", scan, True, {"성명", "생년월일"}),
+        ):
+            out = work / f"{name}.json"
+            args = ["fields", str(pdf), "--page", "1", "-o", str(out)]
+            if use_ocr:
+                args.append("--ocr")
+            start = time.perf_counter()
+            _run_cmd([*cmd, *args], timeout=180)
+            timings[name] = round(time.perf_counter() - start, 3)
+            labels = {f["label"] for f in json.loads(out.read_text(encoding="utf-8"))}
+            if not labels or not expected.issubset(labels) or (not use_ocr and "성명" in labels):
+                raise AssertionError(f"{name}: unexpected field labels {labels!r}")
+            print(f"[ok] {name}: {sorted(labels)} ({timings[name]:.3f}s from process launch)")
+    return timings
 
 
 def _make_smoke_pdfs(tmpdir: Path, font_path: Path) -> tuple[Path, Path, list[float]]:
@@ -233,6 +330,15 @@ def _check_cli_end_to_end(cmd_prefix: list[str], tmpdir: Path, native_pdf: Path,
         label="cli fill (native)",
     )
     print("[ok] fill (native) verified text + incremental prefix + XMP log")
+
+    policy_pdf = tmpdir / "policy.pdf"
+    submission = tmpdir / "submission.pdf"
+    _run_cmd([*cmd_prefix, "policy", "create", str(native_pdf), "--detect", "-o", str(policy_pdf)])
+    _run_cmd([*cmd_prefix, "fill", str(policy_pdf), "--set", "성명=홍길동", "-o", str(submission)])
+    verified = json.loads(_run_cmd([*cmd_prefix, "verify", str(submission), "--json"]).stdout)
+    if verified.get("ok") is not True or verified.get("status") != "pass":
+        raise AssertionError(f"policy submission failed verification: {verified!r}")
+    print("[ok] policy create + fill + verify")
 
     # 4. edit (native single-line replacement)
     edited_pdf = tmpdir / "edited-native.pdf"
@@ -453,13 +559,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"executable not found: {exe}", file=sys.stderr)
         return 2
 
-    pkg_dir = _check_assets(exe)
     cmd_prefix = [str(exe)]
-    _check_help_and_ocr_status(cmd_prefix)
+    _check_help(cmd_prefix)
+    pkg_dir = check_assets(exe)
 
-    serif_font = pkg_dir / "assets" / "fonts" / "NanumMyeongjo-Regular.ttf"
     with tempfile.TemporaryDirectory(prefix="pdf-patch-smoke-") as td:
         tmpdir = Path(td)
+        generator = Path(__file__).resolve().parents[2] / "tools" / "make_forms.py"
+        _run_cmd([sys.executable, "-I", str(generator), str(tmpdir)])
+        check_offline_ocr(exe, pkg_dir, tmpdir / "form02-scan-jpeg300.pdf", tmpdir)
+        serif_font = pkg_dir / "assets/fonts/NanumMyeongjo-Regular.ttf"
         native_pdf, scan_pdf, edit_rect = _make_smoke_pdfs(tmpdir, serif_font)
         _check_cli_end_to_end(cmd_prefix, tmpdir, native_pdf, scan_pdf, edit_rect)
         _check_ui_server(cmd_prefix, native_pdf)

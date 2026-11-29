@@ -192,8 +192,9 @@ def model_status(model_dir: Path | str | None = None, *, verify_sha256: bool = T
         present = s.path.is_file() and s.path.stat().st_size > 0
         size = s.path.stat().st_size if present else 0
         sha_ok: bool | None = None
-        if present and verify_sha256 and s.sha256:
-            sha_ok = _sha256_file(s.path).lower() == s.sha256.lower()
+        if present and verify_sha256:
+            # A model without a published checksum cannot be verified, so it is never reported ready.
+            sha_ok = bool(s.sha256) and _sha256_file(s.path).lower() == s.sha256.lower()
         if not present or sha_ok is False:
             all_ok = False
         models.append(

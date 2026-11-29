@@ -7,8 +7,12 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 import pymupdf
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/pyinstaller"))
+from smoke_test import check_assets, check_offline_ocr
 
 app, out = sys.argv[1], sys.argv[2]
 exe = (glob.glob(os.path.join(app, "**", "pdf-patch.exe"), recursive=True) or glob.glob(os.path.join(app, "**", "pdf-patch"), recursive=True))[0]
@@ -51,6 +55,13 @@ subprocess.run([sys.executable, "-X", "utf8", "tools/make_forms.py", work], chec
 native, scan = os.path.join(work, "form01-native.pdf"), os.path.join(work, "form02-scan-jpeg300.pdf")
 
 run(["--help"])
+try:
+    executable = Path(exe).resolve()
+    ocr_times = check_offline_ocr(executable, check_assets(executable), Path(scan), Path(work))
+    results.append({"check": "offline Korean OCR on tiny label and scanned form p1", "ok": True, "seconds": ocr_times})
+except (AssertionError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+    check(False, f"offline Korean OCR: {exc}")
+
 p = run(["fields", scan, "-o", os.path.join(work, "필드.json"), "--preview", os.path.join(work, "미리보기.png")])
 check(os.path.exists(os.path.join(work, "미리보기.png")), "preview PNG written to a Korean path")
 fields = json.load(open(os.path.join(work, "필드.json"), encoding="utf-8"))

@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to verify"
-        default: "v0.1.0"
+        description: "Tag of the OCR-enabled release to verify"
+        required: true
+        type: string
 jobs:
   verify:
     runs-on: windows-latest
@@ -20,8 +21,9 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          gh release download "${{ inputs.tag }}" -p "*windows-x64.zip" -p "SHA256SUMS.txt" -D dl
+          gh release download "$env:RELEASE_TAG" -p "*windows-x64.zip" -p "SHA256SUMS.txt" -D dl
           $zip = Get-ChildItem dl -Filter *windows-x64.zip | Select-Object -First 1
           $line = Select-String -Path dl/SHA256SUMS.txt -SimpleMatch $zip.Name | Select-Object -First 1
           $want = $line.Line.Split(' ')[0].ToLower()
@@ -31,7 +33,9 @@ jobs:
           Expand-Archive $zip.FullName -DestinationPath app
       - name: End-to-end with the frozen executable
         shell: pwsh
-        run: python -X utf8 .github/scripts/verify_windows.py app verify-out
+        run: |
+          Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
+          python -X utf8 .github/scripts/verify_windows.py app verify-out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

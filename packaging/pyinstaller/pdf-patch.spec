@@ -1,7 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller one-folder spec for pdf-patch (core only, without optional OCR extra).
+"""PyInstaller one-folder spec for pdf-patch with offline Korean OCR.
 
 Build from the repository root:
+    python -m pip install ".[ocr]" pyinstaller
+    pdf-patch ocr-models --fetch
     pyinstaller --noconfirm --clean packaging/pyinstaller/pdf-patch.spec
 """
 
@@ -10,12 +12,26 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
+
+from pdf_patch.ocr import model_status
 
 SPEC_DIR = Path(SPECPATH).resolve()  # noqa: F821
 ROOT = SPEC_DIR.parents[1]
 PKG_DIR = ROOT / "src" / "pdf_patch"
 IS_MACOS = sys.platform == "darwin"
+
+# Resolve exactly the pair used by the installed RapidOCR release, including a build-time
+# PDF_PATCH_OCR_MODELS override. Frozen OCR resolves both beside rapidocr.__file__.
+ocr = model_status()
+if not (ocr["ready"] and sorted(m["role"] for m in ocr["models"]) == ["det", "rec"]
+        and all(m["sha256_ok"] is True for m in ocr["models"])):
+    raise SystemExit('Two SHA-256-verified OCR models are required. Install ".[ocr]" and run pdf-patch ocr-models --fetch.')
+model_files = [(model["path"], "rapidocr/models") for model in ocr["models"]]
+model_destinations = {"rapidocr/models/" + model["name"].lower() for model in ocr["models"]}
+# On RapidOCR 3.10.0 these two models total 22.33 MiB uncompressed. ONNX Runtime,
+# GEOS and other native dependencies add platform-specific size. Exclude unused models.
+
 
 _PYMUPDF_SKIP_PREFIXES = (
     "pymupdf.layout",
@@ -44,8 +60,6 @@ _EXCLUDED_BINARY_SUBPATHS = (
     "pymupdf/layout/",
     "pymupdf_layout/",
     "pymupdf4llm/",
-    "onnxruntime/",
-    "rapidocr/",
     "networkx/",
     "pypdfium2",
     "numpy/testing/",
@@ -108,8 +122,6 @@ _EXCLUDED_DATA_SUBPATHS = (
     "pymupdf/mupdf-devel/",
     "pymupdf_layout/",
     "pymupdf4llm/",
-    "onnxruntime/",
-    "rapidocr/",
     "networkx/",
     "pypdfium2",
     "_tcl_data/",
@@ -180,7 +192,7 @@ def _should_drop_binary(dest: str, src: str) -> bool:
 
 def _should_drop_data(dest: str, src: str) -> bool:
     d = _norm_path(dest)
-    if d.startswith("pdf_patch/") or d in ("license", "./license"):
+    if d.startswith("pdf_patch/") or d in model_destinations or d in ("license", "./license"):
         return False
     s = _norm_path(src)
     name = Path(d).name
@@ -192,12 +204,18 @@ def _should_drop_data(dest: str, src: str) -> bool:
 
 
 datas = [
+    *model_files,
+    *collect_data_files("rapidocr", excludes=["models/**"]),
+    *copy_metadata("rapidocr"),
+    *copy_metadata("onnxruntime"),
+    (str(PKG_DIR / "locales"), "pdf_patch/locales"),
     (str(PKG_DIR / "ui.html"), "pdf_patch"),
     (str(PKG_DIR / "assets" / "fonts"), "pdf_patch/assets/fonts"),
+    (str(PKG_DIR / "assets" / "samples"), "pdf_patch/assets/samples"),
     (str(ROOT / "LICENSE"), "."),
 ]
 
-binaries = [
+binaries = collect_dynamic_libs("onnxruntime") + [
     item
     for item in collect_dynamic_libs("pymupdf")
     if not Path(item[0]).name.lower().startswith(("_tgif.", "_features."))
@@ -205,9 +223,18 @@ binaries = [
 
 hiddenimports = [
     *collect_submodules("pdf_patch"),
+    # RapidOCR loads its public API and inference engine by module name.
+    "rapidocr",
+    "rapidocr.main",
+    "rapidocr.inference_engine.onnxruntime",
+    "onnxruntime",
+    *collect_submodules("onnxruntime.capi"),
     *collect_submodules("pymupdf", filter=_keep_pymupdf_submodule),
     *collect_submodules("fontTools.ttLib.tables"),
     *collect_submodules("fontTools.subset"),
+    # 내 정보 (OS keychain) and 여러 명 한 번에 (XLSX) ship in the desktop build.
+    *collect_submodules("keyring.backends"),
+    "openpyxl",
     "PIL._imagingft",
     "PIL.JpegImagePlugin",
     "PIL.Jpeg2KImagePlugin",
@@ -216,12 +243,10 @@ hiddenimports = [
     "PIL.BmpImagePlugin",
 ]
 
-# Optional OCR extra, PyMuPDF 2.x layout/LLM/ONNX stack, dev/GUI tools, unused Pillow codecs,
+# PyMuPDF 2.x layout/LLM stack, dev/GUI tools, unused Pillow codecs,
 # NumPy test/FFT/polynomial packages, unused fontTools compilers/pens, and unused stdlib modules.
 excludes = [
-    # Optional OCR extra & PyMuPDF 2.x ML/layout stack
-    "rapidocr",
-    "onnxruntime",
+    # PyMuPDF 2.x ML/layout stack
     "pymupdf.layout",
     "pymupdf_layout",
     "pymupdf4llm",
@@ -231,28 +256,6 @@ excludes = [
     "pymupdf._features",
     "pymupdf.show_features",
     "pymupdf.__main__",
-    "networkx",
-    "psutil",
-    "tabulate",
-    "yaml",
-    "_yaml",
-    "flatbuffers",
-    "protobuf",
-    "google",
-    "sympy",
-    "mpmath",
-    "coloredlogs",
-    "humanfriendly",
-    "pyclipper",
-    "shapely",
-    "omegaconf",
-    "colorlog",
-    "tqdm",
-    "requests",
-    "urllib3",
-    "certifi",
-    "charset_normalizer",
-    "idna",
     # Dev, test, scientific, and GUI toolkits
     "pypdfium2",
     "pypdfium2_raw",

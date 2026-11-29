@@ -11,8 +11,6 @@ import multiprocessing
 import os
 import sys
 
-from pdf_patch.cli import main
-
 
 def resolve_argv(argv: list[str]) -> list[str]:
     """Translate bare invocation or dropped PDF path to `ui` subcommand arguments."""
@@ -28,9 +26,21 @@ def resolve_argv(argv: list[str]) -> list[str]:
     return argv
 
 
+def _deny_model_download(event: str, _args: tuple) -> None:
+    """The source installer can download models. Repair a frozen install from its archive."""
+    if event == "urllib.Request":
+        raise SystemExit("OCR 모델을 복구하려면 배포 ZIP 파일의 압축을 다시 풀어 주세요.\n"
+                         "Bundled OCR models are missing or damaged. Re-extract the pdf-patch release archive.")
+
+
 def run(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    from pdf_patch.cli import main
+
     args = sys.argv[1:] if argv is None else argv
+    if "ocr-models" in args:
+        sys.addaudithook(_deny_model_download)
     return main(resolve_argv(args))
 
 
