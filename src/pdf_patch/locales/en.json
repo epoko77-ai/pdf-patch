@@ -738,5 +738,6 @@
   "review.scanPage": "  Page {page} ({route}): {layer} layer word(s) · {items} review item(s)",
   "review.scanSummary": "{file}: scanned {pages} page(s) · {items} review item(s) ({auto} high-confidence)",
   "review.scanWritten": "Saved review report → {path}",
-  "review.tablesWritten": "Exported {tables} table(s) ({cells} cell(s)) to CSV → {path}"
+  "review.tablesWritten": "Exported {tables} table(s) ({cells} cell(s)) to CSV → {path}",
+  "ui.reviewSample": "Open OCR error sample"
 }

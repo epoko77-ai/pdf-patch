@@ -27,7 +27,7 @@
 
 v0.3.0은 코드 서명 전 배포본이라 처음 열 때 운영체제 경고가 뜰 수 있습니다. ZIP의 체크섬은 릴리스의 `SHA256SUMS.txt`에서 확인하세요. [첫 실행 안내](docs/USER-GUIDE.md)
 
-**위 GIF는 현재 소스의 화면입니다.** 종이 위 직접 입력, 도장 배치 미리보기, 서식 설정·접수 검증 화면은 v0.3.0 이후에 추가됐습니다. 같은 화면을 열려면 이 저장소를 내려받은 뒤 Python 3.11 이상 환경에서 다음을 실행하고 **스캔 샘플 열기**를 누르세요.
+**위 GIF와 아래 화면은 현재 소스에서 사용할 수 있으며 v0.4.0에 포함될 예정입니다.** 종이 위 직접 입력, 도장 배치, 서식 설정·접수 검증, 머신리더블 검수를 지금 써 보려면 이 저장소를 내려받아 Python 3.11 이상 환경에서 다음을 실행하세요. 위임장 작성은 시작 화면의 **스캔 샘플 열기**에서 연습할 수 있습니다.
 
 ```sh
 python -m pip install .
@@ -106,16 +106,34 @@ pdf-patch ui
 
 </details>
 
-## 머신리더블 검수 (미리보기)
+## 머신리더블 검수
 
-**겉만 OCR된 PDF를, AI가 정확히 읽는 PDF로.** 화면에는 맞게 보이는데 복사하면 다른 글자가 나오거나 표의 열이 뒤섞일 때 쓰는 기능입니다. 현재 소스의 CLI에서 `pdf-patch review scan 신청서.pdf`로 검토할 곳을 찾고, `review apply`로 숨은 텍스트와 읽기 순서를 고칠 수 있습니다. `pdf-patch review export 신청서.pdf --tables 표.csv`는 좌표가 담긴 JSON과 셀별 CSV를 내보냅니다. 브라우저 검수 탭은 준비 중입니다.
+**화면은 그대로, 속 텍스트만 고칩니다.** 견본 공문의 수수료는 종이에 `10,000원`으로 찍혀 있지만 복사하면 숫자 0 자리에 영문 O가 들어간 `1O,000원`이 나옵니다. `pdf-patch sample review --open`으로 견본을 열고 **머신리더블 검수 → 검수 항목 찾기**를 누르세요. 검토 목록에서 금액을 고르면 인쇄된 글자를 300 dpi로 확대해 제안과 대조할 수 있습니다. [OCR 오류 견본 PDF](src/pdf_patch/assets/samples/ocr-review.pdf)
 
-Acrobat과 ABBYY FineReader에도 OCR 오류를 검토하는 기능이 있습니다. pdf-patch에서는 한글 행정 서식을 오프라인으로 검수하고, 고친 텍스트를 PDF 안에 저장할 수 있습니다. [도구별 기능 비교](docs/POSITIONING.md)
+목록에서 **Enter**는 제안 반영, **E**는 직접 수정, **X**는 현재 값 유지입니다. **J / K**로 다음·이전 항목을 보고, **A**로 자동 반영 기준을 통과한 제안만 한꺼번에 선택하거나 **U**로 마지막 선택을 되돌릴 수 있습니다.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/review-dark.png">
-  <img src="docs/images/ko/review-light.png" alt="머신리더블 검수 탭의 준비 중 안내. 검수 명령은 현재 소스의 CLI에서 사용한다">
+  <img src="docs/images/ko/review-light.png" alt="검토 목록에서 원래 금액 10,000원의 확대 이미지와 현재 OCR 텍스트 1O,000원을 대조하는 화면">
 </picture>
+
+**읽기 순서**에서는 번호가 붙은 블록을 끌거나 화살표로 옮깁니다. **표**에서는 교정한 금액이 어느 셀에 들어가는지 확인하세요. **교정 PDF 저장**을 누르면 검색·복사할 수 있는 텍스트가 바뀝니다. 좌표가 있는 JSON, 읽기 순서대로 정리한 TXT, 표 CSV도 내려받을 수 있습니다. [사용자 가이드](docs/USER-GUIDE.md#스캔-공문의-ocr-검수) · [도구별 기능 비교](docs/POSITIONING.md)
+
+<details>
+<summary>견본의 읽기 순서와 수수료 표 보기</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/review-order-dark.png">
+  <img src="docs/images/ko/review-order-light.png" alt="신청 방법과 수령 방법 두 단락의 번호를 확인하고 화살표로 순서를 바꾸는 화면">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/ko/review-table-dark.png">
+  <img src="docs/images/ko/review-table-light.png" alt="3행 3열로 인식한 수수료 표. 사본 발급 행의 금액이 10,000원으로 교정됐다">
+</picture>
+
+</details>
+
+실제 OCR PDF 10개에서 사람이 판독한 799건으로 자동 반영 기준을 평가했습니다. 기준을 통과한 **75건 중 75건**이 정답이었고, 기준 조정에서 빼 둔 문서에서도 **30건 중 30건**이 맞았습니다. 자체 제작한 한글 행정 문서 32쪽에서는 교정 후 공백 제외 글자 오류율이 **20.4%에서 0.4%로** 줄었습니다. [실제 문서 평가](https://github.com/epoko77-ai/pdf-patch/commit/e415da2c59c7aca485da629884f1667d3670fe5b) · [한글 견본 평가](https://github.com/epoko77-ai/pdf-patch/commit/a40e77f5955cc14ba24991fa2fd18212de582291)
 
 ## 여러 명 한 번에
 
@@ -142,7 +160,7 @@ pdf-patch fill mandate.pdf --set "p1-f01=한가람" -o filled.pdf
 | 실제 문서의 스캔 영역을 수정한 뒤 바깥 픽셀 비교 | **44/44회** 편집 영역 밖 디코딩 픽셀과 144 dpi 렌더 픽셀이 원본과 비트 단위로 일치. JPEG는 바뀐 압축 블록 경계를 기준으로 비교 | [편집 전후 비교](docs/DESIGN.md) |
 | 허용 범위 밖 변경, 숨은 글자 불일치 등을 다루는 접수 검증 회귀 시험 | **70/70개** 테스트 통과 | [검증 테스트](tests/test_verify_attacks.py) |
 | 배포한 Windows x64 실행 파일 | **v0.3.0에서 21개 항목 통과**. 한글 경로, 스캔 작성·정정, UI 열기·저장 등 | [v0.3.0 릴리스 노트](https://github.com/epoko77-ai/pdf-patch/releases/tag/v0.3.0) |
-| 머신리더블 검수, 자체 제작 한글 행정 문서 32쪽 | 공백 제외 글자 오류율 **20.4% → 0.4%**. **32/32쪽** 화면 픽셀 일치. 실제 문서의 자동 승인 기준은 조정 중 | [평가 기록](https://github.com/epoko77-ai/pdf-patch/commit/a40e77f5955cc14ba24991fa2fd18212de582291) |
+| 머신리더블 검수, 자체 제작 한글 행정 문서 32쪽 | 공백 제외 글자 오류율 **20.4% → 0.4%**. **32/32쪽**에서 교정 전후 화면 픽셀 일치 | [평가 기록](https://github.com/epoko77-ai/pdf-patch/commit/a40e77f5955cc14ba24991fa2fd18212de582291) |
 
 ## 자주 묻는 질문
 

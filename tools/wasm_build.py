@@ -65,7 +65,7 @@ def artifacts(download: bool) -> dict[str, Path]:
 def pack_python(path: Path) -> None:
     samples = PACKAGE / "assets/samples"
     sources = [*sorted(PACKAGE.glob("*.py")), *sorted((PACKAGE / "locales").glob("*.json")),
-               *(samples / name for name in ("__init__.py", "mandate.pdf", "mandate-scan.pdf", "sample-seal.jpg")),
+               *(samples / name for name in ("__init__.py", "mandate.pdf", "mandate-scan.pdf", "ocr-review.pdf", "sample-seal.jpg")),
                *sorted(p for p in (PACKAGE / "assets/fonts").iterdir()
                        if p.suffix in (".ttf", ".otf", ".xz", ".md", ".txt"))]
     with ZipFile(path, "w") as archive:

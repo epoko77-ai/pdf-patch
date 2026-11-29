@@ -738,5 +738,6 @@
   "review.scanPage": "  {page}쪽 ({route}): 기존 단어 {layer}개 · 검토 {items}건",
   "review.scanSummary": "{file}: {pages}쪽 점검 · 검토 항목 {items}건 (자동 반영 가능 {auto}건)",
   "review.scanWritten": "검토 보고서를 저장했습니다 → {path}",
-  "review.tablesWritten": "표 {tables}개 ({cells}셀)를 CSV로 저장했습니다 → {path}"
+  "review.tablesWritten": "표 {tables}개 ({cells}셀)를 CSV로 저장했습니다 → {path}",
+  "ui.reviewSample": "OCR 오류 견본 열기"
 }

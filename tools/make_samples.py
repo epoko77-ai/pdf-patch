@@ -1,10 +1,11 @@
-"""Generate the original 위임장 demo, its 300 dpi scan, and a fictional 견본 seal."""
+"""Generate the original 위임장, scan, seal photo and OCR review samples."""
 
 from __future__ import annotations
 
 import argparse
 import io
 from pathlib import Path
+import sys
 
 import cv2
 import numpy as np
@@ -12,6 +13,10 @@ import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
 from pdf_patch.fonts import subset_font
+
+# Isolated Python (-I) omits the script directory from the import path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from make_review_set import A4, DPI, K, PageCanvas, _degrade_scan, _rot_box_px, _write_ocr_layer
 
 ASSETS = Path(__file__).resolve().parents[1] / "src/pdf_patch/assets"
 FONT = ASSETS / "fonts/NanumMyeongjo-Regular.ttf"
@@ -92,11 +97,77 @@ def stamp_photo(dst: Path) -> None:
     Image.fromarray(rgb.clip(0, 255).astype("uint8")).save(dst, quality=88)
 
 
+def review_scan(dst: Path) -> None:
+    """Print a fictional notice, then distort only its invisible OCR transcription."""
+    cv = PageCanvas(DPI)
+    title = ImageFont.truetype(str(GOTHIC), 96)
+    subhead = ImageFont.truetype(str(GOTHIC), 58)
+    body = ImageFont.truetype(str(FONT), 52)
+    small = ImageFont.truetype(str(GOTHIC), 42)
+    left, right = 215, cv.W - 215
+    cv.put_line(left, 175, "가람기록관", subhead)
+    cv.put_right(right, 188, "문서번호 열람지원팀-17", small)
+    cv.draw.line((left, 275, right, 275), fill=255, width=6)
+    cv.put_line(left, 342, "기록 열람 수수료 안내", title)
+    cv.put_line(left, 515, "시행일   2026년 4월 1일", body)
+    cv.put_line(left, 627, "수신   기록 열람 신청인", body)
+    cv.draw.line((left, 754, right, 754), fill=255, width=3)
+    cv.put_line(left, 855, "제1조 (목적)", subhead)
+    cv.put_line(left, 970, "기록관은 소장 기록의 열람 절차와 수수료를 다음과 같이 정한다.", body)
+    cv.put_line(left, 1090, "신청 기간 중에는 방문 또는 우편으로 접수할 수 있다.", body)
+
+    # A producer read the right column first. The ink still reads left to right.
+    for x, heading, lines in (
+        (1310, "나. 수령 방법", ("접수증을 지참한다.", "열람실에서 사본을 받는다.")),
+        (left, "가. 신청 방법", ("열람신청서를 작성한다.", "접수 창구에 제출한다.")),
+    ):
+        cv.put_line(x, 1340, heading, subhead)
+        for y, line in zip((1460, 1570), lines):
+            cv.put_line(x, y, line, body)
+
+    cv.put_line(left, 1850, "별표 1. 수수료 기준", subhead)
+    cv.draw_table([left, 995, 1540, right], 1990, 165,
+                  [["항목", "기준", "금액"], ["원본 열람", "1회", "무료"],
+                   ["사본 발급", "1부", "10,000원"]], small, body, right_align_cols={2})
+    cv.put_line(left, 2590, "사본 발급 비용은 수령할 때 납부한다.", body)
+    cv.draw.line((left, 3080, right, 3080), fill=255, width=3)
+    cv.put_line(left, 3120, "OCR 오류 견본 · 검수 연습용 가상 공문", small)
+    cv.put_right(right, 3120, "1 / 1", small)
+
+    skew = 0.12
+    scan = _degrade_scan(cv.ink, seed=4701, skew=skew, blur=0.6, noise=1.0)
+    jpeg = io.BytesIO()
+    scan.save(jpeg, "JPEG", quality=70, dpi=(DPI, DPI))
+    substitutions = {"제1조": "제l조", "2026년": "2O26년", "10,000원": "1O,000원"}
+    offsets = {"시행일": (24, 15), "접수증을": (-24, 19), "납부한다.": (18, -17)}
+    words = []
+    for item in cv.words:
+        token = item["text"]
+        rect = pymupdf.Rect(_rot_box_px(item["bbox_px"], cv.W, cv.H, skew))
+        if token == "기간" and words[-1][-1] == "신청":
+            merged = pymupdf.Rect(words.pop()[:4]) | rect
+            words.append((*merged, "신청기간"))
+        elif token == "열람신청서를":
+            split = rect.x0 + rect.width * 2 / len(token)
+            words.extend([(rect.x0, rect.y0, split - 1, rect.y1, "열람"),
+                          (split + 1, rect.y0, rect.x1, rect.y1, "신청서를")])
+        else:
+            dx, dy = offsets.get(token, (0, 0))
+            words.append((*(rect + (dx, dy, dx, dy)), substitutions.get(token, token)))
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=A4[0], height=A4[1])
+        page.insert_image(page.rect, stream=jpeg.getvalue(), keep_proportion=False)
+        _write_ocr_layer(page, [(x0 * K, y0 * K, x1 * K, y1 * K, s) for x0, y0, x1, y1, s in words])
+        doc.set_metadata({"title": "OCR 오류 견본", "creator": "pdf-patch"})
+        doc.save(dst, deflate=True, garbage=4, no_new_id=True)
+
+
 def main(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     native_form(out / "mandate.pdf")
     scan_form(out / "mandate.pdf", out / "mandate-scan.pdf")
     stamp_photo(out / "sample-seal.jpg")
+    review_scan(out / "ocr-review.pdf")
 
 
 if __name__ == "__main__":

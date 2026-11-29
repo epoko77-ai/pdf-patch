@@ -8,7 +8,7 @@ import tempfile
 
 from ...i18n import tr
 
-SAMPLES = {"native": "mandate.pdf", "scan": "mandate-scan.pdf"}
+SAMPLES = {"native": "mandate.pdf", "scan": "mandate-scan.pdf", "review": "ocr-review.pdf"}
 SEAL = "sample-seal.jpg"
 
 

@@ -3,10 +3,12 @@
 Run .venv/bin/python -IB tools/make_readme_media.py from a checkout. WebKit loads the
 real app through the UI tests' in-memory HTTP transport. All PDF inputs come from
 the bundled demo forms. Temporary PDFs and unoptimized frames stay in a temp folder.
+Use --review-only to regenerate just the three review views in both languages and themes.
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
 import csv
 import json
@@ -162,13 +164,51 @@ STEPS = r"""
     }
     const press = (id, key) => el(id).dispatchEvent(new KeyboardEvent('keydown',
         {key, bubbles: true, cancelable: true}));
+    async function reviewViews() {
+        mode(4);
+        await wait(() => !el('machine').hidden && el('review-name').textContent === settings.reviewSample, 'review sample');
+        el('review-scan').click();
+        const select = el('review-select');
+        await wait(() => Array.from(select.options).some(o => o.textContent.includes('1O,000원')), 'review queue');
+        select.value = Array.from(select.options).find(o => o.textContent.includes('1O,000원')).value;
+        select.dispatchEvent(new Event('change'));
+        await wait(() => el('review-suggested').textContent === '10,000원' &&
+            el('review-crop').complete && el('review-crop').naturalWidth && el('review-image').naturalWidth, 'fee crop');
+        document.querySelector('.review-nav').scrollIntoView({block: 'start'});
+        await snap('review');
+        el('review-accept').click();
+        document.querySelector('[data-review-view="order"]').click();
+        const blocks = el('review-layout-data');
+        await wait(() => blocks.querySelectorAll('li').length && el('review-boxes').querySelector('span'), 'order blocks');
+        const rows = () => Array.from(blocks.querySelectorAll('li'));
+        const row = text => rows().find(li => li.textContent.includes(text));
+        // Move the fee schedule below the collection instructions using the UI arrows.
+        const moves = rows().indexOf(row('받는다.')) - rows().indexOf(row('별표'));
+        for (let i = 0; i < moves; i++) row('별표').querySelectorAll('button')[1].click();
+        const column = row('가. 신청 방법');
+        if (!column || rows().indexOf(row('별표')) !== rows().indexOf(row('받는다.')) + 1)
+            throw Error('Unexpected column order');
+        blocks.scrollTop += column.getBoundingClientRect().top - blocks.getBoundingClientRect().top;
+        document.querySelector('.review-nav').scrollIntoView({block: 'start'});
+        await snap('review-order');
+        document.querySelector('[data-review-view="tables"]').click();
+        await wait(() => blocks.querySelector('table')?.rows.length === 3 &&
+            blocks.querySelector('table').rows[2].cells[2]?.textContent === '10,000원', 'corrected fee table');
+        await snap('review-table');
+    }
     try {
-        await wait(() => el('sample-cover').naturalWidth && !el('start-view').hidden, 'start');
+        await wait(() => el('sample-cover').naturalWidth &&
+            (settings.reviewSample ? el('doc-name').textContent === settings.reviewSample : !el('start-view').hidden), 'start');
         el('language').value = settings.language;
         el('language').dispatchEvent(new Event('change'));
         if (document.documentElement.dataset.theme !== settings.theme) el('theme').click();
         await wait(() => document.documentElement.lang === settings.language &&
             document.documentElement.dataset.theme === settings.theme, 'language/theme');
+        if (settings.reviewSample) {
+            await reviewViews();
+            window.captureResult = 'ok';
+            return;
+        }
         await snap('start');
         el('scan-sample').click();
         await wait(() => !el('editor').hidden && document.querySelector('.page img')?.naturalWidth, 'scan');
@@ -229,9 +269,6 @@ STEPS = r"""
             window.scrollTo(0, 160);
             await snap(name);
         }
-        mode(4);
-        await wait(() => !el('machine').hidden, 'review tab');
-        await snap('review');
         window.captureResult = 'ok';
     } catch (err) {
         window.captureResult = String(err) + ' ' + err.stack;
@@ -278,7 +315,8 @@ def receipt_samples(folder: Path) -> dict[str, str]:
 def capture(runner: Path, folder: Path, settings: dict[str, str]) -> None:
     folder.mkdir()
     (folder / "steps.js").write_text("const settings = " + json.dumps(settings) + ";\n" + STEPS)
-    session = ui.Session(allow_ocr=False)
+    source = str(ASSETS / settings["reviewSample"]) if "reviewSample" in settings else None
+    session = ui.Session(source, allow_ocr=False)
     handler = ui.make_handler(session, TOKEN, PORT)
     url = f"http://127.0.0.1:{PORT}/?t={TOKEN}"
     try:
@@ -320,11 +358,9 @@ def save_png(image: Image.Image, path: Path) -> None:
 
 
 def export_capture(folder: Path, output: Path, theme: str) -> None:
-    for name in ("start", "fill", "seal", "design", "pass", "fail", "review"):
+    for name in ("start", "fill", "seal", "design", "pass", "fail"):
         with Image.open(folder / f"{name}.png") as image:
-            if name == "review":
-                image = image.crop((0, 0, image.width, 440))
-            elif name == "seal":
+            if name == "seal":
                 image = image.crop((241, 458, 879, 752))
             save_png(image, output / f"{name}-{theme}.png")
     # Two slider positions, each cropped to the same part of the comparison dialog.
@@ -380,6 +416,9 @@ def cli_examples(folder: Path, output: Path) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--review-only", action="store_true")
+    args = parser.parse_args()
     if sys.platform != "darwin":
         raise SystemExit("Regeneration uses macOS WebKit and the Xcode Command Line Tools.")
     with tempfile.TemporaryDirectory(prefix="pdf-patch-readme-") as temp:
@@ -390,16 +429,24 @@ def main() -> None:
                         "Cocoa", "-framework", "WebKit", source, "-o", runner], check=True)
         media = folder / "images"
         media.mkdir()
-        fixtures = receipt_samples(folder)
-        cli_examples(folder, media)
+        if not args.review_only:
+            fixtures = receipt_samples(folder)
+            cli_examples(folder, media)
         for language in ("ko", "en"):
             output = media / language
             output.mkdir()
             for theme in ("light", "dark"):
                 frames = folder / f"{language}-{theme}"
                 print(f"Capture {language} / {theme}", flush=True)
-                capture(runner, frames, {**fixtures, "language": language, "theme": theme})
-                export_capture(frames, output, theme)
+                settings = {"language": language, "theme": theme}
+                if not args.review_only:
+                    capture(runner, frames, {**settings, **fixtures})
+                    export_capture(frames, output, theme)
+                review = folder / f"review-{language}-{theme}"
+                capture(runner, review, {**settings, "reviewSample": samples.SAMPLES["review"]})
+                for name in ("review", "review-order", "review-table"):
+                    with Image.open(review / f"{name}.png") as image:
+                        save_png(image, output / f"{name}-{theme}.png")
         shutil.copytree(media, ROOT / "docs/images", dirs_exist_ok=True)
 
 

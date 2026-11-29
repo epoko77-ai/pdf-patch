@@ -51,6 +51,22 @@ For a browser-opened file, use **Edit recipe → Save recipe** to keep a separat
 
 Stop the server with Ctrl+C in its terminal to remove the session temporary files.
 
+## Review a scanned notice
+
+1. Run `pdf-patch sample review --open`, then choose **Machine-readable review → Scan for review items**. If the tab is already open, use **Open PDF** to load the downloaded sample. [Download the OCR error sample](../src/pdf_patch/assets/samples/ocr-review.pdf)
+2. Select `1O,000원` in the **Review queue**. The 300 dpi crop reads `10,000원`. Press **Enter** to accept the correction. Use **E** to type a correction, **X** to keep the current text, **J / K** for the next or previous item, and **U** to undo. **A** accepts all suggestions that meet the automatic acceptance rule. Compare the year (`2O26년`) and article number (`제l조`) with their crops, too.
+3. In **Reading order**, follow the numbered blocks. The left heading **가. 신청 방법** (how to apply) and its two lines come first, then the right heading **나. 수령 방법** (how to collect) and its two lines, then **별표** (fee schedule). Drag a block or use its up/down arrows to move it. If the proposed order already matches, choose **Use this order in the PDF**.
+4. In **Tables**, find the corrected fee in the bottom-right cell of the three-column table. Export the cells as CSV, the reading order as TXT, or the words and their coordinates as JSON.
+5. Choose **Save reviewed PDF**. Open `ocr-review.reviewed.pdf` and search for or copy `10,000원`. The page still looks like the original. The default review log records counts. Select **Correction record (includes text)** before saving to download a separate file with the old and new text.
+
+For CLI use, `pdf-patch sample review` prints the path to a private copy. From its directory, these commands save the queue, apply the three eligible corrections and extract the corrected table.
+
+```sh
+pdf-patch review scan ocr-review.pdf -o queue.json
+pdf-patch review apply ocr-review.pdf --corrections queue.json --accept high -o reviewed.pdf
+pdf-patch review export reviewed.pdf -o words.json --tables fees.csv
+```
+
 ## CLI fields, values and OCR
 
 ```bash

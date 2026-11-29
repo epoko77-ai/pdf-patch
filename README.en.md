@@ -27,7 +27,7 @@ The **browser edition** processes PDFs inside your browser and never uploads the
 
 The v0.3.0 binaries are unsigned and may trigger an operating system prompt on first launch. The release includes `SHA256SUMS.txt` for checking the archive. [First-run guide](docs/USER-GUIDE.en.md)
 
-**The walkthrough shows the current source version.** Its on-page editor, seal placement preview, form designer and receipt verification screens were added after v0.3.0. To try the screen shown here, run these commands from a checkout with Python 3.11 or later, then choose **Try a scanned sample**.
+**The screens shown here are available in the current source and will ship in v0.4.0.** To try the on-page editor, seal placement, form designer, receipt verification or machine-readable review, run these commands from a checkout with Python 3.11 or later. On the start screen, **Try a scanned sample** opens the practice power of attorney.
 
 ```sh
 python -m pip install .
@@ -106,16 +106,34 @@ In **Design a form**, choose the applicant fields, mark required entries, and re
 
 </details>
 
-## Machine-readable review (preview)
+## Machine-readable review
 
-**Help AI read what people see on the page.** A scan can look right while copied text has the wrong character or a table reads across the wrong columns. In the current source version, run `pdf-patch review scan form.pdf` to find passages to check. Use `review apply` to correct the hidden text and reading order. Run `pdf-patch review export form.pdf --tables cells.csv` for JSON with coordinates and a CSV of table cells. The browser review tab is still in development.
+**Correct the searchable text while keeping the printed page unchanged.** In the sample notice, the printed fee is `10,000원` (10,000 won). Copy it and you get `1O,000원`, with a capital O in place of zero. Run `pdf-patch sample review --open`, choose **Machine-readable review → Scan for review items**, and select the fee. Compare the 300 dpi crop with the current layer text and the suggestion. [Download the OCR error sample](src/pdf_patch/assets/samples/ocr-review.pdf)
 
-Acrobat and ABBYY FineReader also offer OCR correction. With pdf-patch you can review Korean administrative documents offline and save the corrected text inside the PDF itself. [Feature comparison](docs/POSITIONING.md)
+In the queue, **Enter** accepts the suggestion, **E** edits it and **X** keeps the current text. Use **J / K** for the next or previous item, **A** to accept all eligible suggestions and **U** to undo the last decision.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/review-dark.png">
-  <img src="docs/images/en/review-light.png" alt="Machine-readable review tab displaying Coming soon. The review commands are available in the current source CLI">
+  <img src="docs/images/en/review-light.png" alt="Review queue comparing the printed fee of 10,000 won with the OCR text that contains a capital O">
 </picture>
+
+In **Reading order**, drag a numbered block or use its arrows. In **Tables**, check which row and column contain the corrected fee. Choose **Save reviewed PDF** to make the correction searchable. You can also export JSON with coordinates, plain text in reading order, or table cells as CSV. [User guide](docs/USER-GUIDE.en.md#review-a-scanned-notice) · [Feature comparison](docs/POSITIONING.md)
+
+<details>
+<summary>See the reading order and fee table</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/review-order-dark.png">
+  <img src="docs/images/en/review-order-light.png" alt="Numbered blocks over the two columns of the notice and arrow controls for the application and collection instructions">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/en/review-table-dark.png">
+  <img src="docs/images/en/review-table-light.png" alt="Extracted three-row, three-column fee table with the corrected 10,000 won in the copies row">
+</picture>
+
+</details>
+
+The automatic acceptance rule was evaluated on **799 hand-labelled items from 10 real OCR PDFs**. All **75/75** eligible suggestions were correct, including **30/30** on documents held out of calibration. On a separate set of 32 synthetic Korean administrative pages, review reduced the character error rate excluding spaces from **20.4% to 0.4%**. [Real-document calibration](https://github.com/epoko77-ai/pdf-patch/commit/e415da2c59c7aca485da629884f1667d3670fe5b) · [Synthetic evaluation](https://github.com/epoko77-ai/pdf-patch/commit/a40e77f5955cc14ba24991fa2fd18212de582291)
 
 ## Fill one copy per person
 
@@ -142,7 +160,7 @@ pdf-patch fill mandate.pdf --set "p1-f01=한가람" -o filled.pdf
 | Pixels outside raster edits on real documents | **44/44** edits left the exterior decoded pixels and the 144 dpi page render bit-identical. For JPEG, the comparison uses the affected compression block boundaries. | [Before/after evaluation](docs/DESIGN.md) |
 | Receipt verification regressions, including out-of-field changes and conflicting hidden text | **70/70** test cases passed | [Verifier tests](tests/test_verify_attacks.py) |
 | Released Windows x64 executable | **21 checks passed for v0.3.0**, including Korean paths, scan filling and corrections, and opening and saving through the UI | [v0.3.0 release notes](https://github.com/epoko77-ai/pdf-patch/releases/tag/v0.3.0) |
-| Machine-readable review on 32 synthetic Korean administrative pages | Character error rate excluding spaces **20.4% → 0.4%**. **32/32** pages rendered identically. Automatic acceptance thresholds still need calibration on real documents. | [Recorded evaluation](https://github.com/epoko77-ai/pdf-patch/commit/a40e77f5955cc14ba24991fa2fd18212de582291) |
+| Machine-readable review on 32 synthetic Korean administrative pages | Character error rate excluding spaces **20.4% → 0.4%**. **32/32** pages rendered identically before and after correction. | [Recorded evaluation](https://github.com/epoko77-ai/pdf-patch/commit/a40e77f5955cc14ba24991fa2fd18212de582291) |
 
 ## FAQ
 

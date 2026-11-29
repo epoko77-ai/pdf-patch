@@ -1182,7 +1182,7 @@ $("auto-ocr").onchange = (e) => {
 export const machineReadableReview = createReview({
   t, post, setImage, setStatus, action, saveBlob, token: encToken,
   info: () => info, available: () => mode === 4 && !modal && !busy && !uploading,
-  sample: () => sample("scan"),
+  sample: () => sample("review"),
   async download(path, body) {
     const response = await request(path, body === undefined ? { headers: { "X-Token": token } } : {
       method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ ...body, doc_id: info.doc_id, version: info.version }),
