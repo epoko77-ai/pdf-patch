@@ -403,11 +403,7 @@ def _splice(data, changes):
 
 
 def _redact(page: pymupdf.Page, boxes: list[pymupdf.Rect]) -> None:
-    for box in boxes:
-        page.add_redact_annot(box, fill=False, cross_out=False)
-    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
-                          graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-                          text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    overlay.redact_text_only(page, boxes)
 
 
 def _survivors(path: str, page_number: int, tag: str, tagged: bytes, boxes: list) -> set[int]:

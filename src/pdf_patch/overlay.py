@@ -1442,17 +1442,37 @@ def overlay_patch(
     return x
 
 
-def swap_hidden_text(page: pymupdf.Page, rect: pymupdf.Rect, new_text: str, *, inset: float = 0.4) -> None:
-    """Remove text objects inside `rect` without touching images or line art, then
-    insert `new_text` as invisible text (render mode 3) fitted to the rect."""
-    _materialize_page_resources(page)
-    r = pymupdf.Rect(rect) + (inset, inset, -inset, -inset)
-    page.add_redact_annot(r, fill=False, cross_out=False)
+def redact_text_only(page: pymupdf.Page, rects) -> None:
+    """Remove text objects inside `rects`; keep images, line art and every annotation.
+
+    MuPDF's redaction also deletes link annotations that overlap a redaction box. The page's
+    original /Annots entry is restored afterwards, so the same link objects stay referenced
+    (unchanged bytes, so receipt verification sees no annotation change).
+    """
+    doc = page.parent
+    kind, value = doc.xref_get_key(page.xref, "Annots")
+    array_xref = int(value.split()[0]) if kind == "xref" else 0
+    array_source = doc.xref_object(array_xref, compressed=True) if array_xref else None
+    for r in rects:
+        page.add_redact_annot(pymupdf.Rect(r), fill=False, cross_out=False)
     page.apply_redactions(
         images=pymupdf.PDF_REDACT_IMAGE_NONE,
         graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
         text=pymupdf.PDF_REDACT_TEXT_REMOVE,
     )
+    if array_xref:
+        doc.update_object(array_xref, array_source)
+        doc.xref_set_key(page.xref, "Annots", value)
+    else:
+        doc.xref_set_key(page.xref, "Annots", value if kind != "null" else "null")
+
+
+def swap_hidden_text(page: pymupdf.Page, rect: pymupdf.Rect, new_text: str, *, inset: float = 0.4) -> None:
+    """Remove text objects inside `rect` without touching images or line art, then
+    insert `new_text` as invisible text (render mode 3) fitted to the rect."""
+    _materialize_page_resources(page)
+    r = pymupdf.Rect(rect) + (inset, inset, -inset, -inset)
+    redact_text_only(page, [r])
     if new_text:
         insert_hidden_text(page, r, new_text)
 
