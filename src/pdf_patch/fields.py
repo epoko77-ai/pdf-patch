@@ -381,7 +381,55 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list
         f.label = f.label or guess_label(f, words) or f.context
         f.style = {**infer_style(f, spans, hidden_boxes, gray, ink, lines), **f.style}
         _field_to_page(f, page, to_page)
+    return restore_logged_fields(doc, pno, out)
+
+
+_LOG_RE = re.compile(r"<pdfpatch:page>(\d+)</pdfpatch:page>\s*<pdfpatch:rect>([-\d. ]+)</pdfpatch:rect>\s*<pdfpatch:mode>([^<]*)</pdfpatch:mode>")
+
+
+def logged_rects(doc: pymupdf.Document, pno: int) -> list[pymupdf.Rect]:
+    """Field rectangles pdf-patch filled earlier on this page (from its own XMP edit log)."""
+    try:
+        xmp = doc.get_xml_metadata() or ""
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[pymupdf.Rect] = []
+    for m in _LOG_RE.finditer(xmp):
+        if int(m.group(1)) != pno + 1 or not any(k in m.group(3) for k in ("fill", "erase")):
+            continue
+        vals = [float(v) for v in m.group(2).split()]
+        if len(vals) == 4:
+            r = pymupdf.Rect(vals)
+            if not r.is_empty and all(abs(r - o) > 0.5 for o in out):
+                out.append(r)
     return out
+
+
+def restore_logged_fields(doc: pymupdf.Document, pno: int, fields: list[Field]) -> list[Field]:
+    """Re-opening a PDF that pdf-patch filled: the earlier entry sits inside its field, so detection
+    sees it as a label and shrinks the field. Restore the logged field geometry instead, and take
+    the label from text left of it (never the entry itself)."""
+    logged = logged_rects(doc, pno)
+    if not logged:
+        return fields
+    page = doc[pno]
+    words = [w for w in page.get_text("words") if w[4].strip()]
+    for lr in logged:
+        outside = [w for w in words if not lr.contains((pymupdf.Rect(w[:4]).tl + pymupdf.Rect(w[:4]).br) / 2)]
+        hits = [f for f in fields if f.kind in ("cell", "gap", "underline", "free") and pymupdf.Rect(f.rect).intersects(lr)]
+        if hits:
+            f = max(hits, key=lambda h: abs(pymupdf.Rect(h.rect) & lr))
+            if abs(pymupdf.Rect(f.rect) & lr) >= 0.9 * abs(lr) and abs(pymupdf.Rect(f.rect)) <= 1.2 * abs(lr):
+                continue  # detection already matches the logged field
+            fields = [g for g in fields if g is f or not lr.contains(pymupdf.Rect(g.rect))]
+        else:
+            f = Field(f"p{pno + 1}-m{len(fields) + 1:02d}", pno + 1, "cell", [], confidence=0.9)
+            fields.append(f)
+        f.rect = [round(v, 2) for v in lr]
+        f.label = guess_label(f, outside) or f.label
+        f.context = row_context(f, outside) or f.context
+        f.style.pop("baseline_y", None)  # recompute from the restored box at fill time
+    return fields
 
 
 PRIORITY = {"checkbox": 0, "underline": 1, "gap": 2, "cell": 3}

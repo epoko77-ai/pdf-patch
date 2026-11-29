@@ -208,3 +208,16 @@ def test_cropped_scan_routes_as_scanned(forms_dir):
         p.set_mediabox(pymupdf.Rect(0, 0, p.mediabox.width + 200, p.mediabox.height + 200))
         p.set_cropbox(pymupdf.Rect(p.get_image_info()[0]["bbox"]))  # crop box == image, media box larger
         assert is_scanned(p)
+
+
+def test_refill_after_reopen_uses_logged_field(forms_dir, tmp_path):
+    """CLI path: re-open a PDF pdf-patch filled, erase + replace by field id without passing fields."""
+    src = str(forms_dir / "form02-scan-jpeg300.pdf")
+    first, second = str(tmp_path / "a.pdf"), str(tmp_path / "b.pdf")
+    fid = detect_fields(pymupdf.open(src), 0)[0].id
+    fill(src, first, {fid: "홍길동"})
+    fill(first, second, {fid: "김철수"}, erase={fid})
+    page = pymupdf.open(second)[0]
+    hits = page.search_for("김철수")
+    assert hits and not page.search_for("홍길동")
+    assert hits[0].x0 < 160  # written where the old entry was, not beside it
