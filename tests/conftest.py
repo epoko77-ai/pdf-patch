@@ -51,3 +51,9 @@ def scans_dir(tmp_path_factory, korean_font):
                              "syn08-rotmatrix-ocr", "syn11-native", "syn14-mrc"]):
         make_synthetic.build(vid, make_synthetic.VARIANTS[vid], str(d), seed=1000 + i)
     return d
+
+
+@pytest.fixture(autouse=True)
+def _english_messages(monkeypatch):
+    """Message assertions are written in English; the host locale (e.g. ko_KR) must not change them."""
+    monkeypatch.setenv("PDF_PATCH_LANG", "en")

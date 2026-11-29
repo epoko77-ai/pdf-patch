@@ -47,8 +47,20 @@
   button.primary:hover:not(:disabled) { background:var(--accent-hover); }
   button.sm { font-size:12px; padding:4px 9px; }
   button.big { font-size:15px; padding:10px 22px; }
-  #status { color:var(--muted); font-size:13px; max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #status.error { color:var(--danger); font-weight:600; }
+  html { overflow-y:scroll; scrollbar-gutter:stable; overflow-anchor:none; scroll-padding-top:var(--header-height,56px); }
+  #feedback {
+    display:grid; gap:4px; justify-items:center; position:fixed; z-index:25; left:50%; bottom:16px; transform:translateX(-50%);
+    max-width:min(38rem, 92vw); width:max-content; overflow-wrap:anywhere; pointer-events:none;
+  }
+  #status, #ocr-progress {
+    padding:9px 16px; margin:0; border-radius:6px; background:#203247; color:white;
+    box-shadow:0 2px 10px #0003; font-size:14px;
+  }
+  #status:empty { padding:0; box-shadow:none; }
+  #status.error { background:#8b1c1c; }
+  #ocr-progress { background:#174a8e; font-weight:600; }
+  #tools { min-width:0; }
+  #ocr-option { font-size:13px; }
 
   /* Start view (no PDF loaded yet) */
   #start-view {
@@ -93,8 +105,8 @@
 
   .workspace-body { flex:1; display:flex; align-items:flex-start; }
   #thumbs {
-    position:sticky; top:52px; width:156px; flex-shrink:0;
-    max-height:calc(100vh - 56px); overflow-y:auto;
+    position:sticky; top:var(--header-height,56px); width:156px; flex-shrink:0;
+    max-height:calc(100vh - var(--header-height,56px)); overflow-y:auto;
     padding:12px 10px 24px; background:#ecece9; border-right:1px solid var(--border);
     display:flex; flex-direction:column; gap:10px;
   }
@@ -131,7 +143,7 @@
   .hide-fields .f { border-color:transparent !important; background:transparent; }
 
   #tools {
-    position:sticky; top:56px; flex:0 0 252px; max-height:calc(100vh - 60px); overflow:auto;
+    position:sticky; top:var(--header-height,56px); flex:0 0 252px; max-height:calc(100vh - var(--header-height,56px)); overflow:auto;
     background:var(--panel); border-left:1px solid var(--border); padding:14px; font-size:13px;
   }
   #tools h2 { font-size:15px; margin:0 0 8px; }
@@ -154,6 +166,9 @@
   .selection { position:absolute; border:2px dashed var(--line); background:#a21caf18; pointer-events:none; }
   .f.selected { outline:2px solid var(--accent); outline-offset:2px; opacity:1; }
   @media (max-width:760px) {
+    #editor { position:fixed; z-index:20; left:0; right:0; bottom:0; max-height:50dvh; overflow:auto;
+      background:var(--panel); border-top:1px solid var(--border); padding:8px 16px 48px; }
+    #tools #entry { font-size:16px; }
     #tools { position:static; order:-1; width:100%; flex-basis:auto; max-height:none; border-bottom:1px solid var(--border); }
     main#pages { width:100%; }
   }
@@ -183,103 +198,110 @@
 <body>
 <header>
   <h1>pdf-patch</h1>
-  <span class="badge" title="문서는 외부 서버로 전송되지 않고 내 컴퓨터에서만 처리됩니다">로컬 전용</span>
+  <span class="badge" data-i18n-title="ui.privacyTip" data-i18n="ui.local"></span>
   <span id="doc-name" hidden></span>
-  <nav id="page-nav" class="page-nav" aria-label="페이지 이동" hidden>
-    <button id="prev-page" type="button" aria-label="이전 페이지" title="이전 페이지">◀</button>
+  <nav id="page-nav" class="page-nav" data-i18n-aria-label="ui.nav" hidden>
+    <button id="prev-page" type="button" data-i18n-aria-label="ui.previous" data-i18n-title="ui.previous">◀</button>
     <span id="page-indicator">1 / 1</span>
-    <button id="next-page" type="button" aria-label="다음 페이지" title="다음 페이지">▶</button>
+    <button id="next-page" type="button" data-i18n-aria-label="ui.next" data-i18n-title="ui.next">▶</button>
   </nav>
   <span class="sp"></span>
-  <span id="status" role="status" aria-live="polite">불러오는 중…</span>
-  <button id="switch-pdf" type="button" hidden>다른 PDF 열기</button>
-  <button id="toggle" type="button" aria-pressed="false" hidden>칸 표시 끄기</button>
-  <button id="download" type="button" hidden>다운로드</button>
-  <button id="save" type="button" class="primary" hidden>원본 옆에 저장</button>
+  <label id="ocr-option"><input type="checkbox" id="auto-ocr" checked> <span data-i18n="ui.autoOcr"></span></label>
+  <select id="language" data-i18n-aria-label="ui.language">
+    <option value="ko" lang="ko" data-i18n="ui.ko"></option>
+    <option value="en" lang="en" data-i18n="ui.en"></option>
+  </select>
+  <button id="switch-pdf" type="button" hidden data-i18n="ui.switch"></button>
+  <button id="toggle" type="button" aria-pressed="false" hidden data-i18n="ui.hide"></button>
+  <button id="download" type="button" hidden data-i18n="ui.download"></button>
+  <button id="save" type="button" class="primary" hidden data-i18n="ui.save"></button>
 </header>
+<div id="feedback">
+  <p id="ocr-progress" role="status" hidden data-i18n="ui.ocrBusy"></p>
+  <div id="status" role="status" aria-live="polite" aria-atomic="true"></div>
+</div>
 
-<input id="file-input" type="file" accept="application/pdf,.pdf" hidden aria-label="PDF 파일 선택">
+<input id="file-input" type="file" accept="application/pdf,.pdf" hidden data-i18n-aria-label="ui.choose">
 
-<section id="start-view" aria-label="PDF 열기" hidden>
+<section id="start-view" data-i18n-aria-label="ui.open" hidden>
   <div class="start-card">
-    <div id="drop-zone" class="drop-zone" role="button" tabindex="0" aria-label="PDF 파일을 끌어다 놓거나 눌러서 열기">
+    <div id="drop-zone" class="drop-zone" role="button" tabindex="0" data-i18n-aria-label="ui.dropAction">
       <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
         <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
         <polyline points="14 2 14 8 20 8"/>
         <path d="M12 18v-6"/>
         <polyline points="9 15 12 12 15 15"/>
       </svg>
-      <h2>작성할 PDF 신청서를 열어 주세요</h2>
-      <p>PDF 파일을 이 영역에 끌어다 놓거나 아래 버튼을 눌러 선택하세요.</p>
-      <button id="open-pdf" type="button" class="primary big">PDF 열기</button>
-      <div class="drop-meta" id="upload-limit-note">최대 100 MB · PDF 파일(.pdf)만 지원</div>
+      <h2 data-i18n="ui.openTitle"></h2>
+      <p data-i18n="ui.openHint"></p>
+      <button id="open-pdf" type="button" class="primary big" data-i18n="ui.open"></button>
+      <div class="drop-meta" id="upload-limit-note"></div>
     </div>
     <div id="start-error" class="alert-error" role="alert" hidden></div>
     <div class="privacy-box">
-      <strong>100% 내 컴퓨터에서만 실행됩니다</strong>
-      주민등록번호 등 민감한 신청서 파일은 외부 서버로 전송되지 않습니다.
-      열어 둔 파일은 세션 임시 폴더에만 보관되며 프로그램을 종료하면 자동으로 삭제됩니다.
+      <strong data-i18n="ui.privateTitle"></strong>
+      <span data-i18n="ui.privateBody"></span>
     </div>
   </div>
 </section>
 
 <div id="workspace" hidden>
   <div class="subbar">
-    <span>칸을 눌러 입력 · 빈 곳을 누르거나 드래그해 새 칸 만들기</span>
-    <span class="legend" aria-label="칸 색상 안내">
-      <span><i class="dot cell"></i>표 칸</span>
-      <span><i class="dot gap"></i>빈칸</span>
-      <span><i class="dot line"></i>밑줄·자유</span>
-      <span><i class="dot box"></i>체크박스</span>
+    <span data-i18n="ui.placeHint"></span>
+    <span class="legend" data-i18n-aria-label="ui.legend">
+      <span><i class="dot cell"></i><span data-i18n="ui.cell"></span></span>
+      <span><i class="dot gap"></i><span data-i18n="ui.gap"></span></span>
+      <span><i class="dot line"></i><span data-i18n="ui.lineFree"></span></span>
+      <span><i class="dot box"></i><span data-i18n="ui.checkbox"></span></span>
     </span>
   </div>
   <div class="workspace-body">
-    <aside id="thumbs" aria-label="페이지 목록" hidden></aside>
-    <main id="pages" aria-label="문서 페이지"></main>
-    <aside id="tools" aria-label="칸 편집 도구">
-      <h2><label for="field-list">입력 칸 목록</label></h2>
+    <aside id="thumbs" data-i18n-aria-label="ui.thumbs" hidden></aside>
+    <main id="pages" data-i18n-aria-label="ui.pages"></main>
+    <aside id="tools" data-i18n-aria-label="ui.tools">
+      <h2><label for="field-list" data-i18n="ui.fields"></label></h2>
       <select id="field-list"></select>
       <div class="tool-actions">
-        <button id="open-field" type="button">칸 편집</button>
-        <button id="delete-field" type="button">칸 삭제</button>
+        <button id="open-field" type="button" data-i18n="ui.edit"></button>
+        <button id="delete-field" type="button" data-i18n="ui.delete"></button>
       </div>
       <form id="editor" hidden>
         <h3 id="editor-title"></h3>
-        <label id="text-label">입력할 값 <input id="entry" type="text" autocomplete="off" aria-describedby="entry-keys"></label>
-        <label id="check-label"><input id="check-entry" type="checkbox"> 체크 표시</label>
-        <label id="erase-label"><input id="erase-entry" type="checkbox"> 기존 글자 지우고 쓰기</label>
+        <label id="text-label"><span data-i18n="ui.value"></span> <input id="entry" type="text" enterkeyhint="next" autocomplete="off" aria-describedby="entry-keys"></label>
+        <label id="check-label"><input id="check-entry" type="checkbox"> <span data-i18n="ui.check"></span></label>
+        <label id="erase-label"><input id="erase-entry" type="checkbox"> <span data-i18n="ui.erase"></span></label>
         <fieldset>
-          <legend>모양 조정</legend>
-          <label id="size-label" for="size_delta">글자 크기 보정 <output for="size_delta"></output><input id="size_delta" type="range" min="-72" max="72" step="0.5"></label>
-          <label for="dx">가로 이동 <output for="dx"></output><input id="dx" type="range" min="-72" max="72" step="0.5"></label>
-          <label for="dy">세로 이동 <output for="dy"></output><input id="dy" type="range" min="-72" max="72" step="0.5"></label>
-          <label id="align-label">정렬 <select id="align"><option value="">자동</option><option value="left">왼쪽</option><option value="center">가운데</option><option value="right">오른쪽</option></select></label>
-          <label id="font-label">글꼴 <select id="font_class"><option value="">자동</option><option value="serif">명조</option><option value="sans">고딕</option></select></label>
-          <label id="ink-label" for="ink_darkness">잉크 농도 <output for="ink_darkness"></output><input id="ink_darkness" type="range" min="0" max="100" step="1"></label>
-          <button id="reset-style" type="button" class="sm">자동 추정값 복원</button>
+          <legend data-i18n="ui.style"></legend>
+          <label id="size-label" for="size_delta"><span data-i18n="ui.size"></span> <output for="size_delta"></output><input id="size_delta" type="range" min="-72" max="72" step="0.5"></label>
+          <label for="dx"><span data-i18n="ui.dx"></span> <output for="dx"></output><input id="dx" type="range" min="-72" max="72" step="0.5"></label>
+          <label for="dy"><span data-i18n="ui.dy"></span> <output for="dy"></output><input id="dy" type="range" min="-72" max="72" step="0.5"></label>
+          <label id="align-label"><span data-i18n="ui.align"></span> <select id="align"><option value="" data-i18n="ui.auto"></option><option value="left" data-i18n="ui.left"></option><option value="center" data-i18n="ui.center"></option><option value="right" data-i18n="ui.right"></option></select></label>
+          <label id="font-label"><span data-i18n="ui.font"></span> <select id="font_class"><option value="" data-i18n="ui.auto"></option><option value="serif" data-i18n="ui.serif"></option><option value="sans" data-i18n="ui.sans"></option></select></label>
+          <label id="ink-label" for="ink_darkness"><span data-i18n="ui.ink"></span> <output for="ink_darkness"></output><input id="ink_darkness" type="range" min="0" max="100" step="1"></label>
+          <button id="reset-style" type="button" class="sm" data-i18n="ui.reset"></button>
         </fieldset>
-        <div class="tool-actions"><button type="submit" class="primary">적용</button><button id="cancel" type="button">취소</button></div>
-        <p id="entry-keys" class="hint">값 입력 중 Tab은 다음 칸, Shift+Tab은 이전 칸, ↓는 모양 조정으로 이동합니다.</p>
+        <div class="tool-actions"><button type="submit" class="primary" data-i18n="ui.apply"></button><button id="cancel" type="button" data-i18n="ui.cancel"></button></div>
+        <p id="entry-keys" class="hint" data-i18n="ui.keys"></p>
       </form>
       <div class="tool-actions">
-        <button id="undo" type="button">실행 취소</button>
-        <button id="redo" type="button">다시 실행</button>
+        <button id="undo" type="button" data-i18n="ui.undo"></button>
+        <button id="redo" type="button" data-i18n="ui.redo"></button>
       </div>
-      <button id="draw" type="button" aria-pressed="false">사각형 그리기</button>
-      <details id="manual"><summary>좌표로 칸 추가</summary>
+      <button id="draw" type="button" aria-pressed="false" data-i18n="ui.draw"></button>
+      <details id="manual"><summary data-i18n="ui.coords"></summary>
         <form id="manual-form">
-          <label>페이지 <input id="mp" type="number" min="1" value="1" required></label>
+          <label><span data-i18n="ui.page"></span> <input id="mp" type="number" min="1" value="1" required></label>
           <div class="coords">
-            <label>왼쪽 (pt)<input id="mx" type="number" min="0" step="any" value="10" required></label>
-            <label>위 (pt)<input id="my" type="number" min="0" step="any" value="10" required></label>
-            <label>너비 (pt)<input id="mw" type="number" min="1" step="any" value="100" required></label>
-            <label>높이 (pt)<input id="mh" type="number" min="1" step="any" value="20" required></label>
+            <label><span data-i18n="ui.x"></span><input id="mx" type="number" min="0" step="any" value="10" required></label>
+            <label><span data-i18n="ui.y"></span><input id="my" type="number" min="0" step="any" value="10" required></label>
+            <label><span data-i18n="ui.w"></span><input id="mw" type="number" min="1" step="any" value="100" required></label>
+            <label><span data-i18n="ui.h"></span><input id="mh" type="number" min="1" step="any" value="20" required></label>
           </div>
-          <button type="submit">칸 추가</button>
+          <button type="submit" data-i18n="ui.add"></button>
         </form>
       </details>
-      <details><summary>편집 레시피</summary>
-        <div class="tool-actions"><button id="save-recipe" type="button">레시피 저장</button><button id="load-recipe" type="button">레시피 열기</button></div>
+      <details><summary data-i18n="ui.recipe"></summary>
+        <div class="tool-actions"><button id="save-recipe" type="button" data-i18n="ui.saveRecipe"></button><button id="load-recipe" type="button" data-i18n="ui.loadRecipe"></button></div>
         <input id="recipe-file" type="file" accept=".json,application/json" hidden>
       </details>
     </aside>
@@ -288,8 +310,8 @@
 
 <div id="drop-overlay" hidden aria-hidden="true">
   <div class="drop-overlay-box">
-    <strong>여기에 PDF 파일을 놓으세요</strong>
-    <span id="drop-overlay-sub">로컬 서버에서 바로 엽니다</span>
+    <strong data-i18n="ui.dropTitle"></strong>
+    <span id="drop-overlay-sub" data-i18n="ui.dropLocal"></span>
   </div>
 </div>
 
@@ -297,7 +319,27 @@
 const token = new URLSearchParams(location.search).get("t") || "";
 const encToken = encodeURIComponent(token);
 const JSON_HEADERS = { "X-Token": token, "Content-Type": "application/json" };
-const KIND_LABELS = { cell: "표 칸", gap: "빈칸", underline: "밑줄 칸", free: "자유 입력 칸", checkbox: "체크박스" };
+const catalogs = /* CATALOGS */ {};
+function preference(key, fallback) {
+  try { return localStorage.getItem(key) ?? fallback; } catch (_) { return fallback; }
+}
+function remember(key, value) {
+  try { localStorage.setItem(key, value); } catch (_) {}
+}
+let lang = preference("pdf-patch.lang", navigator.language).toLowerCase().split("-")[0];
+if (!Object.hasOwn(catalogs, lang)) lang = "en";
+
+function t(key, values = {}) {
+  return catalogs[lang][key].replace(/\{(\w+)\}/g, (_, name) => values[name]);
+}
+function request(path, opts = {}) {
+  return fetch(path, {...opts, headers: {...opts.headers, "Accept-Language": lang}})
+    .catch(() => { throw new Error(t("ui.connection")); });
+}
+
+let recognition = null;
+let positions = new Map();
+let statusTimer;
 
 let info = null;
 let editor = null;
@@ -318,7 +360,8 @@ function setStatus(text, isError = false) {
   const el = $("status");
   el.textContent = text;
   el.classList.toggle("error", !!isError);
-  el.title = text;
+  clearTimeout(statusTimer);
+  if (!isError) statusTimer = setTimeout(() => { el.textContent = ""; }, 5500);
 }
 
 function showStartError(msg) {
@@ -332,10 +375,10 @@ async function api(path, body) {
   const opts = body !== undefined
     ? { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body) }
     : { headers: { "X-Token": token } };
-  const r = await fetch(path, opts);
+  const r = await request(path, opts);
   let j = {};
   try { j = await r.json(); } catch (_) {}
-  if (!r.ok || j.error) throw new Error(j.error || `HTTP ${r.status}`);
+  if (!r.ok || j.error) throw new Error(j.error || t("ui.http", {status:r.status}));
   return j;
 }
 
@@ -356,6 +399,7 @@ function downloadFilename(name) {
 
 function updateHeaderControls() {
   const loaded = !!(info && info.loaded);
+  $("ocr-option").hidden = info?.allow_ocr === false;
   $("start-view").hidden = loaded;
   $("workspace").hidden = !loaded;
   $("doc-name").hidden = !loaded;
@@ -372,7 +416,7 @@ function updateHeaderControls() {
   }
   if (info && info.max_upload_bytes) {
     const mb = Math.max(1, Math.round(info.max_upload_bytes / (1024 * 1024)));
-    $("upload-limit-note").textContent = `최대 ${mb} MB · PDF 파일(.pdf)만 지원`;
+    $("upload-limit-note").textContent = t("ui.limit", {mb});
   }
 }
 
@@ -410,11 +454,11 @@ function updateThumbBadges() {
     const badge = btn.querySelector(".thumb-badge");
     const c = counts[p] || 0;
     badge.hidden = c === 0;
-    badge.textContent = c ? `${c}건` : "";
+    badge.textContent = c ? t("ui.filledCount", {n:c}) : "";
   });
 }
 
-function readingOrder() {
+function orderedRows() {
   const middle = f => (f.display_rect[1] + f.display_rect[3]) / 2;
   const height = f => f.display_rect[3] - f.display_rect[1];
   const rows = [];
@@ -428,16 +472,45 @@ function readingOrder() {
       rows.push([f]);
     }
   }
-  return rows.flatMap(row => row.sort((a,b) => a.display_rect[0] - b.display_rect[0]));
+  return rows.map(row => row.sort((a,b) => a.display_rect[0] - b.display_rect[0]));
 }
 
 function fieldElement(id) { return document.querySelector(`.f[data-id="${CSS.escape(id)}"]`); }
 
-function listFields(selected = $("field-list").value) {
-  const fields = readingOrder();
+function fieldName(f) {
+  const label = f.label || ($("auto-ocr").checked && recognition?.labels[f.id]);
+  return label ? t("ui.fieldName", {page:f.page, label}) : t("ui.position", positions.get(f.id));
+}
+
+function refreshFieldNames(selected = $("field-list").value) {
+  const options = [];
+  let page = 0, rowNumber = 0;
+  positions.clear();
+  for (const row of orderedRows()) {
+    if (row[0].page !== page) { page = row[0].page; rowNumber = 0; }
+    rowNumber++;
+    row.forEach((f, index) => {
+      positions.set(f.id, {page, row:rowNumber, column:index + 1});
+      options.push(new Option(t("ui.fieldOption", {name:fieldName(f), id:f.id}), f.id));
+      const el = fieldElement(f.id);
+      if (el) nameOverlay(el, f);
+    });
+  }
   const list = $("field-list");
-  list.replaceChildren(...fields.map(f => new Option(`${f.page}쪽 · ${f.label || KIND_LABELS[f.kind]} (${f.id})`, f.id)));
-  if (fields.some(f => f.id === selected)) list.value = selected;
+  list.replaceChildren(...options);
+  if (positions.has(selected)) list.value = selected;
+  if (editor) $("editor-title").textContent = fieldName(editor);
+}
+
+function nameOverlay(el, f) {
+  el.title = t("ui.fieldTitle", {name:fieldName(f), kind:t("ui." + f.kind)});
+  el.setAttribute("aria-label", el.title);
+}
+
+function listFields(selected = $("field-list").value) {
+  const fields = orderedRows().flat();
+  refreshFieldNames(selected);
+  const list = $("field-list");
   list.disabled = $("delete-field").disabled = $("open-field").disabled = !fields.length;
   $("undo").disabled = !info.can_undo;
   $("redo").disabled = !info.can_redo;
@@ -450,13 +523,11 @@ function placeField(f) {
   const [left, top, right, bottom] = f.display_rect;
   const el = document.createElement("div");
   const isFilled = Object.prototype.hasOwnProperty.call(info.values, f.id);
-  const kindText = KIND_LABELS[f.kind] || f.kind;
   el.className = `f ${f.kind}` + (isFilled ? " filled" : "");
   el.dataset.id = f.id;
   el.tabIndex = 0;
   el.setAttribute("role", "button");
-  el.setAttribute("aria-label", `${f.label || f.id} (${kindText})`);
-  el.title = `${f.label || f.id} (${kindText})`;
+  nameOverlay(el, f);
   Object.assign(el.style, {
     left: pct(left, w),
     top: pct(top, h),
@@ -496,6 +567,8 @@ function setupObserver() {
 function renderDocument() {
   closeEditor();
   stopDrawing();
+  recognition = {doc:info.doc_id, seen:new Set(), labels:{}, running:false};
+  $("ocr-progress").hidden = true;
   updateHeaderControls();
   const root = $("pages");
   const thumbs = $("thumbs");
@@ -503,7 +576,7 @@ function renderDocument() {
   thumbs.innerHTML = "";
   if (!info || !info.loaded) {
     thumbs.hidden = true;
-    setStatus("PDF를 열어 시작하세요");
+    setStatus(t("ui.begin"));
     return;
   }
 
@@ -516,15 +589,13 @@ function renderDocument() {
       tb.type = "button";
       tb.className = "thumb";
       tb.dataset.p = p;
-      tb.setAttribute("aria-label", `${p}페이지로 이동`);
       const timg = document.createElement("img");
+      timg.style.aspectRatio = info.sizes[p - 1].join(" / ");
       timg.src = thumbImgUrl(p);
-      timg.alt = `${p}페이지 미리보기`;
       timg.loading = "lazy";
       const meta = document.createElement("span");
       meta.className = "thumb-meta";
       const num = document.createElement("span");
-      num.textContent = `${p}쪽`;
       const badge = document.createElement("span");
       badge.className = "thumb-badge";
       badge.hidden = true;
@@ -540,7 +611,6 @@ function renderDocument() {
     if (multi) {
       const plab = document.createElement("div");
       plab.className = "page-label";
-      plab.textContent = `${p} / ${info.pages} 페이지`;
       wrap.appendChild(plab);
     }
     const d = document.createElement("div");
@@ -548,7 +618,6 @@ function renderDocument() {
     d.dataset.p = p;
     const img = document.createElement("img");
     img.src = pageImgUrl(p);
-    img.alt = `${p}페이지`;
     img.draggable = false;
     const [pw, ph] = info.sizes[p - 1];
     img.style.aspectRatio = `${pw} / ${ph}`;
@@ -564,9 +633,57 @@ function renderDocument() {
   updateThumbBadges();
   setupObserver();
 
-  const outSuffix = info.can_save_local && info.out ? ` · 출력: ${info.out}` : "";
-  setStatus(`${info.filename} · ${info.pages}쪽 · 칸 ${info.fields.length}개${outSuffix}`);
+  translatePages();
+  documentStatus();
   window.scrollTo(0, 0);
+  recognizePages();
+}
+
+function documentStatus() {
+  if (!info?.loaded) { setStatus(t("ui.begin")); return; }
+  const output = info.can_save_local ? t("ui.output", {path:info.out}) : "";
+  setStatus(t("ui.docStatus", {file:info.filename, pages:info.pages, count:info.fields.length, output}));
+}
+
+function translatePages() {
+  document.querySelectorAll(".page-wrap").forEach(wrap => {
+    const p = wrap.dataset.p;
+    wrap.querySelector("img").alt = t("ui.pageN", {p});
+    const label = wrap.querySelector(".page-label");
+    if (label) label.textContent = t("ui.pageOf", {p, total:info.pages});
+  });
+  document.querySelectorAll(".thumb").forEach(btn => {
+    const p = btn.dataset.p;
+    btn.setAttribute("aria-label", t("ui.go", {p}));
+    btn.querySelector("img").alt = t("ui.thumb", {p});
+    btn.querySelector(".thumb-meta span").textContent = t("ui.pageN", {p});
+  });
+  updateThumbBadges();
+}
+
+async function recognizePages() {
+  const job = recognition;
+  if (!job || job.running || !$("auto-ocr").checked) return;
+  job.running = true;
+  try {
+    for (const page of info.ocr_pages) {
+      if (recognition !== job || !$("auto-ocr").checked) break;
+      if (job.seen.has(page)) continue;
+      job.seen.add(page);
+      $("ocr-progress").hidden = false;
+      try {
+        const result = await api("/api/ocr", {doc_id:job.doc, page});
+        if (recognition !== job) break;
+        Object.assign(job.labels, result.labels);
+        refreshFieldNames();
+      } catch (_) {
+        if (recognition === job && $("auto-ocr").checked) setStatus(t("ui.ocrFailed"), true);
+      }
+    }
+  } finally {
+    job.running = false;
+    if (recognition === job) $("ocr-progress").hidden = true;
+  }
 }
 
 function refreshImages(onlyPage = null) {
@@ -593,7 +710,7 @@ async function action(work) {
   if (busy || uploading) return;
   busy = true;
   try { await work(); }
-  catch (e) { setStatus("오류: " + e.message, true); }
+  catch (e) { setStatus(t("ui.error", {message:e.message}), true); }
   finally { busy = false; }
 }
 
@@ -642,7 +759,7 @@ async function renderDraft() {
   previewRendering = true;
   const revision = draftRevision, page = editor.page;
   try {
-    const r = await fetch("/api/preview", {
+    const r = await request("/api/preview", {
       method: "POST", headers: JSON_HEADERS,
       body: JSON.stringify({ ...entryData(), doc_id:info.doc_id, version:info.version }),
     });
@@ -653,9 +770,9 @@ async function renderDraft() {
     previewUrl = URL.createObjectURL(blob);
     pageEl(page).querySelector("img").src = previewUrl;
     if (previous) URL.revokeObjectURL(previous);
-    setStatus("미리보기 · Enter로 적용");
+    setStatus(t("ui.preview"));
   } catch (e) {
-    if (revision === draftRevision) setStatus("미리보기 오류: " + e.message, true);
+    if (revision === draftRevision) setStatus(t("ui.previewError", {message:e.message}), true);
   } finally {
     previewRendering = false;
     if (previewPending) renderDraft();
@@ -674,9 +791,10 @@ function showStyle() {
     output.textContent = ink ? `${n}%` : `${n > 0 ? "+" : ""}${n} pt`;
     $(key).setAttribute("aria-valuetext", output.textContent);
   }
-  const align = editor.kind === "gap" ? "가운데" : "왼쪽";
-  $("align").options[0].textContent = `자동 (${align})`;
-  $("font_class").options[0].textContent = editor.style.font_class === "sans" ? "자동 (고딕)" : "자동 (명조)";
+  const align = t(editor.kind === "gap" ? "ui.center" : "ui.left");
+  $("align").options[0].textContent = t("ui.autoSetting", {setting:align});
+  const font = t(editor.style.font_class === "sans" ? "ui.sans" : "ui.serif");
+  $("font_class").options[0].textContent = t("ui.autoSetting", {setting:font});
   $("align").value = draftStyle.align || "";
   $("font_class").value = draftStyle.font_class || "";
 }
@@ -688,7 +806,7 @@ function closeEditor(restoreFocus = false) {
   const focus = editorReturnFocus === $("field-list") ? editorReturnFocus : fieldElement(editor.id);
   editor = null;
   $("editor").hidden = true;
-  if (restoreFocus) (focus || $("field-list")).focus();
+  if (restoreFocus) (focus || $("field-list")).focus({preventScroll:true});
   editorReturnFocus = null;
 }
 
@@ -703,17 +821,16 @@ function openEditor(f, trigger = null) {
   for (const id of ["text-label", "size-label", "align-label", "font-label"]) $(id).hidden = check;
   $("check-label").hidden = !check;
   $("ink-label").hidden = $("erase-label").hidden = !scan;
-  $("editor-title").textContent = f.label || `${KIND_LABELS[f.kind]} (${f.id})`;
+  $("editor-title").textContent = fieldName(f);
   $("entry").value = info.values[f.id] || "";
   $("check-entry").checked = !!info.values[f.id];
   $("erase-entry").checked = info.erase.includes(f.id);
   draftStyle = { ...info.overrides[f.id] };
   showStyle();
   $("editor").hidden = false;
-  fieldElement(f.id)?.scrollIntoView({block:"nearest"});
   const input = check ? $("check-entry") : $("entry");
-  input.focus();
-  if (!check) input.select();
+  input.focus({preventScroll:true});
+  if (!check) input.setSelectionRange(0, input.value.length);
 }
 
 async function commitEditor(restoreFocus = false) {
@@ -729,9 +846,9 @@ async function commitEditor(restoreFocus = false) {
     info = updated;
     listFields(field.id);
     refreshImages(field.page);
-    if (restoreFocus) fieldElement(field.id)?.focus();
+    if (restoreFocus) fieldElement(field.id)?.focus({preventScroll:true});
     const result = info.report.find(r => r.field === field.id);
-    setStatus(result?.font ? `${field.label || field.id} · ${result.font}${result.font_exact ? "" : " (대체 서체)"}` : "적용했습니다.");
+    setStatus(result?.font ? t("ui.appliedFont", {name:fieldName(field), font:result.font, fallback:result.font_exact ? "" : t("ui.fallback")}) : t("ui.applied"));
   } else {
     closeEditor(restoreFocus);
   }
@@ -747,8 +864,8 @@ function toggleCheck(f) {
     info = await post("value", {id:f.id, value:info.values[f.id] ? "" : "v", erase:info.erase.includes(f.id)});
     listFields(f.id);
     refreshImages(f.page);
-    fieldElement(f.id)?.focus();
-    setStatus(info.values[f.id] ? "체크했습니다." : "체크를 해제했습니다.");
+    fieldElement(f.id)?.focus({preventScroll:true});
+    setStatus(info.values[f.id] ? t("ui.checked") : t("ui.unchecked"));
   });
 }
 
@@ -758,7 +875,7 @@ async function addField(payload) {
   info = await api("/api/info");
   listFields(f.id);
   openEditor(f, fieldElement(f.id));
-  setStatus("자유 입력 칸을 추가했습니다.");
+  setStatus(t("ui.added"));
 }
 
 function stopDrawing() {
@@ -811,14 +928,14 @@ function bindPlacement(page, number) {
 function stepHistory(redo) {
   return action(async () => {
     const id = editor?.id || $("field-list").value;
-    if (redo && isDirty()) { setStatus("입력 중인 내용을 먼저 적용하거나 취소하세요."); return; }
+    if (redo && isDirty()) { setStatus(t("ui.finishDraft")); return; }
     await commitEditor();
     if (!(redo ? info.can_redo : info.can_undo)) return;
     info = await post(redo ? "redo" : "undo");
     listFields(id);
     refreshImages();
-    (fieldElement(id) || $("field-list")).focus();
-    setStatus(redo ? "다시 실행했습니다." : "실행을 취소했습니다.");
+    (fieldElement(id) || $("field-list")).focus({preventScroll:true});
+    setStatus(redo ? t("ui.redone") : t("ui.undone"));
   });
 }
 
@@ -828,29 +945,29 @@ async function uploadFile(file) {
 
   const maxBytes = (info && info.max_upload_bytes) || (100 * 1024 * 1024);
   if (file.size === 0) {
-    const msg = "비어 있는 파일입니다.";
-    setStatus("오류: " + msg, true);
+    const msg = t("err.empty");
+    setStatus(t("ui.error", {message:msg}), true);
     if (!info || !info.loaded) showStartError(msg);
     return;
   }
   if (file.size > maxBytes) {
     const mb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
-    const msg = `파일 크기가 제한(${mb} MB)을 초과했습니다.`;
-    setStatus("오류: " + msg, true);
+    const msg = t("err.large", {mb});
+    setStatus(t("ui.error", {message:msg}), true);
     if (!info || !info.loaded) showStartError(msg);
     return;
   }
   const hasPdfType = file.type === "application/pdf";
   const hasPdfExt = (file.name || "").toLowerCase().endsWith(".pdf");
   if ((file.type && !hasPdfType) || (!file.type && !hasPdfExt)) {
-    const msg = "PDF 파일(.pdf)만 열 수 있습니다.";
-    setStatus("오류: " + msg, true);
+    const msg = t("ui.pdfOnly");
+    setStatus(t("ui.error", {message:msg}), true);
     if (!info || !info.loaded) showStartError(msg);
     return;
   }
 
   if (info && info.loaded && (info.can_undo || info.can_redo || isDirty())) {
-    if (!confirm("현재 입력 중인 내용이 있습니다. 다른 PDF를 열면 입력 내용이 초기화됩니다. 계속할까요?")) {
+    if (!confirm(t("ui.confirmSwitch"))) {
       return;
     }
   }
@@ -858,22 +975,22 @@ async function uploadFile(file) {
   uploading = true;
   $("open-pdf").disabled = true;
   $("switch-pdf").disabled = true;
-  setStatus(`PDF 분석 중… (${file.name})`);
+  setStatus(t("ui.analyzing", {file:file.name}));
 
   try {
-    const r = await fetch(`/api/upload?name=${encodeURIComponent(file.name || "document.pdf")}`, {
+    const r = await request(`/api/upload?name=${encodeURIComponent(file.name || "document.pdf")}`, {
       method: "POST",
       headers: { "X-Token": token, "Content-Type": "application/pdf" },
       body: file,
     });
     let j = {};
     try { j = await r.json(); } catch (_) {}
-    if (!r.ok || j.error) throw new Error(j.error || `HTTP ${r.status}`);
+    if (!r.ok || j.error) throw new Error(j.error || t("ui.http", {status:r.status}));
     info = j;
     showStartError("");
     renderDocument();
   } catch (e) {
-    setStatus("오류: " + e.message, true);
+    setStatus(t("ui.error", {message:e.message}), true);
     if (!info || !info.loaded) showStartError(e.message);
   } finally {
     uploading = false;
@@ -885,7 +1002,7 @@ async function uploadFile(file) {
 
 async function download(recipe) {
   await commitEditor();
-  const r = await fetch(recipe ? "/api/recipe" : "/api/download", {headers:{"X-Token":token}});
+  const r = await request(recipe ? "/api/recipe" : "/api/download", {headers:{"X-Token":token}});
   if (!r.ok) throw new Error((await r.json()).error);
   const url = URL.createObjectURL(await r.blob());
   const a = document.createElement("a");
@@ -895,7 +1012,7 @@ async function download(recipe) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
-  setStatus(`다운로드됨: ${a.download}`);
+  setStatus(t("ui.downloaded", {file:a.download}));
 }
 
 // Button bindings
@@ -913,7 +1030,7 @@ $("file-input").addEventListener("change", (e) => {
 
 $("toggle").addEventListener("click", (e) => {
   const on = document.body.classList.toggle("hide-fields");
-  e.target.textContent = on ? "칸 표시 켜기" : "칸 표시 끄기";
+  e.target.textContent = on ? t("ui.show") : t("ui.hide");
   e.target.setAttribute("aria-pressed", String(on));
 });
 $("download").addEventListener("click", () => action(() => download(false)));
@@ -921,19 +1038,21 @@ $("save-recipe").addEventListener("click", () => action(() => download(true)));
 $("save").addEventListener("click", () => action(async () => {
   await commitEditor();
   const r = await post("save");
-  setStatus("원본 옆에 저장됨: " + r.saved);
+  setStatus(t("ui.saved", {file:r.saved}));
 }));
 $("load-recipe").onclick = () => $("recipe-file").click();
 $("recipe-file").onchange = e => action(async () => {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
-  const recipe = JSON.parse(await file.text());
+  let recipe;
+  try { recipe = JSON.parse(await file.text()); }
+  catch (_) { throw new Error(t("ui.invalidRecipe")); }
   await commitEditor();
   info = await post("recipe", {recipe});
   listFields();
   refreshImages();
-  setStatus("레시피를 적용했습니다.");
+  setStatus(t("ui.recipeApplied"));
 });
 $("prev-page").addEventListener("click", () => scrollToPage(currentPage - 1));
 $("next-page").addEventListener("click", () => scrollToPage(currentPage + 1));
@@ -944,14 +1063,13 @@ $("delete-field").onclick = () => action(async () => {
   closeEditor();
   listFields();
   refreshImages();
-  ($("field-list").disabled ? $("draw") : $("field-list")).focus();
-  setStatus("칸을 삭제했습니다.");
+  ($("field-list").disabled ? $("draw") : $("field-list")).focus({preventScroll:true});
+  setStatus(t("ui.deleted"));
 });
 $("field-list").onchange = () => action(async () => {
   const id = $("field-list").value;
   await commitEditor();
   $("field-list").value = id;
-  fieldElement(id)?.scrollIntoView({block:"nearest"});
 });
 $("manual").ontoggle = () => { if ($("manual").open) $("mp").value = currentPage; };
 $("manual-form").onsubmit = e => {
@@ -962,11 +1080,11 @@ $("manual-form").onsubmit = e => {
 $("draw").onclick = () => {
   const on = document.body.classList.toggle("draw-mode");
   $("draw").setAttribute("aria-pressed", String(on));
-  setStatus(on ? "새 칸의 한쪽 모서리에서 반대쪽 모서리까지 드래그하세요." : "그리기를 마쳤습니다.");
+  setStatus(on ? t("ui.drawHint") : t("ui.drawEnd"));
 };
 $("undo").onclick = () => stepHistory(false);
 $("redo").onclick = () => stepHistory(true);
-$("cancel").onclick = () => { closeEditor(true); setStatus("입력을 취소했습니다."); };
+$("cancel").onclick = () => { closeEditor(true); setStatus(t("ui.canceled")); };
 $("reset-style").onclick = () => { draftStyle = {}; showStyle(); previewDraft(); };
 $("editor").addEventListener("input", e => {
   const key = e.target.id;
@@ -980,6 +1098,21 @@ $("editor").addEventListener("input", e => {
 });
 $("editor").onsubmit = e => { e.preventDefault(); action(() => commitEditor(true)); };
 
+function moveEditor(offset) {
+  const fields = orderedRows().flat();
+  const index = fields.findIndex(f => f.id === editor.id);
+  const next = fields[index + offset];
+  return action(async () => {
+    await commitEditor();
+    if (next) {
+      openEditor(next, fieldElement(next.id));
+      if (offset) fieldElement(next.id)?.scrollIntoView({block:"nearest"});
+    } else {
+      $("field-list").focus({preventScroll:true});
+    }
+  });
+}
+
 document.addEventListener("keydown", e => {
   if (!info?.loaded || busy || uploading || e.isComposing || e.keyCode === 229) return;
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
@@ -989,22 +1122,16 @@ document.addEventListener("keydown", e => {
     e.preventDefault();
     stopDrawing();
     closeEditor(true);
-    setStatus("취소했습니다.");
+    setStatus(t("ui.canceled"));
   } else if (editor && (e.target === $("entry") || e.target === $("check-entry")) && e.key === "Tab") {
     e.preventDefault();
-    const fields = readingOrder();
-    const next = fields[fields.findIndex(f => f.id === editor.id) + (e.shiftKey ? -1 : 1)];
-    action(async () => {
-      await commitEditor();
-      if (next) openEditor(next, fieldElement(next.id));
-      else $("field-list").focus();
-    });
+    moveEditor(e.shiftKey ? -1 : 1);
   } else if (editor && (e.target === $("entry") || e.target === $("check-entry")) && e.key === "ArrowDown") {
     e.preventDefault();
-    $(editor.kind === "checkbox" ? "dx" : "size_delta").focus();
+    $(editor.kind === "checkbox" ? "dx" : "size_delta").focus({preventScroll:true});
   } else if (editor && $("editor").contains(e.target) && e.target.tagName !== "BUTTON" && e.key === "Enter") {
     e.preventDefault();
-    action(() => commitEditor(true));
+    moveEditor(e.shiftKey ? 0 : 1);
   }
 });
 
@@ -1018,8 +1145,8 @@ window.addEventListener("dragenter", (e) => {
   dragDepth++;
   $("drop-zone").classList.add("dragover");
   $("drop-overlay-sub").textContent = (info && info.loaded)
-    ? "현재 문서를 새 PDF로 전환합니다"
-    : "로컬 서버에서 바로 엽니다 (외부 전송 없음)";
+    ? t("ui.dropSwitch")
+    : t("ui.dropLocal");
   $("drop-overlay").hidden = false;
 });
 window.addEventListener("dragover", (e) => {
@@ -1045,14 +1172,62 @@ window.addEventListener("drop", (e) => {
   if (file) uploadFile(file);
 });
 
+function translate() {
+  document.documentElement.lang = lang;
+  $("language").value = lang;
+  document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
+  for (const attr of ["aria-label", "title"]) {
+    document.querySelectorAll("[data-i18n-" + attr + "]").forEach(el => {
+      el.setAttribute(attr, t(el.getAttribute("data-i18n-" + attr)));
+    });
+  }
+  $("toggle").textContent = t(document.body.classList.contains("hide-fields") ? "ui.show" : "ui.hide");
+  updateHeaderControls();
+  if (info?.loaded) {
+    translatePages();
+    refreshFieldNames();
+    if (editor) showStyle();
+  }
+  showStartError("");
+  if (info) documentStatus();
+  else setStatus(t("ui.loading"));
+}
+
+$("language").onchange = e => {
+  lang = e.target.value;
+  remember("pdf-patch.lang", lang);
+  translate();
+};
+if (typeof ResizeObserver !== "undefined") {
+  const header = document.querySelector("header");
+  new ResizeObserver(() => {
+    document.documentElement.style.setProperty("--header-height", header.offsetHeight + "px");
+  }).observe(header);
+}
+const launchUrl = new URL(location.href);
+if (launchUrl.searchParams.get("ocr") === "1") {
+  remember("pdf-patch.auto-ocr", "on");
+  launchUrl.searchParams.delete("ocr");
+  history.replaceState(null, "", launchUrl);
+} else {
+  $("auto-ocr").checked = preference("pdf-patch.auto-ocr", "on") !== "off";
+}
+$("auto-ocr").onchange = e => {
+  remember("pdf-patch.auto-ocr", e.target.checked ? "on" : "off");
+  if (!info?.loaded) return;
+  refreshFieldNames();
+  $("ocr-progress").hidden = !e.target.checked || !recognition.running;
+  recognizePages();
+};
+translate();
 api("/api/info")
   .then((j) => {
     info = j;
     renderDocument();
   })
   .catch((e) => {
-    setStatus("오류: " + e.message, true);
-    showStartError("로컬 서버에 연결할 수 없습니다: " + e.message);
+    setStatus(t("ui.error", {message:e.message}), true);
+    showStartError(t("ui.connection"));
     $("start-view").hidden = false;
   });
 </script>
