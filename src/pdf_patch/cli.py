@@ -191,6 +191,135 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_edit_printed(args: argparse.Namespace) -> int:
+    from .clone_edit import edit_printed
+
+    try:
+        report = edit_printed(
+            args.pdf,
+            args.output,
+            args.page,
+            args.rect,
+            args.text,
+            align=args.align,
+            ocr=not args.no_ocr,
+            font_class=args.font_class,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"edit-printed failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+def _cmd_policy_create(args: argparse.Namespace) -> int:
+    from . import policy as pol_mod
+
+    try:
+        if args.fields:
+            with open(args.fields, encoding="utf-8-sig") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict) and "fields" in raw:
+                issuer = args.issuer if args.issuer else str(raw.get("issuer", ""))
+                created = str(raw.get("created", ""))
+                pol = pol_mod.create_from_fields(args.pdf, raw["fields"], issuer=issuer, created=created)
+            elif isinstance(raw, list):
+                pol = pol_mod.create_from_fields(args.pdf, raw, issuer=args.issuer)
+            else:
+                raise ValueError("fields JSON must be a list of fields or a policy object with 'fields'")
+        else:
+            pol = pol_mod.create_from_fields(args.pdf, None, issuer=args.issuer, ocr=args.ocr)
+        info = pol_mod.embed(args.pdf, args.output, pol)
+        if args.policy_out:
+            pol.save_json(args.policy_out)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"policy create failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"embedded policy ({info['fields']} field(s), issuer={info['issuer']!r}) -> {info['output']}\n"
+        f"  policy_base: {info['policy_base']}"
+    )
+    if args.policy_out:
+        print(f"  policy_json: {args.policy_out}")
+    return 0
+
+
+def _cmd_policy_show(args: argparse.Namespace) -> int:
+    from . import policy as pol_mod
+
+    try:
+        pol = pol_mod.read(args.pdf)
+        base = pol_mod.read_policy_base(args.pdf)
+    except (ValueError, OSError) as exc:
+        print(f"policy show failed: {exc}", file=sys.stderr)
+        return 1
+
+    if pol is None:
+        print(f"no embedded policy found in {args.pdf}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(pol.to_json(indent=2))
+        return 0
+
+    print(f"Policy v{pol.version}: issuer={pol.issuer!r} created={pol.created} fields={len(pol.fields)}")
+    if base:
+        print(f"  policy_base: {base}")
+    for pf in pol.fields:
+        flags = []
+        if pf.required:
+            flags.append("required")
+        if pf.max_len is not None:
+            flags.append(f"max_len={pf.max_len}")
+        if pf.pattern is not None:
+            flags.append(f"pattern={pf.pattern!r}")
+        extra = f" ({', '.join(flags)})" if flags else ""
+        print(f"  p{pf.page} {pf.kind:<8} {pf.name:<16} rect={[round(v, 1) for v in pf.rect]}{extra}")
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    from . import verify as ver_mod
+
+    try:
+        report = ver_mod.verify(
+            args.pdf,
+            policy=args.policy,
+            zoom=args.zoom,
+            dilate_pt=args.dilate,
+            diff_png=args.png,
+        )
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"verify failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.report:
+        with open(args.report, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+
+    if args.json:
+        json.dump(report, sys.stdout, ensure_ascii=False, indent=2)
+        print()
+    else:
+        tag = "PASS" if report["ok"] else report["status"].upper()
+        print(f"{tag}: {report['summary']} ({report['file']})")
+        pol = report.get("policy")
+        if pol:
+            print(f"  policy: issuer={pol['issuer']!r} fields={pol['field_count']} base={pol.get('policy_base') or '-'}")
+        revs = report["revisions"]
+        print(f"  revisions: {revs['count']} (history_present={revs['history_present']}, policy_intact={revs['policy_intact']})")
+        for v in report["violations"]:
+            print(f"  - [{v['code']}] {v['message']}")
+            for reg in v.get("regions", []):
+                print(f"      region p{reg['page']} rect={reg['rect']} pixels={reg['pixels']} max_diff={reg['max_diff']}")
+        for png in report["diff_pngs"]:
+            print(f"  diff_png: {png}")
+
+    return 0 if report["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     ap = argparse.ArgumentParser(prog="pdf-patch")
@@ -231,6 +360,20 @@ def main(argv: list[str] | None = None) -> int:
     ed.add_argument("-o", "--output", required=True)
     ed.add_argument("--align", choices=("auto", "left", "right", "center"), default="auto")
     ed.set_defaults(func=_cmd_edit)
+    ep = sub.add_parser(
+        "edit-printed",
+        help="replace printed text on a scanned page by cloning same-page glyphs (always logged)",
+    )
+    ep.add_argument("pdf")
+    ep.add_argument("--page", type=int, required=True)
+    ep.add_argument("--rect", type=float, nargs=4, required=True, metavar=("X0", "Y0", "X1", "Y1"))
+    ep.add_argument("--text", required=True)
+    ep.add_argument("-o", "--output", required=True)
+    ep.add_argument("--align", choices=("auto", "left", "right", "center"), default="auto")
+    ep.add_argument("--no-ocr", action="store_true", help="do not run local OCR when the page has no text layer")
+    ep.add_argument("--font-class", choices=("serif", "sans"), default=None,
+                    help="fallback font class for characters missing on the page")
+    ep.set_defaults(func=_cmd_edit_printed)
     u = sub.add_parser("ui", help="open the local fill/edit UI in a browser")
     u.add_argument("pdf", nargs="?", help="PDF file to open (omit to pick or drop a PDF in the browser)")
     u.add_argument("-o", "--output", help="output path when started with a PDF file")
@@ -241,6 +384,31 @@ def main(argv: list[str] | None = None) -> int:
     om.add_argument("--fetch", action="store_true", help="download missing OCR models and verify size/SHA-256")
     om.add_argument("--json", action="store_true", help="output status as JSON")
     om.set_defaults(func=_cmd_ocr_models)
+    pol = sub.add_parser("policy", help="create or inspect an agency editable-region policy embedded in a PDF")
+    pol_sub = pol.add_subparsers(dest="policy_cmd", required=True)
+    pc = pol_sub.add_parser("create", help="embed an editable-region policy into a PDF (incremental save)")
+    pc.add_argument("pdf", help="source PDF file")
+    pc.add_argument("-o", "--output", required=True, help="output PDF path with embedded policy")
+    pc.add_argument("--issuer", default="", help="issuing agency label")
+    pc_src = pc.add_mutually_exclusive_group()
+    pc_src.add_argument("--fields", help="JSON file with fields list or policy definition")
+    pc_src.add_argument("--detect", action="store_true", help="auto-detect fillable fields from the PDF")
+    pc.add_argument("--ocr", action="store_true", help="run local OCR when auto-detecting fields on image-only scans")
+    pc.add_argument("--policy-out", help="optional path to also save the policy JSON")
+    pc.set_defaults(func=_cmd_policy_create)
+    ps = pol_sub.add_parser("show", help="display the embedded policy of a PDF")
+    ps.add_argument("pdf", help="PDF file to inspect")
+    ps.add_argument("--json", action="store_true", help="output policy as JSON")
+    ps.set_defaults(func=_cmd_policy_show)
+    vf = sub.add_parser("verify", help="verify a submitted PDF against its agency editable-region policy")
+    vf.add_argument("pdf", help="submitted PDF file to verify")
+    vf.add_argument("--policy", help="optional reference policy JSON file")
+    vf.add_argument("--report", help="write JSON verification report to this file")
+    vf.add_argument("--png", help="write PNG(s) highlighting unauthorized changes outside allowed regions")
+    vf.add_argument("--zoom", type=float, default=2.0, help="render zoom factor for pixel comparison (default: 2.0)")
+    vf.add_argument("--dilate", type=float, default=1.0, help="allowed-rect border dilation in pt (default: 1.0)")
+    vf.add_argument("--json", action="store_true", help="print JSON report to stdout")
+    vf.set_defaults(func=_cmd_verify)
     args = ap.parse_args(argv)
     return args.func(args)
 

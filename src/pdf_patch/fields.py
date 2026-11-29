@@ -116,6 +116,10 @@ def _scan_rules(gray: np.ndarray, bilevel: bool = False) -> tuple[np.ndarray, np
         seeds = cv2.dilate(seeds, np.ones((3, 1), np.uint8))
         joined = cv2.morphologyEx(seeds, cv2.MORPH_CLOSE, np.ones((1, bridge), np.uint8),
                                   borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        # A long fax closing kernel erodes observed endpoints near the page edge.
+        # Keep the measured strokes as well as the bridges between fragments.
+        if bilevel:
+            joined |= seeds
         return cv2.morphologyEx(joined, cv2.MORPH_OPEN, np.ones((1, 45), np.uint8))
 
     # Consecutive Hangul labels often have aligned vertical stems. Require a
@@ -123,6 +127,38 @@ def _scan_rules(gray: np.ndarray, bilevel: bool = False) -> tuple[np.ndarray, np
     horizontal = along_rows(gray, 147 if bilevel else 15, 31)
     vertical = along_rows(gray.T, 51 if bilevel else 15, 31 if bilevel else 39)
     return horizontal, vertical.T.copy()
+
+
+def _despeckle_fax(gray: np.ndarray) -> np.ndarray:
+    """Remove isolated fax dots only when the page has a scattered noise floor."""
+    _, components, stats, _ = cv2.connectedComponentsWithStats((gray < 225).astype(np.uint8))
+    small = (stats[:, 2] <= 4) & (stats[:, 3] <= 4) & (stats[:, 4] <= 8)
+    small[0] = False
+    height, width = gray.shape
+    margin = ((stats[:, 0] < .04 * width) | (stats[:, 0] > .96 * width) |
+              (stats[:, 1] < .04 * height) | (stats[:, 1] > .96 * height))
+    if np.count_nonzero(small) > max(50, gray.size * .0002) and np.count_nonzero(small & margin) > 12:
+        # Include the resampling fringe but preserve neighboring strokes.
+        isolated = small[components]
+        spots = cv2.dilate(isolated.astype(np.uint8), np.ones((3, 3), np.uint8))
+        return np.where(spots.astype(bool) & ((components == 0) | isolated), 255, gray)
+    return gray
+
+
+def _join_fax_fragments(gray: np.ndarray, horizontal: np.ndarray) -> None:
+    """Low vertical sampling leaves separated, collinear dashes along a sloped rule."""
+    thin = np.zeros_like(horizontal)
+    thin[5:-5] = (gray[5:-5] < 220) & (gray[:-10] > 235) & (gray[10:] > 235)
+    thin = cv2.morphologyEx(thin, cv2.MORPH_OPEN, np.ones((1, 26), np.uint8))
+    joined = cv2.dilate(thin, np.ones((3, 1), np.uint8)) | horizontal
+    segments = [(y + h // 2, x, x + w) for x, y, w, h, _ in cv2.connectedComponentsWithStats(joined)[2][1:]
+                if w >= 26 and h <= 11]
+    for row in _group_rows(segments, lambda r: r[0], lambda r: r[0], 4):
+        left, right = min(r[1] for r in row), max(r[2] for r in row)
+        if (len(row) >= 2 and right - left > .36 * gray.shape[1] and
+                sum(b - a for _, a, b in row) > .20 * (right - left)):
+            y = round(np.median([r[0] for r in row]))
+            horizontal[max(0, y - 1):y + 2, left:right] = 1
 
 
 def _rect_pt(x, y, w, h) -> list[float]:
@@ -204,6 +240,10 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list
             recognized = bool(words)
     use_words = not scanned or scan_layout
     bilevel = scan_layout and all(i["bpc"] == 1 for i in images)
+    coarse_fax = bilevel and sum(
+        abs(box & pr) for i, box in zip(images, image_rects)
+        if min(i["width"] / max(.01, np.hypot(*i["transform"][:2])),
+               i["height"] / max(.01, np.hypot(*i["transform"][2:4]))) < 1.8) > .5 * abs(pr)
     if scan_layout:
         angle = _scan_angle(gray) if min(gray.shape) >= 4 else 0
         if angle:
@@ -212,7 +252,11 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list
             gray = cv2.warpAffine(gray, affine, (W, H), borderMode=cv2.BORDER_REPLICATE)
             a, b, tx, c, d, ty = affine.ravel()
             deskew = pymupdf.Matrix(a, c, b, d, tx / S, ty / S)
+        if bilevel:
+            gray = _despeckle_fax(gray)
         hmask, vmask = _scan_rules(gray, bilevel)
+        if coarse_fax:
+            _join_fax_fragments(gray, hmask)
     else:
         paper_level = float(np.median(gray))
         faint = (gray < paper_level - 25).astype(np.uint8)
@@ -230,17 +274,20 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list
         ink = ink | (gray < cv2.subtract(cv2.blur(gray, (25, 25)), 21)).astype(np.uint8)
     lines = cv2.dilate(hmask | vmask, np.ones((3, 3), np.uint8))
     text_ink = ink & (1 - lines)
+    ink_boxes = [pymupdf.Rect(_rect_pt(*box)) for box in _ink_words(text_ink)] if scan_layout else []
     # open-sided tables (no outer left/right border) are common: close them for region finding
-    bands = _ruled_bands(hmask) if bilevel else []
+    bands, open_bands = _ruled_bands(hmask, coarse_fax) if bilevel else ([], [])
     closed = lines | close_table_sides(hmask, vmask)
     if bilevel:
-        _close_dotted_grids(closed, ink, vmask, bands)
+        label_boxes = _fax_label_boxes(ink_boxes, words)
+        anchors = [b for b in label_boxes if b.height >= 4 and b.width >= 2]
+        _close_dotted_grids(closed, ink, vmask, bands, anchors)
+        _repair_label_columns(closed, vmask, bands, anchors)
     out: list[Field] = []
 
     # --- enclosed regions (all of them define table edges; only some are field candidates)
     stats = cv2.connectedComponentsWithStats(1 - closed, connectivity=4)[2]
     H, W = ink.shape
-    ink_boxes = [pymupdf.Rect(_rect_pt(*box)) for box in _ink_words(text_ink)] if scan_layout else []
     # A scan of just a grid has no text to establish a reading direction. Keep
     # its original cell sizes and IDs when a viewer turns the page sideways.
     rotated_grid = bool(page.rotation) and scan_layout and not words and not ink_boxes
@@ -358,9 +405,14 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list
     elif not (words and use_words):
         out.extend(date_gaps_ink(pno, text_ink, cells))
 
-    if bilevel and ink_boxes:
+    if bilevel and label_boxes:
         for band in bands:
-            out.extend(_label_fields(pno, band, ink_boxes, cells, checkbox_rects))
+            if _intake_strip(band, ink_boxes, text_ink):
+                out = [f for f in out if not band.contains((pymupdf.Rect(f.rect).tl + pymupdf.Rect(f.rect).br) / 2)]
+                continue
+            out.extend(_label_fields(pno, band, label_boxes, cells, checkbox_rects, text_ink))
+        for band in open_bands:
+            out.extend(_label_fields(pno, band, label_boxes, cells, checkbox_rects, text_ink, paired=True))
     out = dedupe(out)
     to_page = ~to_analysis
     if scan_layout:
@@ -387,6 +439,9 @@ def detect_fields(doc: pymupdf.Document, pno: int, *, ocr: bool = False) -> list
 _LOG_RE = re.compile(r"<pdfpatch:page>(\d+)</pdfpatch:page>\s*<pdfpatch:rect>([-\d. ]+)</pdfpatch:rect>\s*<pdfpatch:mode>([^<]*)</pdfpatch:mode>")
 
 
+LOGGED_ENTRY_MODES = {"fill", "erase+fill", "erase"}
+
+
 def logged_rects(doc: pymupdf.Document, pno: int) -> list[pymupdf.Rect]:
     """Field rectangles pdf-patch filled earlier on this page (from its own XMP edit log)."""
     try:
@@ -395,12 +450,13 @@ def logged_rects(doc: pymupdf.Document, pno: int) -> list[pymupdf.Rect]:
         return []
     out: list[pymupdf.Rect] = []
     for m in _LOG_RE.finditer(xmp):
-        if int(m.group(1)) != pno + 1 or not any(k in m.group(3) for k in ("fill", "erase")):
+        # only edits that wrote an entry into a field (not e.g. "make-fillable" or "edit-native")
+        if int(m.group(1)) != pno + 1 or m.group(3).strip() not in LOGGED_ENTRY_MODES:
             continue
         vals = [float(v) for v in m.group(2).split()]
         if len(vals) == 4:
             r = pymupdf.Rect(vals)
-            if not r.is_empty and all(abs(r - o) > 0.5 for o in out):
+            if not r.is_empty and all(max(abs(a - b) for a, b in zip(r, o)) > 0.5 for o in out):
                 out.append(r)
     return out
 
@@ -527,17 +583,30 @@ def _between_rules(box, hmask: np.ndarray, reach: float = 95) -> bool:
     return bool((above.mean(axis=1) > 0.93).any() and (below.mean(axis=1) > 0.93).any())
 
 
-def _ruled_bands(hmask: np.ndarray) -> list[pymupdf.Rect]:
-    """Bands bounded by two broad rules of the same table, in page points."""
+def _ruled_bands(hmask: np.ndarray, coarse: bool) -> tuple[list[pymupdf.Rect], list[pymupdf.Rect]]:
+    """Table bands in points. A coarse fax can lose even the outermost rules."""
     stats = cv2.connectedComponentsWithStats(hmask)[2][1:]
     rules = sorted(((y + h / 2, x, x + w) for x, y, w, h, _ in stats
                     if w >= 0.48 * hmask.shape[1] and h <= 3 * S))
-    return [pymupdf.Rect(min(x, xx) / S, y / S, max(end, stop) / S, bot / S)
-            for (y, x, end), (bot, xx, stop) in zip(rules, rules[1:])
-            if 10 * S < bot - y < 225 * S and min(end, stop) - max(x, xx) > 0.70 * max(end - x, stop - xx)]
+    bands, open_bands = [], []
+    for (y, x, end), (bot, xx, stop) in zip(rules, rules[1:]):
+        if not (10 * S < bot - y < 450 * S and min(end, stop) - max(x, xx) > .70 * max(end - x, stop - xx)):
+            continue
+        band = pymupdf.Rect(min(x, xx) / S, y / S, max(end, stop) / S, bot / S)
+        if coarse or band.height <= 225:
+            bands.append(band)
+        else:
+            open_bands.append(band)
+    if rules:
+        y, x, end = rules[0]
+        open_bands.append(pymupdf.Rect(x / S, max(0, y / S - 350), end / S, y / S))
+        y, x, end = rules[-1]
+        open_bands.append(pymupdf.Rect(x / S, y / S, end / S, min(hmask.shape[0] / S, y / S + 350)))
+    return bands, open_bands
 
 
-def _close_dotted_grids(closed: np.ndarray, ink: np.ndarray, vmask: np.ndarray, bands: list[pymupdf.Rect]) -> None:
+def _close_dotted_grids(closed: np.ndarray, ink: np.ndarray, vmask: np.ndarray,
+                        bands: list[pymupdf.Rect], boxes: list[pymupdf.Rect]) -> None:
     """On thresholded paper two pale rules may leave ink only where they cross."""
     merged = cv2.dilate(ink, np.ones((9, 9), np.uint8))
     stats = cv2.connectedComponentsWithStats(merged)[2][1:]
@@ -548,6 +617,18 @@ def _close_dotted_grids(closed: np.ndarray, ink: np.ndarray, vmask: np.ndarray, 
         rows = [r for r in _group_rows(pts, lambda p: p[1], lambda p: p[1], S)
                 if len(r) >= 3 and max(x for x, _ in r) - min(x for x, _ in r) >= 70 * S]
         if len(rows) < 2:
+            # One dotted separator can survive below a row of centred headings.
+            # Each proposed column needs a heading and a blank beneath it.
+            if rows:
+                row = sorted(rows[0])
+                xs = [x for x, _ in row] + [right]
+                y = round(np.median([py for _, py in row]))
+                if (top + 9 * S < y < bottom - 9 * S and min(np.diff(xs)) > 20 * S and
+                        all(_heading_over_blank(x / S, xx / S, band.y0, y / S, band.y1, boxes)
+                            for x, xx in zip(xs, xs[1:]))):
+                    closed[y - 1:y + 2, xs[0]:right + 1] = 1
+                    for x in xs:
+                        closed[y:bottom + 1, x - 1:x + 2] = 1
             continue
         cols = _group_rows([p for row in rows for p in row], lambda p: p[0], lambda p: p[0], S)
         xs = [round(np.mean([x for x, _ in col])) for col in cols if np.ptp([y for _, y in col]) > 8 * S]
@@ -573,7 +654,120 @@ def _close_dotted_grids(closed: np.ndarray, ink: np.ndarray, vmask: np.ndarray, 
             closed[ys[0]:ys[-1] + 1, max(0, x - 1):x + 2] = 1
 
 
-def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes) -> list[Field]:
+def _fax_label_boxes(boxes: list[pymupdf.Rect], words: list[tuple]) -> list[pymupdf.Rect]:
+    """Use OCR for missing anchors. Its taller line boxes can span two measured columns."""
+    if not words:
+        return boxes
+    result = list(boxes)
+    measured = np.asarray([tuple(b) for b in boxes if b.width >= 2]).reshape(-1, 4)
+    areas = (measured[:, 2] - measured[:, 0]) * (measured[:, 3] - measured[:, 1])
+    for word in words:
+        box = pymupdf.Rect(word[:4])
+        extent = np.minimum(measured[:, 2:], word[2:4]) - np.maximum(measured[:, :2], word[:2])
+        overlap = np.maximum(extent, 0).prod(axis=1)
+        if not box.is_empty and not np.any(overlap > .35 * np.minimum(areas, abs(box))):
+            result.append(box)
+    return result
+
+
+def _heading_over_blank(left: float, right: float, top: float, divider: float, bottom: float,
+                        boxes: list[pymupdf.Rect]) -> bool:
+    column = [b for b in boxes if left + 1 < (b.x0 + b.x1) / 2 < right - 1 and
+              top < (b.y0 + b.y1) / 2 < bottom]
+    if not column or max(b.y1 for b in column) > divider + 1:
+        return False
+    label = _union(column)
+    return abs(label.x0 + label.x1 - left - right) < .3 * (right - left)
+
+
+def _repair_label_columns(closed: np.ndarray, vertical: np.ndarray, bands: list[pymupdf.Rect],
+                          anchors: list[pymupdf.Rect]) -> None:
+    """Close a label stub and its writing column at the pitch of adjacent ruled rows."""
+    segments = [(round((x + w / 2) / S, 1), y / S, (y + h) / S)
+                for x, y, w, h, _ in cv2.connectedComponentsWithStats(vertical)[2][1:]
+                if w <= 3 * S and h >= 25 * S]
+    for band in bands:
+        nearby = [b.height for b in bands if b is not band and 10 <= b.height <= 36 and
+                  min(abs(b.y1 - band.y0), abs(b.y0 - band.y1)) < 65 and
+                  min(b.x1, band.x1) - max(b.x0, band.x0) > band.width * .65]
+        if not nearby:
+            continue
+        pitch = float(np.median(nearby))
+        tracks = [(x, top, bottom) for x, top, bottom in segments if
+                  band.x0 - 40 <= x <= band.x1 + 2 and bottom >= band.y0 - pitch and top <= band.y1 + pitch]
+        walls = []
+        for col in _group_rows(tracks, lambda t: t[0], lambda t: t[0], 1.5):
+            coverage = sum(max(0, min(band.y1, b) - max(band.y0, a)) for _, a, b in col)
+            if coverage >= .55 * band.height and max(b - a for _, a, b in col) >= 2 * pitch:
+                walls.append(float(np.median([x for x, _, _ in col])))
+        inside = [b for b in anchors if band.y0 < (b.y0 + b.y1) / 2 < band.y1]
+        for left, middle, right in zip(walls, walls[1:], walls[2:]):
+            if not (18 < middle - left <= 100 and right - middle >= max(45, 1.35 * (middle - left))):
+                continue
+            stubs = [b for b in inside if left - 1 <= b.x0 and b.x1 <= middle + 1]
+            rows = [_union(row) for row in _rows_by_overlap(stubs)]
+            if not rows or any(r.height > 1.4 * pitch for r in rows):
+                continue
+            # A pair of walls alone does not make an entry. Look for a blank on the
+            # right of a printed row, and veto walls which would cut through labels.
+            if any(b.x0 + 2 < wall < b.x1 - 2 for b in inside for wall in (left, middle, right)):
+                continue
+            writing_column = [b for b in inside if middle + 2 < b.x0 < right - 2]
+            if all(any(b.y1 > row.y0 and b.y0 < row.y1 for b in writing_column) for row in rows):
+                continue
+            centers = [(r.y0 + r.y1) / 2 for r in rows]
+            if len(centers) > 1:
+                peers = [(b.y0 + b.y1) / 2 for b in inside if b.width >= 5 and
+                         (b.x1 <= left or b.x0 >= middle) and b.height < 1.25 * pitch]
+                if sum(any(abs(c - p) < .3 * pitch for p in peers) for c in centers) < 2:
+                    continue  # a wrapped stub beside a single tall writing area
+            if len(centers) == 1 and band.height > 1.45 * pitch:
+                continue
+            if any(b - a < .75 * pitch for a, b in zip(centers, centers[1:])):
+                continue
+            splits = [band.y0]
+            for a, b in zip(centers, centers[1:]):
+                # A tall merged row can precede a run of ordinary one-line rows.
+                splits.append(b - pitch / 2 if b - a > 1.5 * pitch else (a + b) / 2)
+            splits.append(band.y1)
+            if any(b.x1 > left + 1 and b.x0 < right - 1 and b.y0 + 1 < y < b.y1 - 1
+                   for y in splits for b in inside):
+                continue
+            x0, xm, x1 = (round(x * S) for x in (left, middle, right))
+            y0, y1 = round(band.y0 * S), round(band.y1 * S)
+            for x in (x0, xm, x1):
+                closed[y0:y1 + 1, max(0, x - 1):x + 2] = 1
+            for pos in splits:
+                y = round(pos * S)
+                closed[y - 1:y + 2, x0:x1 + 1] = 1
+
+
+def _single_label_row(pno: int, band: pymupdf.Rect, labels, cells, checkboxes) -> list[Field]:
+    """One ruled row with a short left stub, or two widely separated stubs."""
+    blanks = []
+    if len(labels) == 2 and 12 <= band.height <= 36:
+        left, right = labels
+        if (left.x1 < band.x0 + .3 * band.width and right.x0 > band.x0 + .40 * band.width
+                and right.x0 - left.x1 > 50 and band.x1 - right.x1 > 50
+                and max(left.width, right.width) < .2 * band.width
+                and abs(left.y0 - right.y0) < 3 and min(left.width, right.width) >= 8):
+            blanks = [(left.x1 + 4, right.x0 - 4), (right.x1 + 4, band.x1 - 4)]
+    if not blanks and band.height >= 22 and band.width >= 200:
+        label = _union(labels)
+        if (8 <= label.width < .3 * band.width and label.x1 < band.x0 + .35 * band.width
+                and label.height < .65 * band.height
+                and abs(label.y0 + label.y1 - band.y0 - band.y1) < .4 * band.height):
+            blanks.append((label.x1 + 5, band.x1 - 3))
+    fields = []
+    for start, end in blanks:
+        r = pymupdf.Rect(start, band.y0 + 1, end, band.y1 - 1)
+        if not any(r.intersects(c) for c in cells) and not any(r.intersects(b) for b in checkboxes):
+            fields.append(Field("", pno + 1, "cell", [round(v, 2) for v in r], confidence=0.5))
+    return fields
+
+
+def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes, ink: np.ndarray, *,
+                  paired: bool = False) -> list[Field]:
     """Recover entry space after repeated left-aligned labels when faxing erased the rules."""
     parts = [b for b in boxes if band.contains((b.tl + b.br) / 2)]
     rows = []
@@ -585,19 +779,11 @@ def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes) -> lis
             else:
                 chunks.append(pymupdf.Rect(b))
         rows.append(chunks)
+    if len(rows) == 1:
+        return [] if paired else _single_label_row(pno, band, rows[0], cells, checkboxes)
     # Two left-aligned rows are evidence of a column. A heading and body text with
     # the same page margin alone are insufficient: require a second column beside it.
     labels = [label for row in rows for label in row]
-    if len(rows) == 1 and band.height >= 22 and band.width >= 200:
-        # A lone short label centred vertically at the left of a tall ruled
-        # band anchors a writing area even when the fax has lost its divider.
-        label = _union(labels)
-        if (8 <= label.width < .3 * band.width and label.x1 < band.x0 + .35 * band.width
-                and label.height < .65 * band.height
-                and abs(label.y0 + label.y1 - band.y0 - band.y1) < .4 * band.height):
-            r = pymupdf.Rect(label.x1 + 5, band.y0 + 1, band.x1 - 3, band.y1 - 1)
-            if not any(c.intersects(r) for c in cells) and not any(r.intersects(b) for b in checkboxes):
-                return [Field("", pno + 1, "cell", [round(v, 2) for v in r], confidence=0.5)]
     anchors = []
     for row in rows:
         for b in row:
@@ -624,6 +810,18 @@ def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes) -> lis
         return []
     out = []
     for index, row in enumerate(rows):
+        if paired and not any(other is not row and 10 < abs(row[0].y0 - other[0].y0) < 45 and
+                              sum(any(abs(a.x0 - b.x0) < 3 and a.width >= 10 and b.width >= 10 for b in other)
+                                  for a in row) >= 2 for other in rows):
+            continue
+        if any(abs(cb[1] - label.y0) <= label.height * .7 for label in row for cb in checkboxes):
+            continue
+        # Group headings above several narrower subcolumns leave whitespace after
+        # their titles. It is only the body of the table that can take entries.
+        below = [b for lower in rows[index + 1:index + 3] for b in lower]
+        if sum(sum(label.x0 - 2 <= b.x0 < label.x1 and 0 < b.y0 - label.y1 < 2 * label.height
+                   for b in below) >= 2 for label in row) >= 2:
+            continue
         # A final merged entry row may have only its centred stub label left.
         # Look for the same stub in the two preceding rows at the table's pitch.
         stub = False
@@ -639,12 +837,18 @@ def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes) -> lis
         if len(row) > 5 or not (stub or any(any(abs(b.x0 - x) < 3 for x in anchors) for b in row)):
             continue
         for i, label in enumerate(row):
+            if len(row) == 1 and label.width > 9 * label.height:
+                continue  # a sentence beginning at the same margin as the stubs
             aligned = any(abs(label.x0 - x) < 3 for x in anchors)
-            if label.width < 7 or (not stub and not aligned and (not i or label.x0 < band.x0 + 12)):
+            if label.width < 7 or (not stub and not aligned and
+                                   (not i or label.x0 < band.x0 + 12 or label.width < 1.1 * label.height)):
                 continue
             if any(c.contains((label.tl + label.br) / 2) for c in cells):
                 continue
             edge = row[i + 1].x0 if i + 1 < len(row) else band.x1
+            if (i + 1 < len(row) and row[i + 1].y0 > label.y0 + .65 * label.height
+                    and any(abs(b.x0 - label.x0) < 3 and 0 < b.y0 - label.y1 < label.height for b in below)):
+                continue  # wrapped stub, with a vertically centred neighbor
             right = edge - 4
             if i + 1 == len(row) and not stub:
                 right = min([c.x0 - 5 for c in labels if
@@ -665,7 +869,22 @@ def _label_fields(pno: int, band: pymupdf.Rect, boxes, cells, checkboxes) -> lis
                 continue  # text from an offset or multi-line neighboring row occupies the proposed field
             if any((rect & c).get_area() > 0.4 * rect.get_area() for c in cells):
                 continue
-            out.append(Field("", pno + 1, "cell", [round(v, 2) for v in rect], confidence=0.5))
+            kind, unit = "cell", ""
+            if i + 1 < len(row) and .6 < row[i + 1].width / row[i + 1].height < 1.45:
+                if _matches_print(row[i + 1], ink, ("원",)):
+                    kind, unit = "gap", "원"
+            out.append(Field("", pno + 1, kind, [round(v, 2) for v in rect], label=unit, confidence=0.5))
+            # Two bracketing label rows at the same pitch can retain the position of
+            # an entirely blank trailing cell. Do not extrapolate past either end.
+            if len(row) == 1 and aligned and 0 < index < len(rows) - 1:
+                prev, nxt = rows[index - 1], rows[index + 1]
+                if (len(prev) == len(nxt) == 2 and
+                        all(abs(r[0].x0 - label.x0) < 3 for r in (prev, nxt)) and
+                        abs(prev[1].x0 - nxt[1].x0) < 3 and abs(right + 4 - nxt[1].x0) < 3 and
+                        abs(prev[0].y0 + nxt[0].y0 - 2 * label.y0) < label.height * .5):
+                    tail = pymupdf.Rect(right + 1, rect.y0, band.x1 - 3, rect.y1)
+                    if not any(tail.intersects(b) for b in (*parts, *cells, *checkboxes)):
+                        out.append(Field("", pno + 1, "cell", [round(v, 2) for v in tail], confidence=0.5))
     return out
 
 
@@ -934,9 +1153,9 @@ def _glyph_profile(mask: np.ndarray) -> np.ndarray:
     return cv2.GaussianBlur(cv2.resize(tight, (20, 20), interpolation=cv2.INTER_AREA), (5, 5), 1.1)
 
 
-@lru_cache(maxsize=1)
-def _unit_profiles() -> list[list[np.ndarray]]:
-    """Reference shapes for calendar units in the bundled print faces."""
+@lru_cache(maxsize=4)
+def _print_profiles(tokens: tuple[str, ...]) -> list[list[np.ndarray]]:
+    """Reference ink shapes in the bundled Korean print faces."""
     fonts = [ImageFont.truetype(BytesIO(pymupdf.Font("korea").buffer), 48)]
     directory = Path(__file__).parent / "assets" / "fonts"
     for name in ("NanumMyeongjo-Regular.ttf", "NanumGothic-Regular.ttf"):
@@ -945,7 +1164,7 @@ def _unit_profiles() -> list[list[np.ndarray]]:
     profiles = []
     for font in fonts:
         face = []
-        for token in "년월일시분":
+        for token in tokens:
             mask = font.getmask(token, mode="L")
             face.append(_glyph_profile(np.asarray(mask).reshape(mask.size[::-1]) > 96))
         profiles.append(face)
@@ -955,11 +1174,31 @@ def _unit_profiles() -> list[list[np.ndarray]]:
 def _resembles_unit(ink: np.ndarray, box: pymupdf.Rect, unit_index: int) -> bool:
     x0, y0, x1, y1 = (round(v * S) for v in box)
     glyph = _glyph_profile(ink[max(0, y0):y1, max(0, x0):x1])
-    for face in _unit_profiles():
+    for face in _print_profiles(tuple("년월일시분")):
         scores = [cv2.matchTemplate(glyph, ref, cv2.TM_CCOEFF_NORMED)[0, 0] for ref in face]
         if scores[unit_index] > 0.25 and scores[unit_index] >= max(scores) - 0.14:
             return True
     return False
+
+
+def _matches_print(box: pymupdf.Rect, ink: np.ndarray, tokens: tuple[str, ...]) -> bool:
+    x, y, right, bottom = (round(v * S) for v in box)
+    patch = _glyph_profile(ink[max(0, y):bottom, max(0, x):right])
+    return any(cv2.matchTemplate(patch, ref, cv2.TM_CCOEFF_NORMED)[0, 0] >= .70
+               for face in _print_profiles(tokens) for ref in face)
+
+
+def _intake_strip(band: pymupdf.Rect, boxes, ink: np.ndarray) -> bool:
+    """A fax loses the gray fill of the office-only receipt number/date strip."""
+    if band.y0 > ink.shape[0] / S * .3 or band.height > 28:
+        return False
+    rows = _rows_by_overlap([b for b in boxes if band.contains((b.tl + b.br) / 2)])
+    if len(rows) != 1:
+        return False
+    labels = _merge_close(rows[0])
+    if len(labels) < 2 or labels[1].x0 - labels[0].x1 < 35:
+        return False
+    return _matches_print(labels[0], ink, ("접수번호",)) and _matches_print(labels[1], ink, ("접수일", "접수일자"))
 
 
 def _scan_text_gaps(pno: int, boxes: list[pymupdf.Rect], ink: np.ndarray,

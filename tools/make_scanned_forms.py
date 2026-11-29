@@ -26,13 +26,26 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from make_forms import degrade, skew_rect
 
 FORMS = [f"kr-form-{i:02d}" for i in (1, 2, 3, 4, 5, 6, 7, 8, 16, 20, 21, 22, 23)]
+VARIANTS = {
+    "jpeg300": dict(dpi=300, enc="jpeg"),
+    "jpeg300-ocr": dict(dpi=300, enc="jpeg", ocr=True),
+    "ccitt200": dict(dpi=200, enc="ccitt"),
+    "ccitt200-t130": dict(dpi=200, enc="ccitt", threshold=130),
+    "ccitt200-t170": dict(dpi=200, enc="ccitt", threshold=170),
+    "fax204x98": dict(dpi=204, enc="ccitt", dpi_y=98),
+    "ccitt200-speckle": dict(dpi=200, enc="ccitt", speckle=0.001),
+}
 
 
-def scan_page(src: pymupdf.Page, *, dpi: int, enc: str, ocr: bool, seed: int, skew: float):
+def scan_page(src: pymupdf.Page, *, dpi: int, enc: str, seed: int, skew: float, ocr: bool = False,
+              threshold: int = 150, dpi_y: int | None = None, speckle: float = 0):
     W, H = src.rect.width, src.rect.height
     pix = src.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
     gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
     img = degrade(gray, seed=seed, skew=skew, blur=0.6 * dpi / 300, noise=2.5)
+    if dpi_y is not None:
+        # Skew in physical page space before sampling into rectangular fax pixels.
+        img = img.resize((img.width, round(H * dpi_y / 72)), Image.Resampling.BOX)
     doc = pymupdf.open()
     page = doc.new_page(width=W, height=H)
     w, h = img.size
@@ -42,7 +55,12 @@ def scan_page(src: pymupdf.Page, *, dpi: int, enc: str, ocr: bool, seed: int, sk
         img.save(buf, "JPEG", quality=75)
         x = new_stream_object(doc, head + " /BitsPerComponent 8 >>", buf.getvalue(), filter="/DCTDecode")
     else:
-        inv = img.point(lambda v: 0 if v > 150 else 255).convert("1")
+        bits = np.asarray(img) <= threshold
+        if speckle:
+            rng = np.random.default_rng(seed)
+            noisy = rng.choice(bits.size, round(speckle * bits.size), replace=False)
+            bits.flat[noisy] = ~bits.flat[noisy]
+        inv = Image.fromarray(bits)
         tb = io.BytesIO()
         inv.save(tb, "TIFF", compression="group4", tiffinfo={278: h})
         t = Image.open(io.BytesIO(tb.getvalue()))
@@ -63,17 +81,16 @@ def main() -> None:
         path = f"corpus/raw/{fid}/{fid}.pdf"
         if not os.path.exists(path):
             continue
-        native = pymupdf.open(path)
-        truth = [f.to_dict() for f in detect_fields(native, 0)]
-        W, H = native[0].rect.width, native[0].rect.height
-        for tag, kw in {"jpeg300": dict(dpi=300, enc="jpeg", ocr=False), "ccitt200": dict(dpi=200, enc="ccitt", ocr=False),
-                        "jpeg300-ocr": dict(dpi=300, enc="jpeg", ocr=True)}.items():
-            skew = 0.3 if tag != "ccitt200" else -0.25
-            doc = scan_page(native[0], seed=100 + i, skew=skew, **kw)
-            name = f"{fid}-{tag}"
-            doc.save(os.path.join(out, f"{name}.pdf"), garbage=3, deflate=True)
-            with open(os.path.join(out, f"{name}.fields.json"), "w", encoding="utf-8") as fh:
-                json.dump([{**t, "rect": skew_rect(t["rect"], skew, W, H)} for t in truth], fh, ensure_ascii=False, indent=1)
+        with pymupdf.open(path) as native:
+            truth = [f.to_dict() for f in detect_fields(native, 0)]
+            W, H = native[0].rect.width, native[0].rect.height
+            for tag, kw in VARIANTS.items():
+                skew = 0.3 if kw["enc"] == "jpeg" else -0.25
+                name = f"{fid}-{tag}"
+                with scan_page(native[0], seed=100 + i, skew=skew, **kw) as doc:
+                    doc.save(os.path.join(out, f"{name}.pdf"), garbage=3, deflate=True)
+                with open(os.path.join(out, f"{name}.fields.json"), "w", encoding="utf-8") as fh:
+                    json.dump([{**t, "rect": skew_rect(t["rect"], skew, W, H)} for t in truth], fh, ensure_ascii=False, indent=1)
         print(fid, len(truth), "fields")
 
 

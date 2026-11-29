@@ -228,9 +228,12 @@ def _mrc_mask_info(doc: pymupdf.Document, xref: int) -> tuple[str | None, int | 
 
 
 def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str, font_file: str, cache: dict,
-                 erase: bool = False) -> dict:
+                 erase: bool = False, *, page_images: list[Placement] | None = None,
+                 hidden_font: pymupdf.Font | None = None) -> dict:
     r = pymupdf.Rect(f.rect)
-    imgs = [p for p in placements(page) if p.bbox.intersects(r) and p.xref]
+    if page_images is None:
+        page_images = placements(page)
+    imgs = [p for p in page_images if p.bbox.intersects(r) and p.xref]
     if not imgs:
         return write_vector(page, f, text, font_file) | {"note": "no image under field"}
     p = imgs[-1]
@@ -263,23 +266,20 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
         return {"skipped": "field outside image"}
 
     if erase:  # correct an existing entry / remove guide text: clear ink, keep rules and paper grain
-        from .erase import erase_region
+        from .erase import erase_patch
 
         seed = zlib.crc32(f.id.encode())
         quad_mask = _quad_mask_in_pr(target_p, r, pr)
-        if inverted_mask:
-            inv = (255 - full).astype(np.uint8)
-            er_inv = erase_region(inv, (pr.x0, pr.y0, pr.x1, pr.y1), seed=seed)
-            erased = (255 - er_inv).astype(np.uint8)
-            cleared = (full[pr.y0:pr.y1, pr.x0:pr.x1, 0] >= 128) & (erased[pr.y0:pr.y1, pr.x0:pr.x1, 0] < 128)
-        else:
-            erased = erase_region(full, (pr.x0, pr.y0, pr.x1, pr.y1), seed=seed)
-            cleared = (full[pr.y0:pr.y1, pr.x0:pr.x1, 0] < 128) & (erased[pr.y0:pr.y1, pr.x0:pr.x1, 0] >= 128)
-        if quad_mask is not None:
-            cleared &= quad_mask
-            np.copyto(full[pr.y0:pr.y1, pr.x0:pr.x1], erased[pr.y0:pr.y1, pr.x0:pr.x1], where=quad_mask[..., None])
-        else:
-            full[...] = erased
+        sub = full[pr.y0:pr.y1, pr.x0:pr.x1]
+        erased = erase_patch(full, (pr.x0, pr.y0, pr.x1, pr.y1), seed=seed, inverted=inverted_mask)
+        if bgs:
+            if inverted_mask:
+                cleared = (sub[..., 0] >= 128) & (erased[..., 0] < 128)
+            else:
+                cleared = (sub[..., 0] < 128) & (erased[..., 0] >= 128)
+            if quad_mask is not None:
+                cleared &= quad_mask
+        np.copyto(sub, erased, where=True if quad_mask is None else quad_mask[..., None])
         cache[target_xref]["dirty"] = True
 
         if mask_kind is not None and bgs:
@@ -291,9 +291,8 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
                     continue
                 bg_entry = _ensure_cached(doc, cache, bg.xref, bg, is_mask=False)
                 bg_full = bg_entry["pixels"]
-                bg_er = erase_region(bg_full, (bpr.x0, bpr.y0, bpr.x1, bpr.y1), seed=seed)
                 bg_orig_sub = bg_full[bpr.y0:bpr.y1, bpr.x0:bpr.x1]
-                bg_er_sub = bg_er[bpr.y0:bpr.y1, bpr.x0:bpr.x1]
+                bg_er_sub = erase_patch(bg_full, (bpr.x0, bpr.y0, bpr.x1, bpr.y1), seed=seed)
                 want = (bg_er_sub != bg_orig_sub).any(axis=2)
                 if not want.any():
                     continue
@@ -398,7 +397,7 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
         )
         a = np.clip(a, 0.0, 1.0)
 
-    region = full[pr.y0:pr.y1, pr.x0:pr.x1].astype(np.float32)
+    region = full[pr.y0:pr.y1, pr.x0:pr.x1]
     ink = float(f.style.get("ink_gray", 35))
     bits = cache[target_xref]["bilevel"]
     rng = np.random.default_rng(zlib.crc32(f"{f.id}|{text}".encode()))  # deterministic output
@@ -416,13 +415,10 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
         elif inverted_mask:
             a = a * density
     if mask_kind is not None:
-        if inverted_mask:
-            if bits:
-                new = np.where(a[..., None] >= 0.5, 255.0, region)
-            else:
-                new = np.maximum(region, region + (255.0 - region) * a[..., None])
+        if inverted_mask and not bits:
+            region[...] = region + (255 - region) * a[..., None]
         else:
-            new = np.where(a[..., None] >= 0.5, 0.0, region)
+            region[a >= 0.5] = 255 if inverted_mask else 0
         # Ensure foreground image carrying SMask/Mask is dark enough under newly written glyphs.
         if parent_xref is not None and foreground_hit is not None and foreground_hit.any():
             fg_entry = _ensure_cached(doc, cache, parent_xref, p, is_mask=False)
@@ -461,28 +457,32 @@ def write_raster(doc: pymupdf.Document, page: pymupdf.Page, f: Field, text: str,
                         fg_sub[fg_hit_dil] = ink_col
                         fg_entry["dirty"] = True
     elif bits:
-        new = np.where(a[..., None] >= 0.5, 0.0, region)
+        region[a >= 0.5] = 0
     elif n_ch == 4:
         import cv2
 
         sigma = 0.45 * math.sqrt(sx * sy) / (300 / 72)
         a = cv2.GaussianBlur(a, (0, 0), sigma) if sigma > 0.2 else a
         target_k = np.clip((255.0 - ink) + rng.normal(0, 3.0, a.shape), 0.0, 255.0)
-        new = region.copy()
         lerp_k = region[..., 3] * (1 - a) + target_k * a
-        new[..., 3] = np.maximum(region[..., 3], lerp_k)
+        region[..., 3] = np.maximum(region[..., 3], lerp_k).clip(0, 255)
     else:
         import cv2
 
         sigma = 0.45 * math.sqrt(sx * sy) / (300 / 72)  # scanner blur ≈ 0.45 px at 300 dpi
         a = cv2.GaussianBlur(a, (0, 0), sigma) if sigma > 0.2 else a
         target = ink + rng.normal(0, 3.0, a.shape)
-        lerp = region * (1 - a[..., None]) + target[..., None] * a[..., None]
-        new = np.minimum(region, lerp)  # ink only darkens: paper texture and rules survive
-    full[pr.y0:pr.y1, pr.x0:pr.x1] = np.clip(new, 0, 255).astype(np.uint8)
+        # Composite one channel at a time, keeping the original double-precision
+        # noise sequence and rounding while avoiding two floating-point colour images.
+        paper_weight = 1 - a
+        ink_term = target * a
+        for plane in region.transpose(2, 0, 1):
+            blended = plane * paper_weight + ink_term
+            np.minimum(plane, blended, out=blended)
+            plane[...] = blended.clip(0, 255)
     cache[target_xref]["dirty"] = True
     if text_rect is not None and text.strip():
-        overlay.insert_hidden_text(page, text_rect, text)
+        overlay.insert_hidden_text(page, text_rect, text, font=None if text.isascii() else hidden_font)
     return {"mode": "raster", "size": round(size, 2), "origin": [round(origin.x, 2), round(origin.y, 2)], "ink": ink}
 
 
@@ -504,7 +504,16 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
         erase_ids = {f.id for (f, _), k in zip(pairs, values) if k in erase or f.id in erase}
         report, log = [], []
         caches: dict[int, dict] = {}
+        page_images: dict[int, list[Placement]] = {}
+        # Reuse one CJK subset per page across the searchable copies of raster
+        # entries. Only glyphs actually requested on that page go in the subset.
+        cjk_chars: dict[int, set[str]] = {}
         for f, text in pairs:
+            if f.kind != "checkbox" and not text.isascii():
+                cjk_chars.setdefault(f.page, set()).update(text)
+        hidden_fonts: dict[int, pymupdf.Font] = {}
+        last_on_page = {f.page: i for i, (f, _) in enumerate(pairs)}
+        for i, (f, text) in enumerate(pairs):
             page = doc[f.page - 1]
             adjust = (overrides or {}).get(f.id, {})
             if adjust:
@@ -515,19 +524,31 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
             st = f.style
             font_file, exact = fonts.resolve(st.get("font_name", ""), st.get("font_class", "serif"))
             if is_scanned(page):
-                res = write_raster(doc, page, f, text, font_file, caches.setdefault(f.page, {}), erase=f.id in erase_ids)
+                if f.page not in page_images:
+                    if f.page in cjk_chars:
+                        # Finish fontTools' large temporary allocation before decoding the scan.
+                        hidden_fonts[f.page] = fonts.subset_font("korea", "".join(sorted(cjk_chars.pop(f.page))))
+                    page_images[f.page] = placements(page)  # resolves xrefs by hashing decoded images
+                res = write_raster(doc, page, f, text, font_file, caches.setdefault(f.page, {}),
+                                   erase=f.id in erase_ids, page_images=page_images[f.page],
+                                   hidden_font=hidden_fonts.get(f.page))
             elif not text.strip():
                 res = {"skipped": "erase on born-digital pages: use `pdf-patch edit`"}
             else:
                 res = write_vector(page, f, text, font_file)
             report.append({"field": f.id, "label": f.label, "kind": f.kind, "font": os.path.basename(font_file), "font_exact": exact, **res})
             log.append(provenance.log_entry(page=f.page, rect=f.rect, mode="erase+fill" if f.id in erase_ids else "fill"))
-        for pno, cache in caches.items():
-            page = doc[pno - 1]
-            # Re-encode parent images before attached masks so shared parent cloning precedes mask re-pointing.
-            for xref, c in sorted(cache.items(), key=lambda kv: bool(kv[1].get("is_mask"))):
-                if c.get("dirty"):
-                    overlay.reencode_for_page(doc, page, xref, c["pixels"])
+            if i == last_on_page[f.page] and f.page in caches:
+                cache = caches.pop(f.page)
+                del page_images[f.page]
+                hidden_fonts.pop(f.page, None)
+                # Clone shared parents before re-pointing their masks. Drop each
+                # decoded image as soon as its last edit has been encoded.
+                for xref in sorted(cache, key=lambda x: cache[x]["is_mask"]):
+                    entry = cache.pop(xref)
+                    if entry.get("dirty"):
+                        overlay.reencode_for_page(doc, page, xref, entry["pixels"])
+                    del entry
         provenance.write_log(doc, log)
         overlay.save_incremental(doc)
     return report

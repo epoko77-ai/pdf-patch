@@ -12,10 +12,14 @@ _MIN_RULE_RUN = 48
 
 def _box_sum(a: np.ndarray, radius: int) -> np.ndarray:
     """Sum a square neighbourhood, clipped at the image edge."""
-    pad = [(radius + 1, radius), (radius + 1, radius)] + [(0, 0)] * (a.ndim - 2)
-    table = np.pad(a, pad).cumsum(axis=0, dtype=np.float64).cumsum(axis=1)
+    import cv2
+
     k = radius * 2 + 1
-    return table[k:, k:] - table[:-k, k:] - table[k:, :-k] + table[:-k, :-k]
+    src = a.view(np.uint8) if a.dtype == bool else a
+    # The inputs are masks or integral 8-bit samples. Even a 129 x 129 window
+    # sums exactly in float32. OpenCV uses row buffers and drops singleton channels.
+    return cv2.boxFilter(src, cv2.CV_32F, (k, k), normalize=False,
+                         borderType=cv2.BORDER_CONSTANT).reshape(a.shape)
 
 
 def _coarse_paper(a: np.ndarray) -> np.ndarray:
@@ -263,31 +267,31 @@ def _restore_rules(a: np.ndarray, paper: np.ndarray, ink: np.ndarray,
         strength[index] = np.maximum(contrast, previous)[take]
 
 
-def erase_region(pixels: np.ndarray, region: tuple[int, int, int, int], *, protect_lines: bool = True,
-                 seed: int = 0) -> np.ndarray:
-    """Erase ink in a half-open (x0, y0, x1, y1) pixel rectangle, clipped to the image.
-
-    Sample surrounding paper and, by default, horizontal and vertical rules. Return
-    an independent uint8 copy with all samples outside the rectangle byte-identical.
-    """
+def erase_patch(pixels: np.ndarray, region: tuple[int, int, int, int], *, protect_lines: bool = True,
+                seed: int = 0, inverted: bool = False) -> np.ndarray:
+    """Return just the clipped replacement rectangle. An inverted mask has white ink."""
     if pixels.ndim != 3 or pixels.shape[2] < 1 or pixels.dtype != np.uint8:
         raise ValueError("pixels must be an H x W x C uint8 array")
     h, w = pixels.shape[:2]
     x0, y0, x1, y1 = region
     x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
-    out = pixels.copy()
-    if x0 >= x1 or y0 >= y1:
+    out = pixels[y0:max(y0, y1), x0:max(x0, x1)].copy()
+    if not out.size:
         return out
     left, top = max(0, x0 - 64), max(0, y0 - 64)
     tile = pixels[top:y1 + 64, left:x1 + 64]
-    a = tile.astype(np.float32)
-    binary = np.all((tile == 0) | (tile == 255)) and (tile.shape[2] == 1 or np.all(tile == tile[..., :1]))
+    if inverted:
+        tile = 255 - tile
+    gray = tile[..., 0]
+    binary = np.all((gray == 0) | (gray == 255)) and (tile.shape[2] == 1 or np.all(tile == gray[..., None]))
     if binary:
-        ink = tile[..., 0] == 0
+        a = tile
+        ink = gray == 0
         mask = ink
-        paper = np.full_like(a, 255)
-        result = paper.copy()
+        paper = np.broadcast_to(np.float32(255), tile.shape)
+        result = np.full_like(tile, 255)
     else:
+        a = tile.astype(np.float32)
         paper, ink, mask = _paper_and_ink(a)
         if not mask.any():
             return out
@@ -298,6 +302,19 @@ def erase_region(pixels: np.ndarray, region: tuple[int, int, int, int], *, prote
         _restore_rules(a.swapaxes(0, 1), paper.swapaxes(0, 1), ink.T, result.swapaxes(0, 1),
                        strength.T, binary)
     inner = np.s_[y0 - top:y1 - top, x0 - left:x1 - left]
-    np.copyto(out[y0:y1, x0:x1], np.rint(result[inner]).clip(0, 255).astype(np.uint8),
-              where=mask[inner][..., None])
+    values = np.rint(result[inner]).clip(0, 255).astype(np.uint8)
+    if inverted:
+        np.subtract(255, values, out=values)
+    np.copyto(out, values, where=mask[inner][..., None])
+    return out
+
+
+def erase_region(pixels: np.ndarray, region: tuple[int, int, int, int], *, protect_lines: bool = True,
+                 seed: int = 0) -> np.ndarray:
+    """Return an independent image with ink erased only inside the half-open rectangle."""
+    patch = erase_patch(pixels, region, protect_lines=protect_lines, seed=seed)
+    out = pixels.copy()
+    if patch.size:
+        x, y = max(0, region[0]), max(0, region[1])
+        out[y:y + patch.shape[0], x:x + patch.shape[1]] = patch
     return out

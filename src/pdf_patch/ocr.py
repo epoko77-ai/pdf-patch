@@ -27,6 +27,7 @@ import pymupdf
 from .geometry import page_box, rect_from_displayed
 
 CACHE_MAX_ENTRIES = 64
+_MAX_RENDER_SIDE = 2400
 OPEN_BRACKETS = "[［"
 CLOSE_BRACKETS = "]］"
 
@@ -41,6 +42,7 @@ class ModelSpec:
 
 
 _LOCK = threading.Lock()
+_INFERENCE_LOCK = threading.Lock()
 _ENGINE: Any = None
 _ENGINE_KEY: tuple[str, ...] | None = None
 _CACHE: OrderedDict[tuple, list[tuple]] = OrderedDict()
@@ -53,6 +55,14 @@ def clear_cache(*, reset_warnings: bool = False) -> None:
         _CACHE.clear()
         if reset_warnings:
             _WARNED.clear()
+
+
+def close_engine() -> None:
+    """Release the cached ONNX sessions. In-flight calls retain their own reference."""
+    global _ENGINE, _ENGINE_KEY
+    with _LOCK:
+        _ENGINE = None
+        _ENGINE_KEY = None
 
 
 def _warn_once(key: str, message: str) -> None:
@@ -209,7 +219,6 @@ def model_status(model_dir: Path | str | None = None, *, verify_sha256: bool = T
 
 def fetch_models(model_dir: Path | str | None = None, *, stream: TextIO | None = None) -> list[dict[str, Any]]:
     """Explicitly download missing/corrupted RapidOCR ONNX models and verify size + SHA-256."""
-    global _ENGINE, _ENGINE_KEY
     out = stream or sys.stdout
     specs = model_specs(model_dir)
     results: list[dict[str, Any]] = []
@@ -261,9 +270,8 @@ def fetch_models(model_dir: Path | str | None = None, *, stream: TextIO | None =
         print(f"  status: downloaded ({size:,} bytes, sha256={actual[:16]}... ok)", file=out)
         results.append({"role": s.role, "name": s.name, "path": str(s.path), "size": size, "downloaded": True, "sha256": actual})
 
-    with _LOCK:
-        _ENGINE = None
-        _ENGINE_KEY = None
+    close_engine()
+    clear_cache()
     return results
 
 
@@ -308,10 +316,14 @@ def _get_engine(model_dir: Path | str | None = None) -> Any | None:
             params={
                 "Global.log_level": "error",
                 "Global.use_cls": False,
-                "Global.max_side_len": 3000,
+                "Global.max_side_len": _MAX_RENDER_SIDE,
                 "Global.return_word_box": True,
                 "Global.return_single_char_box": True,
                 "Det.model_path": str(by_role["det"].path),
+                # Detect at a bounded resolution. RapidOCR crops each recognized
+                # line from the higher-resolution input for the Korean recognizer.
+                "Det.limit_type": "max",
+                "Det.limit_side_len": 1408,
                 "Rec.model_path": str(by_role["rec"].path),
                 "Rec.lang_type": LangRec.KOREAN,
                 "Rec.ocr_version": OCRVersion.PPOCRV5,
@@ -471,7 +483,7 @@ def _split_line_words(
 def _cache_key(page: pymupdf.Page, dpi: int) -> tuple | None:
     doc = getattr(page, "parent", None)
     name = getattr(doc, "name", "") if doc is not None else ""
-    if not name:
+    if not name or doc.is_dirty:
         return None
     path = os.path.abspath(name)
     try:
@@ -479,7 +491,43 @@ def _cache_key(page: pymupdf.Page, dpi: int) -> tuple | None:
     except OSError:
         return None
     cb = tuple(round(v, 3) for v in page.cropbox)
-    return (path, st.st_mtime_ns, st.st_size, int(page.number), int(page.rotation), cb, int(dpi))
+    return (path, st.st_mtime_ns, st.st_size, int(page.number), int(page.rotation), cb, int(dpi),
+            os.environ.get("PDF_PATCH_OCR_MODELS"))
+
+
+def _page_image(page: pymupdf.Page, scale: float) -> tuple[np.ndarray, int, int]:
+    """Render in displayed space and trim paper margins, retaining detector context."""
+    import cv2
+
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
+    rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+    if not rgb.size:
+        return rgb.copy(), 0, 0
+    ink = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) < 225
+    rows = np.flatnonzero(ink.any(axis=1))
+    cols = np.flatnonzero(ink.any(axis=0))
+    left = top = 0
+    if rows.size:
+        left, top = max(0, int(cols[0]) - 32), max(0, int(rows[0]) - 32)
+        rgb = rgb[top:rows[-1] + 33, left:cols[-1] + 33]
+    # A contiguous, owned BGR array lets MuPDF release its pixmap before inference.
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), left, top
+
+
+def _recognize_page(page: pymupdf.Page, scale: float) -> tuple[Any, int, int]:
+    # RapidOCR mutates its detector/recognizer during inference. Queue concurrent
+    # UI requests so only one set of page-sized tensors is live at a time.
+    with _INFERENCE_LOCK:
+        engine = _get_engine()
+        if engine is None:
+            return None, 0, 0
+        try:
+            img, left, top = _page_image(page, scale)
+            return (engine(img) if img.size else None), left, top
+        finally:
+            # Some ONNX allocations depend on the shape of each Korean text line.
+            # Keep the small word cache between requests and release the sessions.
+            close_engine()
 
 
 def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
@@ -489,10 +537,6 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
     Returns `[]` (with a one-time warning) when RapidOCR, ONNX Runtime, or the local model
     files are unavailable. Never triggers a network download.
     """
-    engine = _get_engine()
-    if engine is None:
-        return []
-
     key = _cache_key(page, dpi)
     if key is not None:
         with _LOCK:
@@ -501,14 +545,10 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
                 _CACHE.move_to_end(key)
                 return list(cached)
 
-    scale = float(dpi) / 72.0
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
-    if pix.width <= 0 or pix.height <= 0:
+    scale = min(float(dpi) / 72, _MAX_RENDER_SIDE / max(page.rect.width, page.rect.height, 1))
+    res, left, top = _recognize_page(page, scale)
+    if res is None:
         return []
-    # RapidOCR treats 3-channel numpy arrays as BGR (OpenCV convention).
-    img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)[:, :, ::-1].copy()
-
-    res = engine(img)
     txts = getattr(res, "txts", None)
     boxes = getattr(res, "boxes", None)
     word_results = getattr(res, "word_results", None) or ()
@@ -521,11 +561,11 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
                 continue
             char_items = word_results[idx] if idx < len(word_results) else None
             lx0, ly0, lx1, ly1 = _quad_bbox(quad)
-            cy = (ly0 + ly1) / 2.0
+            cy = (ly0 + ly1) / 2.0 + top
             lines.append((cy, lx0, quad, str(txt), char_items))
 
         # Deterministic displayed reading order (top-to-bottom rows, left-to-right).
-        lines.sort(key=lambda item: (round(item[0] / max(6.0, 0.08 * dpi)), item[1]))
+        lines.sort(key=lambda item: (round(item[0] / max(6.0, 0.08 * scale * 72)), item[1]))
 
         disp_box = pymupdf.Rect(0, 0, page.rect.width, page.rect.height)
         pbox = page_box(page)
@@ -534,7 +574,8 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
             split = _split_line_words(quad, txt, char_items)
             word_no = 0
             for px0, py0, px1, py1, tok in split:
-                disp = pymupdf.Rect(px0 / scale, py0 / scale, px1 / scale, py1 / scale) & disp_box
+                disp = pymupdf.Rect((px0 + left) / scale, (py0 + top) / scale,
+                                    (px1 + left) / scale, (py1 + top) / scale) & disp_box
                 if disp.is_empty:
                     continue
                 unrot = rect_from_displayed(page, disp) & pbox

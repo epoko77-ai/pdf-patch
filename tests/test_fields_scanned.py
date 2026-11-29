@@ -67,6 +67,20 @@ def test_fax_grid_with_only_intersection_dots():
         np.testing.assert_allclose(f.rect, (left, top, left + 50, top + 20), atol=1.2)
 
 
+def test_fax_single_dotted_rule_under_column_headings():
+    gray = np.full((600, 1020), 255, np.uint8)
+    for y in (150, 300):
+        cv2.line(gray, (60, y), (960, y), 0, 3)
+    for x in (240, 480, 720):
+        cv2.rectangle(gray, (x - 1, 225 - 1), (x + 1, 225 + 1), 0, -1)
+        cv2.putText(gray, "Date", (x + 92, 195), cv2.FONT_HERSHEY_SIMPLEX, .85, 0, 2)
+    with scan(Image.fromarray(gray).convert("1")) as doc:
+        cells = [f for f in detect_fields(doc, 0) if f.kind == "cell"]
+    assert len(cells) == 3
+    for f, left in zip(cells, (80, 160, 240)):
+        np.testing.assert_allclose(f.rect, (left, 75, left + 80, 100), atol=1.2)
+
+
 def test_fax_repeated_labels_between_open_rules():
     gray = np.full((630, 990), 255, np.uint8)
     for y in (100, 350):
@@ -80,6 +94,69 @@ def test_fax_repeated_labels_between_open_rules():
     for f, (y, x) in zip(fields, ((y, x) for y in (147, 216, 285) for x in (300, 750))):
         assert f.kind == "cell"
         assert pymupdf.Rect(f.rect).contains((x / 3, (y - 8) / 3))
+
+
+@pytest.mark.parametrize("paired_labels", [True, False])
+def test_fax_missing_row_rules_or_wrapped_stub(paired_labels):
+    gray = np.full((750, 1440), 255, np.uint8)
+    for y in (90, 168, 246, 480, 558, 636):
+        cv2.line(gray, (75, y), (1335, y), 0, 3)
+    for x in (75, 255, 615, 795, 1335):
+        cv2.line(gray, (x, 90), (x, 636), 0, 3)
+    for y in range(138, 636, 78):
+        cv2.putText(gray, "Name", (117, y), cv2.FONT_HERSHEY_SIMPLEX, .8, 0, 2)
+        if paired_labels:
+            cv2.putText(gray, "Date", (666, y), cv2.FONT_HERSHEY_SIMPLEX, .8, 0, 2)
+    with scan(Image.fromarray(gray).convert("1")) as doc:
+        cells = [pymupdf.Rect(f.rect) for f in detect_fields(doc, 0) if f.kind == "cell"]
+    # Three printed lines beside one tall blank are ambiguous. Two independent
+    # stubs following the pitch of the intact rows corroborate three separate entries.
+    for x in ((130, 325) if paired_labels else (130,)):
+        entries = [b for b in cells if b.x0 < x < b.x1 and 82 < (b.y0 + b.y1) / 2 < 160]
+        assert len(entries) == (3 if paired_labels else 1)
+        expected = [(82, 108), (108, 134), (134, 160)] if paired_labels else [(82, 160)]
+        for b, (top, bottom) in zip(entries, expected):
+            np.testing.assert_allclose((b.y0, b.y1), (top, bottom), atol=2)
+
+
+def test_fax_lost_trailing_cell_uses_ocr_column_anchors(monkeypatch):
+    gray = np.full((650, 1200), 255, np.uint8)
+    for y in (110, 425):
+        cv2.line(gray, (60, y), (1140, y), 0, 3)
+    for y in (175, 265, 355):
+        cv2.putText(gray, "Name", (195, y), cv2.FONT_HERSHEY_SIMPLEX, .85, 0, 2)
+    module = ModuleType("pdf_patch.ocr")
+    module.page_words = lambda _: [(220, (y - 20) / 3, 242, y / 3, "연락처", 0, i, 0)
+                                   for i, y in enumerate((175, 355))]
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    with scan(Image.fromarray(gray).convert("1")) as doc:
+        assert not detect_fields(doc, 0)
+        cells = [pymupdf.Rect(f.rect) for f in detect_fields(doc, 0, ocr=True) if f.kind == "cell"]
+    assert len(cells) == 6
+    for y in (175, 265, 355):
+        assert all(any(b.contains((x, (y - 8) / 3)) for b in cells) for x in (140, 310))
+    assert all(b.y1 < 142 for b in cells)
+
+
+def test_fax_simulation_parameters():
+    from make_scanned_forms import scan_page
+
+    def pixels(page, **options):
+        with scan_page(page, dpi=204, enc="ccitt", seed=12, skew=.25, **options) as doc:
+            info, = doc[0].get_images()
+            assert info[4] == 1 and info[8] == "CCITTFaxDecode"
+            pix = pymupdf.Pixmap(doc, info[0])
+            return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+
+    with pymupdf.open() as src:
+        page = src.new_page(width=144, height=144)
+        page.draw_rect((24, 42, 120, 102), fill=(.55,), color=None)
+        low, high = (pixels(page, threshold=t) for t in (130, 170))
+        assert np.count_nonzero(high == 0) > np.count_nonzero(low == 0)
+        assert pixels(page, dpi_y=98).shape == (196, 408)
+        clean, noisy = pixels(page), pixels(page, speckle=.001)
+        assert np.count_nonzero(clean != noisy) == round(clean.size * .001)
+        np.testing.assert_array_equal(pixels(page, speckle=.001), noisy)
 
 
 def test_fax_lone_label_beside_writing_space():

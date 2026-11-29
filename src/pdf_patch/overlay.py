@@ -8,6 +8,7 @@ import io
 import os
 import re
 import shutil
+import zlib
 
 import numpy as np
 import pymupdf
@@ -171,11 +172,11 @@ def decode_pixels(doc: pymupdf.Document, xref: int) -> np.ndarray:
     """Decoded samples of an image XObject as uint8 array (H, W, N), alpha dropped."""
     pm = pymupdf.Pixmap(doc, xref)
     if pm.alpha and pm.n == 1:  # stencil mask: alpha = paint coverage -> 255 = paper
-        a = np.frombuffer(pm.samples, np.uint8).reshape(pm.height, pm.width, 1)
-        return (255 - a).astype(np.uint8)
+        a = np.frombuffer(pm.samples_mv, np.uint8).reshape(pm.height, pm.width, 1)
+        return 255 - a
     if pm.alpha:
         pm = pymupdf.Pixmap(pm, 0)
-    return np.frombuffer(pm.samples, np.uint8).reshape(pm.height, pm.width, pm.n).copy()
+    return np.frombuffer(pm.samples_mv, np.uint8).reshape(pm.height, pm.width, pm.n).copy()
 
 
 def _colorspace_components(doc: pymupdf.Document, val: object, depth: int = 0) -> int | None:
@@ -275,37 +276,33 @@ def _quantize_to_palette(pixels: np.ndarray, palette: np.ndarray) -> np.ndarray:
         vals = np.arange(256, dtype=np.int32)[:, None]
         lut = np.argmin(np.abs(vals - pal[:, 0][None, :]), axis=1).astype(np.uint8)
         return lut[pixels[..., 0]]
-    flat = pixels.reshape(-1, c)
-    if c == 3:
-        packed = (
-            (flat[:, 0].astype(np.uint32) << 16)
-            | (flat[:, 1].astype(np.uint32) << 8)
-            | flat[:, 2].astype(np.uint32)
-        )
-        uniq_p, inv = np.unique(packed, return_inverse=True)
-        uniq = np.stack([(uniq_p >> 16) & 255, (uniq_p >> 8) & 255, uniq_p & 255], axis=1).astype(np.int32)
-    elif c == 4:
-        packed = (
-            (flat[:, 0].astype(np.uint32) << 24)
-            | (flat[:, 1].astype(np.uint32) << 16)
-            | (flat[:, 2].astype(np.uint32) << 8)
-            | flat[:, 3].astype(np.uint32)
-        )
-        uniq_p, inv = np.unique(packed, return_inverse=True)
-        uniq = np.stack(
-            [(uniq_p >> 24) & 255, (uniq_p >> 16) & 255, (uniq_p >> 8) & 255, uniq_p & 255],
-            axis=1,
-        ).astype(np.int32)
-    else:
-        uniq, inv = np.unique(flat, axis=0, return_inverse=True)
-        uniq = uniq.astype(np.int32)
-    out_u = np.empty(len(uniq), dtype=np.uint8)
-    chunk = 4096
-    for i in range(0, len(uniq), chunk):
-        diff = uniq[i:i + chunk, None, :] - pal[None, :, :]
-        d2 = (diff * diff).sum(axis=2)
-        out_u[i:i + chunk] = np.argmin(d2, axis=1).astype(np.uint8)
-    return out_u[inv].reshape(h, w)
+    # Sorting a page-sized inverse index costs several times the decoded RGB
+    # image. Bound the sort by rows and compare only the distinct colours.
+    indices = np.empty((h, w), np.uint8)
+    shifts = 8 * np.arange(c - 1, -1, -1, dtype=np.uint32)
+    palette_norm = (pal * pal).sum(axis=1, dtype=np.int32)
+    rows = max(1, 131072 // max(w, 1))
+    for y in range(0, h, rows):
+        band = pixels[y:y + rows]
+        if c <= 4:
+            packed = band[..., 0].astype(np.uint32)
+            for channel in range(1, c):
+                packed <<= 8
+                packed |= band[..., channel]
+            colours, inv = np.unique(packed.ravel(), return_inverse=True)
+            samples = ((colours[:, None] >> shifts) & 255).astype(np.int32)
+        else:
+            samples, inv = np.unique(band.reshape(-1, c), axis=0, return_inverse=True)
+            samples = samples.astype(np.int32)
+        nearest = np.empty(len(samples), dtype=np.uint8)
+        for i in range(0, len(samples), 1024):
+            # ||x-p||² minus ||x||² gives the same nearest colour and tie order.
+            distances = samples[i:i + 1024] @ pal.T
+            distances *= -2
+            distances += palette_norm
+            nearest[i:i + 1024] = distances.argmin(axis=1)
+        indices[y:y + rows] = nearest[inv].reshape(band.shape[:2])
+    return indices
 
 
 def _pack_subbyte(indices: np.ndarray, bpc: int) -> bytes:
@@ -313,7 +310,7 @@ def _pack_subbyte(indices: np.ndarray, bpc: int) -> bytes:
     if bpc == 8:
         return np.ascontiguousarray(indices, dtype=np.uint8).tobytes()
     if bpc == 1:
-        return np.packbits((indices & 1).astype(np.uint8), axis=1).tobytes()
+        return np.packbits(indices & 1, axis=1).tobytes()
     h, w = indices.shape
     if bpc == 4:
         pad = (-w) % 2
@@ -424,7 +421,7 @@ def _encode_jpeg(pixels: np.ndarray, n: int, jp: dict | None, *, invert_cmyk: bo
         im = Image.fromarray(pixels, "RGB")
     elif n == 4:
         # Pillow's CMYK JPEG encoder always writes Adobe APP14 inverted CMYK (`255 - input`).
-        arr = (255 - pixels).astype(np.uint8) if invert_cmyk else pixels
+        arr = 255 - pixels if invert_cmyk else pixels
         im = Image.fromarray(arr, "CMYK")
     else:
         raise ValueError(f"jpeg supports 1/3/4 channels, got {n}")
@@ -546,7 +543,7 @@ def make_image_xobject(
     extra = " /Interpolate true" if interpolate else ""
     if encoding == "flate1":
         g = pixels if pixels.ndim == 2 else pixels[..., 0]
-        data = np.packbits((g >= 128).astype(np.uint8), axis=1).tobytes()
+        data = np.packbits(g >= 128, axis=1).tobytes()
         d = f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 1{extra} >>"
         compress = True
     elif encoding == "flate":
@@ -805,7 +802,7 @@ def reencode_in_place(
     head = f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} {' '.join(keep)}"
     g = pixels if pixels.ndim == 2 else pixels[..., 0]
     if imagemask:
-        bits = (g >= 128).astype(np.uint8)  # samples are paint coverage inverted: 255 = no paint
+        bits = g >= 128  # samples are paint coverage inverted: 255 = no paint
         data = np.packbits(bits, axis=1).tobytes()
         doc.update_object(dst_xref, head + " /ImageMask true /BitsPerComponent 1 >>")
         doc.update_stream(dst_xref, data, compress=True)
@@ -823,15 +820,13 @@ def reencode_in_place(
     if bpc == 1 and n == 1:
         inv_dec = _is_inverted_decode(doc, xref, 1)
         cs = colorspace_entry(doc, xref, 1)
-        if inv_dec:
-            pil_im = Image.fromarray(np.where(g >= 128, 255, 0).astype(np.uint8), "L").convert("1")
-            dec_str = " /Decode [1 0]"
-        else:
-            pil_im = Image.fromarray(np.where(g >= 128, 0, 255).astype(np.uint8), "L").convert("1")
-            dec_str = ""
+        dec_str = " /Decode [1 0]" if inv_dec else ""
+        packed = np.packbits(g >= 128 if inv_dec else g < 128, axis=1)
+        pil_im = Image.frombytes("1", (w, h), packed)
         tb = io.BytesIO()
         pil_im.save(tb, "TIFF", compression="group4", tiffinfo={278: h})
-        tif = Image.open(io.BytesIO(tb.getvalue()))
+        tb.seek(0)
+        tif = Image.open(tb)
         off, cnt = tif.tag_v2[273][0], tif.tag_v2[279][0]
         doc.update_object(dst_xref, head + f" /ColorSpace {cs} /BitsPerComponent 1{dec_str} >>")
         doc.update_stream(dst_xref, tb.getvalue()[off:off + cnt], compress=False)
@@ -862,8 +857,10 @@ def reencode_in_place(
         doc.update_stream(dst_xref, jb, compress=False)
         doc.xref_set_key(dst_xref, "Filter", "/JPXDecode")
         return "jpx"
+    data = zlib.compress(memoryview(np.ascontiguousarray(pixels)))
     doc.update_object(dst_xref, head + f" /ColorSpace {cs} /BitsPerComponent 8 >>")
-    doc.update_stream(dst_xref, np.ascontiguousarray(pixels).tobytes(), compress=True)
+    doc.update_stream(dst_xref, data, compress=False)
+    doc.xref_set_key(dst_xref, "Filter", "/FlateDecode")
     return "flate"
 
 
@@ -979,13 +976,15 @@ def write_upright_text(page: pymupdf.Page, origin: pymupdf.Point, text: str, fon
     tw.write_text(page, color=color, render_mode=render_mode, morph=(pen, transform))
 
 
-def insert_hidden_text(page: pymupdf.Page, rect: pymupdf.Rect, text: str, *, render_mode: int = 3) -> None:
+def insert_hidden_text(page: pymupdf.Page, rect: pymupdf.Rect, text: str, *, render_mode: int = 3,
+                       font: pymupdf.Font | None = None) -> None:
     """Insert `text` horizontally stretched to fill `rect` (unrotated page space), invisible by default."""
     from .fonts import subset_font
 
     # Measure with the same font that TextWriter embeds, including for CJK subsets.
     r = rect_to_displayed(page, rect)
-    font = pymupdf.Font("helv") if all(ord(c) < 128 for c in text) else subset_font("korea", text)
+    if font is None:
+        font = pymupdf.Font("helv") if text.isascii() else subset_font("korea", text)
     fs = max(r.height * 0.85, 1.0)
     natural = font.text_length(text, fontsize=fs) or 1.0
     origin = pymupdf.Point(r.x0, r.y1 - r.height * 0.18) * page.derotation_matrix
