@@ -17,6 +17,15 @@ os.makedirs(work, exist_ok=True)
 results, failures = [], []
 
 
+def _write_report():
+    json.dump({"exe": exe, "results": results, "failures": failures}, open(os.path.join(out, "report.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+import atexit  # noqa: E402
+
+atexit.register(_write_report)
+
+
 def run(args, **kw):
     t = time.time()
     p = subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
@@ -76,11 +85,15 @@ if os.path.exists(dst2):
         render(dst3, os.path.join(work, "정정완료-스캔.png"))
 
 # native text edit
-w = next(w for w in pymupdf.open(native)[0].get_text("words") if w[4] == "2026.")
-dst4 = os.path.join(work, "수정완료-hwp형.pdf")
-run(["edit", native, "--page", "1", "--rect", *[f"{v:.2f}" for v in w[:4]], "--text", "2027.", "-o", dst4])
-if os.path.exists(dst4):
-    check(pymupdf.open(dst4)[0].search_for("2027."), "native edit: replaced text extractable")
+w = next((w for w in pymupdf.open(native)[0].get_text("words") if w[4].startswith("2026")), None)
+check(w is not None, "native edit: found a word starting with 2026")
+if w:
+    dst4 = os.path.join(work, "수정완료-hwp형.pdf")
+    new_text = "2027" + w[4][4:]
+    run(["edit", native, "--page", "1", "--rect", *[f"{v:.2f}" for v in w[:4]], "--text", new_text, "-o", dst4])
+    if os.path.exists(dst4):
+        check(pymupdf.open(dst4)[0].search_for(new_text), f"native edit: '{w[4]}' -> '{new_text}' extractable")
+        render(dst4, os.path.join(work, "수정완료-hwp형.png"))
 
 # UI server: upload -> fill -> download
 srv = subprocess.Popen([exe, "ui", "--no-browser"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
