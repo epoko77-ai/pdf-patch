@@ -31,7 +31,7 @@ import numpy as np
 import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
-from . import erase, fonts, inspector, ocr, overlay, provenance
+from . import erase, fonts, inspector, ocr, overlay, pdfsec, provenance
 from .geometry import (
     Placement,
     PixelRect,
@@ -699,10 +699,15 @@ def _segment_region_components(
 
 
 # ------------------------------------------------------------------ fallback glyph rendering
+def _load_pil_font(font_file: str, size_px: int) -> ImageFont.FreeTypeFont:
+    """Load a Pillow FreeType face from a font file path or bundled `.ttf.xz` asset."""
+    return ImageFont.truetype(fonts._source(font_file), max(1, int(size_px)))
+
+
 def _calibrate_pil_font(font_file: str, target_cap_h_px: float) -> ImageFont.FreeTypeFont:
     """Pick a Pillow pixel font size whose digit cap height matches ``target_cap_h_px``."""
     probe_size = max(8, int(round(target_cap_h_px / 0.72)))
-    f = ImageFont.truetype(font_file, probe_size)
+    f = _load_pil_font(font_file, probe_size)
     im = Image.new("L", (max(32, probe_size * 2), max(32, probe_size * 2)), 0)
     d = ImageDraw.Draw(im)
     ox, oy = probe_size // 2, int(round(probe_size * 1.4))
@@ -713,7 +718,7 @@ def _calibrate_pil_font(font_file: str, target_cap_h_px: float) -> ImageFont.Fre
         if probe_h > 2.0:
             adj = max(6, int(round(probe_size * (target_cap_h_px / probe_h))))
             if adj != probe_size:
-                return ImageFont.truetype(font_file, adj)
+                return _load_pil_font(font_file, adj)
     return f
 
 
@@ -1204,20 +1209,34 @@ def _edit_printed_doc(
     for idx_c, cb in enumerate(page_chars):
         by_char.setdefault(cb.char, []).append(idx_c)
 
-    fallback_font_file: str | None = None
-    fallback_pil_font: ImageFont.FreeTypeFont | None = None
+    fallback_chain: fonts.FontChain | None = None
+    fallback_primary_size: float | None = None
+    fallback_pil_cache: dict[tuple[str, float], ImageFont.FreeTypeFont] = {}
     fallback_basename: str | None = None
 
-    def _ensure_fallback_font() -> tuple[ImageFont.FreeTypeFont, str]:
-        nonlocal fallback_font_file, fallback_pil_font, fallback_basename
-        if fallback_pil_font is None:
+    def _ensure_fallback_chain() -> tuple[fonts.FontChain, float]:
+        nonlocal fallback_chain, fallback_primary_size
+        if fallback_chain is None:
             fclass = font_class or "serif"
-            fallback_font_file, _ = fonts.resolve("", fclass)
-            fallback_basename = os.path.basename(fallback_font_file)
-            fallback_pil_font = _calibrate_pil_font(fallback_font_file, target_cap_h_px)
-        return fallback_pil_font, fallback_basename  # type: ignore[return-value]
+            fallback_chain = fonts.resolve("", fclass)
+            primary_pil = _calibrate_pil_font(fallback_chain.primary, target_cap_h_px)
+            fallback_primary_size = float(
+                getattr(primary_pil, "size", max(8, int(round(target_cap_h_px / 0.72))))
+            )
+            fallback_pil_cache[(fallback_chain.primary, 1.0)] = primary_pil
+        return fallback_chain, fallback_primary_size  # type: ignore[return-value]
 
-    plans: list[_GlyphPlan] = []
+    def _pil_face_for_run(run: fonts.FontRun, primary_size: float) -> tuple[ImageFont.FreeTypeFont, str]:
+        key = (run.path, run.scale)
+        pil_font = fallback_pil_cache.get(key)
+        if pil_font is None:
+            scaled = max(6, int(round(primary_size * run.scale)))
+            pil_font = _load_pil_font(run.path, scaled)
+            fallback_pil_cache[key] = pil_font
+        return pil_font, os.path.basename(run.path)
+
+    plans: list[_GlyphPlan | None] = []
+    pending_fallback: list[tuple[int, str]] = []
     for pos_i, ch in enumerate(new_text):
         if ch.isspace():
             plans.append(
@@ -1324,16 +1343,31 @@ def _edit_printed_doc(
         if chosen_plan is not None:
             plans.append(chosen_plan)
         else:
-            pil_font, fbase = _ensure_fallback_font()
-            plans.append(
-                _render_fallback_glyph(
+            pending_fallback.append((len(plans), ch))
+            plans.append(None)
+
+    if pending_fallback:
+        chain, primary_size = _ensure_fallback_chain()
+        fallback_text = "".join(ch for _, ch in pending_fallback)
+        runs = chain.runs(fallback_text)
+        cursor = 0
+        for run in runs:
+            pil_font, fbase = _pil_face_for_run(run, primary_size)
+            if fallback_basename is None:
+                fallback_basename = fbase
+            for ch in run.text:
+                plan_idx, _ = pending_fallback[cursor]
+                cursor += 1
+                plans[plan_idx] = _render_fallback_glyph(
                     ch, pil_font, fbase,
                     bilevel=target_uimg.bilevel,
                     sx=target_uimg.sx, sy=target_uimg.sy,
                     ink_color=dst_ink_color,
                     digit_adv_px=orig_digit_adv_px,
                 )
-            )
+
+    plans_resolved: list[_GlyphPlan] = [p for p in plans if p is not None]
+    plans = plans_resolved  # type: ignore[assignment]
 
     # 4. Determine horizontal positions inside [ux0, ux1] aligned to original text.
     eff_align = align
@@ -1645,10 +1679,13 @@ def edit_printed(
     dst_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst_parent) as tmp:
         staged = os.path.join(tmp, "edit_printed.pdf")
-        with overlay.open_copy(src, staged) as doc:
+        with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_PRINTED) as doc:
             report = _edit_printed_doc(
                 doc, page, r, new_text, align=align, use_ocr=ocr, font_class=font_class,
             )
+            warns = pdfsec.doc_warnings(doc)
+            if warns:
+                report["warnings"] = warns
             overlay.save_incremental(doc)
         os.replace(staged, dst)
     return report

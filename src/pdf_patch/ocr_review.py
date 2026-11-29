@@ -31,7 +31,7 @@ import cv2
 import numpy as np
 import pymupdf
 
-from . import fields as fields_mod
+from . import fields as fields_mod, pdfsec
 from . import fonts, i18n, inspector, ocr, overlay, provenance
 from .geometry import page_box, placements, rect_from_displayed, rect_to_displayed
 
@@ -3027,7 +3027,7 @@ def apply(
         src_str, corrections, accept=accept, pages=pages, dpi=dpi,
     )
 
-    doc = overlay.open_copy(src_str, dst_str)
+    doc = overlay.open_copy(src_str, dst_str, operation=pdfsec.OP_REVIEW_APPLY)
     try:
         target_pnos = set(parse_pages(pages, doc.page_count))
         by_page: dict[int, list[dict[str, Any]]] = {}

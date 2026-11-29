@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field, replace
 import numpy as np
 import pymupdf
 
+from . import pdfsec
 from .geometry import Placement, page_box, placements
 
 # Edit routes
@@ -23,6 +24,7 @@ EMPTY = "empty"
 
 COVERING_IMAGE_EVENTS = ("fill-image",)
 DIGITS = "0123456789"
+MIN_SCAN_IMAGE_COVERAGE = 0.30
 
 
 @dataclass
@@ -176,25 +178,52 @@ def classify_region(doc: pymupdf.Document, page: pymupdf.Page, rect, *, spans=No
     visible = [s for s in inside if s.visibility == "visible" and s.text.strip()]
     hidden = [s for s in inside if s.visibility != "visible" and s.text.strip()]
     imgs = [p for p in plc if pymupdf.Rect(p.bbox).intersects(rect)]
+    img_metas = [(p, image_meta(doc, page, p)) for p in imgs]
+    page_vis_chars = sum(len(s.text.strip()) for s in spans if s.visibility == "visible")
+    scan_metas = [
+        (p, m) for p, m in img_metas
+        if m.page_coverage >= MIN_SCAN_IMAGE_COVERAGE
+        and not (m.imagemask and m.page_coverage < 0.85 and page_vis_chars > 20)
+    ]
+    if not scan_metas and any(not m.imagemask for _, m in img_metas):
+        # Preserve routing for full-page strip scans whose individual non-mask strips cover < 30%
+        # each but whose union covers >= 85% of a non-native page.
+        if page_vis_chars <= 20:
+            non_mask_rects = [
+                pymupdf.Rect(p.bbox)
+                for p in plc
+                if not image_meta(doc, page, p).imagemask
+            ]
+            if len(non_mask_rects) >= 2 and _coverage_union(non_mask_rects, page_box(page)) >= 0.85:
+                scan_metas = [(p, m) for p, m in img_metas if not m.imagemask]
+
     n_paths = sum(1 for t, r in bboxlog if t in ("fill-path", "stroke-path") and pymupdf.Rect(r).intersects(rect))
     notes: list[str] = []
-    top = image_meta(doc, page, imgs[-1]) if imgs else None
+    top = scan_metas[-1][1] if scan_metas else (img_metas[-1][1] if img_metas else None)
     if visible:
         route = NATIVE_TEXT
         if imgs:
             notes.append("visible text drawn over an image")
-    elif imgs:
+    elif scan_metas:
         route = SCAN_WITH_TEXT_LAYER if hidden else SCAN_IMAGE_ONLY
-        if len(imgs) > 1:
-            notes.append(f"{len(imgs)} images overlap region (MRC/strips?)")
+        if len(scan_metas) > 1:
+            notes.append(f"{len(scan_metas)} images overlap region (MRC/strips?)")
         if top and top.imagemask:
             notes.append("top image is a stencil mask")
         if top and top.xref == 0:
             notes.append("inline image (unsupported)")
     elif n_paths:
         route = VECTOR_OUTLINES
+        if imgs:
+            notes.append("small/stencil image(s) ignored for scan routing")
+            if top and top.imagemask:
+                notes.append("top image is a stencil mask")
     else:
         route = EMPTY
+        if imgs:
+            notes.append("small/stencil image(s) ignored for scan routing")
+            if top and top.imagemask:
+                notes.append("top image is a stencil mask")
     return RegionInfo(
         route=route, rect=tuple(round(v, 2) for v in rect), top_image=top, n_images=len(imgs),
         hidden_text=" ".join(s.text for s in hidden), visible_text=" ".join(s.text for s in visible),
@@ -251,16 +280,18 @@ def digit_coverage(doc: pymupdf.Document, font_xref: int) -> dict:
 
 def survey(path: str, max_pages: int = 300) -> dict:
     with pymupdf.open(path) as doc:
+        sec = pdfsec.inspect(doc)
         out: dict = {
             "file": path,
             "pages": doc.page_count,
             "format": doc.metadata.get("format") if doc.metadata else None,
-            "encrypted": bool(doc.is_encrypted),
-            "needs_pass": bool(doc.needs_pass),
+            "encrypted": sec["encrypted"],
+            "needs_pass": sec["needs_pass"],
             "repaired": bool(getattr(doc, "is_repaired", False)),
             "producer": (doc.metadata or {}).get("producer", ""),
             "creator": (doc.metadata or {}).get("creator", ""),
             "sigflags": doc.get_sigflags() if hasattr(doc, "get_sigflags") else None,
+            "security": sec,
             "page_list": [],
         }
         if doc.needs_pass:
@@ -325,7 +356,7 @@ def summarize(s: dict) -> dict:
         "file": s["file"],
         "pages": s["pages"],
         "encrypted": s["encrypted"],
-        "signed": (s.get("sigflags") or 0) > 0,
+        "signed": bool((s.get("security") or {}).get("signed")) or (s.get("sigflags") or 0) > 0,
         "producer": (s.get("producer") or "")[:40],
         "kinds": kinds,
         "filters": filt,

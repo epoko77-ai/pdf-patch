@@ -30,6 +30,8 @@ def _bucket_name(rel: Path) -> str:
     parts = rel.parts
     if not parts:
         return "(root)"
+    if parts[0] == "Contents" and len(parts) > 1:
+        return "/".join(parts[:3]) if len(parts) > 3 else "/".join(parts[:2])
     if parts[0] == "_internal":
         if len(parts) == 2:
             return "_internal/(root)"

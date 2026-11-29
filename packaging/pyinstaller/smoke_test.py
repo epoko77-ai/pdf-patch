@@ -10,7 +10,8 @@ Checks:
    - `<exe> edit <native.pdf> --page 1 --rect ... --text 2027 -o edited.pdf` (text replaced, prefix, XMP log)
    - `<exe> fields <scan.pdf>` + `<exe> fill <scan.pdf> --erase ... --set ...` (scanned raster + hidden text + prefix)
    - Create a policy, fill a permitted field and verify the resulting PDF.
-4. `<exe> ui --no-browser`:
+4. Bare GUI launch, browser handoff, tab reconnection and graceful session cleanup.
+5. `<cli> ui --no-browser`:
    - Starts and prints a localhost URL with per-run token
    - Serves `/` with token (200 HTML) and `/api/info` with token (200 JSON, loaded=False)
    - Rejects missing token and invalid `Host` header (403)
@@ -25,8 +26,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import plistlib
 import queue
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,19 +77,36 @@ def _run_cmd(cmd: list[str], *, timeout: int = 90, model_dir: Path | None = None
 
 
 def check_assets(exe: Path) -> Path:
-    bundle_dir = exe.parent
-    candidates = [bundle_dir / "_internal" / "pdf_patch", bundle_dir / "pdf_patch"]
-    pkg_dir = next((p for p in candidates if (p / "ui.html").is_file()), None)
-    if pkg_dir is None:
-        raise AssertionError(f"ui.html not found under {bundle_dir}")
+    if sys.platform == "darwin":
+        contents = exe.parent.parent
+        info = plistlib.loads((contents / "Info.plist").read_bytes())
+        if (info["CFBundleIdentifier"] != "io.github.epoko77-ai.pdf-patch"
+                or info["LSMinimumSystemVersion"] != "12.0" or not info["NSHighResolutionCapable"]
+                or info["CFBundleExecutable"] != exe.name):
+            raise AssertionError(f"Unexpected bundle metadata: {info}")
+        resources = contents / "Resources"
+        if not (resources / info["CFBundleIconFile"]).is_file():
+            raise AssertionError("Missing macOS app icon")
+    else:
+        resources = exe.parent / "_internal"
+    pkg_dir = resources / "pdf_patch"
+    if not (pkg_dir / "ui.html").is_file():
+        raise AssertionError(f"Missing UI under {pkg_dir}")
     fonts_dir = pkg_dir / "assets" / "fonts"
     for font_name in ("NanumMyeongjo-Regular.ttf", "NanumGothic-Regular.ttf"):
         if not (fonts_dir / font_name).is_file():
             raise AssertionError(f"bundled font missing: {fonts_dir / font_name}")
-    license_ok = any((d / "LICENSE").is_file() for d in (bundle_dir, bundle_dir / "_internal"))
-    if not license_ok:
-        raise AssertionError(f"LICENSE file not found under {bundle_dir}")
+    if not (resources / "LICENSE").is_file():
+        raise AssertionError(f"LICENSE file not found under {resources}")
     if sys.platform == "win32":
+        for path, subsystem in [(exe, 3), (exe.with_name("pdf-patch.exe"), 2)]:
+            with path.open("rb") as binary:
+                binary.seek(0x3C)
+                pe_offset, = struct.unpack("<I", binary.read(4))
+                binary.seek(pe_offset + 24 + 68)  # OptionalHeader.Subsystem
+                actual, = struct.unpack("<H", binary.read(2))
+                if actual != subsystem:
+                    raise AssertionError(f"{path} has PE subsystem {actual}, expected {subsystem}")
         internal = pkg_dir.parent
         for dll in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
             if not (internal / dll).is_file():
@@ -161,7 +181,7 @@ def check_offline_ocr(exe: Path, pkg_dir: Path, scan: Path, work: Path) -> dict[
         if not (status["installed"] and status["ready"] and sorted(m["role"] for m in models) == ["det", "rec"]
                 and all(m["sha256_ok"] is True for m in models)):
             raise AssertionError(f"Expected two SHA-256-verified models inside the bundle: {status!r}")
-        if {Path(m["path"]).resolve() for m in models} != set(model_dir.glob("*.onnx")):
+        if {Path(m["path"]).resolve() for m in models} != {p.resolve() for p in model_dir.glob("*.onnx")}:
             raise AssertionError(f"Expected only the bundled ONNX models in {model_dir}: {models!r}")
         print(f"[ok] two bundled models verified ({sum(m['size'] for m in models):,} bytes)")
         with tempfile.TemporaryDirectory(dir=work) as empty:
@@ -417,6 +437,149 @@ def _http_request(
             return exc.code, resp_hdrs, exc.read()
 
 
+def exercise_ui(url: str, native_pdf: Path) -> bytes:
+    parsed = urllib.parse.urlparse(url)
+    token = urllib.parse.parse_qs(parsed.query)["t"][0]
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    auth = {"X-Token": token}
+
+    # 1. Landing HTML + initial empty info + security checks
+    code, _, html_bytes = _http_request("GET", url)
+    if code != 200:
+        raise AssertionError(f"GET /?t=... returned {code}")
+    html = html_bytes.decode("utf-8", errors="replace")
+    if "pdf-patch" not in html or "PDF 열기" not in html:
+        raise AssertionError("GET /?t=... body missing expected UI markup")
+
+    code, _, info_bytes = _http_request("GET", f"{base}/api/info", headers=auth)
+    if code != 200:
+        raise AssertionError(f"GET /api/info with token returned {code}")
+    info = json.loads(info_bytes.decode("utf-8"))
+    if info.get("loaded") is not False:
+        raise AssertionError(f"expected loaded=False on empty start, got {info!r}")
+
+    code, _, _ = _http_request("GET", f"{base}/api/info")
+    if code != 403:
+        raise AssertionError(f"GET /api/info without token expected 403, got {code}")
+
+    code, _, _ = _http_request("GET", f"{base}/api/info", headers={**auth, "Host": "evil.example"})
+    if code != 403:
+        raise AssertionError(f"GET /api/info with bad Host expected 403, got {code}")
+
+    # 2. Upload generated PDF via /api/upload with token
+    pdf_bytes = native_pdf.read_bytes()
+    qname = urllib.parse.quote("신청서.pdf")
+    code, _, up_bytes = _http_request(
+        "POST",
+        f"{base}/api/upload?name={qname}",
+        headers={**auth, "Content-Type": "application/pdf"},
+        data=pdf_bytes,
+    )
+    if code != 200:
+        raise AssertionError(f"POST /api/upload returned {code}: {up_bytes.decode('utf-8', 'replace')}")
+    up_info = json.loads(up_bytes.decode("utf-8"))
+    if up_info.get("loaded") is not True or up_info.get("pages") != 1:
+        raise AssertionError(f"unexpected upload response: {up_info!r}")
+    fields = up_info.get("fields", [])
+    name_field = next((f for f in fields if f.get("label") == "성명"), None)
+    if name_field is None:
+        name_field = next((f for f in fields if f.get("kind") == "cell"), None)
+    if name_field is None:
+        raise AssertionError(f"uploaded PDF missing a fillable field: {up_info.get('fields')!r}")
+
+    # 3. Render page 1 preview PNG
+    code, page_hdrs, png_bytes = _http_request("GET", f"{base}/api/page/1", headers=auth)
+    if code != 200 or not png_bytes.startswith(PNG_MAGIC):
+        raise AssertionError(f"GET /api/page/1 failed (status={code}, ctype={page_hdrs.get('content-type')})")
+
+    # 4. Fill the '성명' field via /api/value
+    payload = json.dumps({"id": name_field["id"], "value": "김영희"}).encode("utf-8")
+    code, _, val_bytes = _http_request(
+        "POST",
+        f"{base}/api/value",
+        headers={**auth, "Content-Type": "application/json"},
+        data=payload,
+    )
+    if code != 200:
+        raise AssertionError(f"POST /api/value returned {code}: {val_bytes.decode('utf-8', 'replace')}")
+    val_info = json.loads(val_bytes.decode("utf-8"))
+    if int(val_info.get("version", 0)) < 1:
+        raise AssertionError(f"unexpected /api/value response: {val_info!r}")
+
+    # 5. Download filled PDF via /api/download and verify incremental prefix + extracted text
+    code, dl_hdrs, dl_bytes = _http_request("GET", f"{base}/api/download", headers=auth)
+    if code != 200:
+        raise AssertionError(f"GET /api/download returned {code}: {dl_bytes.decode('utf-8', 'replace')}")
+    if dl_hdrs.get("content-type") != "application/pdf":
+        raise AssertionError(f"unexpected download Content-Type: {dl_hdrs.get('content-type')!r}")
+    _assert_incremental_pdf(
+        pdf_bytes,
+        dl_bytes,
+        expect_text=["김영희"],
+        label="ui upload+fill+download",
+    )
+    print(f"[ok] ui end-to-end smoke test passed (upload -> render -> fill -> download at {base})")
+    return dl_bytes
+
+
+def check_desktop_ui(gui: Path, pdf: Path) -> bytes:
+    """Capture the URL handed to a browser on a bare launch, then close the last tab."""
+    with tempfile.TemporaryDirectory(prefix="pdf-patch-gui-") as tmp:
+        work = Path(tmp)
+        handoff = work / "browser-url"
+        # Use webbrowser's normal dispatch, even with all standard streams detached.
+        # Forward slashes also quote correctly in webbrowser's POSIX shlex on Windows.
+        browser = (f'"{Path(sys.executable).as_posix()}" -I "{Path(__file__).resolve().as_posix()}" '
+                   f'--capture-browser-url "{handoff.as_posix()}" "%s"')
+        env = {**os.environ, "BROWSER": browser, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp}
+        proc = subprocess.Popen([str(gui)], env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 60
+            while not handoff.is_file():
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise AssertionError(f"Windowed launcher failed to open a browser (exit {proc.poll()})")
+                time.sleep(0.1)
+            url = handoff.read_text(encoding="utf-8")
+            if not list(work.glob("pdfpatch-*")):
+                raise AssertionError("Expected a temporary desktop session inside the test directory")
+            if not URL_RE.fullmatch(url):
+                raise AssertionError("Windowed launcher did not open a tokenized loopback URL")
+            base, query = url.split("/?", 1)
+            if _http_request("GET", f"{base}/api/desktop-tab")[0] != 403:
+                raise AssertionError("Unauthenticated tab connection accepted")
+            if b'src="/desktop.js"' not in _http_request("GET", url)[2]:
+                raise AssertionError("Desktop page missing its tab lifecycle script")
+            if b"EventSource" not in _http_request("GET", f"{base}/desktop.js")[2]:
+                raise AssertionError("Missing desktop tab script")
+            tab_url = f"{base}/api/desktop-tab?{query}"
+            with _NO_PROXY_OPENER.open(tab_url, timeout=30) as tab:
+                if tab.readline() != b": connected\n":
+                    raise AssertionError("Desktop tab stream failed to connect")
+                filled = exercise_ui(url, pdf)
+            # Reopen during the grace period (reload), then keep a second connection
+            # alive beyond the original deadline, as with two browser profiles.
+            with _NO_PROXY_OPENER.open(tab_url, timeout=30) as remaining:
+                if remaining.readline() != b": connected\n":
+                    raise AssertionError("Reload lost its session")
+                with _NO_PROXY_OPENER.open(tab_url, timeout=30) as second:
+                    second.readline()
+                time.sleep(11)
+                if _http_request("GET", url)[0] != 200:
+                    raise AssertionError("Server quit while a tab was open")
+            closed = time.monotonic()
+            if proc.wait(timeout=25) != 0 or list(work.glob("pdfpatch-*")):
+                raise AssertionError("Windowed process did not clean up its local session")
+            if time.monotonic() - closed < 9:
+                raise AssertionError("Desktop process exited before its ten-second close grace")
+            print("[ok] bare desktop launch, browser handoff, tab reload and clean exit")
+            return filled
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
 def _check_ui_server(cmd_prefix: list[str], native_pdf: Path) -> None:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     proc = subprocess.Popen(
@@ -461,84 +624,7 @@ def _check_ui_server(cmd_prefix: list[str], native_pdf: Path) -> None:
         if not url:
             raise AssertionError(f"server did not print UI URL in time; output:\n{''.join(seen)}")
 
-        parsed = urllib.parse.urlparse(url)
-        token = urllib.parse.parse_qs(parsed.query)["t"][0]
-        base = f"{parsed.scheme}://{parsed.netloc}"
-        auth = {"X-Token": token}
-
-        # 1. Landing HTML + initial empty info + security checks
-        code, _, html_bytes = _http_request("GET", url)
-        if code != 200:
-            raise AssertionError(f"GET /?t=... returned {code}")
-        html = html_bytes.decode("utf-8", errors="replace")
-        if "pdf-patch" not in html or "PDF 열기" not in html:
-            raise AssertionError("GET /?t=... body missing expected UI markup")
-
-        code, _, info_bytes = _http_request("GET", f"{base}/api/info", headers=auth)
-        if code != 200:
-            raise AssertionError(f"GET /api/info with token returned {code}")
-        info = json.loads(info_bytes.decode("utf-8"))
-        if info.get("loaded") is not False:
-            raise AssertionError(f"expected loaded=False on empty start, got {info!r}")
-
-        code, _, _ = _http_request("GET", f"{base}/api/info")
-        if code != 403:
-            raise AssertionError(f"GET /api/info without token expected 403, got {code}")
-
-        code, _, _ = _http_request("GET", f"{base}/api/info", headers={**auth, "Host": "evil.example"})
-        if code != 403:
-            raise AssertionError(f"GET /api/info with bad Host expected 403, got {code}")
-
-        # 2. Upload generated PDF via /api/upload with token
-        pdf_bytes = native_pdf.read_bytes()
-        qname = urllib.parse.quote("신청서.pdf")
-        code, _, up_bytes = _http_request(
-            "POST",
-            f"{base}/api/upload?name={qname}",
-            headers={**auth, "Content-Type": "application/pdf"},
-            data=pdf_bytes,
-        )
-        if code != 200:
-            raise AssertionError(f"POST /api/upload returned {code}: {up_bytes.decode('utf-8', 'replace')}")
-        up_info = json.loads(up_bytes.decode("utf-8"))
-        if up_info.get("loaded") is not True or up_info.get("pages") != 1:
-            raise AssertionError(f"unexpected upload response: {up_info!r}")
-        name_field = next((f for f in up_info.get("fields", []) if f.get("label") == "성명"), None)
-        if name_field is None:
-            raise AssertionError(f"uploaded PDF missing '성명' field: {up_info.get('fields')!r}")
-
-        # 3. Render page 1 preview PNG
-        code, page_hdrs, png_bytes = _http_request("GET", f"{base}/api/page/1", headers=auth)
-        if code != 200 or not png_bytes.startswith(PNG_MAGIC):
-            raise AssertionError(f"GET /api/page/1 failed (status={code}, ctype={page_hdrs.get('content-type')})")
-
-        # 4. Fill the '성명' field via /api/value
-        payload = json.dumps({"id": name_field["id"], "value": "김영희"}).encode("utf-8")
-        code, _, val_bytes = _http_request(
-            "POST",
-            f"{base}/api/value",
-            headers={**auth, "Content-Type": "application/json"},
-            data=payload,
-        )
-        if code != 200:
-            raise AssertionError(f"POST /api/value returned {code}: {val_bytes.decode('utf-8', 'replace')}")
-        val_info = json.loads(val_bytes.decode("utf-8"))
-        if int(val_info.get("version", 0)) < 1:
-            raise AssertionError(f"unexpected /api/value response: {val_info!r}")
-
-        # 5. Download filled PDF via /api/download and verify incremental prefix + extracted text
-        code, dl_hdrs, dl_bytes = _http_request("GET", f"{base}/api/download", headers=auth)
-        if code != 200:
-            raise AssertionError(f"GET /api/download returned {code}: {dl_bytes.decode('utf-8', 'replace')}")
-        if dl_hdrs.get("content-type") != "application/pdf":
-            raise AssertionError(f"unexpected download Content-Type: {dl_hdrs.get('content-type')!r}")
-        _assert_incremental_pdf(
-            pdf_bytes,
-            dl_bytes,
-            expect_text=["김영희"],
-            label="ui upload+fill+download",
-        )
-        print(f"[ok] ui end-to-end smoke test passed (upload -> render -> fill -> download at {base})")
+        exercise_ui(url, native_pdf)
     finally:
         proc.terminate()
         try:
@@ -551,8 +637,14 @@ def _check_ui_server(cmd_prefix: list[str], native_pdf: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if len(args) == 3 and args[0] == "--capture-browser-url":
+        handoff = Path(args[1])
+        staged = handoff.with_suffix(".tmp")
+        staged.write_text(args[2], encoding="utf-8")
+        staged.replace(handoff)
+        return 0
     if len(args) != 1:
-        print("usage: smoke_test.py <path-to-pdf-patch-exe>", file=sys.stderr)
+        print("usage: smoke_test.py <path-to-cli-executable>", file=sys.stderr)
         return 2
     exe = Path(args[0]).resolve()
     if not exe.is_file():
@@ -572,6 +664,8 @@ def main(argv: list[str] | None = None) -> int:
         native_pdf, scan_pdf, edit_rect = _make_smoke_pdfs(tmpdir, serif_font)
         _check_cli_end_to_end(cmd_prefix, tmpdir, native_pdf, scan_pdf, edit_rect)
         _check_ui_server(cmd_prefix, native_pdf)
+        gui = exe.with_name("pdf-patch.exe") if sys.platform == "win32" else exe
+        check_desktop_ui(gui, native_pdf)
     return 0
 
 

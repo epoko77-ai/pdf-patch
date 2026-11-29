@@ -1,21 +1,18 @@
 """End-to-end check of a frozen pdf-patch executable (used on Windows CI). usage: verify_windows.py APP_DIR OUT_DIR"""
-import glob
 import json
 import os
-import re
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 import pymupdf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/pyinstaller"))
-from smoke_test import check_assets, check_offline_ocr
+from smoke_test import check_assets, check_desktop_ui, check_offline_ocr
 
 app, out = sys.argv[1], sys.argv[2]
-exe = (glob.glob(os.path.join(app, "**", "pdf-patch.exe"), recursive=True) or glob.glob(os.path.join(app, "**", "pdf-patch"), recursive=True))[0]
+exe = str((Path(app) / "pdf-patch" / "pdf-patch-cli.exe").resolve())
 work = os.path.join(out, "한글 폴더 (테스트)")
 os.makedirs(work, exist_ok=True)
 results, failures = [], []
@@ -106,41 +103,13 @@ if w:
         check(pymupdf.open(dst4)[0].search_for(new_text), f"native edit: '{w[4]}' -> '{new_text}' extractable")
         render(dst4, os.path.join(work, "수정완료-hwp형.png"))
 
-# UI server: upload -> fill -> download
-srv = subprocess.Popen([exe, "ui", "--no-browser"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-url = None
-t0 = time.time()
-while time.time() - t0 < 90 and url is None:
-    line = srv.stdout.readline()
-    m = re.search(r"(http://127\.0\.0\.1:\d+)/\?t=([\w-]+)", line or "")
-    if m:
-        url, tok = m.group(1), m.group(2)
-check(url is not None, "ui: server printed its URL")
-if url:
-    H = {"X-Token": tok}
-    def req(path, data=None, ctype=None):
-        h = dict(H)
-        if ctype:
-            h["Content-Type"] = ctype
-        r = urllib.request.urlopen(urllib.request.Request(url + path, data=data, headers=h, method="POST" if data is not None else "GET"), timeout=120)
-        return r.status, r.read()
-    st, _ = req("/?t=" + tok)
-    check(st == 200, "ui: start page 200")
-    st, body = req("/api/upload", open(scan, "rb").read(), "application/pdf")
-    info = json.loads(body)
-    check(st == 200 and info.get("loaded"), "ui: upload accepted")
-    fid = next(f["id"] for f in info["fields"] if f["kind"] == "cell")
-    req("/api/value", json.dumps({"id": fid, "value": "홍길동"}).encode(), "application/json")
-    st, pdf = req("/api/download")
-    path = os.path.join(work, "UI-다운로드.pdf")
-    open(path, "wb").write(pdf)
-    check(st == 200 and pymupdf.open(path)[0].search_for("홍길동"), "ui: downloaded PDF contains the value")
-    try:
-        urllib.request.urlopen(urllib.request.Request(url + "/api/info", headers={"Host": "evil.example"}), timeout=10)
-        check(False, "ui: bad Host rejected")
-    except urllib.error.HTTPError as e:
-        check(e.code == 403, "ui: bad Host rejected")
-srv.terminate()
+# Use the same windowed binary that Explorer starts and keep the resulting sample.
+try:
+    data = check_desktop_ui(Path(exe).with_name("pdf-patch.exe"), Path(scan))
+    (Path(work) / "UI-다운로드.pdf").write_bytes(data)
+    check(True, "windowed UI: upload, preview, fill, download, clean exit")
+except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    check(False, f"windowed UI: {exc}")
 
 json.dump({"exe": exe, "results": results, "failures": failures}, open(os.path.join(out, "report.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 for r in results:

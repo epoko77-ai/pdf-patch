@@ -221,3 +221,67 @@ def test_refill_after_reopen_uses_logged_field(forms_dir, tmp_path):
     hits = page.search_for("김철수")
     assert hits and not page.search_for("홍길동")
     assert hits[0].x0 < 160  # written where the old entry was, not beside it
+
+
+# ---------------------------------------------------------------- Bug B: stencil seal & small images
+def test_stencil_seal_and_small_image_do_not_flip_native_page_to_scan(scans_dir, tmp_path):
+    """A pre-existing one-ink stencil seal (ImageMask) or small image (< 30% page coverage)
+    on a native page must not cause inspector.classify_region to route the region as a scan."""
+    from pdf_patch import clone_edit, stamp
+    from pdf_patch.assets import samples
+
+    assets = Path(samples.__file__).parent
+    mandate = assets / samples.SAMPLES["native"]
+    stamped = tmp_path / "mandate_stamped.pdf"
+    art, _ = stamp.extract_stamp(assets / samples.SEAL)
+    rep = stamp.place_stamp(mandate, stamped, art)
+    assert rep["mode"] == "image"
+    stamp_rect = pymupdf.Rect(rep["rect"])
+
+    with pymupdf.open(stamped) as doc:
+        info = inspector.classify_region(doc, doc[0], stamp_rect)
+        assert info.route not in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER)
+        assert info.top_image is not None and info.top_image.imagemask is True
+        assert info.top_image.page_coverage < 0.30
+    assert inspector.survey(str(stamped))["page_list"][0]["kind"] == "native"
+
+    # Re-stamping the already-stamped native sample stays on the native stencil path, not raster.
+    stamped_again = tmp_path / "mandate_stamped_again.pdf"
+    rep2 = stamp.place_stamp(stamped, stamped_again, art, rect=stamp_rect)
+    assert rep2["mode"] == "image"
+
+    # Printed-text scan editing must reject the stamped region as non-scanned.
+    with pytest.raises(ValueError, match="not a scanned image"):
+        clone_edit.edit_printed(str(stamped), str(tmp_path / "bad_edit.pdf"), 1, stamp_rect, "수정", ocr=False)
+
+    # A small opaque non-mask image (< 30% of the page) on a native page must not route as a scan.
+    logo_pdf = tmp_path / "native_logo.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=500)
+        page.insert_text((40, 60), "Born-digital form heading", fontsize=14)
+        logo = overlay.make_image_xobject(doc, np.full((80, 120, 3), 200, np.uint8), colorspace="/DeviceRGB")
+        logo_rect = pymupdf.Rect(40, 120, 160, 200)  # 120*80 / (400*500) = 4.8% < 30%
+        page.insert_image(logo_rect, xref=logo)
+        doc.save(logo_pdf)
+    with pymupdf.open(logo_pdf) as doc:
+        info_logo = inspector.classify_region(doc, doc[0], logo_rect)
+        assert info_logo.route == inspector.EMPTY
+        assert info_logo.top_image is not None and info_logo.top_image.page_coverage < 0.30
+
+    # Full-page stencil scan (>= 30% / 100%) and full-page multi-strip scan MUST still route as scans.
+    with pymupdf.open(scans_dir / "syn05-mask-noocr.pdf") as doc:
+        info_full_mask = inspector.classify_region(doc, doc[0], pymupdf.Rect(100, 100, 200, 140))
+        assert info_full_mask.route == inspector.SCAN_IMAGE_ONLY
+
+    strip_pdf = tmp_path / "four_strips.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=200, height=400)
+        for i in range(4):
+            y0, y1 = i * 100, (i + 1) * 100  # 25% each, 100% union
+            strip_xref = overlay.make_image_xobject(doc, np.full((100, 200, 1), 240, np.uint8), colorspace="/DeviceGray")
+            page.insert_image(pymupdf.Rect(0, y0, 200, y1), xref=strip_xref)
+        doc.save(strip_pdf)
+    with pymupdf.open(strip_pdf) as doc:
+        info_strip = inspector.classify_region(doc, doc[0], pymupdf.Rect(20, 20, 180, 80))
+        assert info_strip.route == inspector.SCAN_IMAGE_ONLY
+

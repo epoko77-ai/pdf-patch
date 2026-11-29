@@ -34,14 +34,26 @@ def _deny_model_download(event: str, _args: tuple) -> None:
 
 
 def run(argv: list[str] | None = None) -> int:
-    multiprocessing.freeze_support()
     os.environ["ORT_DISABLE_TELEMETRY"] = "1"
-    from pdf_patch.cli import main
+    # Windowed Windows bootloaders have no standard streams.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+    multiprocessing.freeze_support()
     args = sys.argv[1:] if argv is None else argv
     if "ocr-models" in args:
         sys.addaudithook(_deny_model_download)
-    return main(resolve_argv(args))
+    resolved = resolve_argv(args)
+    if resolved != args and not os.path.basename(sys.executable).lower().endswith("-cli.exe"):
+        from desktop import launch
+
+        return launch(resolved[1] if len(resolved) > 1 else None)
+
+    from pdf_patch.cli import main
+
+    return main(resolved)
 
 
 if __name__ == "__main__":

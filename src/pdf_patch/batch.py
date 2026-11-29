@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
-from contextlib import contextmanager
-from datetime import date, datetime
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timedelta
 import itertools
 from pathlib import Path
+import posixpath
 import re
 import tempfile
 import unicodedata
-from zipfile import BadZipFile
+import warnings
+from typing import BinaryIO, Iterator
+from xml.etree import ElementTree as ET
+from zipfile import BadZipFile, ZipFile
 
 import pymupdf
 
@@ -35,29 +40,187 @@ def _cell(cell) -> str | None:
     return str(value)
 
 
+def _open_xlsx(source: Path | BinaryIO):
+    from openpyxl import load_workbook
+
+    return load_workbook(source, read_only=True, data_only=False, keep_links=False)
+
+
+def _xlsx_rows(book: ZipFile) -> Iterator[list]:
+    """Read the first worksheet when the optional openpyxl package is unavailable (WASM)."""
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rel = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    workbook = ET.fromstring(book.read("xl/workbook.xml"))
+    links = ET.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+    parts = {}
+    for node in links:
+        if node.get("TargetMode") != "External":
+            path = posixpath.normpath(posixpath.join("xl", node.attrib["Target"])).lstrip("/")
+            parts[node.attrib["Id"]] = node.attrib["Type"].rsplit("/", 1)[-1], path
+    by_kind = {kind: path for kind, path in parts.values()}
+    sheet = next(parts[node.get(rel)][1] for node in workbook.iter(ns + "sheet")
+                 if node.get(rel) in parts and parts[node.get(rel)][0] == "worksheet")
+    date1904 = workbook.find(ns + "workbookPr")
+    mac_epoch = date1904 is not None and date1904.get("date1904") in ("1", "true")
+    formats, styles, shared = {}, [], []
+    if "styles" in by_kind:
+        style = ET.fromstring(book.read(by_kind["styles"]))
+        formats = {int(x.get("numFmtId")): x.get("formatCode") for x in style.iter(ns + "numFmt")}
+        styles = [int(x.get("numFmtId", "0")) for x in style.findall(ns + "cellXfs/" + ns + "xf")]
+
+    def elements(path: str, tag: str) -> Iterator[ET.Element]:
+        with book.open(path) as stream:
+            stack = []
+            for event, elem in ET.iterparse(stream, events=("start", "end")):
+                if event == "start":
+                    stack.append(elem)
+                else:
+                    stack.pop()
+                    if elem.tag == ns + tag:
+                        yield elem
+                        stack[-1].remove(elem)
+
+    def rich_text(node: ET.Element) -> str:
+        return "".join(t.text or "" for t in node.findall(ns + "t") + node.findall(ns + "r/" + ns + "t"))
+
+    if "sharedStrings" in by_kind:
+        shared = [rich_text(item) for item in elements(by_kind["sharedStrings"], "si")]
+
+    def cell_value(cell: ET.Element) -> str | None:
+        value = cell.findtext(ns + "v", "")
+        kind = cell.get("t", "n")
+        if cell.find(ns + "f") is not None or kind == "e":
+            return None
+        if kind == "inlineStr":
+            inline = cell.find(ns + "is")
+            return rich_text(inline) if inline is not None else ""
+        if kind == "s":
+            index = int(value)
+            return shared[index] if 0 <= index < len(shared) else None
+        if kind == "d" and value:
+            parsed = datetime.fromisoformat(value.rstrip("Z"))
+            return (parsed.date() if parsed.time() == datetime.min.time() else parsed).isoformat()
+        if kind == "b":
+            return str(value == "1")
+        if kind == "n" and value:
+            fmt = styles[int(cell.get("s", "0"))] if styles else 0
+            code = formats.get(fmt, "")
+            if re.fullmatch(r"0{2,64}", code):
+                return str(int(value)).zfill(len(code))
+            if fmt in range(14, 23) or re.search(r"[yd]", re.sub(r'"[^"]*"|\[[^]]*\]', "", code), re.I):
+                serial = float(value)
+                epoch = datetime(1904, 1, 1) if mac_epoch else datetime(1899, 12, 30)
+                if not mac_epoch and 0 < serial < 60:
+                    serial += 1
+                dt = epoch + timedelta(days=serial)
+                return (dt.date() if dt.time() == datetime.min.time() else dt).isoformat()
+        return value
+
+    width = 0
+    previous = 0
+    for element in elements(sheet, "row"):
+        number = int(element.get("r", previous + 1))
+        if not previous < number <= 1048576:
+            raise ValueError("invalid row")
+        for _ in range(previous + 1, number):
+            yield []
+        row = []
+        for cell in element.findall(ns + "c"):
+            index = len(row)
+            if address := cell.get("r"):
+                match = re.fullmatch(r"([A-Z]{1,3})[1-9][0-9]*", address)
+                if match is None:
+                    raise ValueError("invalid cell address")
+                letters = match[1]
+                index = 0
+                for letter in letters:
+                    index = index * 26 + ord(letter) - 64
+                index -= 1
+            if not len(row) <= index < 16384:
+                raise ValueError("invalid column")
+            row.extend([""] * (index - len(row)))
+            try:
+                row.append(cell_value(cell))
+            except (ValueError, OverflowError, IndexError):
+                row.append(None)
+        if number == 1:
+            width = len(row)
+        row.extend([""] * (width - len(row)))
+        yield row
+        previous = number
+
+
+def _decoded_cells(row: list[str]) -> list[str | None]:
+    """Keep invalid bytes local to their cell even across text decoder read-ahead."""
+    return [None if re.search(r"[\udc80-\udcff]", cell) else cell for cell in row]
+
+
+def _private_xlsx_read(read, *args):
+    """openpyxl can include the raw numeric cell in an invalid-date warning."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", module=r"openpyxl(?:\.|$)")
+        return read(*args)
+
+
 @contextmanager
-def _rows(path: Path):
-    ext = path.suffix.lower()
+def spreadsheet_rows(source: BinaryIO, ext: str):
+    """Iterate a seekable upload without retaining a decoded copy or a list of records."""
     if ext in (".csv", ".tsv"):
-        raw = path.read_bytes()
+        source.seek(0)
+        decoder = codecs.getincrementaldecoder("utf-8-sig")()
+        encoding = "utf-8-sig"
         try:
-            text = raw.decode("utf-8-sig")
+            while chunk := source.read(65536):
+                decoder.decode(chunk)
+            decoder.decode(b"", final=True)
         except UnicodeDecodeError:
-            # Korean Excel saves "CSV (쉼표로 분리)" in the ANSI code page (CP949), not UTF-8.
-            text = raw.decode("cp949")
-        yield csv.reader(io.StringIO(text, newline=""), delimiter="\t" if ext == ".tsv" else ",", strict=True)
-    elif ext == ".xlsx":
+            encoding = "cp949"
+        source.seek(0)
+        wrapper = io.TextIOWrapper(source, encoding=encoding, errors="surrogateescape", newline="")
         try:
-            from openpyxl import load_workbook
-        except ImportError:
-            raise RuntimeError("install openpyxl for XLSX input") from None
-        book = load_workbook(path, read_only=True, data_only=False, keep_links=False)
-        try:
-            yield ([_cell(cell) for cell in row] for row in book.worksheets[0].rows)
+            reader = csv.reader(wrapper, delimiter="\t" if ext == ".tsv" else ",", strict=True)
+            yield map(_decoded_cells, reader)
         finally:
-            book.close()
+            wrapper.detach()
+    elif ext == ".xlsx":
+        with ZipFile(source) as archive:
+            if sum(item.file_size for item in archive.infolist()) > 100 * 1024 * 1024:
+                raise ValueError("spreadsheet too large")
+            try:
+                book = _private_xlsx_read(_open_xlsx, source)
+            except ImportError:
+                yield _xlsx_rows(archive)
+                return
+        with closing(book):
+            sheet = book.worksheets[0]
+            sheet.reset_dimensions()  # Ignore stale/inflated worksheet dimension declarations.
+
+            def records():
+                width = None
+                rows = iter(sheet.rows)
+                while (cells := _private_xlsx_read(next, rows, None)) is not None:
+                    row = [_cell(cell) for cell in cells]
+                    if width is None:
+                        width = len(row)
+                    yield row + [""] * (width - len(row))
+
+            yield records()
     else:
         raise ValueError("expected CSV, TSV or XLSX")
+
+
+@contextmanager
+def _rows(path: Path):
+    if path.suffix.lower() == ".xlsx":
+        try:
+            book = _open_xlsx(path)
+        except ImportError:
+            raise RuntimeError("install openpyxl for XLSX input") from None
+        with closing(book):
+            yield ([_cell(cell) for cell in row] for row in book.worksheets[0].rows)
+        return
+    with path.open("rb") as source, spreadsheet_rows(source, path.suffix.lower()) as rows:
+        yield rows
 
 
 def _stem(name: str, row: int) -> str:

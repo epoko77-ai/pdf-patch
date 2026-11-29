@@ -1,15 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller one-folder spec for pdf-patch with offline Korean OCR.
+"""Build the macOS app or paired Windows GUI/CLI with offline Korean OCR.
 
 Build from the repository root:
-    python -m pip install ".[ocr]" pyinstaller
+    python -m pip install ".[ocr,profile,xlsx]" pyinstaller
     pdf-patch ocr-models --fetch
     pyinstaller --noconfirm --clean packaging/pyinstaller/pdf-patch.spec
 """
 
 from __future__ import annotations
 
+import os
 import sys
+import tomllib
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
@@ -19,6 +21,10 @@ from pdf_patch.ocr import model_status
 SPEC_DIR = Path(SPECPATH).resolve()  # noqa: F821
 ROOT = SPEC_DIR.parents[1]
 PKG_DIR = ROOT / "src" / "pdf_patch"
+ICON = PKG_DIR / "assets" / "icon" / "pdf-patch"
+with (ROOT / "pyproject.toml").open("rb") as project:
+    VERSION = tomllib.load(project)["project"]["version"]
+IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 
 # Resolve exactly the pair used by the installed RapidOCR release, including a build-time
@@ -405,30 +411,47 @@ print(
 
 pyz = PYZ(a.pure)  # noqa: F821
 
-exe = EXE(  # noqa: F821
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="pdf-patch",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=IS_MACOS,
-    upx=False,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
 
-coll = COLLECT(  # noqa: F821
-    exe,
-    a.binaries,
-    a.datas,
-    strip=IS_MACOS,
-    upx=False,
-    upx_exclude=[],
-    name="pdf-patch",
-)
+def executable(name: str, console: bool):
+    options = {}
+    if IS_WINDOWS:
+        from PyInstaller.utils.win32 import versioninfo as vi
+
+        parts = tuple(int(part) for part in VERSION.split("."))
+        numeric = parts + (0,) * (4 - len(parts))
+        strings = {
+            "ProductName": "pdf-patch", "FileDescription": "pdf-patch CLI" if console else "pdf-patch",
+            "FileVersion": VERSION, "ProductVersion": VERSION, "InternalName": name,
+            "OriginalFilename": name + ".exe",
+        }
+        options["version"] = vi.VSVersionInfo(
+            ffi=vi.FixedFileInfo(filevers=numeric, prodvers=numeric, fileType=1),
+            kids=[
+                vi.StringFileInfo([vi.StringTable("040904B0", [vi.StringStruct(k, v) for k, v in strings.items()])]),
+                vi.VarFileInfo([vi.VarStruct("Translation", [0x0409, 1200])]),
+            ],
+        )
+        options["icon"] = str(ICON.with_suffix(".ico"))
+    return EXE(
+        pyz, a.scripts, [], exclude_binaries=True, name=name, console=console,
+        strip=IS_MACOS, upx=False, codesign_identity=os.getenv("MACOS_SIGN_IDENTITY"),
+        **options,
+    )
+
+
+gui = executable("pdf-patch", console=False)
+launchers = [gui, executable("pdf-patch-cli", console=True)] if IS_WINDOWS else [gui]
+coll = COLLECT(*launchers, a.binaries, a.datas, strip=IS_MACOS, upx=False, name="pdf-patch")
+
+if IS_MACOS:
+    app = BUNDLE(
+        coll, name="pdf-patch.app", icon=str(ICON.with_suffix(".icns")),
+        version=VERSION, bundle_identifier="io.github.epoko77-ai.pdf-patch",
+        info_plist={
+            "CFBundleShortVersionString": VERSION,
+            "CFBundleVersion": VERSION,
+            "LSMinimumSystemVersion": "12.0",
+            "NSHighResolutionCapable": True,
+            "LSUIElement": True,
+        },
+    )

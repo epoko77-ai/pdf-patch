@@ -10,7 +10,7 @@ from pathlib import Path
 import pymupdf
 from pymupdf import mupdf
 
-from . import fonts, overlay, provenance
+from . import fonts, overlay, provenance, pdfsec
 from .fields import Field, detect_fields, is_unit_token
 from .geometry import rect_to_displayed
 
@@ -123,7 +123,7 @@ def make_fillable(src: str, dst: str, fields: list[Field] | None = None, *, ocr:
     Existing widgets at the requested rectangles keep their names, types and values.
     """
     created, skipped, log = [], [], []
-    with overlay.open_copy(src, dst) as doc:
+    with overlay.open_copy(src, dst, operation=pdfsec.OP_ANNOTATE) as doc:
         if fields is None:
             fields = [f for pno in range(doc.page_count) for f in detect_fields(doc, pno, ocr=ocr)]
         pages = defaultdict(list)

@@ -20,7 +20,7 @@ from fontTools import subset
 from fontTools.ttLib import TTFont
 from pymupdf import mupdf
 
-from . import fields, fonts, overlay, provenance
+from . import fields, fonts, overlay, provenance, pdfsec
 
 
 def _number(value: float) -> str:
@@ -810,7 +810,7 @@ def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str 
     # Publish only complete, incrementally saved edits, including on retries.
     with tempfile.TemporaryDirectory(dir=Path(dst).parent) as tmp:
         staged = os.path.join(tmp, "edit.pdf")
-        with overlay.open_copy(src, staged) as doc:
+        with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
             report = _edit(doc, page, rect, new_text, align)
             overlay.save_incremental(doc)
         os.replace(staged, dst)

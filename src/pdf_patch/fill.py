@@ -19,7 +19,7 @@ import numpy as np
 import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
-from . import fonts, overlay, provenance
+from . import fonts, overlay, provenance, pdfsec
 from .fields import Field, detect_fields
 from .geometry import (
     Placement,
@@ -674,7 +674,7 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
     size_delta, dx and dy, plus align, font_class and ink_darkness (0–100 percent)."""
     with pymupdf.open(src) as original:
         entries, erase_ids = _prepare_entries(original, values, fields, erase, ocr, overrides)
-    with overlay.open_copy(src, dst) as doc:
+    with overlay.open_copy(src, dst, operation=pdfsec.OP_FILL) as doc:
         report, log = _paint_entries(doc, entries, erase_ids)
         overlay.write_raster_log(doc, log)
         overlay.save_incremental(doc)

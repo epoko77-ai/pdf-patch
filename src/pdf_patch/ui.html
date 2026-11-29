@@ -25,7 +25,8 @@
       <button data-mode="0" data-i18n="ui.home"></button><button data-mode="1" data-i18n="ui.fillMode"></button
       ><button data-mode="2" data-i18n="ui.designMode"></button
       ><button data-mode="3" data-i18n="ui.verifyMode"></button
-      ><button data-mode="4" data-i18n="ui.machineMode"></button>
+      ><button data-mode="4" data-i18n="ui.machineMode"></button
+      ><button data-mode="5" data-i18n="ui.batchMode"></button>
     </nav>
     <div id="feedback">
       <p id="ocr-progress" role="status" hidden data-i18n="ui.ocrBusy"></p>
@@ -222,6 +223,65 @@
       /></label>
       <label id="check-label"><input type="checkbox" id="check-entry" /><span data-i18n="ui.check"></span></label>
     </form>
+    <section id="batch-panel" class="wrap" hidden aria-labelledby="batch-title">
+      <h1 id="batch-title" data-i18n="ui.batchMode"></h1>
+      <ol class="steps" id="batch-steps">
+        <li data-i18n="ui.batchOpen"></li><li data-i18n="ui.batchRoster"></li>
+        <li data-i18n="ui.batchMap"></li><li data-i18n="ui.batchPreview"></li><li data-i18n="ui.batchMake"></li>
+      </ol>
+      <div class="batch-paper">
+        <section id="batch-step-0">
+          <h2 data-i18n="ui.batchOpen"></h2>
+          <p id="batch-document"></p>
+          <div class="actions">
+            <button type="button" class="primary" id="batch-current" data-i18n="ui.batchCurrent"></button>
+            <button type="button" id="batch-open" data-i18n="ui.open"></button>
+          </div>
+        </section>
+        <section id="batch-step-1" hidden>
+          <h2 data-i18n="ui.batchRoster"></h2>
+          <label id="batch-drop" class="drop-zone"><span data-i18n="ui.batchDrop"></span>
+            <input id="batch-file" type="file" accept=".csv,.tsv,.xlsx" />
+          </label>
+          <label><span data-i18n="ui.batchPaste"></span>
+            <textarea id="batch-paste" rows="4" autocomplete="off" spellcheck="false"></textarea>
+          </label>
+          <button type="button" id="batch-read" data-i18n="ui.batchRead"></button>
+        </section>
+        <section id="batch-step-2" hidden>
+          <h2 data-i18n="ui.batchMap"></h2>
+          <p id="batch-count"></p><p id="batch-warning" role="status" data-i18n="ui.batchWarning" hidden></p>
+          <div class="batch-scroll"><table><thead><tr>
+            <th scope="col" data-i18n="ui.batchColumn"></th><th scope="col" data-i18n="ui.batchField"></th>
+            <th scope="col" data-i18n="ui.batchFormat"></th><th scope="col" data-i18n="ui.batchFirst"></th>
+          </tr></thead><tbody id="batch-mapping"></tbody></table></div>
+          <p id="batch-unmatched"></p>
+          <label><span data-i18n="ui.batchNames"></span><select id="batch-name"></select></label>
+          <div class="actions"><label><input type="checkbox" id="batch-stamp" /><span data-i18n="ui.batchSeal"></span></label>
+            <button type="button" id="batch-position" hidden data-i18n="ui.batchPlace"></button>
+          </div>
+        </section>
+        <section id="batch-step-3" hidden>
+          <h2 data-i18n="ui.batchPreview"></h2>
+          <label><span data-i18n="ui.batchPage"></span><select id="batch-page"></select></label>
+          <div id="batch-previews"></div>
+        </section>
+        <section id="batch-step-4" hidden>
+          <h2 data-i18n="ui.batchMake"></h2>
+          <progress id="batch-progress" value="0" max="1" data-i18n-aria-label="ui.batchMake"></progress>
+          <p id="batch-result" role="status"></p>
+          <div class="actions">
+            <button type="button" id="batch-zip" class="primary" data-i18n="ui.batchZip" disabled></button>
+            <button type="button" id="batch-summary" data-i18n="ui.batchSummary" disabled></button>
+          </div>
+          <p class="hint" data-i18n="ui.batchSummaryHint"></p>
+        </section>
+        <div class="actions">
+          <button type="button" id="batch-back" hidden data-i18n="ui.batchBack"></button>
+          <button type="button" id="batch-next" class="primary" hidden></button>
+        </div>
+      </div>
+    </section>
     <section id="receipt" class="wrap" hidden>
       <h1 data-i18n="ui.verifyMode"></h1>
       <ol class="steps" id="verify-steps">

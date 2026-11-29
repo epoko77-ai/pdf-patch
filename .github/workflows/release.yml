@@ -20,31 +20,58 @@ jobs:
         include:
           - os: macos-latest
             target: macos-arm64
-            exe: dist/pdf-patch/pdf-patch
+            exe: dist/pdf-patch.app/Contents/MacOS/pdf-patch
+            bundle: dist/pdf-patch.app
             expected_arch: arm64
           - os: windows-latest
             target: windows-x64
-            exe: dist/pdf-patch/pdf-patch.exe
+            exe: dist/pdf-patch/pdf-patch-cli.exe
+            bundle: dist/pdf-patch
             expected_arch: AMD64
 
     runs-on: ${{ matrix.os }}
+
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TAG_NAME: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'dev' }}
+      MAC_SIGN: ${{ secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' && secrets.APPLE_API_KEY != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER_ID != '' }}
+      WIN_SIGN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Windows Python 3.12
+        if: runner.os == 'Windows'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
+
+      - name: Set up uv for the macOS 12-compatible Python runtime
+        if: runner.os == 'macOS'
+        uses: astral-sh/setup-uv@v6
+
+      - name: Select managed arm64 CPython
+        if: runner.os == 'macOS'
+        run: |
+          uv python install 3.12
+          uv venv --managed-python --python 3.12 --seed "$RUNNER_TEMP/release-python"
+          echo "$RUNNER_TEMP/release-python/bin" >> "$GITHUB_PATH"
 
       - name: Verify runner architecture
         shell: bash
         run: |
           python -c "import platform; m = platform.machine(); print('machine:', m); assert m.lower() == '${{ matrix.expected_arch }}'.lower(), f'unexpected arch: {m}'"
 
-      - name: Install pdf-patch with the release OCR backend and PyInstaller
+      - name: Install Monterey-compatible application and OCR wheels
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/macos-dependencies.sh
+
+      - name: Install pdf-patch with the Windows release OCR backend and PyInstaller
+        if: runner.os == 'Windows'
         run: |
           python -m pip install --upgrade pip
           python -m pip install ".[ocr,profile,xlsx]" "rapidocr==3.10.0" "onnxruntime==1.32.0" pyinstaller
@@ -52,7 +79,14 @@ jobs:
       - name: Fetch and verify the Korean OCR models on the build host
         run: pdf-patch ocr-models --fetch --json
 
-      - name: Build one-folder bundle with PyInstaller
+      - name: Import Developer ID for signing nested code during the build
+        if: runner.os == 'macOS' && env.MAC_SIGN == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: bash .github/scripts/macos-keychain.sh
+
+      - name: Build desktop application with PyInstaller
         run: pyinstaller --noconfirm --clean packaging/pyinstaller/pdf-patch.spec
 
       - name: Include the app-local x64 Visual C++ runtime
@@ -68,35 +102,54 @@ jobs:
           if (!$crt) { throw "Redistributable x64 CRT directory missing" }
           Copy-Item "$($crt.FullName)\*.dll" dist/pdf-patch/_internal -Force
 
-      - name: Strip local symbols and re-sign macOS shared libraries
+      - name: Check minimum macOS and bundle signature
         if: runner.os == 'macOS'
-        shell: bash
         run: |
-          set -euo pipefail
-          stripped=0
-          if [ -d dist/pdf-patch/_internal ]; then
-            while IFS= read -r -d '' f; do
-              if strip -x -o "${f}.stripped" "$f" 2>/dev/null; then
-                mv -f "${f}.stripped" "$f"
-                chmod 755 "$f"
-                codesign --force --sign - "$f"
-                stripped=$((stripped + 1))
-              else
-                rm -f "${f}.stripped"
-              fi
-            done < <(find dist/pdf-patch/_internal -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
-          fi
-          echo "Stripped and ad-hoc signed ${stripped} macOS shared libraries"
+          python .github/scripts/check_macos_target.py dist/pdf-patch.app
+          codesign --verify --deep --strict dist/pdf-patch.app
 
-      - name: Copy convenience launcher into bundle
-        shell: bash
+      - name: Notarize and staple the Developer ID app
+        if: runner.os == 'macOS' && env.MAC_SIGN == 'true'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash .github/scripts/notarize-macos.sh dist/pdf-patch.app
+
+      # SignPath artifact configurations match the two launchers and the outer setup
+      # separately. The installer and the portable ZIP both contain the signed pair.
+      - name: Stage Windows launchers for SignPath
+        id: launchers
+        if: runner.os == 'Windows' && env.WIN_SIGN == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: signpath-launchers
+          path: dist/pdf-patch/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign Windows launchers
+        if: runner.os == 'Windows' && env.WIN_SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v1.1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'pdf-patch' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_LAUNCHERS_CONFIG || 'launchers' }}
+          github-artifact-id: ${{ steps.launchers.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-launchers
+
+      - name: Use verified signed launchers
+        if: runner.os == 'Windows' && env.WIN_SIGN == 'true'
+        shell: pwsh
         run: |
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            cp packaging/macos/pdf-patch.command dist/pdf-patch/pdf-patch.command
-            chmod +x dist/pdf-patch/pdf-patch.command
-          else
-            cp packaging/windows/pdf-patch.bat dist/pdf-patch/pdf-patch.bat
-          fi
+          foreach ($name in 'pdf-patch.exe', 'pdf-patch-cli.exe') {
+            $signed = "signed-launchers/$name"
+            if ((Get-AuthenticodeSignature $signed).Status -ne 'Valid') { throw "Invalid signature on $name" }
+            Copy-Item $signed "dist/pdf-patch/$name" -Force
+          }
 
       - name: Enable the firewall on the disposable Windows smoke-test runner
         if: runner.os == 'Windows'
@@ -106,34 +159,124 @@ jobs:
       - name: Smoke-test standalone executable end to end
         run: python -X utf8 packaging/pyinstaller/smoke_test.py "${{ matrix.exe }}"
 
-      - name: Package zip artifact (macOS)
+      - name: Package the app as a ZIP and disk image
         if: runner.os == 'macOS'
         shell: bash
-        env:
-          TAG_NAME: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'dev' }}
         run: |
-          ARCHIVE="pdf-patch-${TAG_NAME}-${{ matrix.target }}.zip"
-          (cd dist && zip -9ry "../${ARCHIVE}" pdf-patch)
-          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
+          mkdir -p release-assets
+          stem="release-assets/pdf-patch-${TAG_NAME}-macos-arm64"
+          ditto -c -k --keepParent dist/pdf-patch.app "${stem}.zip"
+          echo "ARCHIVE=${stem}.zip" >> "$GITHUB_ENV"
+          stage=$(mktemp -d)
+          ditto -x -k "${stem}.zip" "$stage"
+          codesign --verify --deep --strict "$stage/pdf-patch.app"
+          "$stage/pdf-patch.app/Contents/MacOS/pdf-patch" --help >/dev/null
+          if command -v hdiutil >/dev/null; then
+            ln -s /Applications "$stage/Applications"
+            hdiutil create -srcfolder "$stage" -volname pdf-patch -format UDZO "${stem}.dmg"
+            hdiutil verify "${stem}.dmg"
+            echo "DMG=${stem}.dmg" >> "$GITHUB_ENV"
+          fi
 
-      - name: Package zip artifact (Windows)
+      - name: Sign, notarize and staple the disk image
+        if: runner.os == 'macOS' && env.MAC_SIGN == 'true' && env.DMG != ''
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash .github/scripts/notarize-macos.sh "$DMG"
+
+      - name: Remove temporary signing keychain
+        if: always() && runner.os == 'macOS' && env.MAC_SIGN == 'true'
+        run: |
+          keychain="$RUNNER_TEMP/pdf-patch-signing.keychain-db"
+          if [[ -e $keychain ]]; then security delete-keychain "$keychain"; fi
+
+      - name: Build portable ZIP and per-user installer
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          TAG_NAME: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'dev' }}
         run: |
-          $archive = "pdf-patch-$($env:TAG_NAME)-${{ matrix.target }}.zip"
-          Compress-Archive -Path dist/pdf-patch -DestinationPath $archive -CompressionLevel Optimal -Force
-          "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $stem = "pdf-patch-$env:TAG_NAME-windows-x64"
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          foreach ($exe in 'pdf-patch.exe', 'pdf-patch-cli.exe') {
+            $metadata = (Get-Item "dist/pdf-patch/$exe").VersionInfo
+            if ($metadata.ProductVersion -ne $version -or $metadata.OriginalFilename -ne $exe) { throw "Invalid version resource for $exe" }
+          }
+          $archive = "release-assets/$stem.zip"
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+          Compress-Archive -Path dist/pdf-patch -DestinationPath $archive -CompressionLevel Optimal
+          "ARCHIVE=$archive" >> $env:GITHUB_ENV
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+          & $iscc "/DAppVersion=$version" "/DArtifactName=$stem-setup" packaging/windows/pdf-patch.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
+          "INSTALLER=release-assets/$stem-setup.exe" >> $env:GITHUB_ENV
+
+      - name: Stage installer for SignPath
+        id: setup
+        if: runner.os == 'Windows' && env.WIN_SIGN == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: signpath-installer
+          path: ${{ env.INSTALLER }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign the installer
+        if: runner.os == 'Windows' && env.WIN_SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v1.1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'pdf-patch' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_CONFIG || 'installer' }}
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+
+      - name: Use verified signed installer
+        if: runner.os == 'Windows' && env.WIN_SIGN == 'true'
+        shell: pwsh
+        run: |
+          $signed = Join-Path signed-installer (Split-Path -Leaf $env:INSTALLER)
+          if ((Get-AuthenticodeSignature $signed).Status -ne 'Valid') { throw "Invalid installer signature" }
+          Copy-Item $signed $env:INSTALLER -Force
+
+      - name: Verify per-user install, shortcut and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $opts = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
+          if ((Start-Process $env:INSTALLER -ArgumentList $opts -Wait -PassThru).ExitCode) { throw 'Install failed' }
+          $root = "$env:LOCALAPPDATA\Programs\pdf-patch"
+          $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'pdf-patch.lnk'
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+          if ($target -ne "$root\pdf-patch.exe") { throw 'Invalid Start menu shortcut' }
+          & "$root\pdf-patch-cli.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
+          if ((Start-Process "$root\unins000.exe" -ArgumentList $opts -Wait -PassThru).ExitCode) { throw 'Uninstall failed' }
+          if ((Test-Path $link) -or (Test-Path "$root\pdf-patch.exe")) { throw 'Incomplete uninstall' }
+
+      # The tag publisher checksums and attaches ZIPs. Keep the installers separate
+      # from the portable packages and also expose the raw files in build artifacts.
+      - name: Wrap disk image for the ZIP release publisher
+        if: runner.os == 'macOS' && env.DMG != ''
+        run: zip -0j "${DMG%.dmg}-dmg.zip" "$DMG"
+
+      - name: Wrap installer for the ZIP release publisher
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path $env:INSTALLER -DestinationPath ([IO.Path]::ChangeExtension($env:INSTALLER, '.zip')) -CompressionLevel NoCompression
 
       - name: Report bundle size breakdown
-        run: python packaging/pyinstaller/report_sizes.py dist/pdf-patch --top 35 --archive "${{ env.ARCHIVE }}" --target "${{ matrix.target }}" --github-summary
+        run: python packaging/pyinstaller/report_sizes.py "${{ matrix.bundle }}" --top 35 --archive "${{ env.ARCHIVE }}" --target "${{ matrix.target }}" --github-summary
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: pdf-patch-${{ matrix.target }}
-          path: ${{ env.ARCHIVE }}
+          path: release-assets/
           if-no-files-found: error
 
   release:

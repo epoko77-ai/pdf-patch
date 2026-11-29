@@ -1541,13 +1541,88 @@ def insert_hidden_text(page: pymupdf.Page, rect: pymupdf.Rect, text: str, *, ren
     write_upright_text(page, origin, text, font, fs, scale_x=r.width / natural, render_mode=render_mode)
 
 
-def open_copy(src: str, dst: str) -> pymupdf.Document:
-    """Copy src to dst and open dst for incremental editing (input is never modified)."""
+def _page_is_scanned(page: pymupdf.Page) -> bool:
+    """Return True when image placements cover at least 85% of the page crop box."""
+    from .geometry import page_box
+
+    pr = page_box(page)
+    area = abs(pr)
+    if area <= 0:
+        return False
+    rects = [pymupdf.Rect(i["bbox"]) & pr for i in page.get_image_info()]
+    rects = [r for r in rects if not r.is_empty]
+    if not rects or sum(abs(r) for r in rects) < 0.85 * area:
+        return False
+    if len(rects) == 1:
+        return True
+    n = 100
+    grid = np.zeros((n, n), bool)
+    w, h = pr.width or 1.0, pr.height or 1.0
+    for r in rects:
+        x0, x1 = int(r.x0 / w * n), int(math.ceil(r.x1 / w * n))
+        y0, y1 = int(r.y0 / h * n), int(math.ceil(r.y1 / h * n))
+        grid[y0:y1, x0:x1] = True
+    return float(grid.mean()) >= 0.85
+
+
+def open_copy(src: str, dst: str, *, operation: str | None = None) -> pymupdf.Document:
+    """Copy src to dst and open dst for incremental editing (input is never modified).
+
+    Enforces `pdfsec` policy (password protection, DocMDP certification, and owner-password
+    permission bits) before creating or modifying `dst`.
+    """
+    import warnings
+    from . import pdfsec
+
     if os.path.abspath(src) == os.path.abspath(dst) or (os.path.exists(dst) and os.path.samefile(src, dst)):
         raise ValueError("refusing to edit the input file in place")
+    # Preserve standard FileNotFoundError/OSError semantics before opening with PyMuPDF.
+    with open(src, "rb"):
+        pass
+
+    # Callers name their operation; an unnamed caller gets the strictest editing rule.
+    eff_op = operation if operation is not None else pdfsec.OP_MODIFY
+    with pymupdf.open(src) as probe:
+        info = pdfsec.inspect(probe)
+        if (
+            eff_op in (pdfsec.OP_FILL, pdfsec.OP_STAMP)
+            and not info["needs_pass"]
+            and not pdfsec.check(info, pdfsec.OP_RASTER_EDIT).allowed
+            and probe.page_count > 0
+            and all(_page_is_scanned(probe[i]) for i in range(probe.page_count))
+        ):
+            eff_op = pdfsec.OP_RASTER_EDIT
+        decision = pdfsec.enforce(info, eff_op, incremental=True)
+
     shutil.copyfile(src, dst)
-    return pymupdf.open(dst)
+    doc = pymupdf.open(dst)
+    doc._pdf_patch_sec = info
+    doc._pdf_patch_sec_op = eff_op
+    doc._pdf_patch_sec_warnings = list(decision.warnings)
+    doc._pdf_patch_sec_warning_codes = list(decision.warning_codes)
+    pdfsec._record_warnings(decision.warnings)
+    if decision.warnings:
+        for msg in decision.warnings:
+            warnings.warn(msg, pdfsec.SignedDocumentWarning, stacklevel=2)
+    return doc
 
 
 def save_incremental(doc: pymupdf.Document) -> None:
+    """Save `doc` incrementally, preserving original bytes, encryption, and security policy."""
+    import warnings
+    from . import pdfsec
+
+    had_sec = hasattr(doc, "_pdf_patch_sec")
+    info = getattr(doc, "_pdf_patch_sec", None)
+    if info is None:
+        info = pdfsec.inspect(doc)
+    if getattr(doc, "_pdf_patch_changes", None):
+        eff_op = pdfsec.OP_RASTER_EDIT
+    else:
+        eff_op = getattr(doc, "_pdf_patch_sec_op", None) or pdfsec.OP_FILL
+    decision = pdfsec.enforce(info, eff_op, incremental=True)
+    pdfsec._record_warnings(decision.warnings)
+    if not had_sec and decision.warnings:
+        for msg in decision.warnings:
+            warnings.warn(msg, pdfsec.SignedDocumentWarning, stacklevel=2)
     doc.save(doc.name, incremental=True, encryption=pymupdf.PDF_ENCRYPT_KEEP, deflate=True)

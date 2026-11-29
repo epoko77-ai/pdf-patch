@@ -15,7 +15,7 @@ import numpy as np
 import pymupdf
 from PIL import Image, ImageOps
 
-from . import inspector, overlay, provenance
+from . import inspector, overlay, provenance, pdfsec
 from .fields import SIGN_TOKENS, Field, detect_fields
 from .fill import is_scanned
 from .geometry import (Placement, page_box, pdf_to_page_matrix, pixel_center_matrix,
@@ -288,7 +288,7 @@ def _output(src: Path, dst: Path):
         raise ValueError("refusing to edit the input file in place")
     with tempfile.TemporaryDirectory(dir=dst.parent) as directory:
         staged = Path(directory) / "stamp.pdf"
-        with overlay.open_copy(str(src), str(staged)) as doc:
+        with overlay.open_copy(str(src), str(staged), operation=pdfsec.OP_STAMP) as doc:
             yield doc
             overlay.save_incremental(doc)
         staged.replace(dst)

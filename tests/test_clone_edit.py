@@ -493,3 +493,113 @@ def test_erase_only_empty_text(scans_dir, tmp_path):
         assert not [r for r in doc[0].search_for("1,200") if (r & rect).get_area() > 0]
         assert "<pdfpatch:mode>edit-printed</pdfpatch:mode>" in (doc.get_xml_metadata() or "")
 
+
+# ------------------------------------------------------------------ Bug A: fallback font chain (Hanja / symbols)
+@pytest.mark.parametrize("font_class", ["serif", "sans"])
+def test_fallback_chain_renders_hanja_and_symbols_without_notdef(tmp_path, font_class):
+    """Rendered fallback in edit-printed must walk fonts.py's fallback chain with per-run faces
+    so Hanja ('金') and symbols ('㎡') never draw .notdef from the primary face."""
+    from pdf_patch import fonts
+
+    dpi = 300
+    w_pt, h_pt = 360.0, 220.0
+    W, H = round(w_pt * dpi / 72), round(h_pt * dpi / 72)
+    im = Image.new("L", (W, H), 248)
+    draw = ImageDraw.Draw(im)
+    chain = fonts.resolve("", font_class)
+    primary_fnt = ImageFont.truetype(fonts._source(chain.primary), 48)
+    # Put '8','4','.','9' and '철','수' on the page, leaving '5', '金', '㎡' uncloned.
+    bb_area = draw.textbbox((120, 200), "84.90m2", font=primary_fnt)
+    draw.text((120, 200), "84.90m2", font=primary_fnt, fill=20)
+    bb_name = draw.textbbox((120, 440), "박철수", font=primary_fnt)
+    draw.text((120, 440), "박철수", font=primary_fnt, fill=20)
+
+    src = tmp_path / f"hanja_sym_{font_class}.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=w_pt, height=h_pt)
+        xobj = overlay.make_image_xobject(doc, np.asarray(im)[..., None], colorspace="/DeviceGray", encoding="flate")
+        overlay.place_image(doc, page, xobj, pymupdf.Matrix(w_pt, 0, 0, h_pt, 0, 0))
+        k = 72.0 / dpi
+        for text, bb in (("84.90m2", bb_area), ("박철수", bb_name)):
+            overlay.insert_hidden_text(page, pymupdf.Rect(bb[0] * k, bb[1] * k, bb[2] * k, bb[3] * k), text)
+        doc.save(src)
+
+    k = 72.0 / dpi
+    rect_area = pymupdf.Rect(bb_area[0] * k - 2, bb_area[1] * k - 2, bb_area[2] * k + 14, bb_area[3] * k + 2)
+    rect_name = pymupdf.Rect(bb_name[0] * k - 2, bb_name[1] * k - 2, bb_name[2] * k + 14, bb_name[3] * k + 2)
+
+    # 1) Mixed per-run fallback: '8','4','.','9' cloned; '5' rendered via primary; '㎡' via fallback face.
+    dst_area = tmp_path / f"out_sqm_{font_class}.pdf"
+    rep_area = edit_printed(str(src), str(dst_area), 1, rect_area, "84.95㎡", font_class=font_class)
+    assert rep_area["cloned"] == ["8", "4", ".", "9"]
+    assert rep_area["rendered"] == ["5", "㎡"]
+    by_ch_area = {c["char"]: c for c in rep_area["characters"] if c["source"] == "rendered"}
+    expected_primary = Path(chain.primary).name
+    expected_sqm_face = Path(chain.runs("㎡")[0].path).name
+    assert by_ch_area["5"]["font"] == expected_primary
+    assert by_ch_area["㎡"]["font"] == expected_sqm_face
+    assert expected_sqm_face != expected_primary
+    _assert_edit_invariants(src, dst_area, rect_area, "84.90m2", "84.95㎡", lossless=True)
+
+    # 2) Hanja + symbol combined fallback ('金 ㎡') rendered via fallback face and NOT .notdef.
+    dst_hanja = tmp_path / f"out_hanja_{font_class}.pdf"
+    rep_hanja = edit_printed(str(src), str(dst_hanja), 1, rect_name, "金 ㎡", font_class=font_class)
+    assert rep_hanja["cloned"] == []
+    assert rep_hanja["rendered"] == ["金", "㎡"]
+    by_ch_hanja = {c["char"]: c for c in rep_hanja["characters"] if c["source"] == "rendered"}
+    expected_hanja_face = Path(chain.runs("金")[0].path).name
+    assert by_ch_hanja["金"]["font"] == expected_hanja_face
+    assert by_ch_hanja["㎡"]["font"] == expected_sqm_face
+    assert expected_hanja_face != expected_primary
+    _assert_edit_invariants(src, dst_hanja, rect_name, "박철수", "金 ㎡", lossless=True)
+
+    # Verify the rendered ink for '金' and '㎡' matches the real fallback glyph, not primary .notdef.
+    def _tight_norm(mask: np.ndarray, size: int = 32) -> np.ndarray:
+        ys, xs = np.nonzero(mask)
+        assert ys.size > 10
+        crop = Image.fromarray((mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1].astype(np.uint8) * 255))
+        return np.asarray(crop.resize((size, size), Image.Resampling.BILINEAR)) > 96
+
+    def _iou(a: np.ndarray, b: np.ndarray) -> float:
+        return float(np.count_nonzero(a & b)) / float(max(1, np.count_nonzero(a | b)))
+
+    for dst_path, rect, ch, side in (
+        (dst_hanja, rect_name, "金", "left"),
+        (dst_hanja, rect_name, "㎡", "right"),
+        (dst_area, rect_area, "㎡", "right"),
+    ):
+        with pymupdf.open(dst_path) as doc:
+            pl = placements(doc[0])[-1]
+            px = overlay.decode_pixels(doc, pl.xref)[..., 0]
+            pr = pl.pixel_rect_for(rect)
+            roi = px[pr.y0:pr.y1, pr.x0:pr.x1] < 160
+        # Isolate the left ('金') or right ('㎡') glyph in the edited region.
+        xs_all = np.nonzero(roi.any(axis=0))[0]
+        assert xs_all.size > 0
+        splits = np.where(np.diff(xs_all) >= 4)[0] + 1
+        groups = np.split(xs_all, splits)
+        glyph_cols = groups[0] if side == "left" else groups[-1]
+        actual_norm = _tight_norm(roi[:, glyph_cols[0]:glyph_cols[-1] + 1])
+
+        run = chain.runs(ch)[0]
+        real_font = ImageFont.truetype(fonts._source(run.path), 48)
+        ref_im = Image.new("L", (128, 128), 0)
+        ImageDraw.Draw(ref_im).text((32, 84), ch, font=real_font, fill=255, anchor="ls")
+        ref_norm = _tight_norm(np.asarray(ref_im) > 96)
+
+        notdef_im = Image.new("L", (128, 128), 0)
+        ImageDraw.Draw(notdef_im).text((32, 84), ch, font=primary_fnt, fill=255, anchor="ls")
+        notdef_arr = np.asarray(notdef_im) > 96
+        iou_real = _iou(actual_norm, ref_norm)
+        iou_notdef = _iou(actual_norm, _tight_norm(notdef_arr)) if notdef_arr.sum() > 10 else 0.0
+        assert iou_real > max(0.55, iou_notdef + 0.15), (
+            f"{ch} ({font_class}): real IoU={iou_real:.3f}, primary .notdef IoU={iou_notdef:.3f}"
+        )
+
+    # 3) Unsupported codepoint must fail cleanly without creating dst.
+    dst_bad = tmp_path / f"bad_unicode_{font_class}.pdf"
+    with pytest.raises(ValueError, match="U\\+10FFFF"):
+        edit_printed(str(src), str(dst_bad), 1, rect_name, "金\U0010ffff", font_class=font_class)
+    assert not dst_bad.exists()
+
+

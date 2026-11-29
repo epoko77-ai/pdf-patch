@@ -2,9 +2,20 @@
 
 [한국어 사용 안내](USER-GUIDE.md) · [Installation and quick start](../README.en.md)
 
+## Install and launch the desktop app
+
+Download the package for your computer from [GitHub Releases](https://github.com/epoko77-ai/pdf-patch/releases).
+
+| System | Install and open | Run CLI commands |
+| --- | --- | --- |
+| macOS 12 or later, Apple silicon | Extract the macOS ZIP, or open the disk image. Drag **pdf-patch.app** to **Applications** and double-click it. | `/Applications/pdf-patch.app/Contents/MacOS/pdf-patch --help` |
+| Windows x64 | Run `*-setup.exe` for your account, then choose **pdf-patch** in Start. Remove it in **Settings → Apps → Installed apps**. For portable use, extract the entire portable ZIP and double-click `pdf-patch.exe`. | Run `.\pdf-patch-cli.exe --help` in the extracted folder. The installer puts both executables in `%LOCALAPPDATA%\Programs\pdf-patch`. |
+
+If you download a disk image or installer in a ZIP, extract it before opening it. The app opens your default browser. Download your work before closing the last pdf-patch tab. The desktop app waits ten seconds for a tab to reopen, then stops the server and removes the session’s temporary files. For a session started with the explicit CLI command `ui`, press Ctrl+C in its terminal to quit.
+
 ## Open a form
 
-1. Start the Windows executable, the macOS launcher, or run `pdf-patch ui`. The terminal displays a local URL. Use `--no-browser` to open that URL yourself.
+1. Open the desktop app, or run `pdf-patch ui` in a terminal. To copy the local URL from the terminal and open it yourself, use `pdf-patch ui --no-browser`.
 2. Choose **Open PDF** or drop the file onto the browser. The browser accepts unencrypted PDFs up to 100 MiB and sends them to the server on your computer.
 3. Choose **English** or **한국어** in the header. The selection takes effect immediately, including in an open editor. If your browser blocks local storage, the current tab still uses your choice.
 4. For multiple pages, use the page thumbnails or the previous and next buttons. Each thumbnail shows how many fields you have filled.

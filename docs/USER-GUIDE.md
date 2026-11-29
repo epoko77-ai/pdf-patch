@@ -8,9 +8,11 @@
 
 브라우저 UI는 내 컴퓨터에서만 실행되므로 주민등록번호 등 민감한 신청서도 외부로 전송되지 않습니다. 편한 방법으로 실행하세요.
 
-1. **설치 없이 실행 파일로 열기** (가장 쉬움)
-   - GitHub Releases에서 내려받은 `.zip` 압축을 푼 뒤, Windows에서는 `pdf-patch.exe`(또는 `pdf-patch.bat`), macOS에서는 `pdf-patch.command`를 더블클릭합니다.
-   - macOS Gatekeeper 경고가 뜨면 `우클릭(Control+클릭) → 열기`, Windows SmartScreen 경고가 뜨면 `추가 정보 → 실행`을 선택하세요.
+1. **데스크톱 앱 설치 및 실행**
+   - [GitHub Releases](https://github.com/epoko77-ai/pdf-patch/releases)에서 운영체제에 맞는 파일을 받으세요. 설치 파일이나 디스크 이미지가 ZIP 안에 있으면 먼저 압축을 풉니다.
+   - **macOS 12 이상 · Apple Silicon** — macOS ZIP의 압축을 풀거나 DMG를 열고, **pdf-patch.app**을 **응용 프로그램** 폴더로 옮겨 더블클릭합니다. CLI는 터미널에서 `/Applications/pdf-patch.app/Contents/MacOS/pdf-patch --help`로 실행합니다.
+   - **Windows x64** — `*-setup.exe`를 실행한 뒤 시작 메뉴에서 **pdf-patch**를 엽니다. 현재 사용자 계정에 설치되며 **설정 → 앱 → 설치된 앱**에서 제거할 수 있습니다. 포터블 ZIP은 폴더 전체를 풀고 `pdf-patch.exe`를 더블클릭하세요. CLI는 같은 폴더의 `pdf-patch-cli.exe`입니다. 설치판의 기본 경로는 `%LOCALAPPDATA%\Programs\pdf-patch`입니다.
+   - 앱을 열면 기본 브라우저에 시작 화면이 뜹니다. 작업한 PDF를 다운로드한 뒤 마지막 pdf-patch 탭을 닫으세요. 10초 안에 탭을 다시 열지 않으면 앱이 서버를 종료하고 세션 임시 파일을 지웁니다. 터미널에서 직접 `ui` 명령으로 시작한 경우에는 Ctrl+C로 종료합니다.
 2. **소스 설치 후 더블클릭 런처로 열기**
    - macOS: `packaging/macos/pdf-patch.command` / Windows: `packaging/windows/pdf-patch.bat` 더블클릭
 3. **터미널 명령으로 열기**

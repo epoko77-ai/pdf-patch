@@ -1,3 +1,4 @@
+const { createBatch } = await import("./batch.js");
 const { createReview } = await import("./review.js");
 const token = new URLSearchParams(location.search).get("t") || "";
 const encToken = encodeURIComponent(token);
@@ -131,6 +132,7 @@ function updateHeaderControls() {
   $("role-intro").textContent = t(mode === 2 ? "ui.designMode" : "ui.fillMode");
   $("receipt").hidden = mode !== 3;
   $("machine").hidden = mode !== 4;
+  $("batch-panel").hidden = mode !== 5;
   $("doc-name").hidden = $("switch-pdf").hidden = $("toggle").hidden = !work;
   $("resume-offer").hidden = !work || !info.can_resume;
   $("download").hidden = mode !== 1 || info?.can_resume;
@@ -338,6 +340,7 @@ function renderDocument() {
     if (info.loaded && (mode === 0 || (mode === 2 && info.issued))) mode = 1;
   }
   syncProposals();
+  batchPanel.sync();
   updateHeaderControls();
   const root = $("pages");
   const thumbs = $("thumbs");
@@ -349,6 +352,12 @@ function renderDocument() {
     return;
   }
 
+  if (mode === 5) {
+    refreshFieldNames();
+    recognizePages();
+    documentStatus();
+    return;
+  }
   if (mode === 4) {
     machineReadableReview.enter();
     setStatus(t("ui.reviewReady"));
@@ -438,9 +447,14 @@ function translatePages() {
   updateThumbBadges();
 }
 
-async function recognizePages() {
+function recognizePages() {
   const job = recognition;
-  if (mode === 4 || !job || job.running || !$("auto-ocr").checked) return;
+  if (mode === 4 || !job || !$("auto-ocr").checked || !info?.ocr_pages?.length) return;
+  job.pending ??= readLabels(job).finally(() => { job.pending = null; });
+  return job.pending;
+}
+
+async function readLabels(job) {
   job.running = true;
   try {
     for (const page of info.ocr_pages) {
@@ -842,7 +856,7 @@ async function uploadFile(file) {
     } catch (_) {}
     if (!r.ok || j.error) throw new Error(j.error || t("ui.http", { status: r.status }));
     info = j;
-    if (![2, 4].includes(mode)) mode = 1;
+    if (![2, 4, 5].includes(mode)) mode = 1;
     showStartError("");
     renderDocument();
   } catch (e) {
@@ -1088,7 +1102,7 @@ function hasFiles(e) {
   return !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
 }
 window.addEventListener("dragenter", (e) => {
-  if (!hasFiles(e)) return;
+  if (!hasFiles(e) || (mode === 5 && batchPanel.acceptsRoster())) return;
   e.preventDefault();
   dragDepth++;
   $("drop-zone").classList.add("dragover");
@@ -1109,6 +1123,7 @@ window.addEventListener("dragleave", (e) => {
   }
 });
 function dropFile(file) {
+  if (file && mode === 5 && batchPanel.acceptsRoster()) return batchPanel.drop(file);
   if (file && mode === 3) return action(() => loadSubmission(file));
   if (file) return uploadFile(file);
 }
@@ -1140,6 +1155,7 @@ function translate() {
     if (editor) showStyle();
   }
   translateExtra();
+  if (mode === 5) batchPanel.translate();
   if (mode === 4) machineReadableReview.enter();
   else if (info) documentStatus();
   else setStatus(t("ui.loading"));
@@ -1179,6 +1195,11 @@ $("auto-ocr").onchange = (e) => {
   $("ocr-progress").hidden = !e.target.checked || !recognition.running;
   recognizePages();
 };
+const batchPanel = createBatch({
+  t, post, request, uploadBytes, action, setStep, saveBlob, fieldName, setStatus,
+  info: () => info, headers: JSON_HEADERS, recognizePages, open: () => $("file-input").click(),
+  stamp: () => $("mark").click(),
+});
 export const machineReadableReview = createReview({
   t, post, setImage, setStatus, action, saveBlob, token: encToken,
   info: () => info, available: () => mode === 4 && !modal && !busy && !uploading,
@@ -1433,12 +1454,18 @@ async function goMode(next) {
 
   if (mode !== next) applicantPreview = false;
   mode = next;
-  if (info?.loaded && mode !== 4 && pageEl(1)) {
+  if (info?.loaded && ![4, 5].includes(mode) && pageEl(1)) {
     listFields();
     refreshImages();
   }
   updateHeaderControls();
-  if (mode === 4) machineReadableReview.enter();
+  if (mode === 5) {
+    batchPanel.sync();
+    if (info?.loaded) {
+      refreshFieldNames();
+      recognizePages();
+    }
+  } else if (mode === 4) machineReadableReview.enter();
   else if (info?.loaded && [1, 2].includes(mode)) {
     if (pageEl(1)) recognizePages();
     else renderDocument();
@@ -1447,7 +1474,7 @@ async function goMode(next) {
     t(
       !info?.loaded && [1, 2].includes(mode)
         ? "ui.chooseOrSample"
-        : "ui." + ["home", "fillMode", "designMode", "verifyMode", "machineMode"][mode],
+        : "ui." + ["home", "fillMode", "designMode", "verifyMode", "machineMode", "batchMode"][mode],
     ),
   );
   window.scrollTo(0, 0);
@@ -1459,7 +1486,7 @@ async function sample(kind) {
   if ((info?.can_undo || designDirty || machineReadableReview.dirty() || isDirty()) && !confirm(t("ui.confirmSwitch"))) return;
   setStatus(t("ui.loading"));
   info = await post("sample", { kind });
-  if (![2, 4].includes(mode)) mode = 1;
+  if (![2, 4, 5].includes(mode)) mode = 1;
   renderDocument();
   if (mode === 1 && selectedField()) openEditor(selectedField());
 }
@@ -1736,7 +1763,7 @@ function startPlacement(src, ratio, payload) {
   };
   $("placement").hidden = false;
   $("placement-art").src = src;
-  setImage($("placement-page"), pageImgUrl(f.page));
+  setImage($("placement-page"), pageImgUrl(f.page) + (mode === 5 ? "&original=1" : ""));
   $("placement-view").style.aspectRatio = view[2] + "/" + view[3];
   Object.assign($("placement-page").style, {
     width: pct(w, view[2]),
@@ -1829,6 +1856,11 @@ $("place-seal").onclick = previewSeal;
 $("confirm-mark").onclick = () =>
   action(async () => {
     const { f, rect, payload } = placement;
+    if (mode === 5) {
+      await batchPanel.setMark({ id: f.id, display_rect: rect, ...payload });
+      $("dialog").close();
+      return;
+    }
     info = await post("stamp", { id: f.id, display_rect: rect, ...payload });
     $("dialog").close();
     listFields(f.id);

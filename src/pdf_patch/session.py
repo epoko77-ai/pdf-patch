@@ -10,7 +10,7 @@ import tempfile
 import pymupdf
 from PIL import Image
 
-from . import fill, overlay, policy, stamp, verify
+from . import fill, overlay, policy, stamp, verify, pdfsec
 from .fields import Field
 
 
@@ -37,7 +37,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark]) -> list[dic
     reports, log = [], []
     with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
         staged = Path(tmp) / "applicant.pdf"
-        with overlay.open_copy(str(src), str(staged)) as doc:
+        with overlay.open_copy(str(src), str(staged), operation=pdfsec.OP_FILL) as doc:
             stencils: set[int] = set()
             active_entries: set[str] = set()
             for kind, group in groupby(ops, type):

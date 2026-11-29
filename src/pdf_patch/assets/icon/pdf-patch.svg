@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <title>pdf-patch</title>
+  <rect x="16" y="16" width="224" height="224" rx="48" fill="#734321"/>
+  <path d="M73 46h78l39 39v109a15 15 0 0 1-15 15H73a15 15 0 0 1-15-15V61a15 15 0 0 1 15-15Z" fill="#fffaf0"/>
+  <path d="M151 46v31a8 8 0 0 0 8 8h31Z" fill="#eae2d2"/>
+  <path d="M80 89h45m-45 21h67" fill="none" stroke="#796b58" stroke-width="6" stroke-linecap="round"/>
+  <path d="m87 154 22 22 49-50" fill="none" stroke="#345935" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

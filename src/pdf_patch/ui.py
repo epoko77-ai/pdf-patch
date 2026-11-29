@@ -8,6 +8,7 @@ Uploaded PDFs live only in a per-session temp directory and are removed on exit.
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import io
 import json
@@ -20,18 +21,20 @@ import tempfile
 import threading
 import webbrowser
 from concurrent.futures import Executor, Future
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import BinaryIO, Iterator
 from urllib.parse import parse_qs, quote, unquote, urlparse
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pymupdf
 from PIL import Image
 
 from . import fill as filler
-from . import inspector, ocr_review
+from . import batch, inspector, ocr_review
 from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
@@ -305,6 +308,7 @@ class Session:
         defer_ocr: bool = False,
         ocr_executor: Executor | None = None,
     ):
+        self.batch_sheet: _BatchSheet | None = None
         self.ocr = bool(ocr)
         self.allow_ocr = allow_ocr
         self._eager_ocr = allow_ocr and ocr and not defer_ocr
@@ -360,10 +364,16 @@ class Session:
     def close(self) -> None:
         """Delete the per-session temporary directory."""
         with self.lock:
+            self._clear_batch()
             self.ocr_pages = []
             if self._ocr_pool:
                 self._ocr_pool.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _clear_batch(self) -> None:
+        if self.batch_sheet:
+            self.batch_sheet.close()
+            self.batch_sheet = None
 
     def _cleanup_previous(self, old_src: str | None, old_preview: str | None, old_uploaded: bool) -> None:
         if old_preview and old_preview != old_src:
@@ -494,6 +504,7 @@ class Session:
     def _reset_edits(self, fields: list[Field], scanned: list[int], image_only: list[int],
                      embedded: policy.Policy | None, groups: dict, audit: dict | None,
                      rules: dict[str, policy.PolicyField] | None = None) -> None:
+        self._clear_batch()
         for job in self._ocr_jobs.values():
             job.cancel()
         self._ocr_jobs.clear()
@@ -972,9 +983,8 @@ class Session:
             raise UIError(tr("err.recipeBounds"))
         return list(box)
 
-    def place_mark(self, body: dict) -> dict:
+    def _mark_record(self, body: dict) -> tuple[Field, dict]:
         field = self._editable(body["id"])
-        fid = field.id
         if "strokes" in body:
             record = {"strokes": body["strokes"]}
             _artwork(record)
@@ -982,16 +992,21 @@ class Session:
             record = {"png": self.seal["png"]}
         else:
             raise UIError(tr("ui.sealError"))
+        if "display_rect" in body:
+            coords = body["display_rect"]
+            if not isinstance(coords, list) or len(coords) != 4:
+                raise UIError(tr("err.corners"))
+            w, h = self.sizes[field.page - 1]
+            displayed = pymupdf.Rect([_number(v, 0, limit) for v, limit in zip(coords, (w, h, w, h))])
+            if displayed.is_empty:
+                raise UIError(tr("err.tiny"))
+            record["rect"] = self._mark_rect(field, list(displayed * ~self.rotations[field.page - 1]))
+        return field, record
+
+    def place_mark(self, body: dict) -> dict:
+        field, record = self._mark_record(body)
+        fid = field.id
         with self._edit():
-            if "display_rect" in body:
-                coords = body["display_rect"]
-                if not isinstance(coords, list) or len(coords) != 4:
-                    raise UIError(tr("err.corners"))
-                w, h = self.sizes[field.page - 1]
-                displayed = pymupdf.Rect([_number(v, 0, limit) for v, limit in zip(coords, (w, h, w, h))])
-                if displayed.is_empty:
-                    raise UIError(tr("err.tiny"))
-                record["rect"] = self._mark_rect(field, list(displayed * ~self.rotations[field.page - 1]))
             kind = "signature" if "strokes" in record else "seal"
             self._drop_op(fid, kind)
             self.ops.append((fid, kind))
@@ -1273,6 +1288,264 @@ def _review_ordered_copy(source: str, staged: Path, output: Path, ordered: dict)
         overlay.save_incremental(dest)
 
 
+class _ZipBuffer:
+    """Unseekable zipfile sink. Transfer compressed chunks after each spreadsheet row."""
+
+    def __init__(self):
+        self.buffer = io.BytesIO()
+
+    def write(self, data):
+        return self.buffer.write(data)
+
+    def flush(self):
+        pass
+
+    def take(self) -> bytes:
+        data = self.buffer.getvalue()
+        self.buffer = io.BytesIO()
+        return data
+
+
+class _BatchSheet:
+    """Session-owned, replayable row stream with at most three preview records in memory."""
+
+    def __init__(self, session: Session, source: BinaryIO, ext: str):
+        self.session = session
+        self.id = secrets.token_hex(12)
+        self.version = session.version
+        self.source, self.ext = source, ext
+        self.samples = []
+        self.mark = None
+        seals = [fid for fid, kind in session.ops if kind == "seal"]
+        if len(seals) == 1:
+            self.mark = session._editable(seals[0]), session.marks[seals[0], "seal"]
+        self.count = 0
+        self.run = None
+        try:
+            for record in self.records():
+                if len(self.samples) < 3:
+                    self.samples.append(record)
+                self.count += 1
+        except UIError:
+            raise
+        except Exception:
+            raise UIError(tr("ui.batchSheetError")) from None
+        if not self.count:
+            raise UIError(tr("ui.batchEmpty"))
+
+    def records(self) -> Iterator[tuple[int, list[str], str]]:
+        self.source.seek(0)
+        with batch.spreadsheet_rows(self.source, self.ext) as rows:
+            self.headers = [v.strip() if v else "" for v in next(rows, ())]
+            if not self.headers or "" in self.headers or len(set(self.headers)) != len(self.headers):
+                raise UIError(tr("ui.batchHeadersError"))
+            for number, row in batch._records(rows):
+                if row is None:
+                    reason = "invalid_record"
+                elif not row or not any(cell != "" for cell in row):
+                    reason = "empty_fields"
+                elif len(row) != len(self.headers):
+                    reason = "column_count"
+                elif None in row:
+                    reason = "invalid_cell"
+                else:
+                    reason = ""
+                yield number, [] if reason else row, reason
+
+    def close(self) -> None:
+        if self.run:
+            self.run.close()
+            self.run = None
+        self.source.close()
+
+    def describe(self) -> dict:
+        fields = [f for f in self.session.fields if not self.session.policy or f.id in self.session.rules]
+        labels = {}
+        for job in self.session._ocr_jobs.values():
+            if job.done() and not job.cancelled() and not job.exception():
+                labels.update(job.result())
+        reserved = set(self.headers).intersection(f.id for f in fields)
+        remaining = [replace(f, label=labels.get(f.id) or f.label) for f in fields if f.id not in reserved]
+        mapping = []
+        for header in self.headers:
+            if header in reserved:
+                mapping.append(header)
+                continue
+            try:
+                field = filler.match_values(remaining, {header: ""})[0][0]
+                remaining.remove(field)
+                mapping.append(field.id)
+            except KeyError:
+                mapping.append("")
+        return {"sheet": self.id, "count": self.count, "headers": self.headers,
+                "mapping": mapping, "has_seal": self.mark is not None}
+
+    def start(self, plan: _BatchPlan) -> dict:
+        if self.run:
+            self.run.close()
+        self.run = _BatchRun(self, plan)
+        return {"run": self.run.id, "count": self.count}
+
+
+class _BatchPlan:
+    def __init__(self, sheet: _BatchSheet, body: dict):
+        self.session = s = sheet.session
+        ids = body["mapping"]
+        formats = body.get("formats", [""] * len(sheet.headers))
+        if (not isinstance(ids, list) or not isinstance(formats, list)
+                or len(ids) != len(sheet.headers) or len(ids) != len(formats)
+                or any(not isinstance(fid, str) for fid in ids)
+                or any(kind not in ("", "date", "phone", "amount") for kind in formats)):
+            raise UIError(tr("err.request"))
+        targets = [fid for fid in ids if fid]
+        if len(targets) != len(set(targets)):
+            raise UIError(tr("ui.batchDuplicate"))
+        self.fields = [s._editable(fid) if fid else None for fid in ids]
+        self.formats = formats
+        self.name = body.get("name_column")
+        if self.name is not None and (type(self.name) is not int or not 0 <= self.name < len(ids)):
+            raise UIError(tr("err.request"))
+        self.mark = None
+        self.mark_field = None
+        if body.get("mark"):
+            if not sheet.mark:
+                raise UIError(tr("ui.sealError"))
+            field, record = sheet.mark
+            self.mark = applicant.Mark(field.page, record.get("rect", field.rect), _artwork(record))
+            self.mark_field = field.id
+
+    def example(self, record) -> tuple[list[str], list[str]]:
+        _, row, reason = record
+        values, errors = [], []
+        for index, (field, kind) in enumerate(zip(self.fields, self.formats)):
+            value = row[index] if field and not reason and row[index].strip() else ""
+            error = reason
+            try:
+                if value:
+                    if kind:
+                        if kind == "phone" and value.lstrip().startswith("01"):
+                            kind = "mobile"
+                        value = _format_value(kind, value)
+                    rule = self.session.rules.get(field.id)
+                    value = _masked_value(value, rule)
+                    if rule and policy.validate_value(rule, value):
+                        raise ValueError
+                    if field.kind == "checkbox" and not rule:
+                        if value.strip().lower() not in policy.CHECK_TRUE_VALUES | policy.CHECK_FALSE_VALUES:
+                            raise ValueError
+            except ValueError:
+                value, error = "", "invalid_format"
+            values.append(value)
+            errors.append(error)
+        return values, errors
+
+    def write(self, record, path: Path) -> str:
+        if record[2]:
+            return record[2]
+        values, errors = self.example(record)
+        if any(errors):
+            return "invalid_format"
+        ops, groups = [], set()
+        for field, value in zip(self.fields, values):
+            if not value:
+                continue
+            rule = self.session.rules.get(field.id)
+            group = self.session.groups.get(rule.name) if rule else None
+            if group and policy.is_checkbox_checked(value):
+                if group in groups:
+                    return "invalid_format"
+                groups.add(group)
+            ops.append(applicant.Entry(field, value, field.id in self.session.erase,
+                                       self.session.overrides.get(field.id)))
+        present = {op.field.id for op in ops} | {self.mark_field}
+        if any(rule.required and fid not in present for fid, rule in self.session.rules.items()):
+            return "required_field"
+        if self.mark:
+            ops.append(self.mark)
+        if not ops:
+            return "empty_fields"
+        try:
+            reports = applicant.apply(self.session.src, path, ops)
+            if not reports or any(r.get("skipped") not in (None, "unchecked") for r in reports):
+                return "field_skipped"
+        except Exception:
+            return "fill_failed"  # Library diagnostics can include cell text.
+        return ""
+
+    def preview(self, sheet: _BatchSheet, body: dict) -> dict:
+        index, page = body["index"], body["page"]
+        if type(index) is not int or not 0 <= index < len(sheet.samples):
+            raise UIError(tr("err.request"))
+        if type(page) is not int or not 1 <= page <= self.session.pages:
+            raise UIError(tr("err.page"))
+        record = sheet.samples[index]
+        with tempfile.TemporaryDirectory(dir=self.session.tmpdir) as work:
+            path = Path(work) / "row.pdf"
+            result = {"row": record[0], "reason": self.write(record, path)}
+            if not result["reason"]:
+                with pymupdf.open(path) as doc:
+                    pg = doc[page - 1]
+                    scale = min(2, 1080 / max(pg.rect.width, pg.rect.height))
+                    pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                    result["png"] = base64.b64encode(pix.tobytes("png")).decode("ascii")
+        return result
+
+
+class _BatchRun:
+    """One row per pull, with an ordinal in the CSV pointing to the ZIP member."""
+
+    def __init__(self, sheet: _BatchSheet, plan: _BatchPlan):
+        self.sheet, self.plan = sheet, plan
+        self.records = sheet.records()
+        self.id = secrets.token_hex(12)
+        self.sink = _ZipBuffer()
+        self.archive = ZipFile(self.sink, "w", ZIP_DEFLATED, compresslevel=1)
+        self.summary = io.StringIO(newline="")
+        self.csv = csv.writer(self.summary)
+        self.csv.writerow(("row", "file", "status", "reason"))
+        self.names = set()
+        self.suffixes = {}
+        self.done = self.ok = 0
+
+    def close(self) -> None:
+        self.records.close()
+        self.archive.close()
+        self.sink.take()
+
+    def filename(self, record) -> str:
+        number, row, _ = record
+        name = row[self.plan.name] if self.plan.name is not None else ""
+        stem = batch._stem(name, number)
+        key = stem.casefold()
+        suffix = self.suffixes.get(key, 1)
+        while True:
+            candidate = stem + ("" if suffix == 1 else f"-{suffix}") + ".pdf"
+            suffix += 1
+            if candidate.casefold() not in self.names:
+                self.suffixes[key] = suffix
+                self.names.add(candidate.casefold())
+                return candidate
+
+    def summary_bytes(self) -> bytes:
+        return self.summary.getvalue().encode("utf-8-sig")
+
+    def next(self) -> tuple[bytes, dict]:
+        record = next(self.records)
+        with tempfile.TemporaryDirectory(dir=self.sheet.session.tmpdir) as work:
+            path = Path(work) / "row.pdf"
+            reason = self.plan.write(record, path)
+            if not reason:
+                self.archive.write(path, self.filename(record))
+                self.ok += 1
+        self.csv.writerow((record[0], "" if reason else self.ok, "failed" if reason else "ok", reason))
+        self.done += 1
+        if self.done == self.sheet.count:
+            self.records.close()
+            self.archive.writestr("summary.csv", self.summary_bytes())
+            self.archive.close()
+        return self.sink.take(), {"X-Batch-Done": str(self.done), "X-Batch-Ok": str(self.ok)}
+
+
 class _Review:
     """Ephemeral review queue and downloads bound to one source and scan generation."""
 
@@ -1542,7 +1815,8 @@ def make_handler(session: Session, token: str, port: int):
                     payload = json.dumps(messages, ensure_ascii=False).replace("<", "\\u003c")
                     html = fh.read().replace("/* CATALOGS */ {}", payload)
                     return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
-            assets = {"/ui/app.js": "text/javascript", "/ui/app.css": "text/css", "/ui/review.js": "text/javascript"}
+            assets = {"/ui/app.js": "text/javascript", "/ui/app.css": "text/css", "/ui/review.js": "text/javascript",
+                      "/ui/batch.js": "text/javascript"}
             if u.path in assets:
                 path = Path(HTML).parent / "ui_static" / u.path.rsplit("/", 1)[1]
                 return self._send(200, path.read_bytes(), assets[u.path] + "; charset=utf-8")
@@ -1657,12 +1931,70 @@ def make_handler(session: Session, token: str, port: int):
                 return
             self._json(info, 200)
 
+        def _batch_upload(self, q: dict):
+            size = self._parse_content_length()
+            if size is None:
+                return self._json({"error": tr("err.needLength")}, 411)
+            if size > session.max_upload_bytes:
+                return self._json({"error": tr("err.largeBody")}, 413)
+            with ExitStack() as upload:
+                source = upload.enter_context(tempfile.TemporaryFile(dir=session.tmpdir))
+                while size:
+                    chunk = self.rfile.read(min(size, 65536))
+                    if not chunk:
+                        raise UIError(tr("err.incomplete"))
+                    source.write(chunk)
+                    size -= len(chunk)
+                with session.lock:
+                    if not session.src or q.get("doc") != [str(session.doc_id)] or session.resume_audit:
+                        raise UIError(tr("err.stale"))
+                    sheet = _BatchSheet(session, source, "." + q.get("format", [""])[0])
+                    info = sheet.describe()
+                    session._clear_batch()
+                    session.batch_sheet = sheet
+                    upload.pop_all()  # The sheet retains the input for another pass at generation.
+            return self._json(info)
+
+        def _batch_action(self, route: str, body: dict):
+            sheet = session.batch_sheet
+            if not sheet or sheet.id != body.get("sheet") or sheet.version != session.version:
+                return self._json({"error": tr("err.stale")}, 409)
+            if route == "mark":
+                sheet.mark = session._mark_record(body)
+                return self._json({"placed": True})
+            if route in ("example", "preview", "start"):
+                plan = _BatchPlan(sheet, body)
+                if route == "example":
+                    values, errors = plan.example(sheet.samples[0])
+                    return self._json({"values": values, "errors": errors})
+                if route == "preview":
+                    return self._json(plan.preview(sheet, body))
+                return self._json(sheet.start(plan))
+            run = sheet.run
+            if not run or run.id != body.get("run"):
+                return self._json({"error": tr("err.stale")}, 409)
+            if route == "next":
+                if type(body.get("index")) is not int or body["index"] != run.done or run.done >= sheet.count:
+                    return self._json({"error": tr("err.stale")}, 409)
+                try:
+                    chunk, headers = run.next()
+                except Exception:
+                    sheet.run = None  # A partial ZIP member or advanced iterator cannot be retried.
+                    run.close()
+                    raise UIError(tr("ui.batchFailed")) from None
+                return self._send(200, chunk, "application/octet-stream", headers)
+            if route == "summary" and run.done == sheet.count:
+                return self._send(200, run.summary_bytes(), "text/csv; charset=utf-8")
+            raise UIError(tr("err.request"))
+
         def do_POST(self):  # noqa: N802
             self._localized(self._post)
 
         def _post(self, u, q):
             if not self._authorized(q):
                 return self._json({"error": tr("err.forbidden")}, 403)
+            if u.path == "/api/batch/upload":
+                return self._batch_upload(q)
             if u.path in ("/api/upload", "/api/submission", "/api/seal"):
                 return self._handle_upload(q, u.path)
 
@@ -1690,6 +2022,8 @@ def make_handler(session: Session, token: str, port: int):
                 with session.lock:
                     if body.get("doc_id", session.doc_id) != session.doc_id or body.get("version", session.version) != session.version:
                         return self._json({"error": tr("err.stale")}, 409)
+                    if u.path.startswith("/api/batch/"):
+                        return self._batch_action(u.path.rsplit("/", 1)[1], body)
                     if u.path == "/api/review/scan":
                         return self._json(review.scan())
                     if u.path == "/api/review/queue":
