@@ -97,10 +97,13 @@ def _remove_quietly(path: str | None) -> None:
         pass
 
 
-def _parse_pdf(path: str, ocr: bool) -> tuple[int, list[tuple[float, float]], list[pymupdf.Matrix], list[Field]]:
-    """Open `path`, verify it is an unencrypted PDF with >=1 page, and detect fields."""
+def _parse_pdf(path: str | None, ocr: bool, data: bytes | None = None) -> tuple[int, list[tuple[float, float]], list[pymupdf.Matrix], list[Field]]:
+    """Open `path` (or in-memory `data`), verify it is an unencrypted PDF with >=1 page, and detect fields.
+
+    Uploads are validated from memory so rejected bytes never touch the disk (on Windows an open
+    handle would also keep a rejected temp file from being deleted)."""
     try:
-        doc = pymupdf.open(path)
+        doc = pymupdf.open(stream=data, filetype="pdf") if data is not None else pymupdf.open(path)
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"PDF 파일을 열 수 없습니다: {exc}") from exc
     with doc:
@@ -207,10 +210,10 @@ class Session:
             self._upload_seq += 1
             tmp_src = os.path.join(self.tmpdir, f"upload-{self._upload_seq}.pdf")
 
+        pages, sizes, rotations, fields = _parse_pdf(None, self.ocr, data=data)  # validate before writing
         try:
             with open(tmp_src, "wb") as fh:
                 fh.write(data)
-            pages, sizes, rotations, fields = _parse_pdf(tmp_src, self.ocr)
         except Exception:
             _remove_quietly(tmp_src)
             raise
