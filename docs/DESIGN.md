@@ -93,7 +93,7 @@ before shipping.
 - Next to the PDF (local only): `*.pdfpatch.json` edit recipe for undo/replay.
 - Fill mode: logged. Printed-content edit mode: log + history always on.
 
-## Phase 1 status (2026-11-28)
+## Phase 1 status (2026-11-28, numbers updated 2026-11-29 for v0.1.1)
 
 Built: `pdf-patch fields` (detection), `pdf-patch fill` (by label or field id), `pdf-patch ui` (local
 web UI: click a field, type, live preview; free placement anywhere), 21 regression tests.
@@ -102,7 +102,7 @@ web UI: click a field, type, live preview; free placement anywhere), 21 regressi
 |---|---|
 | synthetic forms (native, JPEG, 1-bit, OCR) | 1.00 / 1.00 |
 | real HWP forms, born-digital (e.g. 보조금 위임장: 29 fields incl. label-in-cell, open-sided tables, `[ ]`, 년월일, 시분, 서명) | visually checked, no ground truth |
-| real HWP forms, print-and-scan simulated (13 forms × 3 variants) | **0.41 / 0.42** — faint grey rules break after scanning |
+| real HWP forms, print-and-scan simulated (13 forms × 3 variants) | first run 0.41 / 0.42 (faint grey rules break after scanning) → v0.1.1: JPEG 0.936 / 0.988, JPEG+OCR layer 0.976 / 0.985, 1-bit 0.877 / 0.880; labels with `--ocr`: 1-bit 83%, JPEG 90% |
 
 Detection rules learned from real Korean forms: label and entry share a cell (label top-left);
 tables without outer side borders; light-grey rules; shaded cells are office-only (skip);
