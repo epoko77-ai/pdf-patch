@@ -3,11 +3,15 @@
 Axis: **only the parts that matter change — the original stays, and every change is recorded.**
 Avoid "undetectable"/"티 안 나게" wording (reads as a forgery tool). Avoid "all PDFs" without the caveat below.
 
-## One-liners
+## One-liners (decided 2026-11-29: lead with "모든 PDF")
 
-- KO (recommended): **스캔본이든 한글 변환본이든, 필요한 칸만 채우고 고친다.**
+- KO headline: **모든 PDF, 필요한 칸만 채우고 고친다.**
+- KO sub: 스캔본·OCR본·한글 변환본 — 종류는 알아서 판별합니다.
 - KO alt: 출력해서 손으로 쓰고 다시 스캔하는 신청서, 이제 그만. / 서식은 그대로, 칸만 채운다. 고친 기록은 파일이 기억한다.
-- EN: *Fill and fix only the parts that matter — in scanned, OCR'd, or HWP-converted PDFs. Everything else stays untouched.*
+- EN headline: *Any PDF. Fill and fix only what matters.*
+- EN sub: *Scanned, OCR'd or HWP-converted — detected automatically. Everything else stays untouched.*
+- Fine print (FAQ only, not the headline): encrypted or digitally signed PDFs cannot be changed by design.
+- Product follow-up to back "any": support editing text drawn as vector outlines (remove outline glyph paths inside the region, re-write).
 
 ## By audience
 
@@ -18,10 +22,10 @@ Avoid "undetectable"/"티 안 나게" wording (reads as a forgery tool). Avoid "
 | 접수 기관 / receivers | 정해진 칸 말고 바뀐 곳이 있으면 바로 알려 드립니다. | pixel-exact check outside allowed regions, highlighted diff |
 | 기관 IT·보안 / IT & security | 업로드 없음, 망분리 동작, 입력값은 로그에 남지 않습니다. | 100% local, offline OCR, original revision + XMP log, AGPL |
 
-## "All PDFs", honestly
+## "All PDFs"
 
-- Say: 스캔본·OCR본·한글(HWP) 변환본 — 종류를 몰라도 알아서 판별합니다. (true: per-region routing)
-- Caveat: 암호가 걸렸거나 전자서명된 PDF, 글자가 도형(윤곽선)으로 변환된 PDF는 지원하지 않습니다.
+- Headline says 모든 PDF / Any PDF. Encrypted and signed PDFs are excluded by nature (FAQ fine print).
+- Text drawn as vector outlines: filling blanks works today; editing such text is the planned follow-up so the claim holds.
 
 ## Differentiators (sources: out/codex/taskQ.result.md, docs/DESIGN.md)
 
