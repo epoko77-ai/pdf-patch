@@ -15,7 +15,7 @@ function sealNetwork() {
   }
 }
 
-async function boot({ buffers, ocr, cacheName, wheel }) {
+async function boot({ buffers, wheel }) {
   if (started) throw Error('Worker already started');
   started = true;
   const runtime = assetURL('runtime/');
@@ -29,34 +29,24 @@ async function boot({ buffers, ocr, cacheName, wheel }) {
   };
   importScripts(assetURL('runtime/pyodide.js'));
   const py = await loadPyodide({ indexURL: runtime, env: { PDF_PATCH_FONT_DIRS: '/app/pdf_patch/assets/fonts' } });
-  await py.loadPackage(['numpy', 'opencv-python', 'fonttools', 'pillow', 'micropip', runtime + wheel]);
+  await py.loadPackage(['numpy', 'opencv-python', 'fonttools', 'pillow', runtime + wheel]);
   py.FS.mkdir('/app');
   py.unpackArchive(new Uint8Array(buffers['python.zip']), 'zip', { extractDir: '/app' });
   assets.clear();
-  // Warm the same-origin JS module map before lockdown. No model bytes or ORT sessions yet.
-  const ort = await import(assetURL('runtime/ort.wasm.min.mjs'));
-  await import(assetURL('runtime/ort-wasm-simd-threaded.mjs'));
-  const { createOCR } = await import(assetURL('ocr.mjs'));
   let engine;
   async function startOCR() {
-    const names = ['runtime/ort-wasm-simd-threaded.wasm', 'models/PP-OCRv6_det_small.onnx',
-      'models/korean_PP-OCRv5_rec_mobile.onnx'];
-    const total = names.reduce((sum, name) => sum + ocr[name].size, 0);
-    let done = 0;
-    self.postMessage({ ocr: 'loading', done, total });
-    const cache = cacheName && await caches.open(cacheName);
-    const bytes = [];
-    for (const name of names) {
-      const response = cache ? await cache.match(assetURL(name)) : ocr[name].blob;
-      if (!response) throw Error('Missing offline OCR asset');
-      const data = new Uint8Array(await response.arrayBuffer());
-      if (data.length !== ocr[name].size) throw Error('Incomplete offline OCR asset');
-      bytes.push(data);
-      done += data.length;
-      self.postMessage({ ocr: 'loading', done, total });
-    }
-    const result = await createOCR(ort, runtime, ...bytes);
-    for (const name of names) delete ocr[name].blob;
+    const { port1, port2 } = new MessageChannel();
+    const ready = new Promise((resolve, reject) => {
+      port1.onmessage = ({ data }) => data.error ? reject(Error(data.error)) : resolve(data.buffers);
+    });
+    self.postMessage({ ocr: 'assets', port: port2 }, [port2]);
+    let models;
+    try { models = await ready; } finally { port1.close(); }
+    const ort = await import(assetURL('runtime/ort.wasm.min.mjs'));
+    const { createOCR } = await import(assetURL('ocr.mjs'));
+    const result = await createOCR(ort, runtime, ...['runtime/ort-wasm-simd-threaded.wasm',
+      'models/PP-OCRv6_det_small.onnx', 'models/korean_PP-OCRv5_rec_mobile.onnx']
+      .map(name => new Uint8Array(models[name])));
     self.postMessage({ ocr: 'ready' });
     return result;
   }

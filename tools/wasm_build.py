@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import html as markup
 import json
 import lzma
 import re
@@ -81,6 +82,31 @@ def pack_python(path: Path) -> None:
         add("LICENSE", (ROOT / "LICENSE").read_bytes())
 
 
+def first_paint(template: str, catalogs: dict) -> str:
+    """Typeset both start screens before the browser runs any editor code."""
+    start, rest = template.split('<div id="workspace"', 1)
+
+    def label(match: re.Match) -> str:
+        tag, key, end = match.groups()
+        ko, en = (markup.escape(catalogs[lang][key]) for lang in ("ko", "en"))
+        value = ko if ko == en else f'<span lang="ko">{ko}</span><span lang="en">{en}</span>'
+        return tag + value + end
+
+    start = re.sub(r'(<[^<>]+?\bdata-i18n="([^"]+)"[^<>]*>)[^<>]*(</[\w-]+\s*>)', label, start)
+    start = start.replace('id="start-view" class="wrap" hidden', 'id="start-view" class="wrap"')
+    cover = base64.b64encode((WEB / "sample-cover.webp").read_bytes()).decode()
+    start = start.replace('id="sample-cover" alt=""', f'id="sample-cover" alt="" src="data:image/webp;base64,{cover}"')
+    return start + '<div id="workspace"' + rest
+
+
+def group(name: str) -> str:
+    if name.startswith(("models/", "runtime/ort")) or name == "ocr.mjs":
+        return "ocr"
+    if name.startswith("runtime/") or name in ("worker.js", "python.zip"):
+        return "core"
+    return "shell"
+
+
 def build(dest: Path, download: bool = False) -> None:
     paths = artifacts(download)
     # A Pages upload includes the whole directory, so only reuse our own site root.
@@ -96,15 +122,18 @@ def build(dest: Path, download: bool = False) -> None:
                 (runtime / name).write_bytes(archive.extractfile("pyodide/" + name).read())
         wheel = next(name for name in paths if name.startswith("pymupdf-"))
         for name, src in paths.items():
+            if src.name.startswith("micropip-"):
+                continue
             target = stage / name if name.startswith("models/") else runtime / src.name
             target.parent.mkdir(exist_ok=True)
             shutil.copyfile(src, target)
-        for name in ("app.mjs", "worker.js", "ocr.mjs", "style.css"):
+        for name in ("app.mjs", "assets.js", "worker.js", "ocr.mjs", "shell.js", "style.css"):
             shutil.copyfile(WEB / name, stage / name)
         shutil.copytree(PACKAGE / "ui_static", stage / "ui")
         pack_python(stage / "python.zip")
 
-        assets = {p.relative_to(stage).as_posix(): {"size": p.stat().st_size, "sha256": digest(p.read_bytes())}
+        assets = {p.relative_to(stage).as_posix(): {"size": p.stat().st_size, "sha256": digest(p.read_bytes()),
+                                                   "group": group(p.relative_to(stage).as_posix())}
                   for p in sorted(stage.rglob("*")) if p.is_file()}
         manifest = {"assets": assets, "pymupdf": wheel}
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -119,7 +148,7 @@ def build(dest: Path, download: bool = False) -> None:
             '<meta charset="utf-8" />': '<meta charset="utf-8" />\n'
                 f'    <meta http-equiv="Content-Security-Policy" content="{CSP}" />',
             'href="/ui/app.css"': 'href="./v/RELEASE/ui/app.css"',
-            '</head>': '<link rel="icon" href="data:," />\n'
+            '</head>': '<script src="./v/RELEASE/shell.js"></script>\n    <link rel="icon" href="data:," />\n'
                 '    <link rel="stylesheet" href="./v/RELEASE/style.css" />\n  </head>',
             'src="/ui/app.js"': 'src="./v/RELEASE/app.mjs"',
             '<div id="feedback">': '<div id="feedback">\n' + (WEB / "status.html").read_text(encoding="utf-8"),
@@ -128,6 +157,7 @@ def build(dest: Path, download: bool = False) -> None:
             if html.count(anchor) != 1:
                 raise ValueError(f"Cannot locate browser integration point in ui.html: {anchor}")
             html = html.replace(anchor, replacement)
+        html = first_paint(html, catalogs)
         worker = (WEB / "sw.js").read_text(encoding="utf-8")
         version = digest((json.dumps(manifest) + html + worker).encode())[:24]
         prefix = "v/" + version + "/"
@@ -144,11 +174,15 @@ def build(dest: Path, download: bool = False) -> None:
         data = (dest / name).read_bytes()
         files[name] = {"size": len(data), "sha256": digest(data)}
     # Native Fetch integrity checks the decoded response, including on Pages with gzip.
-    inventory = {name: [data["size"], "sha256-" + base64.b64encode(bytes.fromhex(data["sha256"])).decode()]
+    inventory = {name: [data.get("group", "shell"), "sha256-" + base64.b64encode(bytes.fromhex(data["sha256"])).decode()]
                  for name, data in files.items()}
     (dest / "sw.js").write_text(worker.replace('"BUILD_VERSION"', json.dumps(version))
                                  .replace("/* BUILD_FILES */ {}", json.dumps(inventory)), encoding="utf-8", newline="\n")
-    print(f"{version}: {sum(p.stat().st_size for p in dest.rglob('*') if p.is_file()):,} bytes")
+    sizes = {phase: sum(data["size"] for data in files.values() if data.get("group", "shell") == phase)
+             for phase in ("shell", "core", "ocr")}
+    sizes["shell"] += (dest / "sw.js").stat().st_size
+    print(f"{version}: shell={sizes['shell']:,} editor={sizes['core']:,} OCR={sizes['ocr']:,} "
+          f"full={sum(sizes.values()):,} bytes")
 
 
 if __name__ == "__main__":

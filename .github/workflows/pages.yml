@@ -24,6 +24,8 @@ jobs:
           node-version: "24"
       - run: python -I tools/wasm_build.py --download out/pages
       - run: node --experimental-vm-modules tools/wasm_worker.mjs out/pages
+      - run: node --experimental-vm-modules tools/wasm_worker.mjs out/pages --offline
+      - run: node --experimental-vm-modules tools/wasm_worker.mjs out/pages --temporary
       - uses: actions/upload-pages-artifact@v3
         with:
           path: out/pages

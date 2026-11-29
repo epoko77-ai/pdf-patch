@@ -4,20 +4,33 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { installSite, openPage } from './wasm_site.mjs';
+import { installSite, openPage, warmSite } from './wasm_site.mjs';
 
 const site = path.resolve(process.argv[2]);
 const release = fs.readFileSync(path.join(site, 'index.html'), 'utf8').match(/src="\.\/(v\/[a-f0-9]+)\/app\.mjs"/)[1];
 const dir = path.join(site, release);
 const base = 'https://pages.test/pdf-patch/' + release + '/';
 const temporary = process.argv.includes('--temporary');
+const warm = process.argv.includes('--offline');
+assert(!(warm && temporary));
 const root = fileURLToPath(new URL('../', import.meta.url));
 const scope = new URL('../../', base).href;
-const offline = await installSite(site, scope);
+const offline = await installSite(site, scope, temporary);
+const inventory = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'))).assets;
+const ocrURL = url => inventory[url.slice(base.length)]?.group === 'ocr';
+const samples = path.join(root, 'src/pdf_patch/assets/samples');
+const sourcePDF = fs.readFileSync(path.join(samples, 'mandate.pdf'));
+if (warm) await warmSite(offline, base);
+const beforeVisit = offline.requests.length;
 let processing = false, externalFetches = 0;
 const scripts = [], progress = [];
+// Closing a browser worker also closes Pyodide's internal scheduling channel.
+const channels = [];
+class WorkerChannel extends MessageChannel {
+  constructor() { super(); channels.push(this); }
+}
 const context = vm.createContext({
-  console, atob, btoa, URL, Blob, Request, Response, TextEncoder, TextDecoder, setTimeout, clearTimeout, performance,
+  console, atob, btoa, URL, Blob, Request, Response, TextEncoder, TextDecoder, MessageChannel: WorkerChannel, setTimeout, clearTimeout, performance,
   caches: offline.caches, crypto: globalThis.crypto, navigator: { userAgent: 'VM worker test' }, location: new URL('worker.js', base),
   fetch() { externalFetches++; throw Error('Unexpected native fetch'); },
 }, { codeGeneration: { strings: false, wasm: true } });
@@ -27,9 +40,9 @@ vm.runInContext(`
 `, context);
 
 function source(url) {
-  assert(url.startsWith(base) && !processing, 'Unexpected script load ' + url);
+  assert(url.startsWith(base) && (!processing || ocrURL(url)), 'Unexpected script load ' + url);
   scripts.push(url.slice(base.length));
-  return fs.readFileSync(path.join(dir, url.slice(base.length)), 'utf8');
+  return offline.script(url);
 }
 const modules = new Map();
 async function importModule(url) {
@@ -45,7 +58,6 @@ context.importScripts = (...urls) => {
   for (const url of urls) new vm.Script(source(url), { filename: url, importModuleDynamically: importModule })
     .runInContext(context);
 };
-context.importScripts(base + 'worker.js');
 let py;
 const loadRuntime = context.importScripts;
 context.importScripts = (...urls) => {
@@ -59,6 +71,7 @@ const start = performance.now();
 const page = await openPage(offline, scope, base, class Worker {
   constructor(url) {
     assert.equal(String(url), base + 'worker.js');
+    context.importScripts(base + 'worker.js');
     context.postMessage = data => {
       if (data.ocr) progress.push(data);
       queueMicrotask(() => this.onmessage({ data }));
@@ -68,8 +81,10 @@ const page = await openPage(offline, scope, base, class Worker {
     context.onmessage({ data: structuredClone(data, { transfer }) });
   }
   terminate() {}
-}, temporary);
-const bootMs = Math.round(performance.now() - start);
+}, temporary, sourcePDF, warm);
+const bootMs = Math.round(performance.getEntriesByName('pdf-patch-ready')[0].startTime - start);
+const readyRequests = offline.requests.length;
+assert(!offline.requests.slice(beforeVisit).some(ocrURL) && !scripts.some(name => ocrURL(base + name)), 'Early OCR transfer');
 processing = true;
 assert(!progress.length, 'Eager OCR initialization');
 for (const key of ['fetch', 'XMLHttpRequest', 'importScripts']) {
@@ -86,11 +101,9 @@ async function api(route, body, mime) {
     : Buffer.from(await response.arrayBuffer());
 }
 
-const samples = path.join(root, 'src/pdf_patch/assets/samples');
 let state = await api('sample', { kind: 'native' });
 assert.equal(state.fields.length, 10);
 assert(!state.can_save_local);
-const sourcePDF = fs.readFileSync(path.join(samples, 'mandate.pdf'));
 const sealPhoto = fs.readFileSync(path.join(samples, 'sample-seal.jpg'));
 const entries = ['김하늘', '2000. 1. 2.', '서울'];
 const sign = state.fields.find(f => f.kind === 'sign');
@@ -152,8 +165,19 @@ assert.deepEqual(scan.ocr_pages, [1]);
 assert.equal((await request('/api/ocr', { method: 'POST',
   body: JSON.stringify({ doc_id: scan.doc_id - 1, page: 1 }) })).status, 400);
 assert.equal(progress.length, 0);
+assert.equal(offline.requests.length, readyRequests, 'Native editing or a stale OCR request used the network');
 const labels = await api('ocr', { doc_id: scan.doc_id, page: 1 });
 assert.equal(labels.labels[scan.fields[0].id], '성명');
+const ocrTransfers = offline.requests.slice(readyRequests);
+assert.deepEqual(ocrTransfers.sort(), warm ? [] : Object.keys(inventory)
+  .map(name => base + name).filter(ocrURL).sort());
+if (warm) assert.equal(offline.requests.length, beforeVisit);
+assert.equal(page.offline(), temporary ? 'web.temporary' : 'web.offline');
+if (!temporary) {
+  offline.disconnect();
+  for (const name of [...Object.keys(inventory), 'manifest.json']) assert((await offline.get(base + name)).ok);
+  assert((await offline.get(scope, 'navigate')).ok);
+}
 const scanPDF = await issueAndFill('scan');
 assert((await api('verify', await api('submission', scanPDF, 'application/pdf'))).ok);
 const previous = (await api('info')).doc_id;
@@ -161,9 +185,27 @@ const reopened = await api('upload', scanPDF, 'application/pdf');
 assert(reopened.can_resume && reopened.prefilled.length === 1 && reopened.doc_id === previous + 1);
 assert.deepEqual((await api('check', {})).issues, []);
 assert.equal(progress.filter(event => event.ocr === 'ready').length, 1);
-assert(progress.some(event => event.done > 0 && event.done === event.total));
+assert(page.loaderEvents.some(event => event.done > 0 && event.done === event.total));
+assert.equal(offline.requests.length, readyRequests + ocrTransfers.length);
+assert(!offline.requests.some(url => /private|submission|\/api\//.test(url)));
 assert.equal(externalFetches, 0);
-console.log(JSON.stringify({ offline_ready: !temporary, cached_files: offline.files, boot_ms: bootMs, source_bytes: sourcePDF.length, download_bytes: output.length,
+const sizes = { shell: 0, core: 0, ocr: 0 };
+for (const { group, size } of Object.values(inventory)) sizes[group] += size;
+for (const file of [path.join(site, 'index.html'), path.join(site, 'sw.js'), path.join(dir, 'manifest.json')]) {
+  sizes.shell += fs.statSync(file).size;
+}
+if (!warm && !temporary) {
+  const transferred = offline.requests.slice(0, readyRequests).reduce((sum, url) =>
+    sum + fs.statSync(path.join(site, url.slice(scope.length))).size, 0);
+  assert.equal(transferred, sizes.shell + sizes.core, 'A cold transfer was missing or duplicated');
+}
+console.log(JSON.stringify({ offline_ready: !temporary, release_files: Object.keys(inventory).length + 3,
+  shell_bytes: sizes.shell, through_editor_bytes: sizes.shell + sizes.core, ocr_bytes: sizes.ocr,
+  total_bytes: sizes.shell + sizes.core + sizes.ocr, boot_ms: bootMs,
+  lazy_asset_requests: ocrTransfers.map(url => url.slice(base.length)),
+  source_bytes: sourcePDF.length, download_bytes: output.length,
   appended_revisions: 1, entries: entries.length, seals: state.marked.length, receipts: receipts.map(r => r.result.status),
-  scan_labels: Object.keys(labels.labels).length, scan_verification: 'pass', post_boot_network_fetches: externalFetches,
-  scripts }, null, 2));
+  scan_labels: Object.keys(labels.labels).length, scan_verification: 'pass',
+  native_edit_network_fetches: 0, editor_worker_native_fetches: externalFetches, post_full_load_network_fetches: 0,
+  scripts, offline_reload: warm }, null, 2));
+for (const { port1, port2 } of channels) { port1.close(); port2.close(); }

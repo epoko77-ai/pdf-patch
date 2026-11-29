@@ -14,12 +14,12 @@ const mime = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'tex
   '.json': 'application/json', '.html': 'text/html', '.wasm': 'application/wasm' };
 
 async function check(name) {
-  let browser, server, editing = false;
-  const afterBoot = [], external = [], errors = [];
+  let browser, server, phase = 'shell';
+  const requests = [], external = [], errors = [];
   try {
     browser = await pw[name].launch({ executablePath: process.env[name.toUpperCase() + '_EXECUTABLE'] });
     server = createServer(async (req, res) => {
-      if (editing) afterBoot.push(req.url);
+      requests.push({ phase, url: req.url });
       const url = new URL(req.url, 'http://localhost');
       if (req.method !== 'GET' || !url.pathname.startsWith(prefix)) return res.writeHead(404).end();
       const file = path.resolve(site, url.pathname.slice(prefix.length) || 'index.html');
@@ -39,11 +39,23 @@ async function check(name) {
     const page = await context.newPage();
     page.on('pageerror', e => errors.push(String(e)));
     await page.goto(origin + prefix);
-    await page.waitForSelector('html[data-ready="true"]');
-    await page.waitForSelector('#offline-state[data-i18n="web.offline"]');
-    const ttiMs = await page.evaluate(() => performance.getEntriesByName('pdf-patch-ready')[0].startTime);
-    editing = true;
+    assert((await page.locator('#start-view h1').innerText()).includes('모든 PDF'));
+    assert.equal(await page.locator('#start-view .card:visible').count(), 4);
+    assert(await page.locator('#privacy-badge').isVisible());
+    assert(!await page.locator('html[data-ready="true"]').count());
+    assert(!requests.some(r => /\/runtime\/|\/models\/|\/python.zip$/.test(r.url)));
+    phase = 'boot';
     await page.click('#sample');
+    await page.waitForSelector('#load-meter:visible');
+    await page.waitForSelector('html[data-ready="true"]');
+    await page.waitForSelector('#offline-state[data-i18n="web.partial"]');
+    assert(!requests.some(r => /\/models\/|\/ort[.-]|\/ocr.mjs/.test(r.url)));
+    const ttiMs = await page.evaluate(() => performance.getEntriesByName('pdf-patch-ready')[0].startTime);
+    phase = 'edit';
+    assert(await page.evaluate(async () => {
+      try { await fetch(location.href); return false; }
+      catch { return true; }
+    }), 'Document CSP allowed a post-boot fetch');
     for (const [i, value] of ['김하늘', '2000. 1. 2.', '서울'].entries()) {
       await page.waitForFunction(id => document.querySelector('#field-list').value === id, 'p1-f0' + (i + 1));
       await page.fill('#entry', value);
@@ -60,16 +72,20 @@ async function check(name) {
     assert.equal(await download.failure(), null);
     const pdf = await fs.readFile(await download.path()), src = await fs.readFile(path.join(samples, 'mandate.pdf'));
     assert(pdf.subarray(0, src.length).equals(src) && pdf.length > src.length);
+    phase = 'offline-install';
+    await page.click('#prepare-offline');
+    await page.waitForSelector('#offline-state[data-i18n="web.offline"]');
+    assert(requests.some(r => r.phase === phase && r.url.includes('/models/')));
+    phase = 'offline';
     await context.setOffline(true);
     await page.reload();
-    await page.waitForSelector('html[data-ready="true"]');
     await page.click('#scan-sample');
     await page.waitForFunction(() => [...document.querySelector('#field-list').options].some(o =>
       o.textContent.includes('성명')));
-    assert.deepEqual(afterBoot, []);
+    assert.deepEqual(requests.filter(r => ['edit', 'offline'].includes(r.phase)), []);
     assert.deepEqual(external, []);
     assert.deepEqual(errors, []);
-    return { name, ok: true, tti_ms: ttiMs, output_bytes: pdf.length, post_boot_requests: afterBoot.length };
+    return { name, ok: true, tti_ms: ttiMs, output_bytes: pdf.length, post_boot_edit_requests: 0 };
   } catch (e) {
     return { name, ok: false, error: String(e.message).slice(-3500) };
   } finally {

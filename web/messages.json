@@ -2,21 +2,33 @@
   "ko": {
     "web.private": "이 페이지는 파일을 서버로 보내지 않습니다",
     "web.check": "네트워크 확인 방법",
-    "web.instructions": "개발자 도구의 Network 탭을 엽니다. 준비가 끝나면 목록을 지우고 PDF 열기, 입력, 다운로드를 해 보세요. HTTP 요청이 추가되는지 확인할 수 있습니다.",
+    "web.instructions": "개발자 도구의 Network 탭에서 확인할 수 있습니다. PDF를 처음 열 때 편집기를, 글자 인식이나 오프라인 저장을 처음 사용할 때 인식 모델을 받습니다. 이후 입력과 다운로드는 이 기기에서 처리합니다.",
     "web.offline": "오프라인 사용 준비 완료",
-    "web.temporary": "현재 탭에서 사용 가능 · 오프라인 캐시 없음",
-    "web.loading": "편집기 준비 중",
+    "web.temporary": "이 탭에서만 사용 · 오프라인 저장 불가",
+    "web.loading": "편집기를 준비하고 있어요",
     "web.ocr": "글자 인식 모델 준비 중",
-    "web.failed": "편집기를 열 수 없습니다. 페이지를 새로 고쳐 주세요."
+    "web.failed": "편집기를 열 수 없습니다. 페이지를 새로 고쳐 주세요.",
+    "web.eta": "약 {s}초",
+    "web.starting": "편집기 시작 중…",
+    "web.startingOcr": "글자 인식 시작 중…",
+    "web.partial": "오프라인용 파일을 모두 받지 않았습니다",
+    "web.prepare": "오프라인용 파일 받기",
+    "web.offlineFailed": "오프라인용 파일을 받지 못했습니다. 다시 시도해 주세요."
   },
   "en": {
     "web.private": "This page keeps your files on your device",
     "web.check": "Check network activity",
-    "web.instructions": "Open DevTools → Network. Once the editor is ready, clear the list, open a PDF, fill a field and download it. Check whether any HTTP requests appear.",
+    "web.instructions": "Open DevTools → Network. Opening your first PDF downloads the editor. The first text recognition or offline installation downloads the models. Filling and downloading a PDF then run on this device.",
     "web.offline": "Ready to use offline",
-    "web.temporary": "Ready in this tab · offline cache unavailable",
+    "web.temporary": "Available in this tab · offline storage unavailable",
     "web.loading": "Preparing the editor",
     "web.ocr": "Loading text recognition models",
-    "web.failed": "The editor could not start. Reload the page to try again."
+    "web.failed": "The editor could not start. Reload the page to try again.",
+    "web.eta": "about {s}s",
+    "web.starting": "Starting the editor…",
+    "web.startingOcr": "Starting text recognition…",
+    "web.partial": "Offline download incomplete",
+    "web.prepare": "Download for offline use",
+    "web.offlineFailed": "Offline download failed. Please try again."
   }
 }

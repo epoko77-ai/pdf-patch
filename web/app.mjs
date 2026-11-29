@@ -1,4 +1,4 @@
-// The only browser-specific UI is the boot/status panel and the in-memory transport.
+// The page handles the shell and messages. Only the asset worker can fetch release groups.
 const base = new URL('./', import.meta.url);
 const scope = new URL('../../', base);
 const version = base.pathname.split('/').at(-2);
@@ -6,57 +6,99 @@ const el = id => document.getElementById(id);
 const catalogs = JSON.parse(el('catalogs').textContent);
 const words = () => catalogs[document.documentElement.lang] || catalogs.ko;
 const meter = el('load-meter'), caption = el('load-caption'), progress = el('load-progress');
+const offlineButton = el('prepare-offline');
 const pending = new Map();
-let worker, sequence = 0, failed;
-
-function loading(key, done, total) {
+let worker, sequence = 0, failed, booting, saving;
+let lastProgress, loader, loadingAssets;
+function loading(key, done = 0, total = 0, seconds = 0) {
+  lastProgress = [key, done, total, seconds];
   meter.hidden = false;
-  caption.textContent = words()[key] + (total ? ' · ' + (done / 1e6).toFixed(1) + ' / ' +
-    (total / 1e6).toFixed(1) + ' MB' : '…');
+  let text = words()[key];
   if (total) {
     progress.max = total;
     progress.value = done;
+    text += ' · ' + (done / 1e6).toFixed(1) + ' / ' + (total / 1e6).toFixed(1) + ' MB';
+    if (seconds > 0) text += ' · ' + words()['web.eta'].replace('{s}', seconds);
   } else progress.removeAttribute('value');
+  caption.textContent = text;
+}
+function offlineStatus(key) {
+  const state = el('offline-state');
+  state.dataset.i18n = key;
+  state.textContent = words()[key];
+  offlineButton.hidden = key !== 'web.partial';
 }
 
-async function offlineCache() {
+async function connectCache() {
   if (!navigator.serviceWorker) return null;
-  const service = navigator.serviceWorker;
-  function update({ data }) {
-    if (data?.version === version && data.total) loading('web.loading', data.done, data.total);
-  }
-  service.addEventListener('message', update);
-  try {
-    const reg = await service.register(new URL('sw.js', scope));
-    const sw = reg.active || reg.installing || reg.waiting;
-    if (!sw) return null;
-    if (sw.state !== 'activated') await new Promise((resolve, reject) => {
-      function changed() {
-        if (sw.state === 'activated') resolve();
-        if (sw.state === 'redundant') reject(Error('Offline installation failed'));
-      }
-      sw.addEventListener('statechange', changed);
-      changed();
-    });
+  const url = new URL('sw.js', scope);
+  const controller = navigator.serviceWorker.controller;
+  if (controller?.scriptURL === url.href) return controller;
+  const reg = await navigator.serviceWorker.register(url);
+  const sw = reg.active || reg.installing || reg.waiting;
+  if (!sw) return null;
+  if (sw.state !== 'activated') await new Promise((resolve, reject) => {
+    function changed() {
+      if (sw.state === 'activated') resolve();
+      if (sw.state === 'redundant') reject(Error('Offline installation failed'));
+    }
+    sw.addEventListener('statechange', changed);
+    changed();
+  });
+  return sw;
+}
+
+let service;
+async function checkCache() {
+  let reply;
+  if (service) {
     const { port1, port2 } = new MessageChannel();
     let timer;
     try {
-      const identity = new Promise((resolve, reject) => {
+      reply = await new Promise(resolve => {
         port1.onmessage = e => resolve(e.data);
-        timer = setTimeout(() => reject(Error('Offline cache did not respond')), 5000);
+        timer = setTimeout(resolve, 3000);
+        service.postMessage('status', [port2]);
       });
-      sw.postMessage('version', [port2]);
-      const reply = await identity;
-      return reply.version === version ? reply.cacheName : null;
-    } finally {
-      clearTimeout(timer);
-      port1.close();
-    }
-  } catch {
-    return null;
-  } finally {
-    service.removeEventListener('message', update);
+    } catch { service = null; }
+    finally { clearTimeout(timer); port1.close(); }
   }
+  const available = reply?.version === version && !!reply.cacheName;
+  offlineStatus(available ? (reply.complete ? 'web.offline' : 'web.partial') : 'web.temporary');
+  return available;
+}
+const storage = connectCache().then(sw => { service = sw; return checkCache(); }).catch(() => {
+  offlineStatus('web.temporary');
+  return false;
+});
+
+function loadGroup(group) {
+  // Boot finishes before OCR can start. An offline install and OCR can share the latter transfer.
+  return loadingAssets ??= readAssets(group).finally(() => { loadingAssets = null; });
+}
+async function readAssets(group) {
+  const key = group === 'core' ? 'web.loading' : 'web.ocr';
+  loading(key);
+  const persist = await storage;
+  loader ??= new Worker(new URL('assets.js', base), { name: 'pdf-patch-assets' });
+  const start = performance.now();
+  const result = await new Promise((resolve, reject) => {
+    loader.onerror = e => reject(Error(e.message || 'Asset loader stopped'));
+    loader.onmessageerror = () => reject(Error('Unreadable release asset'));
+    loader.onmessage = ({ data }) => {
+      if (data.error) reject(Error(data.error));
+      else if (data.buffers) resolve(data);
+      else {
+        const elapsed = (performance.now() - start) / 1000;
+        const eta = data.done && elapsed >= 0.5 ? Math.ceil((data.total - data.done) * elapsed / data.done) : 0;
+        loading(key, data.done, data.total, eta);
+      }
+    };
+    loader.postMessage({ group, persist });
+  });
+  if (persist && result.persisted) await checkCache();
+  else offlineStatus('web.temporary');
+  return result;
 }
 
 function stop(error) {
@@ -69,7 +111,6 @@ function stop(error) {
   caption.textContent = words()['web.failed'] + ' ' + error.message;
   document.documentElement.dataset.ready = 'false';
 }
-
 function call(data, transfer = []) {
   if (failed) return Promise.reject(failed);
   return new Promise((resolve, reject) => {
@@ -79,7 +120,43 @@ function call(data, transfer = []) {
   });
 }
 
+async function boot() {
+  const { buffers, wheel } = await loadGroup('core');
+  loading('web.starting');
+  worker = new Worker(new URL('worker.js', base), { name: 'pdf-patch' });
+  worker.onerror = e => stop(Error(e.message || 'Worker stopped'));
+  worker.onmessageerror = () => stop(Error('Unreadable worker message'));
+  worker.onmessage = async ({ data }) => {
+    if (data.ocr === 'assets') {
+      try {
+        offlineButton.disabled = true;
+        const { buffers } = await loadGroup('ocr');
+        loading('web.startingOcr');
+        data.port.postMessage({ buffers }, Object.values(buffers));
+      } catch (error) { data.port.postMessage({ error: error.message }); }
+      finally { data.port.close(); }
+      return;
+    }
+    if (data.ocr) { meter.hidden = true; offlineButton.disabled = false; return; }
+    const job = pending.get(data.id);
+    if (!job) return;
+    pending.delete(data.id);
+    if (data.error) job.reject(Error(data.error)); else job.resolve(data);
+  };
+  await call({ op: 'boot', buffers, wheel }, Object.values(buffers));
+  const lock = document.createElement('meta');
+  lock.httpEquiv = 'Content-Security-Policy';
+  lock.content = "connect-src 'none'";
+  document.head.append(lock);
+  performance.mark('pdf-patch-ready');
+  document.documentElement.dataset.ready = 'true';
+  meter.hidden = true;
+}
+function ready() {
+  return booting ??= boot().catch(error => { stop(error); throw error; });
+}
 async function request(path, { method = 'GET', headers = {}, body } = {}) {
+  await ready();
   const bytes = body == null ? new ArrayBuffer(0) : await new Response(body).arrayBuffer();
   const { status, headers: responseHeaders, bytes: result } = await call(
     { op: 'request', path, method, headers, bytes }, [bytes]);
@@ -104,64 +181,21 @@ async function setImage(img, path) {
   }
 }
 
-async function boot() {
-  const cacheName = await offlineCache();
-  const cache = cacheName && await caches.open(cacheName);
-  async function read(name) {
-    const url = new URL(name, base);
-    if (url.origin !== location.origin || !url.href.startsWith(base.href)) throw Error('Invalid asset path');
-    const res = cache ? await cache.match(url) : await fetch(url, { mode: 'same-origin', redirect: 'error' });
-    if (!res?.ok) throw Error('Missing asset: ' + name);
-    return res;
-  }
-  const manifest = await (await read('manifest.json')).json();
-  const buffers = {}, ocr = {};
-  const binaries = Object.entries(manifest.assets).filter(([name]) =>
-    name === 'python.zip' || name.startsWith('models/') ||
-    (name.startsWith('runtime/') && !/\.m?js$/.test(name)));
-  let done = 0;
-  const total = binaries.reduce((n, [, item]) => n + item.size, 0);
-  for (const [name, item] of binaries) {
-    const lazy = name.startsWith('models/') || name.endsWith('threaded.wasm');
-    if (lazy) ocr[name] = { size: item.size };
-    if (!cache || !lazy) {
-      const bytes = await (await read(name)).arrayBuffer();
-      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-      if (Array.from(hash, b => b.toString(16).padStart(2, '0')).join('') !== item.sha256) throw Error(name);
-      if (lazy) ocr[name].blob = new Blob([bytes]);
-      else buffers[name] = bytes;
-    }
-    done += item.size;
-    if (!cache) loading('web.loading', done, total);
-  }
-  worker = new Worker(new URL('worker.js', base), { name: 'pdf-patch' });
-  worker.onerror = e => stop(Error(e.message || 'Worker stopped'));
-  worker.onmessageerror = () => stop(Error('Unreadable worker message'));
-  worker.onmessage = ({ data }) => {
-    if (data.ocr) {
-      if (data.ocr === 'ready' || data.ocr === 'error') meter.hidden = true;
-      else loading('web.ocr', data.done, data.total);
-      return;
-    }
-    const job = pending.get(data.id);
-    if (!job) return;
-    pending.delete(data.id);
-    if (data.error) job.reject(Error(data.error)); else job.resolve(data);
-  };
-  await call({ op: 'boot', buffers, ocr, cacheName, wheel: manifest.pymupdf }, Object.values(buffers));
-  window.pdfPatchTransport = Object.freeze({ request, setImage });
-  // Load the shared module before accepting input. Image URLs and uploads now use messages.
-  const tightened = document.createElement('meta');
-  tightened.httpEquiv = 'Content-Security-Policy';
-  tightened.content = "connect-src 'none'";
-  document.head.append(tightened);
-  await import('./ui/app.js');
-  meter.hidden = true;
-  const state = el('offline-state');
-  state.dataset.i18n = cache ? 'web.offline' : 'web.temporary';
-  state.textContent = words()[state.dataset.i18n];
-  performance.mark('pdf-patch-ready');
-  document.documentElement.dataset.ready = 'true';
-}
+offlineButton.onclick = async () => {
+  if (saving) return;
+  offlineButton.disabled = true;
+  try {
+    saving = ready().then(() => loadGroup('ocr'));
+    await saving;
+    meter.hidden = true;
+  } catch (error) {
+    if (!failed) caption.textContent = words()['web.offlineFailed'];
+  } finally { saving = null; offlineButton.disabled = false; }
+};
 el('privacy-badge').onclick = () => { el('network-help').open = true; };
-boot().catch(stop);
+el('language').addEventListener('change', () => queueMicrotask(() => {
+  if (lastProgress && !meter.hidden && !failed) loading(...lastProgress);
+}));
+window.pdfPatchTransport = Object.freeze({ request, setImage, activate: window.activatePdfPatchShell,
+  initialInfo: { loaded: false, fields: [], doc_id: 0, version: 0, max_upload_bytes: 100 * 1024 * 1024 } });
+await import('./ui/app.js');

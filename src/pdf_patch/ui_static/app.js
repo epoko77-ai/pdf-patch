@@ -1102,15 +1102,17 @@ window.addEventListener("dragleave", (e) => {
     $("drop-overlay").hidden = true;
   }
 });
+function dropFile(file) {
+  if (file && mode === 3) return action(() => loadSubmission(file));
+  if (file && mode !== 4) return uploadFile(file);
+}
 window.addEventListener("drop", (e) => {
   if (!hasFiles(e)) return;
   e.preventDefault();
   dragDepth = 0;
   $("drop-zone").classList.remove("dragover");
   $("drop-overlay").hidden = true;
-  const file = e.dataTransfer.files && e.dataTransfer.files[0];
-  if (file && mode === 3) action(() => loadSubmission(file));
-  else if (file && mode !== 4) uploadFile(file);
+  dropFile(e.dataTransfer.files && e.dataTransfer.files[0]);
 });
 
 function translate() {
@@ -2238,16 +2240,22 @@ function translateExtra() {
   positionEditor();
 }
 applyTheme();
-setImage($("sample-cover"), "/api/sample-cover?t=" + encToken);
-
-translate();
-api("/api/info")
-  .then((j) => {
-    info = j;
-    renderDocument();
-  })
-  .catch((e) => {
-    setStatus(t("ui.error", { message: e.message }), true);
-    showStartError(t("ui.connection"));
-    $("start-view").hidden = false;
-  });
+if (window.pdfPatchTransport?.initialInfo) {
+  info = window.pdfPatchTransport.initialInfo;
+  translate();
+  renderDocument();
+  window.pdfPatchTransport.activate?.(dropFile);
+} else {
+  setImage($("sample-cover"), "/api/sample-cover?t=" + encToken);
+  translate();
+  api("/api/info")
+    .then((j) => {
+      info = j;
+      renderDocument();
+    })
+    .catch((e) => {
+      setStatus(t("ui.error", { message: e.message }), true);
+      showStartError(t("ui.connection"));
+      $("start-view").hidden = false;
+    });
+}

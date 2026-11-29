@@ -4,4 +4,5 @@
         <p data-i18n="web.instructions">개발자 도구의 Network 탭을 엽니다. 준비가 끝나면 목록을 지우고 PDF 열기, 입력, 다운로드를 해 보세요. HTTP 요청이 추가되는지 확인할 수 있습니다.</p>
       </details>
       <span id="offline-state" role="status"></span>
-      <label id="load-meter"><span id="load-caption" role="status">편집기 준비 중…</span><progress id="load-progress"></progress></label>
+      <button type="button" id="prepare-offline" hidden data-i18n="web.prepare"></button>
+      <label id="load-meter" hidden><span id="load-caption" role="status" data-i18n="web.loading">편집기를 준비하고 있어요</span><progress id="load-progress"></progress></label>

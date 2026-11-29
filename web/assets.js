@@ -1,0 +1,57 @@
+// This worker only receives a release group and a reply port. It never receives document data.
+const base = new URL('./', self.location.href);
+const cacheName = 'pdf-patch:' + new URL('../../', base).href + ':' + base.pathname.split('/').at(-2);
+let manifest;
+async function readGroup({ group, persist }) {
+  if (group !== 'core' && group !== 'ocr') throw Error('Unknown asset group');
+  manifest ??= await (await fetch(new URL('manifest.json', base), { redirect: 'error', mode: 'same-origin' })).json();
+  let cache = persist && await caches.open(cacheName).catch(() => null);
+  const entries = Object.entries(manifest.assets).filter(([, item]) => item.group === group);
+  const buffers = {};
+  const total = entries.reduce((sum, [, item]) => sum + item.size, 0);
+  let done = 0, last = 0;
+  function advance(n) {
+    done += n;
+    if (done === total || performance.now() - last > 100) {
+      self.postMessage({ done, total });
+      last = performance.now();
+    }
+  }
+  self.postMessage({ done, total });
+  for (const [name, item] of entries) {
+    const url = new URL(name, base);
+    const script = /\.m?js$/.test(name);
+    if (url.origin !== base.origin || !url.href.startsWith(base.href)) throw Error('Invalid release path');
+    const stored = cache && await cache.match(url).catch(() => null);
+    if (stored || (script && !cache)) {
+      if (stored && !script) buffers[name] = await stored.arrayBuffer();
+      advance(item.size);
+      continue;
+    }
+    const res = await fetch(url, { mode: 'same-origin', redirect: 'error', credentials: 'omit' });
+    if (!res.ok) throw Error('Missing release asset: ' + name);
+    const reader = res.body.getReader(), bytes = new Uint8Array(item.size);
+    let pos = 0;
+    for (;;) {
+      const { value, done: end } = await reader.read();
+      if (end) break;
+      bytes.set(value, pos);
+      pos += value.length;
+      advance(value.length);
+    }
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    if (pos !== item.size || Array.from(hash, b => b.toString(16).padStart(2, '0')).join('') !== item.sha256)
+      throw Error('Release integrity check failed: ' + name);
+    if (cache) {
+      try {
+        await cache.put(url, new Response(bytes, { headers: { 'Content-Type': res.headers.get('Content-Type') ||
+          (script ? 'text/javascript' : 'application/octet-stream') } }));
+      } catch { cache = null; }
+    }
+    if (!script) buffers[name] = bytes.buffer;
+  }
+  self.postMessage({ buffers, wheel: manifest.pymupdf, persisted: !!cache }, Object.values(buffers));
+}
+self.onmessage = ({ data }) => {
+  readGroup(data).catch(error => self.postMessage({ error: error.message }));
+};

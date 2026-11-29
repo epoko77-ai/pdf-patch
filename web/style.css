@@ -5,3 +5,5 @@
 #offline-state { color: var(--good) }
 #load-meter { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem }
 #load-progress { accent-color: var(--action); max-width: 100% }
+html[lang="ko"] [data-i18n] > [lang="en"], html[lang="en"] [data-i18n] > [lang="ko"] { display: none }
+#prepare-offline { font-size: inherit; min-height: 0; padding: .2rem .5rem }
