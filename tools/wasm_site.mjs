@@ -99,6 +99,7 @@ class Element extends EventTarget {
   appendChild(item) { this.append(item); return item; }
   replaceChildren(...items) { this.children = items; }
   querySelector() { return null; }
+  querySelectorAll() { return []; }
   closest() { return this; }
   setAttribute(key, value) { this[key] = value; }
   removeAttribute(key) { delete this[key]; }
