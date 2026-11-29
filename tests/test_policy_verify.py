@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 
@@ -176,7 +177,6 @@ def test_verify_legitimate_fill_native(forms_dir, tmp_path):
     by_name["성명"].max_len = 10
     by_name["생년월일"].required = True
     by_name["신청금액 원"].required = True
-    by_name["신규"].required = True
     by_name["연락처"].pattern = r"010-\d{4}-\d{4}"
     policy.embed(src, pol_pdf, pol)
 
@@ -198,6 +198,7 @@ def test_verify_legitimate_fill_native(forms_dir, tmp_path):
     assert rep["revisions"]["policy_intact"] is True
     assert rep["pages"][0]["tolerance"] == 0
     assert rep["pages"][0]["max_outside_diff"] == 0
+    assert rep["pages"][0]["print_outside_diff_pixels"] == 0
     assert rep["logs"]["ok"] is True
     assert rep["logs"]["post_policy_count"] == len(values)
     assert rep["diff_pngs"] == []
@@ -211,8 +212,145 @@ def test_verify_legitimate_fill_native(forms_dir, tmp_path):
     assert not f_status["계속"]["filled"] and f_status["계속"]["valid"]
 
 
-@pytest.mark.parametrize("name", ["form02-scan-jpeg300", "form03-scan-ccitt200", "form04-scan-jpeg300-ocr"])
-def test_verify_legitimate_fill_scanned(forms_dir, tmp_path, name):
+def test_verify_legitimate_fill_scanned_lossless_ccitt(forms_dir, tmp_path):
+    """Lossless CCITT scan filled with matched raster + hidden text passes at tolerance 0 with OCR confirmation."""
+    src = forms_dir / "form03-scan-ccitt200.pdf"
+    pol_pdf = tmp_path / "form03.issued.pdf"
+    filled_pdf = tmp_path / "form03.submitted.pdf"
+
+    with pymupdf.open(src) as doc:
+        det = detect_fields(doc, 0)
+    pol = policy.create_from_fields(src, det, issuer="○○장학재단")
+    pol.fields[0].required = True  # 성명
+    pol.fields[1].required = True  # 생년월일
+    pol.fields[1].kind = "date"
+    pol.fields[7].required = True  # 신청금액
+    pol.fields[7].kind = "number"
+    policy.embed(src, pol_pdf, pol)
+
+    values = {det[0].id: "홍길동", det[1].id: "2001. 3. 14.", det[7].id: "2,500,000", det[8].id: "v"}
+    fill(str(pol_pdf), str(filled_pdf), values, fields=det)
+
+    rep = verify.verify(filled_pdf)
+    assert rep["ok"] is True, rep
+    assert rep["pages"][0]["tolerance"] == 0
+    assert rep["pages"][0]["max_outside_diff"] == 0
+    f0 = rep["fields"][0]
+    f8 = rep["fields"][8]
+    assert f0["filled"] and f0["valid"] and f0["source"] == "hidden_text"
+    assert f8["filled"] and f8["valid"] and f8["source"] == "ink"
+
+
+def test_verify_legitimate_fill_scanned_lossless_flate_and_jpx(forms_dir, tmp_path):
+    """Lossless Flate and reversible JPX scans filled via fill() pass strictly at tolerance 0."""
+    src = forms_dir / "form03-scan-ccitt200.pdf"
+    with pymupdf.open(src) as d:
+        det = detect_fields(d, 0)
+        img_xref = int(d[0].get_image_info(xrefs=True)[0]["xref"])
+        px = overlay.decode_pixels(d, img_xref)
+        pw, ph = d[0].rect.width, d[0].rect.height
+
+    ih, iw = px.shape[:2]
+    gray_im = Image.fromarray(px[..., 0], "L")
+    rgb_im = gray_im.convert("RGB")
+
+    # (a) Flate lossless grayscale scan
+    flate_src = tmp_path / "flate_scan.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=pw, height=ph)
+        ix = overlay.new_stream_object(
+            doc,
+            f"<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} /ColorSpace /DeviceGray /BitsPerComponent 8 >>",
+            px[..., 0].tobytes(),
+            compress=True,
+        )
+        overlay.place_image(doc, pg, ix, pymupdf.Matrix(pw, 0, 0, ph, 0, 0))
+        doc.save(str(flate_src))
+
+    flate_pol = tmp_path / "flate.issued.pdf"
+    flate_filled = tmp_path / "flate.submitted.pdf"
+    pol_f = policy.create_from_fields(flate_src, det, issuer="Flate기관")
+    pol_f.fields[0].required = True
+    pol_f.fields[1].required = True
+    pol_f.fields[1].kind = "date"
+    policy.embed(flate_src, flate_pol, pol_f)
+    fill(str(flate_pol), str(flate_filled), {det[0].id: "홍길동", det[1].id: "2001. 3. 14."}, fields=det)
+    rep_f = verify.verify(flate_filled)
+    assert rep_f["ok"] is True, rep_f
+    assert rep_f["pages"][0]["tolerance"] == 0
+    assert rep_f["pages"][0]["max_outside_diff"] == 0
+
+    # (b) JPX scan (re-encoded losslessly via reversible JPEG 2000 / Flate)
+    jpx_buf = io.BytesIO()
+    rgb_im.save(jpx_buf, format="JPEG2000", quality_mode="rates", quality_layers=[20])
+    jpx_src = tmp_path / "jpx_scan.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=pw, height=ph)
+        ix = overlay.new_stream_object(
+            doc,
+            f"<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} /ColorSpace /DeviceRGB /BitsPerComponent 8 >>",
+            jpx_buf.getvalue(),
+            filter="/JPXDecode",
+        )
+        overlay.place_image(doc, pg, ix, pymupdf.Matrix(pw, 0, 0, ph, 0, 0))
+        doc.save(str(jpx_src))
+
+    jpx_pol = tmp_path / "jpx.issued.pdf"
+    jpx_filled = tmp_path / "jpx.submitted.pdf"
+    pol_j = policy.create_from_fields(jpx_src, det, issuer="JPX기관")
+    pol_j.fields[0].required = True
+    policy.embed(jpx_src, jpx_pol, pol_j)
+    fill(str(jpx_pol), str(jpx_filled), {det[0].id: "홍길동"}, fields=det)
+    rep_j = verify.verify(jpx_filled)
+    assert rep_j["ok"] is True, rep_j
+    assert rep_j["pages"][0]["tolerance"] == 0
+    assert rep_j["pages"][0]["max_outside_diff"] == 0
+
+
+@pytest.mark.parametrize("name", ["form02-scan-jpeg300", "form04-scan-jpeg300-ocr"])
+def test_verify_legitimate_fill_scanned_jpeg_acroform(forms_dir, tmp_path, name):
+    """JPEG scans filled via AcroForm without touching the background image pass strictly at tolerance 0."""
+    src = forms_dir / f"{name}.pdf"
+    af_pdf = tmp_path / f"{name}.fillable.pdf"
+    pol_pdf = tmp_path / f"{name}.issued.pdf"
+    filled_pdf = tmp_path / f"{name}.submitted.pdf"
+
+    with pymupdf.open(src) as doc:
+        det = detect_fields(doc, 0)
+    acroform.make_fillable(str(src), str(af_pdf), fields=det)
+    pol = policy.create_from_fields(af_pdf, det, issuer="○○장학재단")
+    pol.fields[0].required = True  # 성명
+    pol.fields[1].required = True  # 생년월일
+    pol.fields[1].kind = "date"
+    pol.fields[7].required = True  # 신청금액
+    pol.fields[7].kind = "number"
+    pol.fields[8].required = True  # 신규 checkbox
+    policy.embed(af_pdf, pol_pdf, pol)
+
+    with overlay.open_copy(str(pol_pdf), str(filled_pdf)) as doc:
+        page = doc[0]
+        widgets = list(page.widgets())
+        for w, val in (
+            (widgets[0], "홍길동"),
+            (widgets[1], "2001. 3. 14."),
+            (widgets[7], "2,500,000"),
+            (widgets[8], True),
+        ):
+            w.field_value = val
+            w.update()
+        overlay.save_incremental(doc)
+
+    rep = verify.verify(filled_pdf)
+    assert rep["ok"] is True, rep
+    assert rep["pages"][0]["tolerance"] == 0
+    assert rep["pages"][0]["max_outside_diff"] == 0
+    assert rep["fields"][0]["filled"] and rep["fields"][0]["source"] == "acroform"
+    assert rep["fields"][8]["filled"] and rep["fields"][8]["source"] == "acroform"
+
+
+@pytest.mark.parametrize("name", ["form02-scan-jpeg300", "form04-scan-jpeg300-ocr"])
+def test_verify_legitimate_fill_scanned_jpeg(forms_dir, tmp_path, name):
+    """Legitimate raster fill on JPEG scans must pass at tolerance 0 with block-preserving DCT write."""
     src = forms_dir / f"{name}.pdf"
     pol_pdf = tmp_path / f"{name}.issued.pdf"
     filled_pdf = tmp_path / f"{name}.submitted.pdf"
@@ -225,7 +363,6 @@ def test_verify_legitimate_fill_scanned(forms_dir, tmp_path, name):
     pol.fields[1].kind = "date"
     pol.fields[7].required = True  # 신청금액
     pol.fields[7].kind = "number"
-    pol.fields[8].required = True  # 신규 checkbox
     policy.embed(src, pol_pdf, pol)
 
     values = {det[0].id: "홍길동", det[1].id: "2001. 3. 14.", det[7].id: "2,500,000", det[8].id: "v"}
@@ -233,13 +370,94 @@ def test_verify_legitimate_fill_scanned(forms_dir, tmp_path, name):
 
     rep = verify.verify(filled_pdf)
     assert rep["ok"] is True, rep
-    if name == "form03-scan-ccitt200":
-        assert rep["pages"][0]["tolerance"] == 0
-        assert rep["pages"][0]["max_outside_diff"] == 0
-    f0 = rep["fields"][0]
-    f8 = rep["fields"][8]
-    assert f0["filled"] and f0["valid"] and f0["source"] == "text"
-    assert f8["filled"] and f8["valid"] and f8["source"] == "ink"
+    assert rep["pages"][0]["tolerance"] == 0
+    assert rep["pages"][0]["max_outside_diff"] == 0
+    assert rep["pages"][0]["print_outside_diff_pixels"] == 0
+    assert rep["fields"][0]["filled"] and rep["fields"][0]["valid"]
+    assert rep["fields"][1]["filled"] and rep["fields"][1]["valid"]
+    assert rep["fields"][7]["filled"] and rep["fields"][7]["valid"]
+
+
+def test_verify_dct_sof_mcu_grid_and_block_preserving_edit(tmp_path):
+    """Verifier computes MCU grid directly from base JPEG SOF header (8x8, 16x8, 16x16) and enforces exact 0 outside."""
+    # Direct SOF header parser unit checks across sampling factors.
+    for mode, subsampling, expected_mcu in (
+        ("L", 0, (8, 8)),
+        ("RGB", 0, (8, 8)),     # 4:4:4 -> Hmax=1, Vmax=1
+        ("RGB", 1, (16, 8)),    # 4:2:2 -> Hmax=2, Vmax=1
+        ("RGB", 2, (16, 16)),   # 4:2:0 -> Hmax=2, Vmax=2
+    ):
+        buf = io.BytesIO()
+        im = Image.new(mode, (64, 64), 240 if mode == "L" else (240, 240, 240))
+        im.save(buf, format="JPEG", quality=90, subsampling=subsampling)
+        assert verify._parse_jpeg_mcu_size(buf.getvalue()) == expected_mcu
+    assert verify._parse_jpeg_mcu_size(b"not a jpeg") is None
+    assert verify._parse_jpeg_mcu_size(b"\xff\xd8\xff\xda") is None
+
+    # End-to-end 16x16 (4:2:0) JPEG block-preserving edit:
+    # A uniform flat-color background outside edited MCUs round-trips through matched-qtable JPEG with 0 native diff.
+    w_px, h_px = 320, 320
+    pw, ph = 320.0, 320.0  # 1 px == 1 pt so coordinates map 1:1
+    base_arr = np.full((h_px, w_px, 3), 240, dtype=np.uint8)
+    buf0 = io.BytesIO()
+    Image.fromarray(base_arr, "RGB").save(buf0, format="JPEG", quality=85, subsampling=2)
+    base_jpg = buf0.getvalue()
+    assert verify._parse_jpeg_mcu_size(base_jpg) == (16, 16)
+
+    src_pdf = tmp_path / "dct420.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=pw, height=ph)
+        ix = overlay.new_stream_object(
+            doc,
+            f"<< /Type /XObject /Subtype /Image /Width {w_px} /Height {h_px} /ColorSpace /DeviceRGB /BitsPerComponent 8 >>",
+            base_jpg,
+            filter="/DCTDecode",
+        )
+        overlay.place_image(doc, pg, ix, pymupdf.Matrix(pw, 0, 0, ph, 0, 0))
+        doc.save(str(src_pdf))
+
+    # Field rect [68, 68, 124, 92] intersects 16x16 MCUs covering [64, 64, 128, 96].
+    pol = Policy(
+        issuer="MCU검증기관",
+        fields=[PolicyField(name="비고", page=1, rect=[68.0, 68.0, 124.0, 92.0], kind="text")],
+    )
+    pol_pdf = tmp_path / "dct420.issued.pdf"
+    policy.embed(src_pdf, pol_pdf, pol)
+
+    # Case A: Edit inside the boundary MCU [64..68) (outside pf.rect, INSIDE base 16x16 MCU grid) -> PASS.
+    ok_pdf = tmp_path / "dct420.ok.pdf"
+    with overlay.open_copy(str(pol_pdf), str(ok_pdf)) as doc:
+        ix = int(doc[0].get_image_info(xrefs=True)[0]["xref"])
+        jp = overlay.jpeg_params(doc, ix)
+        px = overlay.decode_pixels(doc, ix)
+        px[65:95, 65:127] = 40  # touches MCU collar [64..68), strictly inside [64..128) x [64..96)
+        jb = overlay._encode_jpeg(px, 3, jp)
+        doc.update_stream(ix, jb, compress=False)
+        doc.xref_set_key(ix, "Filter", "/DCTDecode")
+        overlay.save_incremental(doc)
+
+    rep_ok = verify.verify(ok_pdf)
+    assert rep_ok["ok"] is True, rep_ok
+    assert rep_ok["pages"][0]["tolerance"] == 0
+    assert rep_ok["pages"][0]["max_outside_diff"] == 0
+
+    # Case B: Edit inside adjacent MCU [48..64) (strictly OUTSIDE base 16x16 MCU grid [64..128)) -> FAIL.
+    bad_pdf = tmp_path / "dct420.bad.pdf"
+    with overlay.open_copy(str(pol_pdf), str(bad_pdf)) as doc:
+        ix = int(doc[0].get_image_info(xrefs=True)[0]["xref"])
+        jp = overlay.jpeg_params(doc, ix)
+        px = overlay.decode_pixels(doc, ix)
+        px[65:75, 50:60] = 40  # outside [64..128) MCU boundary
+        jb = overlay._encode_jpeg(px, 3, jp)
+        doc.update_stream(ix, jb, compress=False)
+        doc.xref_set_key(ix, "Filter", "/DCTDecode")
+        overlay.save_incremental(doc)
+
+    rep_bad = verify.verify(bad_pdf)
+    assert rep_bad["ok"] is False
+    codes = {v["code"] for v in rep_bad["violations"]}
+    assert "background_reencoded" in codes
+    assert "outside_edit" in codes
 
 
 @pytest.mark.parametrize("rot", [90, 180, 270])
@@ -406,7 +624,8 @@ def test_verify_required_missing_and_pattern_mismatch_fail(forms_dir, tmp_path):
     assert ("연락처", "field_pattern") in vcodes
 
 
-def test_verify_ink_only_satisfies_required(forms_dir, tmp_path):
+def test_verify_ink_only_fails_required_as_unverifiable_value(forms_dir, tmp_path, capsys):
+    """Ink-only marks inside a required field MUST NOT pass; field status must be 'unverifiable value'."""
     src = forms_dir / "form01-native.pdf"
     pol_pdf = tmp_path / "issued.pdf"
     ink_pdf = tmp_path / "ink.pdf"
@@ -417,7 +636,7 @@ def test_verify_ink_only_satisfies_required(forms_dir, tmp_path):
     sign_field.required = True
     policy.embed(src, pol_pdf, pol)
 
-    # Draw a signature stroke inside the allowed rect (no text layer).
+    # Draw a signature stroke inside the allowed rect (no text layer, no AcroForm /V).
     r = pymupdf.Rect(sign_field.rect)
     with overlay.open_copy(str(pol_pdf), str(ink_pdf)) as doc:
         doc[0].draw_polyline(
@@ -428,10 +647,18 @@ def test_verify_ink_only_satisfies_required(forms_dir, tmp_path):
         overlay.save_incremental(doc)
 
     rep = verify.verify(ink_pdf)
-    assert rep["ok"] is True, rep
+    assert rep["ok"] is False
+    assert rep["status"] == "unverifiable"
+    assert "unverifiable value" in rep["summary"]
+    assert any(v["code"] == "unverifiable_value" for v in rep["violations"])
     fs = {f["name"]: f for f in rep["fields"]}
-    assert fs["신청인"]["filled"] is True
     assert fs["신청인"]["source"] == "ink"
+    assert fs["신청인"]["status"] == "unverifiable value"
+    assert fs["신청인"]["valid"] is False
+    # CLI verify handles unverifiable status cleanly without crashing.
+    rc = cli.main(["verify", str(ink_pdf)])
+    out = capsys.readouterr().out
+    assert rc == 1 and "UNVERIFIABLE" in out
 
 
 # ------------------------------------------------------------------ Policy tampering & missing history
@@ -736,23 +963,38 @@ def test_verify_multipage_and_geometry_tampering(forms_dir, tmp_path):
     assert any(v["code"] == "page_geometry_changed" for v in rep_rot["violations"])
 
 
-def test_verify_sequential_erase_and_refill_on_jpeg_scan(forms_dir, tmp_path):
+def test_verify_sequential_refill_within_revision_limit(forms_dir, tmp_path):
+    """Two clean incremental revisions (edit + correction) within max_revisions=2 pass on JPEG scan via AcroForm."""
     src = forms_dir / "form04-scan-jpeg300-ocr.pdf"
+    af_pdf = tmp_path / "fillable.pdf"
     pol_pdf = tmp_path / "issued.pdf"
     step1 = tmp_path / "step1.pdf"
     step2 = tmp_path / "step2.pdf"
 
     with pymupdf.open(src) as doc:
         det = detect_fields(doc, 0)
-    pol = policy.create_from_fields(src, det, issuer="재입력기관")
+    acroform.make_fillable(str(src), str(af_pdf), fields=det)
+    pol = policy.create_from_fields(af_pdf, det, issuer="재입력기관")
     pol.fields[0].required = True
-    policy.embed(src, pol_pdf, pol)
+    policy.embed(af_pdf, pol_pdf, pol)
 
-    fill(str(pol_pdf), str(step1), {"성명": "홍길동"}, fields=det)
-    fill(str(step1), str(step2), {det[0].id: "김철수"}, fields=det, erase={det[0].id})
+    with overlay.open_copy(str(pol_pdf), str(step1)) as doc:
+        page = doc[0]
+        w = next(iter(page.widgets()))
+        w.field_value = "홍길동"
+        w.update()
+        overlay.save_incremental(doc)
+
+    with overlay.open_copy(str(step1), str(step2)) as doc:
+        page = doc[0]
+        w = next(iter(page.widgets()))
+        w.field_value = "김철수"
+        w.update()
+        overlay.save_incremental(doc)
 
     rep = verify.verify(step2)
     assert rep["ok"] is True, rep
+    assert rep["revisions"]["post_policy_count"] == 2
     assert rep["fields"][0]["filled"] is True and rep["fields"][0]["valid"] is True
 
 
@@ -844,3 +1086,62 @@ def test_verify_native_edit_outside_allowed_triggers_pixel_and_log(forms_dir, tm
     capsys.readouterr()
     assert cli.main(["verify", str(edited_pdf), "--policy", str(pol_json)]) == 1
     capsys.readouterr()
+
+
+def test_policy_jcs_and_strict_xmp_security():
+    """RFC 8785 JCS canonicalization, strict JSON duplicate-key rejection, and hardened XMP parsing (A-M1, A-L1)."""
+    # RFC 8785 JCS: whole floats serialize without '.0', -0.0 -> 0, UTF-16BE key order.
+    pol = Policy(
+        issuer="JCS기관",
+        created="2026-11-29T00:00:00Z",
+        fields=[PolicyField(name="f1", page=1, rect=[10.0, 20.5, 100.0, 40.0])],
+    )
+    cjson = pol.canonical_json()
+    assert "[10,20.5,100,40]" in cjson
+    assert Policy.from_json(cjson) == pol
+    assert policy._jcs_number(-0.0) == "0"
+    assert policy._jcs_number(1e-6) == "0.000001"
+    assert policy._jcs_number(1e-7) == "1e-7"
+    assert policy._jcs_number(1e21) == "1e+21"
+    jcs_keys = policy._jcs_serialize({"\ue000": 1, "\U00010000": 2})
+    assert jcs_keys.index("\U00010000") < jcs_keys.index("\ue000")
+
+    # Duplicate JSON keys and NaN/Infinity must be rejected.
+    with pytest.raises(ValueError, match="duplicate"):
+        Policy.from_json('{"version":1,"version":1,"fields":[]}')
+    with pytest.raises(ValueError):
+        Policy.from_json('{"version":1,"fields":[{"name":"a","page":1,"rect":[0,0,NaN,10]}]}')
+
+    # Strict XMP: reject DTD/entities, >1 MiB XMP, comment-smuggled <rdf:RDF fallback, and duplicate identical entries.
+    assert policy.parse_xmp('<!DOCTYPE a [<!ENTITY e "x">]><x/>')["parse_error"] is not None
+    oversized = "<x>" + ("a" * (policy.MAX_XMP_BYTES + 16)) + "</x>"
+    assert policy.parse_xmp(oversized)["parse_error"] is not None
+    # Malformed outer XML with <rdf:RDF inside a comment must NOT fall back to substring slicing.
+    smuggled = (
+        "<broken><!-- "
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        f'<rdf:Description xmlns:pdfpatch="{policy.NS}"><pdfpatch:Policy>{cjson}</pdfpatch:Policy></rdf:Description>'
+        "</rdf:RDF> -->"
+    )
+    assert policy.parse_xmp(smuggled)["parse_error"] is not None
+
+    dup_pol_xmp = (
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        f'<rdf:Description xmlns:pdfpatch="{policy.NS}">'
+        f"<pdfpatch:Policy>{cjson}</pdfpatch:Policy>"
+        f"<pdfpatch:Policy>{cjson}</pdfpatch:Policy>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+    with pytest.raises(ValueError, match="multiple"):
+        policy.read_from_xmp(dup_pol_xmp)
+
+    h = "0" * 64
+    dup_base_xmp = (
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        f'<rdf:Description xmlns:pdfpatch="{policy.NS}">'
+        f"<pdfpatch:PolicyBase>{h}</pdfpatch:PolicyBase>"
+        f"<pdfpatch:PolicyBase>{h}</pdfpatch:PolicyBase>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+    with pytest.raises(ValueError, match="multiple"):
+        policy.read_policy_base_from_xmp(dup_base_xmp)

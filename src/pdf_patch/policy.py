@@ -11,6 +11,7 @@ of that revision.
 from __future__ import annotations
 
 import datetime as _dt
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -21,6 +22,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
+from xml.parsers import expat
 from xml.sax.saxutils import escape
 
 import pymupdf
@@ -34,6 +36,7 @@ VALID_KINDS = ("text", "number", "date", "rrn", "checkbox")
 NS = provenance.NS
 _RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 _XMP_NS = "adobe:ns:meta/"
+MAX_XMP_BYTES = 1024 * 1024  # 1 MiB decompressed XMP limit
 
 CHECK_TRUE_VALUES = frozenset({"v", "x", "o", "1", "y", "yes", "true", "✓", "✔", "체크", "예"})
 CHECK_FALSE_VALUES = frozenset({"", "0", "n", "no", "false", "아니오", "미체크", "off"})
@@ -43,6 +46,7 @@ _DATE_SEP_RE = re.compile(r"^(\d{4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})\s*\
 _DATE_KR_RE = re.compile(r"^(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일$")
 _DATE_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 _RRN_RE = re.compile(r"^(\d{2})(\d{2})(\d{2})-([0-9]{0,7})([*●•○xX]{0,7})$")
+_FULL_RRN_SCAN_RE = re.compile(r"(?<!\d)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:\s*-\s*|\s*)([1-8]\d{6})(?!\d)")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _DAYS_IN_MONTH = (0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
@@ -63,6 +67,64 @@ def _is_int(v: object) -> bool:
 
 def _is_real(v: object) -> bool:
     return isinstance(v, numbers.Real) and not isinstance(v, bool)
+
+
+def _jcs_number(v: float) -> str:
+    """Serialize a finite IEEE-754 float per RFC 8785 §3.2.2.3 (ECMAScript Number::toString)."""
+    if not math.isfinite(v):
+        raise ValueError("non-finite number cannot be serialized in canonical JSON")
+    if v == 0.0:
+        return "0"
+    sign = "-" if v < 0 else ""
+    d = Decimal(repr(abs(v))).normalize()
+    tup = d.as_tuple()
+    digits = "".join(str(x) for x in tup.digits).rstrip("0") or "0"
+    exp = int(tup.exponent) + len(tup.digits) - 1
+    k = len(digits)
+    n = exp + 1
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e_sign = "+" if exp >= 0 else "-"
+    if k == 1:
+        return f"{sign}{digits}e{e_sign}{abs(exp)}"
+    return f"{sign}{digits[0]}.{digits[1:]}e{e_sign}{abs(exp)}"
+
+
+def _jcs_serialize(obj: object) -> str:
+    """Serialize JSON value per RFC 8785 (JCS): UTF-16BE key sort, ES6 numbers, no whitespace."""
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, numbers.Integral):
+        return str(int(obj))
+    if isinstance(obj, numbers.Real):
+        return _jcs_number(float(obj))
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=False)
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_jcs_serialize(item) for item in obj) + "]"
+    if isinstance(obj, dict):
+        items = sorted(obj.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
+        return "{" + ",".join(f"{json.dumps(str(k), ensure_ascii=False)}:{_jcs_serialize(v)}" for k, v in items) + "}"
+    raise TypeError(f"unsupported JCS type: {type(obj).__name__}")
+
+
+def _strict_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant {token!r} is forbidden")
 
 
 @dataclass
@@ -194,8 +256,8 @@ class Policy:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
 
     def canonical_json(self) -> str:
-        """Deterministic compact JSON used for XMP storage and exact equality checks."""
-        return json.dumps(self.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        """Deterministic RFC 8785 JCS JSON used for XMP storage and exact equality checks."""
+        return _jcs_serialize(self.to_dict())
 
     @classmethod
     def from_dict(cls, data: dict) -> Policy:
@@ -220,8 +282,8 @@ class Policy:
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError("policy JSON must be a non-empty string")
         try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            data = json.loads(raw, object_pairs_hook=_strict_json_pairs, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise ValueError(f"invalid policy JSON: {exc}") from exc
         return cls.from_dict(data)
 
@@ -394,6 +456,20 @@ def _valid_rrn(val: str) -> bool:
     return True
 
 
+def contains_full_rrn(val: str) -> bool:
+    """Return True if `val` contains an unmasked 13-digit Korean RRN (YYMMDD-[1-8]XXXXXX).
+
+    Privacy-safe: returns only a boolean, never returns or logs the matched digits.
+    """
+    if not val:
+        return False
+    for m in _FULL_RRN_SCAN_RE.finditer(val):
+        mo, d = int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= _DAYS_IN_MONTH[mo]:
+            return True
+    return False
+
+
 def _valid_number(val: str) -> bool:
     return bool(_NUMBER_RE.fullmatch(val))
 
@@ -497,15 +573,53 @@ def validate_values(policy: Policy, values: dict[str, object]) -> list[dict]:
 def _parse_xmp_root(xmp: str) -> ET.Element | None:
     if not xmp or not xmp.strip():
         return None
+    raw_bytes = xmp.encode("utf-8")
+    if len(raw_bytes) > MAX_XMP_BYTES:
+        raise ValueError(f"XMP metadata exceeds maximum size ({MAX_XMP_BYTES} bytes)")
     cleaned = xmp.strip("\x00 \t\r\n")
+    if not cleaned:
+        return None
+    cleaned_bytes = cleaned.encode("utf-8")
+    if len(cleaned_bytes) > MAX_XMP_BYTES:
+        raise ValueError(f"XMP metadata exceeds maximum size ({MAX_XMP_BYTES} bytes)")
+
+    def _forbid_dtd(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("XML DTD and entity declarations are forbidden in XMP metadata")
+
+    ep = expat.ParserCreate()
+    ep.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    ep.StartDoctypeDeclHandler = _forbid_dtd
+    ep.EntityDeclHandler = _forbid_dtd
+    ep.UnparsedEntityDeclHandler = _forbid_dtd
+    ep.ExternalEntityRefHandler = _forbid_dtd
+    ep.NotationDeclHandler = _forbid_dtd
     try:
-        return ET.fromstring(cleaned)
-    except ET.ParseError:
-        start = cleaned.find("<rdf:RDF")
-        end = cleaned.rfind("</rdf:RDF>")
-        if start >= 0 and end > start:
-            return ET.fromstring(cleaned[start : end + len("</rdf:RDF>")])
-        raise
+        ep.Parse(cleaned_bytes, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from exc
+    return ET.fromstring(cleaned)
+
+
+def read_catalog_xmp(doc: pymupdf.Document) -> str:
+    """Read XMP strictly from the PDF Catalog `/Metadata` stream (enforcing 1 MiB cap)."""
+    cat = doc.pdf_catalog()
+    if not cat or cat <= 0:
+        return ""
+    mt, mv = doc.xref_get_key(cat, "Metadata")
+    if mt == "null":
+        return ""
+    if mt != "xref":
+        raise ValueError("Catalog /Metadata must be an indirect stream reference")
+    mx = int(mv.split()[0])
+    if not doc.xref_is_stream(mx):
+        raise ValueError("Catalog /Metadata target is not a PDF stream")
+    raw = doc.xref_stream(mx)
+    if len(raw) > MAX_XMP_BYTES:
+        raise ValueError(f"Catalog /Metadata stream exceeds maximum size ({MAX_XMP_BYTES} bytes)")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Catalog /Metadata is not valid UTF-8: {exc}") from exc
 
 
 def parse_xmp(xmp: str) -> dict:
@@ -520,7 +634,7 @@ def parse_xmp(xmp: str) -> dict:
         return result
     try:
         root = _parse_xmp_root(xmp)
-    except ET.ParseError as exc:
+    except (ET.ParseError, ValueError) as exc:
         result["parse_error"] = str(exc)
         return result
     if root is None:
@@ -599,7 +713,7 @@ def embed(src: str | os.PathLike, dst: str | os.PathLike, policy: Policy) -> dic
     src_str, dst_str = str(src), str(dst)
     with pymupdf.open(src_str) as check_doc:
         _validate_fields_on_doc(check_doc, policy.fields)
-        existing_meta = parse_xmp(check_doc.get_xml_metadata() or "")
+        existing_meta = parse_xmp(read_catalog_xmp(check_doc))
         if existing_meta["policies"] or existing_meta["policy_bases"]:
             raise ValueError("source PDF already contains an embedded pdfpatch:Policy")
 
@@ -608,7 +722,7 @@ def embed(src: str | os.PathLike, dst: str | os.PathLike, policy: Policy) -> dic
 
     # Revision 1: embed pdfpatch:Policy on top of src.
     with overlay.open_copy(src_str, dst_str) as doc:
-        xmp1 = _append_xmp_description(doc.get_xml_metadata() or "", pol_xml)
+        xmp1 = _append_xmp_description(read_catalog_xmp(doc), pol_xml)
         doc.set_xml_metadata(xmp1)
         overlay.save_incremental(doc)
 
@@ -618,7 +732,7 @@ def embed(src: str | os.PathLike, dst: str | os.PathLike, policy: Policy) -> dic
 
     # Revision 2: anchor PolicyBase in XMP.
     with pymupdf.open(dst_str) as doc:
-        xmp2 = _append_xmp_description(doc.get_xml_metadata() or "", base_xml)
+        xmp2 = _append_xmp_description(read_catalog_xmp(doc), base_xml)
         doc.set_xml_metadata(xmp2)
         overlay.save_incremental(doc)
 
@@ -639,10 +753,9 @@ def read_from_xmp(xmp: str) -> Policy | None:
     policies = meta["policies"]
     if not policies:
         return None
-    unique = list(dict.fromkeys(policies))
-    if len(unique) > 1:
-        raise ValueError("multiple conflicting pdfpatch:Policy entries found in XMP")
-    return Policy.from_json(unique[0])
+    if len(policies) > 1:
+        raise ValueError("multiple pdfpatch:Policy entries found in XMP")
+    return Policy.from_json(policies[0])
 
 
 def read_policy_base_from_xmp(xmp: str) -> str | None:
@@ -653,10 +766,9 @@ def read_policy_base_from_xmp(xmp: str) -> str | None:
     bases = meta["policy_bases"]
     if not bases:
         return None
-    unique = list(dict.fromkeys(bases))
-    if len(unique) > 1:
-        raise ValueError("multiple conflicting pdfpatch:PolicyBase entries found in XMP")
-    digest = unique[0].lower()
+    if len(bases) > 1:
+        raise ValueError("multiple pdfpatch:PolicyBase entries found in XMP")
+    digest = bases[0].lower()
     if not _SHA256_RE.fullmatch(digest):
         raise ValueError("invalid pdfpatch:PolicyBase digest")
     return digest
@@ -665,10 +777,10 @@ def read_policy_base_from_xmp(xmp: str) -> str | None:
 def read(path: str | os.PathLike) -> Policy | None:
     """Read the embedded `Policy` from a PDF file, or return `None` if none is present."""
     with pymupdf.open(str(path)) as doc:
-        return read_from_xmp(doc.get_xml_metadata() or "")
+        return read_from_xmp(read_catalog_xmp(doc))
 
 
 def read_policy_base(path: str | os.PathLike) -> str | None:
     """Read the embedded `pdfpatch:PolicyBase` SHA-256 hex digest from a PDF file."""
     with pymupdf.open(str(path)) as doc:
-        return read_policy_base_from_xmp(doc.get_xml_metadata() or "")
+        return read_policy_base_from_xmp(read_catalog_xmp(doc))
