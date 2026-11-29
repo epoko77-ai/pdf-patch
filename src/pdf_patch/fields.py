@@ -1,6 +1,6 @@
 """Detect fillable fields on a page and infer the text style to use in each.
 
-One raster pipeline serves born-digital and scanned forms: render the page (unrotated),
+One raster pipeline serves born-digital and scanned forms: render the page as displayed,
 extract long horizontal/vertical strokes morphologically, then
   - cell      : empty region enclosed by ruled lines
   - gap       : large bounded gap inside a cell ("금 ______ 원") or before 년/월/일
@@ -12,6 +12,7 @@ without a text layer fall back to ink analysis.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
@@ -22,7 +23,8 @@ import numpy as np
 import pymupdf
 from PIL import ImageFont
 
-from .inspector import text_spans
+from .geometry import page_box, rect_to_displayed
+from .inspector import Span, text_spans
 
 S = 3.0  # analysis resolution, pixels per point (216 dpi)
 DATE_TOKENS = ("년", "월", "일", "원")
@@ -61,7 +63,7 @@ def fix_mojibake(name: str) -> str:
 
 
 def render_gray(page: pymupdf.Page, scale: float = S) -> np.ndarray:
-    pix = page.get_pixmap(matrix=page.derotation_matrix * pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, alpha=False)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, alpha=False)
     return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
 
 
@@ -132,16 +134,46 @@ def _words_in(words, r: pymupdf.Rect):
     return out
 
 
+def _style_spans(page: pymupdf.Page, visibility: list[Span], to_analysis: pymupdf.Matrix) -> tuple[list[dict], list[pymupdf.Rect]]:
+    blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
+    spans = [sp for b in blocks for line in b.get("lines", []) for sp in line["spans"] if sp["text"].strip()]
+    hidden = [pymupdf.Rect(s.bbox) for s in visibility if s.visibility != "visible"]
+    if to_analysis != pymupdf.Identity:
+        for sp in spans:
+            sp["bbox"] = list(pymupdf.Rect(sp["bbox"]) * to_analysis)
+            sp["origin"] = list(pymupdf.Point(sp["origin"]) * to_analysis)
+        hidden = [r * to_analysis for r in hidden]
+    return spans, hidden
+
+
+def _field_to_page(f: Field, page: pymupdf.Page, to_page: pymupdf.Matrix) -> None:
+    """Return analysis geometry to the unrotated crop box, including deskew."""
+    if to_page == pymupdf.Identity:
+        return
+    r = pymupdf.Rect(f.rect)
+    box = r * to_page & page_box(page)
+    if "baseline_y" in f.style:
+        x = (r.x0 + r.x1) / 2 if f.kind == "gap" else r.x0
+        baseline = pymupdf.Point(x, f.style.pop("baseline_y")) * to_page
+        if page.rotation:
+            # Distance from the displayed top works even for a vertical baseline in storage.
+            by = (baseline * page.rotation_matrix).y
+            f.style["baseline_offset"] = round(by - rect_to_displayed(page, box).y0, 2)
+        else:
+            f.style["baseline_y"] = round(baseline.y, 2)
+    f.rect = [round(v, 2) for v in box]
+
+
 # ------------------------------------------------------------------ detection
 def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
     page = doc[pno]
     words = [w for w in page.get_text("words") if w[4].strip()]
-    pr = pymupdf.Rect(0, 0, page.cropbox.width, page.cropbox.height)
+    pr = page_box(page)
     images = page.get_image_info()
     img_area = sum(abs(pymupdf.Rect(i["bbox"]) & pr) for i in images)
     scanned = img_area >= 0.85 * abs(pr)
     gray = render_gray(page)
-    to_analysis = pymupdf.Matrix(1, 1)
+    to_analysis = page.rotation_matrix
     # A full-page image can also be a background under born-digital form text.
     visibility = text_spans(page)
     scan_layout = scanned and not any(span.visibility == "visible" for span in visibility)
@@ -154,13 +186,14 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
             affine = cv2.getRotationMatrix2D((W / 2, H / 2), angle, 1)
             gray = cv2.warpAffine(gray, affine, (W, H), borderMode=cv2.BORDER_REPLICATE)
             a, b, tx, c, d, ty = affine.ravel()
-            to_analysis = pymupdf.Matrix(a, c, b, d, tx / S, ty / S)
-            words = [(*tuple(pymupdf.Rect(w[:4]) * to_analysis), *w[4:]) for w in words]
+            to_analysis = to_analysis * pymupdf.Matrix(a, c, b, d, tx / S, ty / S)
         hmask, vmask = _scan_rules(gray, bilevel)
     else:
         paper_level = float(np.median(gray))
         faint = (gray < paper_level - 25).astype(np.uint8)
         hmask, vmask = line_masks(faint)
+    if to_analysis != pymupdf.Identity:
+        words = [(*tuple(pymupdf.Rect(w[:4]) * to_analysis), *w[4:]) for w in words]
     ink = _ink(gray)
     checkbox_ink = ink
     shade_limit = 232
@@ -179,6 +212,10 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
     # --- enclosed regions (all of them define table edges; only some are field candidates)
     stats = cv2.connectedComponentsWithStats(1 - closed, connectivity=4)[2]
     H, W = ink.shape
+    ink_boxes = [pymupdf.Rect(_rect_pt(*box)) for box in _ink_words(text_ink)] if scan_layout else []
+    # A scan of just a grid has no text to establish a reading direction. Keep
+    # its original cell sizes and IDs when a viewer turns the page sideways.
+    rotated_grid = bool(page.rotation) and scan_layout and not words and not ink_boxes
     regions: list[pymupdf.Rect] = []
     cells: list[pymupdf.Rect] = []
     for x, y, w, h, area in stats[1:]:
@@ -187,10 +224,11 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
         r = pymupdf.Rect(_rect_pt(x - 1, y - 1, w + 2, h + 2))
         if w >= 6 * S and h >= 5 * S:
             regions.append(r)
-        if w >= 14 * S and h >= 9 * S and h <= 160 * S:
+        sideways_cell = rotated_grid and page.rotation in (90, 270) and h >= 14 * S and 9 * S <= w <= 160 * S
+        if (w >= 14 * S and 9 * S <= h <= 160 * S) or sideways_cell:
             cells.append(r)
 
-    brackets = [list(pymupdf.Rect(b) * to_analysis) for b in bracket_checkboxes(page)] if words else []
+    brackets = bracket_checkboxes(page, to_analysis) if words else []
     if scan_layout:
         brackets.extend(_ink_brackets(checkbox_ink))
     brackets = [b for b in brackets if any(r.contains(pymupdf.Rect(b)) for r in regions)
@@ -204,7 +242,6 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
             fb.style["box"] = "bracket"
         out.append(fb)
 
-    ink_boxes = [pymupdf.Rect(_rect_pt(*box)) for box in _ink_words(text_ink)] if scan_layout else []
     for r in cells:
         inner = r + (2, 2, -2, -2)
         xi, yi = int(inner.x0 * S), int(inner.y0 * S)
@@ -276,20 +313,15 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
         for band in bands:
             out.extend(_label_fields(pno, band, ink_boxes, cells, checkbox_rects))
     out = dedupe(out)
+    to_page = ~to_analysis
     if scan_layout:
-        rows = _group_rows(out, lambda f: f.rect[1], lambda f: f.rect[1], 3.0)
-        out = [f for row in rows for f in sorted(row, key=lambda f: f.rect[0])]
+        def order_box(f):
+            return pymupdf.Rect(f.rect) * to_page if rotated_grid else f.rect
+        rows = _group_rows(out, lambda f: order_box(f)[1], lambda f: order_box(f)[1], 3.0)
+        out = [f for row in rows for f in sorted(row, key=lambda f: order_box(f)[0])]
     else:
         out.sort(key=lambda f: (round(f.rect[1] / 6), f.rect[0]))
-    blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
-    spans = [sp for block in blocks for line in block.get("lines", []) for sp in line["spans"] if sp["text"].strip()]
-    hidden_boxes = [pymupdf.Rect(s.bbox) for s in visibility if s.visibility != "visible"]
-    if to_analysis != pymupdf.Identity:
-        for span in spans:
-            span["bbox"] = list(pymupdf.Rect(span["bbox"]) * to_analysis)
-            span["origin"] = list(pymupdf.Point(span["origin"]) * to_analysis)
-        hidden_boxes = [r * to_analysis for r in hidden_boxes]
-    to_page = ~to_analysis
+    spans, hidden_boxes = _style_spans(page, visibility, to_analysis)
     for i, f in enumerate(out):
         f.id = f"p{pno + 1}-f{i + 1:02d}"
         if not f.label and f.kind == "gap" and words:
@@ -297,12 +329,7 @@ def detect_fields(doc: pymupdf.Document, pno: int) -> list[Field]:
         f.context = row_context(f, words)
         f.label = f.label or guess_label(f, words) or f.context
         f.style = {**infer_style(f, spans, hidden_boxes, gray, ink, lines), **f.style}
-        if to_analysis != pymupdf.Identity:
-            if "baseline_y" in f.style:
-                x = (f.rect[0] + f.rect[2]) / 2 if f.kind == "gap" else f.rect[0]
-                baseline = pymupdf.Point(x, f.style["baseline_y"]) * to_page
-                f.style["baseline_y"] = round(baseline.y, 2)
-            f.rect = [round(v, 2) for v in (pymupdf.Rect(f.rect) * to_page & pr)]
+        _field_to_page(f, page, to_page)
     return out
 
 
@@ -595,7 +622,7 @@ def label_in_cell(pno: int, cell: pymupdf.Rect, text_box: pymupdf.Rect, label: s
     return []
 
 
-def bracket_checkboxes(page: pymupdf.Page) -> list[list[float]]:
+def bracket_checkboxes(page: pymupdf.Page, to_analysis: pymupdf.Matrix = pymupdf.Identity) -> list[list[float]]:
     """'[ ]동의 [ ]미동의' — bracket pairs with only blanks between, common on Korean forms."""
     out = []
     raw = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
@@ -608,7 +635,8 @@ def bracket_checkboxes(page: pymupdf.Page) -> list[list[float]]:
                 for j in range(i + 1, min(i + 6, len(chars))):
                     cj = chars[j]["c"]
                     if cj in "]］":
-                        r0, r1 = pymupdf.Rect(c["bbox"]), pymupdf.Rect(chars[j]["bbox"])
+                        r0 = pymupdf.Rect(c["bbox"]) * to_analysis
+                        r1 = pymupdf.Rect(chars[j]["bbox"]) * to_analysis
                         if 0 < r1.x0 - r0.x1 <= 20:
                             out.append([round(r0.x0, 2), round(min(r0.y0, r1.y0), 2), round(r1.x1, 2), round(max(r0.y1, r1.y1), 2)])
                         break
@@ -981,30 +1009,37 @@ def font_class(name: str) -> str:
 # ------------------------------------------------------------------ preview
 def preview(doc: pymupdf.Document, pno: int, fields: list[Field], path: str, scale: float = 1.5) -> None:
     colors = {"cell": (0, 160, 0), "gap": (0, 120, 255), "underline": (200, 0, 200), "checkbox": (255, 120, 0)}
-    g = render_gray(doc[pno], scale)
+    page = doc[pno]
+    g = render_gray(page, scale)
     img = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
     for f in fields:
-        x0, y0, x1, y1 = [int(v * scale) for v in f.rect]
+        x0, y0, x1, y1 = [int(v * scale) for v in rect_to_displayed(page, f.rect)]
         c = colors.get(f.kind, (0, 0, 255))
         cv2.rectangle(img, (x0, y0), (x1, y1), c[::-1], 2)
         cv2.putText(img, f.id.split("-")[1], (x0 + 2, y0 + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, c[::-1], 1)
-    cv2.imwrite(path, img)
+    ok, buf = cv2.imencode(os.path.splitext(path)[1] or ".png", img)
+    if not ok:
+        raise OSError(f"could not encode field preview for {path}")
+    with open(path, "wb") as fh:
+        fh.write(buf)
 
 
 # ------------------------------------------------------------------ free placement
 def infer_style_at(doc: pymupdf.Document, pno: int, pt: pymupdf.Point, fid: str) -> Field:
-    """A free text field at a clicked point, styled like the printed text of that row."""
+    """A free field at an unrotated page point, styled like its displayed row."""
     page = doc[pno]
+    pt = pt * page.rotation_matrix
     gray = render_gray(page)
     ink = _ink(gray)
     faint = (gray < float(np.median(gray)) - 25).astype(np.uint8)
     hmask, vmask = line_masks(faint)
     lines = cv2.dilate(hmask | vmask, np.ones((3, 3), np.uint8))
-    spans = [sp for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"] for ln in b.get("lines", []) for sp in ln["spans"] if sp["text"].strip()]
-    hidden = [pymupdf.Rect(s.bbox) for s in text_spans(page) if s.visibility != "visible"]
+    spans, hidden = _style_spans(page, text_spans(page), page.rotation_matrix)
     f = Field(fid, pno + 1, "free", [round(pt.x, 2), round(pt.y - 7, 2), round(pt.x + 220, 2), round(pt.y + 7, 2)])
     f.style = infer_style(f, spans, hidden, gray, ink, lines)
     size = float(f.style.get("size_pt") or 10.0)
     f.style["baseline_y"] = round(pt.y + 0.35 * size, 2)  # the click marks the middle of the text
-    f.rect = [round(pt.x, 2), round(pt.y - 0.8 * size, 2), round(min(page.rect.width - 4, pt.x + 260), 2), round(pt.y + 0.5 * size, 2)]
+    box = pymupdf.Rect(pt.x, pt.y - 0.8 * size, pt.x + 260, pt.y + 0.5 * size) & page.rect
+    f.rect = [round(v, 2) for v in box]
+    _field_to_page(f, page, page.derotation_matrix)
     return f

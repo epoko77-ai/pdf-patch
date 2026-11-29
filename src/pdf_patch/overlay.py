@@ -5,6 +5,7 @@ save incrementally so the original revision stays inside the file.
 from __future__ import annotations
 
 import io
+import os
 import re
 import shutil
 
@@ -963,46 +964,37 @@ def _materialize_page_resources(page: pymupdf.Page) -> None:
             doc.xref_set_key(px, "Resources", f"{new_res} 0 R")
 
 
+def write_upright_text(page: pymupdf.Page, origin: pymupdf.Point, text: str, font: pymupdf.Font,
+                       size: float, *, scale_x: float = 1.0, color=None, render_mode: int = 0) -> None:
+    """Write display-horizontal text at an unrotated, crop-relative baseline origin."""
+    # TextWriter translates by the top crop margin in PDF's y-up space.
+    # Offset the unrotated pen so the effective translation is the bottom margin.
+    crop = page.cropbox
+    pen = origin + (0, crop.y0 - (page.mediabox.height - crop.y1))
+    transform = pymupdf.Matrix(scale_x, 1) * pymupdf.Matrix(page.rotation)
+    tw = pymupdf.TextWriter(page.rect)
+    tw.append(pen, text, font=font, fontsize=size)
+    _materialize_page_resources(page)
+    page.wrap_contents()
+    tw.write_text(page, color=color, render_mode=render_mode, morph=(pen, transform))
+
+
 def insert_hidden_text(page: pymupdf.Page, rect: pymupdf.Rect, text: str, *, render_mode: int = 3) -> None:
     """Insert `text` horizontally stretched to fill `rect` (unrotated page space), invisible by default."""
-    # TextWriter measures and writes with the same Font object (insert_text's CJK path does
-    # not: widths came out ~50% off) and keeps `cm` outside BT/ET as the spec requires.
-    # Non-ASCII text uses a fontTools subset of the CJK fallback (1.7 MB whole); we never call
-    # doc.subset_fonts() because it would rewrite the original document's fonts too.
     from .fonts import subset_font
 
-    _materialize_page_resources(page)
-    r = pymupdf.Rect(rect)
+    # Measure with the same font that TextWriter embeds, including for CJK subsets.
+    r = rect_to_displayed(page, rect)
     font = pymupdf.Font("helv") if all(ord(c) < 128 for c in text) else subset_font("korea", text)
-    if page.rotation:
-        r_disp = rect_to_displayed(page, r)
-        fs = max(r_disp.height * 0.85, 1.0)
-        natural = font.text_length(text, fontsize=fs) or 1.0
-        base = pymupdf.Point(r_disp.x0, r_disp.y1 - r_disp.height * 0.18)
-        tw = pymupdf.TextWriter(page.rect)
-        tw.append(base, text, font=font, fontsize=fs)
-        cb = page.cropbox_position
-        delta = (page.rect.height - page.rect.width) if page.rotation in (90, 270) else 0
-        t_crop = pymupdf.Matrix(1, 0, 0, 1, cb.x, cb.y + page.mediabox.y0 - delta)
-        sx = r_disp.width / natural
-        s_local = (
-            pymupdf.Matrix(1, 0, 0, 1, -base.x, -base.y)
-            * pymupdf.Matrix(sx, 0, 0, 1, base.x, base.y)
-        )
-        mat = (~tw.ictm) * s_local * page.derotation_matrix * (~page.transformation_matrix) * (~t_crop)
-        tw.write_text(page, render_mode=render_mode, matrix=mat)
-        return
     fs = max(r.height * 0.85, 1.0)
     natural = font.text_length(text, fontsize=fs) or 1.0
-    base = pymupdf.Point(r.x0, r.y1 - r.height * 0.18)
-    tw = pymupdf.TextWriter(page.rect)
-    tw.append(base, text, font=font, fontsize=fs)
-    tw.write_text(page, render_mode=render_mode, morph=(base, pymupdf.Matrix(r.width / natural, 1)))
+    origin = pymupdf.Point(r.x0, r.y1 - r.height * 0.18) * page.derotation_matrix
+    write_upright_text(page, origin, text, font, fs, scale_x=r.width / natural, render_mode=render_mode)
 
 
 def open_copy(src: str, dst: str) -> pymupdf.Document:
     """Copy src to dst and open dst for incremental editing (input is never modified)."""
-    if src == dst:
+    if os.path.abspath(src) == os.path.abspath(dst) or (os.path.exists(dst) and os.path.samefile(src, dst)):
         raise ValueError("refusing to edit the input file in place")
     shutil.copyfile(src, dst)
     return pymupdf.open(dst)

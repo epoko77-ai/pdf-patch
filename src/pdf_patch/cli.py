@@ -4,11 +4,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 import pymupdf
 
 from . import inspector
+
+
+def _configure_stdio() -> None:
+    """Use UTF-8 on Windows stdio so Korean text/JSON does not fail under cp949/cp1252."""
+    if not sys.platform.startswith("win"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -38,11 +51,11 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_region(args: argparse.Namespace) -> int:
-    doc = pymupdf.open(args.pdf)
-    page = doc[args.page - 1]
-    info = inspector.classify_region(doc, page, pymupdf.Rect(*args.rect))
     from dataclasses import asdict
 
+    with pymupdf.open(args.pdf) as doc:
+        page = doc[args.page - 1]
+        info = inspector.classify_region(doc, page, pymupdf.Rect(*args.rect))
     json.dump(asdict(info), sys.stdout, ensure_ascii=False, indent=1, default=str)
     print()
     return 0
@@ -51,18 +64,19 @@ def _cmd_region(args: argparse.Namespace) -> int:
 def _cmd_fields(args: argparse.Namespace) -> int:
     from . import fields as fl
 
-    doc = pymupdf.open(args.pdf)
-    pages = range(doc.page_count) if not args.page else [args.page - 1]
-    allf = []
-    for pno in pages:
-        fs = fl.detect_fields(doc, pno)
-        allf.extend(fs)
-        if args.preview:
-            out = args.preview if len(pages) == 1 else args.preview.replace(".png", f"-p{pno + 1}.png")
-            fl.preview(doc, pno, fs, out)
+    with pymupdf.open(args.pdf) as doc:
+        pages = range(doc.page_count) if not args.page else [args.page - 1]
+        allf = []
+        for pno in pages:
+            fs = fl.detect_fields(doc, pno)
+            allf.extend(fs)
+            if args.preview:
+                stem, ext = os.path.splitext(args.preview)
+                out = args.preview if len(pages) == 1 else f"{stem}-p{pno + 1}{ext or '.png'}"
+                fl.preview(doc, pno, fs, out)
     data = [f.to_dict() for f in allf]
     if args.output:
-        with open(args.output, "w") as fh:
+        with open(args.output, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1)
     else:
         for f in allf:
@@ -77,7 +91,7 @@ def _cmd_fill(args: argparse.Namespace) -> int:
 
     values: dict[str, str] = {}
     if args.values:
-        with open(args.values) as fh:
+        with open(args.values, encoding="utf-8-sig") as fh:
             values.update(json.load(fh))
     for kv in args.set or []:
         k, _, v = kv.partition("=")
@@ -99,7 +113,8 @@ def _cmd_fill(args: argparse.Namespace) -> int:
 def _cmd_ui(args: argparse.Namespace) -> int:
     from . import ui
 
-    out = args.output or args.pdf[:-4] + ".filled.pdf"
+    stem, ext = os.path.splitext(args.pdf)
+    out = args.output or (f"{stem}.filled.pdf" if ext.lower() == ".pdf" else f"{args.pdf}.filled.pdf")
     ui.serve(args.pdf, out, open_browser=not args.no_browser)
     return 0
 
@@ -117,6 +132,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     ap = argparse.ArgumentParser(prog="pdf-patch")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("inspect", help="survey PDF structure (scan / OCR layer / native text)")

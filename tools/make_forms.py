@@ -1,7 +1,8 @@
 """Synthetic blank application form ("장학금 신청서") with ground-truth fields.
 
 Variants: native (vector lines + embedded font, like HWP->PDF), scanned JPEG gray 300 dpi,
-scanned CCITT 200 dpi, scanned JPEG gray 300 dpi with an OCR text layer.
+scanned CCITT 200 dpi, scanned JPEG gray 300 dpi with an OCR text layer. Each is
+also generated with counter-rotated content and /Rotate 90, 180 and 270.
 
 usage: python tools/make_forms.py [outdir]
 """
@@ -11,35 +12,45 @@ from __future__ import annotations
 import io
 import json
 import os
+import struct
 import sys
 
 import numpy as np
 import pymupdf
 from PIL import Image, ImageFilter
 
+from pdf_patch.fonts import resolve, subset_font
 from pdf_patch.overlay import insert_hidden_text, new_stream_object, place_image
 
 A4 = (595.28, 841.89)
-HOME = os.path.expanduser("~/Library/Fonts")
-F_SANS = os.path.join(HOME, "NanumGothic.ttc")
-F_SERIF = os.path.join(HOME, "NanumMyeongjo.ttc")
+
+
+def _form_face(font_class: str) -> tuple[str, pymupdf.Font]:
+    path, _ = resolve("", font_class)
+    # Probe before measuring labels: the PDF and its ground truth must use the same face.
+    try:
+        subset_font(path, "신청")
+    except struct.error:  # Some AppleMyungjo bitmap strikes cannot be read by fontTools.
+        return "korea", pymupdf.Font("korea")
+    return path, pymupdf.Font(fontfile=path)
 
 
 def build_native() -> tuple[pymupdf.Document, list[dict]]:
+    sans_path, sans = _form_face("sans")
+    serif_path, serif = _form_face("serif")
     doc = pymupdf.open()
     page = doc.new_page(width=A4[0], height=A4[1])
-    page.insert_font(fontname="ser", fontfile=F_SERIF)
-    page.insert_font(fontname="san", fontfile=F_SANS)
     fields: list[dict] = []
+    labels = []
 
     def text(x, y, s, fs=10.5, font="ser"):
-        page.insert_text((x, y), s, fontname=font, fontsize=fs)
+        labels.append((x, y, s, fs, font))
 
-    def width(s, fs=10.5, font=F_SERIF):
-        return pymupdf.Font(fontfile=font).text_length(s, fontsize=fs)
+    def width(s, fs=10.5, font=serif):
+        return font.text_length(s, fontsize=fs)
 
     title = "2026년도 ○○장학금 신청서"
-    text((A4[0] - width(title, 18, F_SANS)) / 2, 90, title, 18, "san")
+    text((A4[0] - width(title, 18, sans)) / 2, 90, title, 18, "san")
 
     x0, x1 = 60.0, 535.0
     cols4 = [x0, 140.0, 300.0, 380.0, x1]
@@ -104,8 +115,12 @@ def build_native() -> tuple[pymupdf.Document, list[dict]]:
     text(ux0 + 126, y, "(서명 또는 인)")
     y += 60
     s = "○○장학재단 이사장 귀하"
-    text((A4[0] - width(s, 13, F_SANS)) / 2, y, s, 13, "san")
-    doc.subset_fonts()
+    text((A4[0] - width(s, 13, sans)) / 2, y, s, 13, "san")
+    for name, path in (("ser", serif_path), ("san", sans_path)):
+        chars = "".join(s for _, _, s, _, face in labels if face == name)
+        page.insert_font(fontname=name, fontbuffer=subset_font(path, chars).buffer)
+    for x, y, s, fs, face in labels:
+        page.insert_text((x, y), s, fontname=face, fontsize=fs)
     for i, f in enumerate(fields):
         f["id"] = f"p1-f{i + 1:02d}"
         f["page"] = 1
@@ -169,20 +184,39 @@ def build_scanned(native: pymupdf.Document, fields: list[dict], *, dpi: int, enc
     return doc, truth
 
 
-def main() -> None:
-    out = sys.argv[1] if len(sys.argv) > 1 else "corpus/forms"
+def rotated_form(src: pymupdf.Document, fields: list[dict], rotation: int) -> tuple[pymupdf.Document, list[dict]]:
+    """Keep the displayed form upright and store the truth in unrotated crop coordinates."""
+    doc = pymupdf.open()
+    w, h = src[0].rect.br
+    if rotation in (90, 270):
+        w, h = h, w
+    page = doc.new_page(width=w, height=h)
+    page.show_pdf_page(page.rect, src, 0, rotate=rotation)
+    page.set_rotation(rotation)
+    truth = [{**f, "rect": [round(v, 2) for v in pymupdf.Rect(f["rect"]) * page.derotation_matrix]} for f in fields]
+    return doc, truth
+
+
+def main(out: str | None = None) -> None:
+    if out is None:
+        out = sys.argv[1] if len(sys.argv) > 1 else "corpus/forms"
     os.makedirs(out, exist_ok=True)
     native, fields = build_native()
     variants = {"form01-native": (native, fields)}
     variants["form02-scan-jpeg300"] = build_scanned(native, fields, dpi=300, enc="jpeg", ocr=False, seed=7)
     variants["form03-scan-ccitt200"] = build_scanned(native, fields, dpi=200, enc="ccitt", ocr=False, seed=8)
     variants["form04-scan-jpeg300-ocr"] = build_scanned(native, fields, dpi=300, enc="jpeg", ocr=True, seed=9)
+    for vid, (src, truth) in list(variants.items()):
+        form, kind = vid.split("-", 1)
+        for rotation in (90, 180, 270):
+            variants[f"{form}-rot{rotation}-{kind}"] = rotated_form(src, truth, rotation)
     for vid, (doc, truth) in variants.items():
         doc.set_metadata({"producer": "pdf-patch synthetic form", "creator": vid})
         doc.save(os.path.join(out, f"{vid}.pdf"), garbage=3, deflate=True)
-        with open(os.path.join(out, f"{vid}.fields.json"), "w") as f:
+        with open(os.path.join(out, f"{vid}.fields.json"), "w", encoding="utf-8") as f:
             json.dump(truth, f, ensure_ascii=False, indent=1)
         print("wrote", vid, len(truth), "fields")
+        doc.close()
 
 
 if __name__ == "__main__":

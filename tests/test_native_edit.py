@@ -11,11 +11,11 @@ import pytest
 from fontTools.ttLib import TTFont
 
 from pdf_patch.cli import main
+from pdf_patch.fonts import subset_font
 from pdf_patch.native_edit import edit_text
 from pdf_patch.overlay import new_stream_object
 
 ROOT = Path(__file__).resolve().parents[1]
-FORM = ROOT / "corpus/forms/form01-native.pdf"
 
 
 def _word(page, word):
@@ -60,13 +60,14 @@ def _check(src, dst, rect, old, new, number=0):
     ("2026년", "2062년", "reuse"), ("2026년", "2025년", "installed"),
     ("생년월일", "신청금액", "reuse"), ("생년월일", "홍길동", "installed"),
 ])
-def test_subset_nanum(tmp_path, old, new, strategy):
+def test_subset_form(forms_dir, tmp_path, old, new, strategy):
+    form = forms_dir / "form01-native.pdf"
     dst = tmp_path / "result.pdf"
-    with pdf.open(FORM) as doc:
+    with pdf.open(form) as doc:
         rect = _word(doc[0], old)
-    report = edit_text(str(FORM), str(dst), 1, rect, new)
+    report = edit_text(str(form), str(dst), 1, rect, new)
     assert report["strategy"] == strategy
-    _check(FORM, dst, rect, old, new)
+    _check(form, dst, rect, old, new)
     with pdf.open(dst) as doc:
         assert old not in doc.get_xml_metadata() and new not in doc.get_xml_metadata()
         if strategy == "installed":
@@ -256,20 +257,34 @@ def test_hancom_type3_charproc_paint_is_removed(tmp_path):
         np.testing.assert_array_equal(_render(pg, 3), erased)
 
 
-def test_nonidentity_cid_to_gid(tmp_path):
+def _digit_font(page):
+    """Use a TrueType descendant for CIDToGIDMap, even on hosts with only CFF form fonts."""
+    for xref, ext, _, _, name, encoding in page.get_fonts():
+        if name == "san" and ext == "ttf" and encoding == "Identity-H":
+            return xref, name, pdf.Font(fontbuffer=page.parent.extract_font(xref)[3])
+    font = subset_font("korea", "026년도")
+    return page.insert_font(fontname="Digits", fontbuffer=font.buffer), "Digits", font
+
+
+def test_nonidentity_cid_to_gid(forms_dir, tmp_path):
+    form = forms_dir / "form01-native.pdf"
     src, dst = tmp_path / "cid.pdf", tmp_path / "cid-edited.pdf"
     # Two CIDs exchange glyphs. Both the visible outline and extraction require
     # reversing ToUnicode; encoding the trace GID directly would swap 0 and 2.
-    with pdf.open(FORM) as doc:
+    with pdf.open(form) as doc:
         pg = doc[0]
-        font = next(f[0] for f in pg.get_fonts() if f[4] == "san")
+        font, name, face = _digit_font(pg)
+        if name != "san":
+            pg.insert_text((70, 550), "2026년도", fontname=name, fontsize=18)
+        zero, two = (face.has_glyph(ord(c)) for c in "02")
         descendant = int(doc.xref_get_key(font, "DescendantFonts")[1][1:].split()[0])
-        mapping = np.arange(32768, dtype=">u2")
-        mapping[17], mapping[19] = 19, 17
+        mapping = np.arange(face.glyph_count, dtype=">u2")
+        mapping[zero], mapping[two] = two, zero
         gid_map = new_stream_object(doc, "<<>>", mapping.tobytes(), compress=True)
         doc.xref_set_key(descendant, "CIDToGIDMap", f"{gid_map} 0 R")
         cmap = int(doc.xref_get_key(font, "ToUnicode")[1].split()[0])
-        data = doc.xref_stream(cmap).replace(b"endcmap", b"2 beginbfchar\n<0011><0032>\n<0013><0030>\nendbfchar\nendcmap")
+        swap = f"2 beginbfchar\n<{zero:04x}><0032>\n<{two:04x}><0030>\nendbfchar\nendcmap"
+        data = doc.xref_stream(cmap).replace(b"endcmap", swap.encode("ascii"))
         doc.update_stream(cmap, data)
         doc.save(src)
     with pdf.open(src) as doc:
@@ -279,24 +294,25 @@ def test_nonidentity_cid_to_gid(tmp_path):
     _check(src, dst, rect, "0206년도", "2020년도")
 
 
-def test_cli_and_failed_edits_preserve_existing_output(tmp_path, capsys):
+def test_cli_and_failed_edits_preserve_existing_output(forms_dir, tmp_path, capsys):
+    form = forms_dir / "form01-native.pdf"
     dst = tmp_path / "out.pdf"
-    with pdf.open(FORM) as doc:
+    with pdf.open(form) as doc:
         rect = _word(doc[0], "2026년")
-    args = ["edit", str(FORM), "--page", "1", "--rect", *map(str, rect), "--text", "2025년", "-o", str(dst)]
+    args = ["edit", str(form), "--page", "1", "--rect", *map(str, rect), "--text", "2025년", "-o", str(dst)]
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["strategy"] == "installed"
     saved = dst.read_bytes()
     for page, box in [(0, rect), (2, rect), (1, (0, 0, 10, 10))]:
         with pytest.raises(ValueError):
-            edit_text(str(FORM), str(dst), page, box, "123")
+            edit_text(str(form), str(dst), page, box, "123")
         assert dst.read_bytes() == saved
     with pytest.raises(ValueError):
-        edit_text(str(FORM), str(FORM), 1, rect, "123")
+        edit_text(str(form), str(form), 1, rect, "123")
 
 
-def test_reedit_two_subsets_of_same_face(tmp_path):
-    src = FORM
+def test_reedit_two_subsets_of_same_face(forms_dir, tmp_path):
+    src = forms_dir / "form01-native.pdf"
     for i, (old, new, strategy) in enumerate([
         ("생년월일", "홍길동", "installed"), ("신청금액", "김철수", "installed"),
         ("홍길동", "동길홍", "reuse"), ("김철수", "최수진", "installed"),
@@ -309,24 +325,26 @@ def test_reedit_two_subsets_of_same_face(tmp_path):
         src = dst
 
 
-def test_variable_length_encoding(tmp_path):
+def test_variable_length_encoding(forms_dir, tmp_path):
+    form = forms_dir / "form01-native.pdf"
     src, dst = tmp_path / "variable.pdf", tmp_path / "edited.pdf"
-    with pdf.open(FORM) as doc:
+    with pdf.open(form) as doc:
         pg = doc[0]
-        font = next(f[0] for f in pg.get_fonts() if f[4] == "san")
+        font, name, face = _digit_font(pg)
+        two, zero, six = (face.has_glyph(ord(c)) for c in "206")
         base = (b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap "
                 b"/CIDSystemInfo <</Registry(Adobe)/Ordering(Identity)/Supplement 0>> def "
                 b"2 begincodespacerange <00><7f> <8100><81ff> endcodespacerange ")
         end = b" endcmap CMapName currentdict /CMap defineresource pop end end"
+        cid_map = f"3 begincidchar <41> {two} <8101> {zero} <8102> {six} endcidchar".encode("ascii")
         for key, mapping in [
-            ("Encoding", b"/CMapName /Mixed def /CMapType 1 def "
-                         b"3 begincidchar <41> 19 <8101> 17 <8102> 23 endcidchar"),
+            ("Encoding", b"/CMapName /Mixed def /CMapType 1 def " + cid_map),
             ("ToUnicode", b"/CMapName /Unicode def /CMapType 2 def "
                           b"3 beginbfchar <41><0032> <8101><0030> <8102><0036> endbfchar"),
         ]:
             ref = new_stream_object(doc, "<<>>", base + mapping + end)
             doc.xref_set_key(font, key, f"{ref} 0 R")
-        pg.set_contents(new_stream_object(doc, "<<>>", b"BT /san 18 Tf 100 742 Td <418101418102> Tj ET"))
+        pg.set_contents(new_stream_object(doc, "<<>>", f"BT /{name} 18 Tf 100 742 Td <418101418102> Tj ET".encode("ascii")))
         doc.save(src)
     with pdf.open(src) as doc:
         rect = _word(doc[0], "2026")

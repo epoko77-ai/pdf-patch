@@ -229,54 +229,54 @@ def digit_coverage(doc: pymupdf.Document, font_xref: int) -> dict:
 
 
 def survey(path: str, max_pages: int = 300) -> dict:
-    doc = pymupdf.open(path)
-    out: dict = {
-        "file": path,
-        "pages": doc.page_count,
-        "format": doc.metadata.get("format") if doc.metadata else None,
-        "encrypted": bool(doc.is_encrypted),
-        "needs_pass": bool(doc.needs_pass),
-        "repaired": bool(getattr(doc, "is_repaired", False)),
-        "producer": (doc.metadata or {}).get("producer", ""),
-        "creator": (doc.metadata or {}).get("creator", ""),
-        "sigflags": doc.get_sigflags() if hasattr(doc, "get_sigflags") else None,
-        "page_list": [],
-    }
-    if doc.needs_pass:
+    with pymupdf.open(path) as doc:
+        out: dict = {
+            "file": path,
+            "pages": doc.page_count,
+            "format": doc.metadata.get("format") if doc.metadata else None,
+            "encrypted": bool(doc.is_encrypted),
+            "needs_pass": bool(doc.needs_pass),
+            "repaired": bool(getattr(doc, "is_repaired", False)),
+            "producer": (doc.metadata or {}).get("producer", ""),
+            "creator": (doc.metadata or {}).get("creator", ""),
+            "sigflags": doc.get_sigflags() if hasattr(doc, "get_sigflags") else None,
+            "page_list": [],
+        }
+        if doc.needs_pass:
+            return out
+        fonts_seen: dict[int, dict] = {}
+        for pno in range(min(doc.page_count, max_pages)):
+            page = doc[pno]
+            bboxlog = page.get_bboxlog()
+            plc = placements(page)
+            metas = [image_meta(doc, page, p) for p in plc]
+            spans = text_spans(page, bboxlog)
+            vis_chars = sum(len(s.text.strip()) for s in spans if s.visibility == "visible")
+            hid_chars = sum(len(s.text.strip()) for s in spans if s.visibility != "visible")
+            hid_kinds = sorted({s.visibility for s in spans if s.visibility != "visible"})
+            prect = page_box(page)
+            big = [m for m in metas if m.page_coverage >= 0.5]
+            coverage = _coverage_union([pymupdf.Rect(m.bbox) for m in metas], prect)
+            kind = page_kind(vis_chars, hid_chars, coverage, len(big), any(m.imagemask or m.smask for m in big) or len(big) >= 2)
+            if vis_chars:
+                for f in page.get_fonts(full=True):
+                    if f[0] not in fonts_seen and len(fonts_seen) < 30:
+                        fonts_seen[f[0]] = {"basefont": f[3], "type": f[2], "encoding": f[5], **digit_coverage(doc, f[0])}
+            out["page_list"].append({
+                "page": pno,
+                "rotation": page.rotation,
+                "size_pt": (round(page_box(page).width, 1), round(page_box(page).height, 1)),
+                "kind": kind,
+                "image_coverage": round(coverage, 3),
+                "n_images": len(metas),
+                "images": [asdict(m) for m in metas[:12]],
+                "visible_chars": vis_chars,
+                "hidden_chars": hid_chars,
+                "hidden_kinds": hid_kinds,
+                "n_paths": sum(1 for t, _ in bboxlog if t in ("fill-path", "stroke-path")),
+            })
+        out["fonts"] = list(fonts_seen.values())
         return out
-    fonts_seen: dict[int, dict] = {}
-    for pno in range(min(doc.page_count, max_pages)):
-        page = doc[pno]
-        bboxlog = page.get_bboxlog()
-        plc = placements(page)
-        metas = [image_meta(doc, page, p) for p in plc]
-        spans = text_spans(page, bboxlog)
-        vis_chars = sum(len(s.text.strip()) for s in spans if s.visibility == "visible")
-        hid_chars = sum(len(s.text.strip()) for s in spans if s.visibility != "visible")
-        hid_kinds = sorted({s.visibility for s in spans if s.visibility != "visible"})
-        prect = page_box(page)
-        big = [m for m in metas if m.page_coverage >= 0.5]
-        coverage = _coverage_union([pymupdf.Rect(m.bbox) for m in metas], prect)
-        kind = page_kind(vis_chars, hid_chars, coverage, len(big), any(m.imagemask or m.smask for m in big) or len(big) >= 2)
-        if vis_chars:
-            for f in page.get_fonts(full=True):
-                if f[0] not in fonts_seen and len(fonts_seen) < 30:
-                    fonts_seen[f[0]] = {"basefont": f[3], "type": f[2], "encoding": f[5], **digit_coverage(doc, f[0])}
-        out["page_list"].append({
-            "page": pno,
-            "rotation": page.rotation,
-            "size_pt": (round(page_box(page).width, 1), round(page_box(page).height, 1)),
-            "kind": kind,
-            "image_coverage": round(coverage, 3),
-            "n_images": len(metas),
-            "images": [asdict(m) for m in metas[:12]],
-            "visible_chars": vis_chars,
-            "hidden_chars": hid_chars,
-            "hidden_kinds": hid_kinds,
-            "n_paths": sum(1 for t, _ in bboxlog if t in ("fill-path", "stroke-path")),
-        })
-    out["fonts"] = list(fonts_seen.values())
-    return out
 
 
 def summarize(s: dict) -> dict:

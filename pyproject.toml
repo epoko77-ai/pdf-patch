@@ -1,7 +1,7 @@
 [project]
 name = "pdf-patch"
 version = "0.0.1"
-description = "Local-first tool to edit small regions (numbers, dates, short words) of scanned PDFs"
+description = "Local-first tool to fill and correct scanned and born-digital PDFs"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 requires-python = ">=3.11"
@@ -20,9 +20,21 @@ dev = ["pypdfium2>=4.30", "pytest>=8"]
 pdf-patch = "pdf_patch.cli:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pdf_patch"]
-artifacts = ["src/pdf_patch/ui.html"]
+artifacts = [
+  "src/pdf_patch/ui.html",
+  "src/pdf_patch/assets/fonts/**",
+]
+
+[tool.hatch.build.targets.sdist]
+artifacts = [
+  "src/pdf_patch/ui.html",
+  "src/pdf_patch/assets/fonts/**",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

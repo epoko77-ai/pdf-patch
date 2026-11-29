@@ -28,11 +28,11 @@ SCALE = 2.0
 class Session:
     def __init__(self, src: str, out: str):
         self.src, self.out = src, out
-        doc = pymupdf.open(src)
-        self.pages = doc.page_count
-        self.sizes = [(doc[i].rect.width, doc[i].rect.height) for i in range(doc.page_count)]
-        self.fields: list[Field] = [f for p in range(doc.page_count) for f in detect_fields(doc, p)]
-        doc.close()
+        with pymupdf.open(src) as doc:
+            self.pages = doc.page_count
+            self.sizes = [(p.rect.width, p.rect.height) for p in doc]
+            self.rotations = [p.rotation_matrix for p in doc]
+            self.fields: list[Field] = [f for p in range(doc.page_count) for f in detect_fields(doc, p)]
         self.values: dict[str, str] = {}
         self.erase: set[str] = set()  # fields whose existing ink is cleared before writing
         self.tmpdir = tempfile.mkdtemp(prefix="pdfpatch-")
@@ -41,9 +41,12 @@ class Session:
         self.lock = threading.Lock()
         self.report: list[dict] = []
 
+    def _ui_field(self, f: Field) -> dict:
+        return {**f.to_dict(), "display_rect": list(pymupdf.Rect(f.rect) * self.rotations[f.page - 1])}
+
     def info(self) -> dict:
         return {"pages": self.pages, "sizes": self.sizes, "version": self.version, "out": self.out,
-                "fields": [f.to_dict() for f in self.fields], "values": self.values, "erase": sorted(self.erase)}
+                "fields": [self._ui_field(f) for f in self.fields], "values": self.values, "erase": sorted(self.erase)}
 
     def set_value(self, fid: str, value: str, erase: bool = False) -> dict:
         with self.lock:
@@ -60,11 +63,11 @@ class Session:
 
     def add_free(self, page: int, x: float, y: float) -> dict:
         with self.lock:
-            doc = pymupdf.open(self.src)
-            f = infer_style_at(doc, page - 1, pymupdf.Point(x, y), f"p{page}-u{len(self.fields) + 1:02d}")
-            doc.close()
+            with pymupdf.open(self.src) as doc:
+                pt = pymupdf.Point(x, y) * doc[page - 1].derotation_matrix
+                f = infer_style_at(doc, page - 1, pt, f"p{page}-u{len(self.fields) + 1:02d}")
             self.fields.append(f)
-            return f.to_dict()
+            return self._ui_field(f)
 
     def _apply(self) -> None:
         self.version += 1
@@ -74,23 +77,23 @@ class Session:
         dst = os.path.join(self.tmpdir, f"preview-{self.version}.pdf")
         self.report = filler.fill(self.src, dst, dict(self.values), fields=self.fields, erase=set(self.erase) & set(self.values))
         old, self.preview = self.preview, dst
-        if old != self.src and os.path.exists(old):
-            os.remove(old)
+        if old != self.src:
+            try:
+                os.remove(old)
+            except OSError:
+                pass  # A locked preview can be cleaned up with the session directory.
 
     def render(self, page: int) -> bytes:
-        with self.lock:
-            doc = pymupdf.open(self.preview)
+        with self.lock, pymupdf.open(self.preview) as doc:
             pix = doc[page - 1].get_pixmap(matrix=pymupdf.Matrix(SCALE, SCALE), alpha=False)
-            data = pix.tobytes("png")
-            doc.close()
-            return data
+            return pix.tobytes("png")
 
     def save(self) -> str:
         with self.lock:
             if self.preview == self.src:
                 raise ValueError("nothing filled yet")
             shutil.copyfile(self.preview, self.out)
-            with open(self.out + ".pdfpatch.json", "w") as fh:  # local edit recipe (undo / replay)
+            with open(self.out + ".pdfpatch.json", "w", encoding="utf-8") as fh:  # local edit recipe (undo / replay)
                 json.dump({"source": os.path.abspath(self.src), "values": self.values, "erase": sorted(self.erase),
                            "fields": [f.to_dict() for f in self.fields if f.id in self.values]}, fh, ensure_ascii=False, indent=1)
             return self.out
@@ -161,15 +164,15 @@ def make_handler(session: Session, token: str, port: int):
 def serve(src: str, out: str, open_browser: bool = True) -> None:
     session = Session(src, out)
     token = secrets.token_urlsafe(16)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: None)  # placeholder to get a port
-    port = httpd.server_address[1]
-    httpd.RequestHandlerClass = make_handler(session, token, port)
-    url = f"http://127.0.0.1:{port}/?t={token}"
-    print(f"pdf-patch UI: {url}\n  {len(session.fields)} fields detected; output -> {out}\n  Ctrl+C to stop")
-    if open_browser:
-        webbrowser.open(url)
     try:
-        httpd.serve_forever()
+        with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: None) as httpd:
+            port = httpd.server_address[1]
+            httpd.RequestHandlerClass = make_handler(session, token, port)
+            url = f"http://127.0.0.1:{port}/?t={token}"
+            print(f"pdf-patch UI: {url}\n  {len(session.fields)} fields detected; output -> {out}\n  Ctrl+C to stop")
+            if open_browser:
+                threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+            httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:

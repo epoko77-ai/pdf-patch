@@ -56,11 +56,12 @@ function pct(v, total) { return (100 * v / total) + "%"; }
 
 function placeField(f) {
   const [w, h] = info.sizes[f.page - 1];
+  const [left, top, right, bottom] = f.display_rect;
   const el = document.createElement("div");
   el.className = `f ${f.kind}` + (info.values[f.id] ? " filled" : "");
   el.dataset.id = f.id;
   el.title = `${f.label || f.id} (${f.kind})`;
-  Object.assign(el.style, { left: pct(f.rect[0], w), top: pct(f.rect[1], h), width: pct(f.rect[2] - f.rect[0], w), height: pct(f.rect[3] - f.rect[1], h) });
+  Object.assign(el.style, { left: pct(left, w), top: pct(top, h), width: pct(right - left, w), height: pct(bottom - top, h) });
   el.addEventListener("click", (e) => { e.stopPropagation(); f.kind === "checkbox" ? toggle(f) : edit(f); });
   pageEl(f.page).appendChild(el);
 }
@@ -104,6 +105,7 @@ function toggle(f) { setValue(f, info.values[f.id] ? "" : "v"); }
 function edit(f) {
   closeEditor();
   const [w, h] = info.sizes[f.page - 1];
+  const [left, , right, bottom] = f.display_rect;
   const page = pageEl(f.page);
   const box = document.createElement("div");
   box.className = "editor";
@@ -118,7 +120,7 @@ function edit(f) {
   lab.append(chk, " 기존 글자 지우고 쓰기");
   lab.title = "스캔본에서 칸 안의 기존 글자(본인 기재, 작성 예시)를 지운 뒤 씁니다. 값을 비우면 지우기만 합니다.";
   box.append(inp, lab);
-  Object.assign(box.style, { left: pct(f.rect[0], w), top: `calc(${pct(f.rect[3], h)} + 2px)`, minWidth: `max(260px, ${pct(f.rect[2] - f.rect[0], w)})` });
+  Object.assign(box.style, { left: pct(left, w), top: `calc(${pct(bottom, h)} + 2px)`, minWidth: `max(260px, ${pct(right - left, w)})` });
   inp.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { const v = inp.value, er = chk.checked; closeEditor(); setValue(f, v, er); }
     if (e.key === "Escape") closeEditor();

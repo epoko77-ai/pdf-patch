@@ -8,15 +8,22 @@ from functools import lru_cache
 
 # font name hints -> candidate files, most faithful first (Windows names, Hancom, macOS, OFL)
 SERIF_FILES = ["batang.ttc", "HANBatang.ttf", "HBATANG.TTF", "H2MJRE.TTF", "HMKMMAG.TTF",
-               "NanumMyeongjo.ttc", "NanumMyeongjo.ttf", "NotoSerifKR-Regular.otf", "DD5-NotoSerifKR-Regular.ttf",
+               "NanumMyeongjo.ttc", "NanumMyeongjo.ttf", "NanumMyeongjo-Regular.ttf",
+               "NotoSerifKR-Regular.otf", "NotoSerifKR-Regular.ttf", "DD5-NotoSerifKR-Regular.ttf",
                "AppleMyungjo.ttf"]
 SANS_FILES = ["malgun.ttf", "gulim.ttc", "HANDotum.ttf", "HDOTUM.TTF", "H2GTRM.TTF",
-              "NanumGothic.ttc", "NanumGothic.ttf", "NotoSansKR-Regular.otf", "AppleSDGothicNeo.ttc", "AppleGothic.ttf"]
+              "NanumGothic.ttc", "NanumGothic.ttf", "NanumGothic-Regular.ttf",
+              "NotoSansKR-Regular.otf", "NotoSansKR-Regular.ttf", "AppleSDGothicNeo.ttc", "AppleGothic.ttf"]
 NAME_FILES = {
-    "batang": ["batang.ttc"], "바탕": ["batang.ttc"], "haansoft batang": ["HANBatang.ttf", "batang.ttc"],
-    "함초롬바탕": ["HANBatang.ttf"], "hcr batang": ["HANBatang.ttf"], "휴먼명조": ["HMKMMAG.TTF"],
+    "batang": ["batang.ttc"], "바탕": ["batang.ttc"], "gungsuh": ["batang.ttc"], "궁서": ["batang.ttc"],
+    "haansoft batang": ["HANBatang.ttf", "batang.ttc"], "함초롬바탕": ["HANBatang.ttf"], "hcr batang": ["HANBatang.ttf"],
+    "휴먼명조": ["HMKMMAG.TTF"],
     "dotum": ["gulim.ttc"], "돋움": ["gulim.ttc"], "gulim": ["gulim.ttc"], "굴림": ["gulim.ttc"],
-    "malgun": ["malgun.ttf"], "맑은": ["malgun.ttf"], "함초롬돋움": ["HANDotum.ttf"], "hcrdotum": ["HANDotum.ttf"],
+    "malgun": ["malgun.ttf"], "맑은": ["malgun.ttf"],
+    "haansoft dotum": ["HANDotum.ttf", "gulim.ttc"], "함초롬돋움": ["HANDotum.ttf"],
+    "hcrdotum": ["HANDotum.ttf"], "hcr dotum": ["HANDotum.ttf"],
+    "나눔명조": ["NanumMyeongjo.ttc", "NanumMyeongjo.ttf", "NanumMyeongjo-Regular.ttf"],
+    "나눔고딕": ["NanumGothic.ttc", "NanumGothic.ttf", "NanumGothic-Regular.ttf"],
 }
 
 
@@ -24,12 +31,25 @@ def font_dirs() -> list[str]:
     here = os.path.join(os.path.dirname(__file__), "assets", "fonts")
     home = os.path.expanduser("~")
     if sys.platform == "darwin":
-        sysd = ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", f"{home}/Library/Fonts"]
+        sysd = [
+            "/System/Library/Fonts",
+            "/System/Library/Fonts/Supplemental",
+            "/Library/Fonts",
+            os.path.join(home, "Library", "Fonts"),
+        ]
     elif sys.platform.startswith("win"):
-        windir = os.environ.get("WINDIR", r"C:\Windows")
-        sysd = [os.path.join(windir, "Fonts"), os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts")]
+        windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
+        sysd = [os.path.join(windir, "Fonts")]
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            sysd.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
     else:
-        sysd = ["/usr/share/fonts", "/usr/local/share/fonts", f"{home}/.local/share/fonts", f"{home}/.fonts"]
+        sysd = [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            os.path.join(home, ".local", "share", "fonts"),
+            os.path.join(home, ".fonts"),
+        ]
     return [here, *sysd]
 
 
@@ -104,18 +124,18 @@ def subset_font(source: str, text: str):
             data = fh.read()
     else:
         data = pymupdf.Font(source).buffer
-    tt = ttLib.TTFont(io.BytesIO(data), fontNumber=0, lazy=False)
-    opts = subset.Options()
-    opts.layout_features = []
-    opts.hinting = False
-    opts.notdef_outline = True
-    opts.name_IDs = ["*"]
-    opts.name_languages = ["*"]
-    sub = subset.Subsetter(opts)
-    sub.populate(unicodes=[ord(c) for c in chars])
-    sub.subset(tt)
-    buf = io.BytesIO()
-    tt.save(buf)
+    with ttLib.TTFont(io.BytesIO(data), fontNumber=0, lazy=False) as tt:
+        opts = subset.Options()
+        opts.layout_features = []
+        opts.hinting = False
+        opts.notdef_outline = True
+        opts.name_IDs = ["*"]
+        opts.name_languages = ["*"]
+        sub = subset.Subsetter(opts)
+        sub.populate(unicodes=[ord(c) for c in chars])
+        sub.subset(tt)
+        buf = io.BytesIO()
+        tt.save(buf)
     font = pymupdf.Font(fontbuffer=buf.getvalue())
     _SUBSETS[key] = font
     return font

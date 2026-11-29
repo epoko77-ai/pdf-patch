@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+import os
 import zlib
 
 import numpy as np
@@ -90,9 +91,9 @@ def match_values(fields: list[Field], values: dict[str, str]) -> list[tuple[Fiel
 
 
 # ------------------------------------------------------------------ layout
-def layout(f: Field, text: str, font: pymupdf.Font) -> tuple[float, pymupdf.Point]:
-    """Font size and baseline origin (page space) for `text` inside field `f`."""
-    r = pymupdf.Rect(f.rect)
+def layout(f: Field, text: str, font: pymupdf.Font, *, page: pymupdf.Page | None = None) -> tuple[float, pymupdf.Point]:
+    """Return size and displayed baseline origin. Raster callers already supply a displayed field."""
+    r = rect_to_displayed(page, f.rect) if page is not None else pymupdf.Rect(f.rect)
     st = f.style
     size = float(st.get("size_pt") or 10.0)
     if f.kind in ("cell", "underline") and r.height > 4:  # gaps are only as tall as the text
@@ -104,6 +105,11 @@ def layout(f: Field, text: str, font: pymupdf.Font) -> tuple[float, pymupdf.Poin
         size = max(size * avail / width, size * 0.6)
         width = font.text_length(text, fontsize=size)
     by = st.get("baseline_y")
+    if "baseline_offset" in st:
+        by = r.y0 + st["baseline_offset"]
+    elif by is not None and page is not None and page.rotation:
+        # Older recipes have only an unrotated y, insufficient for a vertical baseline.
+        by = (pymupdf.Point(0, by) * page.rotation_matrix).y if page.rotation == 180 else None
     if by is None or not (r.y0 + 0.4 * size <= by <= r.y1 + 1):
         by = r.y0 + (r.height + 0.72 * size) / 2  # vertically centred cap height
     if f.kind == "gap":
@@ -122,21 +128,26 @@ def _color(st: dict) -> tuple[float, float, float]:
 
 # ------------------------------------------------------------------ native
 def write_vector(page: pymupdf.Page, f: Field, text: str, font_file: str) -> dict:
-    font = fonts.subset_font(font_file, text) if text.strip() else pymupdf.Font(fontfile=font_file)
+    crop = page.cropbox
     if f.kind == "checkbox":
         if text.strip().lower() not in CHECK_VALUES:
             return {"skipped": "unchecked"}
-        r = pymupdf.Rect(f.rect)
+        r = rect_to_displayed(page, f.rect)
         if f.style.get("box") == "bracket":  # "[ ]": mark only between the brackets
             r = r + (0.3 * r.width, 0.1 * r.height, -0.25 * r.width, -0.1 * r.height)
         pts = [(r.x0 + 0.2 * r.width, r.y0 + 0.5 * r.height), (r.x0 + 0.42 * r.width, r.y1 - 0.18 * r.height),
                (r.x1 - 0.12 * r.width, r.y0 + 0.12 * r.height)]
+        # Shape uses page.transformation_matrix, which omits the crop offset on rotated pages.
+        if page.rotation:
+            to_pdf = pymupdf.Matrix(1, 0, 0, -1, crop.x0, page.mediabox.y1 - crop.y0)
+            to_shape = page.derotation_matrix * to_pdf * page.transformation_matrix
+            pts = [pymupdf.Point(pt) * to_shape for pt in pts]
         page.draw_polyline(pts, color=(0, 0, 0), width=max(0.8, r.height * 0.12))
         return {"mode": "vector-check"}
-    size, origin = layout(f, text, font)
-    tw = pymupdf.TextWriter(page.rect)
-    tw.append(origin, text, font=font, fontsize=size)
-    tw.write_text(page, color=_color(f.style))
+    font = fonts.subset_font(font_file, text)
+    size, displayed = layout(f, text, font, page=page)
+    origin = displayed * page.derotation_matrix
+    overlay.write_upright_text(page, origin, text, font, size, color=_color(f.style))
     return {"mode": "vector", "size": round(size, 2), "origin": [round(origin.x, 2), round(origin.y, 2)]}
 
 
@@ -457,35 +468,34 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
     """Fill `values` ({label or field id: text}); keys in `erase` are cleared first
     (scanned pages: own entries / guide text are erased, rules and paper grain kept).
     An empty value with erase = erase only."""
-    doc = overlay.open_copy(src, dst)
-    if fields is None:
-        fields = [f for pno in range(doc.page_count) for f in detect_fields(doc, pno)]
-    erase = set(erase or ())
-    for k in erase:
-        values.setdefault(k, "")
-    pairs = match_values(fields, values)
-    erase_ids = {f.id for (f, _), k in zip(pairs, values) if k in erase or f.id in erase}
-    report, log = [], []
-    caches: dict[int, dict] = {}
-    for f, text in pairs:
-        page = doc[f.page - 1]
-        st = f.style
-        font_file, exact = fonts.resolve(st.get("font_name", ""), st.get("font_class", "serif"))
-        if is_scanned(page):
-            res = write_raster(doc, page, f, text, font_file, caches.setdefault(f.page, {}), erase=f.id in erase_ids)
-        elif not text.strip():
-            res = {"skipped": "erase on born-digital pages: use `pdf-patch edit`"}
-        else:
-            res = write_vector(page, f, text, font_file)
-        report.append({"field": f.id, "label": f.label, "kind": f.kind, "font": font_file.rsplit("/", 1)[-1], "font_exact": exact, **res})
-        log.append(provenance.log_entry(page=f.page, rect=f.rect, mode="erase+fill" if f.id in erase_ids else "fill"))
-    for pno, cache in caches.items():
-        page = doc[pno - 1]
-        # Re-encode parent images before attached masks so shared parent cloning precedes mask re-pointing.
-        for xref, c in sorted(cache.items(), key=lambda kv: bool(kv[1].get("is_mask"))):
-            if c.get("dirty"):
-                overlay.reencode_for_page(doc, page, xref, c["pixels"])
-    provenance.write_log(doc, log)
-    overlay.save_incremental(doc)
-    doc.close()
+    with overlay.open_copy(src, dst) as doc:
+        if fields is None:
+            fields = [f for pno in range(doc.page_count) for f in detect_fields(doc, pno)]
+        erase = set(erase or ())
+        for k in erase:
+            values.setdefault(k, "")
+        pairs = match_values(fields, values)
+        erase_ids = {f.id for (f, _), k in zip(pairs, values) if k in erase or f.id in erase}
+        report, log = [], []
+        caches: dict[int, dict] = {}
+        for f, text in pairs:
+            page = doc[f.page - 1]
+            st = f.style
+            font_file, exact = fonts.resolve(st.get("font_name", ""), st.get("font_class", "serif"))
+            if is_scanned(page):
+                res = write_raster(doc, page, f, text, font_file, caches.setdefault(f.page, {}), erase=f.id in erase_ids)
+            elif not text.strip():
+                res = {"skipped": "erase on born-digital pages: use `pdf-patch edit`"}
+            else:
+                res = write_vector(page, f, text, font_file)
+            report.append({"field": f.id, "label": f.label, "kind": f.kind, "font": os.path.basename(font_file), "font_exact": exact, **res})
+            log.append(provenance.log_entry(page=f.page, rect=f.rect, mode="erase+fill" if f.id in erase_ids else "fill"))
+        for pno, cache in caches.items():
+            page = doc[pno - 1]
+            # Re-encode parent images before attached masks so shared parent cloning precedes mask re-pointing.
+            for xref, c in sorted(cache.items(), key=lambda kv: bool(kv[1].get("is_mask"))):
+                if c.get("dirty"):
+                    overlay.reencode_for_page(doc, page, xref, c["pixels"])
+        provenance.write_log(doc, log)
+        overlay.save_incremental(doc)
     return report

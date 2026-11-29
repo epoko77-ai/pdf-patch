@@ -1,0 +1,43 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    # macos-latest runs on arm64 (Apple Silicon).
+    # Korean fonts rely on bundled assets in src/pdf_patch/assets/fonts/
+    # (see src/pdf_patch/assets/fonts/README.md for the OFL bundling TODO)
+    # with OS font fallbacks. Tests requiring the private corpus/raw skip cleanly.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install editable package with dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Verify entry point and packaged resources
+        run: |
+          pdf-patch --help
+          python -I -c "import importlib.resources as r; root = r.files('pdf_patch'); assert (root / 'ui.html').is_file(); assert (root / 'assets' / 'fonts').is_dir()"
+
+      - name: Run pytest (corpus/raw tests skip automatically when absent)
+        run: python -I -m pytest -v

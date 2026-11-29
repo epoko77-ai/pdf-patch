@@ -5,7 +5,7 @@ rotated/flipped/general-affine placements, and CMYK JPEGs.
 from __future__ import annotations
 
 import io
-import os
+from contextlib import closing
 from pathlib import Path
 
 import cv2
@@ -20,27 +20,22 @@ from pdf_patch.fields import Field
 from pdf_patch.fill import fill
 from pdf_patch.geometry import placements
 
-ROOT = Path(__file__).resolve().parent.parent
-SYNTH_DIR = ROOT / "corpus" / "synthetic"
-
-
 def _render_mupdf(path: str, pno: int = 0, z: float = 1.5, *, gray: bool = True) -> np.ndarray:
-    doc = pymupdf.open(path)
-    cs = pymupdf.csGRAY if gray else pymupdf.csRGB
-    pix = doc[pno].get_pixmap(matrix=pymupdf.Matrix(z, z), colorspace=cs, alpha=False)
-    arr = np.frombuffer(pix.samples, np.uint8)
-    shape = (pix.height, pix.width) if gray else (pix.height, pix.width, 3)
-    out = arr.reshape(shape).astype(int).copy()
-    doc.close()
-    return out
+    with pymupdf.open(path) as doc:
+        cs = pymupdf.csGRAY if gray else pymupdf.csRGB
+        pix = doc[pno].get_pixmap(matrix=pymupdf.Matrix(z, z), colorspace=cs, alpha=False)
+        arr = np.frombuffer(pix.samples, np.uint8)
+        shape = (pix.height, pix.width) if gray else (pix.height, pix.width, 3)
+        return arr.reshape(shape).astype(int)
 
 
 def _render_pdfium(path: str, pno: int = 0, z: float = 1.5, *, gray: bool = True) -> np.ndarray:
-    pdf = pdfium.PdfDocument(path)
-    arr = pdf[pno].render(scale=z, grayscale=gray).to_numpy()
-    if gray:
-        arr = arr.reshape(arr.shape[0], arr.shape[1])
-    return arr.astype(int).copy()
+    with (closing(pdfium.PdfDocument(path)) as pdf, closing(pdf[pno]) as page,
+          closing(page.render(scale=z, grayscale=gray)) as bitmap):
+        arr = bitmap.to_numpy()
+        if gray:
+            arr = arr.reshape(arr.shape[0], arr.shape[1])
+        return arr.astype(int)
 
 
 def _jpeg_bytes(arr: np.ndarray, *, mode: str = "L", quality: int = 80) -> bytes:
@@ -152,7 +147,7 @@ def test_shared_image_repointing_preserves_other_page(tmp_path, layout_kind):
     f1 = _field("p1-f01", 1, rect)
     rep = fill(src, dst, {"p1-f01": "PAGE1"}, fields=[f1])
     assert rep[0]["mode"] == "raster"
-    assert open(dst, "rb").read().startswith(open(src, "rb").read())
+    assert Path(dst).read_bytes().startswith(Path(src).read_bytes())
 
     # Page 1 changed inside rect and is searchable; Page 2 is byte-identical in rendering.
     p1_diff = np.abs(_render_mupdf(src, 0) - _render_mupdf(dst, 0))
@@ -572,10 +567,8 @@ def test_mrc_write_leaves_background_and_erase_restores_background(tmp_path, kin
     assert re[oy0:oy1, ox0:ox1].min() > 195
 
 
-def test_mrc_syn14_write_and_erase(tmp_path):
-    src = str(SYNTH_DIR / "syn14-mrc.pdf")
-    if not os.path.exists(src):
-        pytest.skip("syn14-mrc.pdf not present")
+def test_mrc_syn14_write_and_erase(scans_dir, tmp_path):
+    src = str(scans_dir / "syn14-mrc.pdf")
     d0 = pymupdf.open(src)
     bg_x = placements(d0[0])[0].xref
     orig_bg_raw = d0.xref_stream_raw(bg_x)
@@ -606,24 +599,21 @@ def test_mrc_syn14_write_and_erase(tmp_path):
 
 
 # ---------------------------------------------------------------- 5. Rotated / flipped / general affine
-def test_write_raster_syn07_rotate90_and_syn08_rotmatrix(tmp_path):
+def test_write_raster_syn07_rotate90_and_syn08_rotmatrix(scans_dir, tmp_path):
     # (a) syn07-rotate90-noocr.pdf (/Rotate 90)
-    src7 = str(SYNTH_DIR / "syn07-rotate90-noocr.pdf")
-    if not os.path.exists(src7):
-        pytest.skip("synthetic scans not present")
-    d7 = pymupdf.open(src7)
-    p7 = d7[0]
-    assert p7.rotation == 90
-    # Blank bottom area in displayed coordinates -> convert to unrotated page space for Field.rect
-    r7_disp = pymupdf.Rect(80.0, 730.0, 280.0, 760.0)
-    r7_unrot = geometry.rect_from_displayed(p7, r7_disp)
-    d7.close()
+    src7 = str(scans_dir / "syn07-rotate90-noocr.pdf")
+    with pymupdf.open(src7) as d7:
+        p7 = d7[0]
+        assert p7.rotation == 90
+        # Blank bottom area in displayed coordinates -> convert to unrotated page space for Field.rect
+        r7_disp = pymupdf.Rect(80.0, 730.0, 280.0, 760.0)
+        r7_unrot = geometry.rect_from_displayed(p7, r7_disp)
 
     dst7 = str(tmp_path / "syn07_fill.pdf")
     f7 = _field("p1-f01", 1, tuple(r7_unrot), size_pt=14.0)
     rep7 = fill(src7, dst7, {"p1-f01": "2025-11-29"}, fields=[f7])
     assert rep7[0]["mode"] == "raster"
-    assert open(dst7, "rb").read().startswith(open(src7, "rb").read())
+    assert Path(dst7).read_bytes().startswith(Path(src7).read_bytes())
 
     # Rendered (displayed upright!) diff must lie inside r7_disp and be wider than tall!
     diff7 = np.abs(_render_mupdf(src7, z=1.5) - _render_mupdf(dst7, z=1.5))
@@ -633,18 +623,17 @@ def test_write_raster_syn07_rotate90_and_syn08_rotmatrix(tmp_path):
     assert bx0 >= r7_disp.x0 - 2 and bx1 <= r7_disp.x1 + 2
     assert by0 >= r7_disp.y0 - 2 and by1 <= r7_disp.y1 + 2
     assert (bx1 - bx0) > 2.5 * (by1 - by0)  # horizontal upright text, not sideways!
-    d7_out = pymupdf.open(dst7)
-    assert d7_out[0].search_for("2025-11-29")
-    d7_out.close()
+    with pymupdf.open(dst7) as d7_out:
+        assert d7_out[0].search_for("2025-11-29")
 
     # (b) syn08-rotmatrix-ocr.pdf (rotated image CTM, /Rotate 0)
-    src8 = str(SYNTH_DIR / "syn08-rotmatrix-ocr.pdf")
+    src8 = str(scans_dir / "syn08-rotmatrix-ocr.pdf")
     dst8 = str(tmp_path / "syn08_fill.pdf")
     r8 = pymupdf.Rect(80.0, 730.0, 280.0, 760.0)
     f8 = _field("p1-f01", 1, tuple(r8), size_pt=14.0)
     rep8 = fill(src8, dst8, {"p1-f01": "2025-11-29"}, fields=[f8])
     assert rep8[0]["mode"] == "raster"
-    assert open(dst8, "rb").read().startswith(open(src8, "rb").read())
+    assert Path(dst8).read_bytes().startswith(Path(src8).read_bytes())
 
     diff8 = np.abs(_render_mupdf(src8, z=1.5) - _render_mupdf(dst8, z=1.5))
     ys, xs = np.nonzero(diff8 > 40)
@@ -653,9 +642,8 @@ def test_write_raster_syn07_rotate90_and_syn08_rotmatrix(tmp_path):
     assert bx0 >= r8.x0 - 2 and bx1 <= r8.x1 + 2
     assert by0 >= r8.y0 - 2 and by1 <= r8.y1 + 2
     assert (bx1 - bx0) > 2.5 * (by1 - by0)
-    d8_out = pymupdf.open(dst8)
-    assert d8_out[0].search_for("2025-11-29")
-    d8_out.close()
+    with pymupdf.open(dst8) as d8_out:
+        assert d8_out[0].search_for("2025-11-29")
 
 
 @pytest.mark.parametrize(

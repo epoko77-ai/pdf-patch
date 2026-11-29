@@ -10,30 +10,17 @@ from __future__ import annotations
 import io
 import json
 import os
+import struct
 import sys
 
 import numpy as np
 import pymupdf
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+from pdf_patch.fonts import resolve, subset_font
 from pdf_patch.overlay import insert_hidden_text, new_stream_object, place_image
 
 A4 = (595.28, 841.89)
-HOME_FONTS = os.path.expanduser("~/Library/Fonts")
-
-
-def _font_path(*names: str) -> str:
-    for n in names:
-        for d in (HOME_FONTS, "/Library/Fonts", "/System/Library/Fonts/Supplemental", "/System/Library/Fonts"):
-            p = os.path.join(d, n)
-            if os.path.exists(p):
-                return p
-    raise FileNotFoundError(names)
-
-
-MYEONGJO = _font_path("NanumMyeongjo.ttc", "NanumMyeongjo.ttf", "AppleMyungjo.ttf")
-GOTHIC = _font_path("NanumGothic.ttc", "NanumGothic.ttf", "AppleSDGothicNeo.ttc")
-NATIVE_FONT = _font_path("DD5-NotoSerifKR-Regular.ttf", "NotoSerifKR-Regular.ttf", "AppleMyungjo.ttf")
 
 HEADER = "○○시 공고 제2025-1234호"
 TITLE = "2025년도 도시계획시설 사업 실시계획 인가 고시"
@@ -60,9 +47,15 @@ def layout(dpi: int):
     s = dpi / 300
     ink = Image.new("L", (W, H), 0)
     d = ImageDraw.Draw(ink)
-    f_head = ImageFont.truetype(GOTHIC, int(40 * s))
-    f_title = ImageFont.truetype(GOTHIC, int(62 * s), index=1) if GOTHIC.endswith(".ttc") else ImageFont.truetype(GOTHIC, int(62 * s))
-    f_body = ImageFont.truetype(MYEONGJO, int(46 * s))
+    sans, _ = resolve("", "sans")
+    serif, _ = resolve("", "serif")
+    f_head = ImageFont.truetype(sans, int(40 * s))
+    title_face = 1 if sans.lower().endswith(".ttc") else 0
+    try:
+        f_title = ImageFont.truetype(sans, int(62 * s), index=title_face)
+    except OSError:  # Some collections have only face zero.
+        f_title = ImageFont.truetype(sans, int(62 * s))
+    f_body = ImageFont.truetype(serif, int(46 * s))
     words: list[dict] = []
     lines_px: list[tuple] = []
 
@@ -225,66 +218,72 @@ def build(vid: str, spec: dict, outdir: str, seed: int) -> None:
     ink, words, lines_px, (W, H) = layout(dpi)
     k = 72 / dpi
     lay = spec.get("layout", "plain")
-    doc = pymupdf.open()
-    skew = 0.0 if lay in ("native",) else 0.15
-    words = _rotate_boxes(words, W, H, skew)
-    truth_words = [{"text": w["text"], "bbox": [round(v * k, 3) for v in w["bbox_px"]]} for w in words]
+    with pymupdf.open() as doc:
+        skew = 0.0 if lay in ("native",) else 0.15
+        words = _rotate_boxes(words, W, H, skew)
+        truth_words = [{"text": w["text"], "bbox": [round(v * k, 3) for v in w["bbox_px"]]} for w in words]
 
-    if lay == "native":
-        page = doc.new_page(width=A4[0], height=A4[1])
-        page.insert_font(fontname="nsk", fontfile=NATIVE_FONT)
-        for w in truth_words:
-            r = pymupdf.Rect(w["bbox"])
-            page.insert_text((r.x0, r.y1 - r.height * 0.16), w["text"], fontname="nsk", fontsize=r.height * 1.05)
-        for _, x0, y0, x1, y1 in lines_px:
-            page.draw_line((x0 * k, y0 * k), (x1 * k, y1 * k), width=3 * k)
-        doc.subset_fonts()
-    elif lay == "mrc":
-        page = doc.new_page(width=A4[0], height=A4[1])
-        rgb = scan(ink, mode="rgb", seed=seed, skew=skew)
-        bg = Image.fromarray(np.full((H, W, 3), (247, 243, 230), np.uint8), "RGB").resize((W // 3, H // 3))
-        bgx = checked_xobject(doc,bg.filter(ImageFilter.GaussianBlur(2)), "jpeg", q=50)
-        fg = rgb.convert("L").point(lambda v: 255 if v > 150 else 0).convert("1")
-        fgx = checked_xobject(doc,fg, "imagemask")
-        full = pymupdf.Matrix(A4[0], 0, 0, A4[1], 0, 0)
-        place_image(doc, page, bgx, full)
-        place_image(doc, page, fgx, full)
-    else:
-        img = scan(ink, mode=spec["mode"], seed=seed, skew=skew)
-        if lay == "rotate_flag":
-            page = doc.new_page(width=A4[1], height=A4[0])
-            rot = img.transpose(Image.ROTATE_90)  # doc top now on the left
-            place_image(doc, page, checked_xobject(doc,rot, spec["enc"], spec.get("q", 75)), pymupdf.Matrix(A4[1], 0, 0, A4[0], 0, 0))
-            page.set_rotation(90)
-            # unrotated page space: doc point (X, Y) -> (Y, A4w - X)
-            truth_words = [{"text": w["text"], "bbox": [w["bbox"][1], A4[0] - w["bbox"][2], w["bbox"][3], A4[0] - w["bbox"][0]]} for w in truth_words]
-        elif lay == "rot_matrix":
+        if lay == "native":
             page = doc.new_page(width=A4[0], height=A4[1])
-            rot = img.transpose(Image.ROTATE_90)
-            place_image(doc, page, checked_xobject(doc,rot, spec["enc"], spec.get("q", 75)), pymupdf.Matrix(0, A4[1], -A4[0], 0, A4[0], 0))
-        elif lay == "strips":
+            # Keep the regular face when multiple weights match the family name.
+            native_font, _ = resolve("Noto Serif KR Reg", "serif")
+            text = "".join(w["text"] for w in truth_words)
+            try:
+                face = subset_font(native_font, text)
+            except struct.error:  # An installed font may have unreadable bitmap strikes.
+                face = subset_font("korea", text)
+            page.insert_font(fontname="nsk", fontbuffer=face.buffer)
+            for w in truth_words:
+                r = pymupdf.Rect(w["bbox"])
+                page.insert_text((r.x0, r.y1 - r.height * 0.16), w["text"], fontname="nsk", fontsize=r.height * 1.05)
+            for _, x0, y0, x1, y1 in lines_px:
+                page.draw_line((x0 * k, y0 * k), (x1 * k, y1 * k), width=3 * k)
+        elif lay == "mrc":
             page = doc.new_page(width=A4[0], height=A4[1])
-            n = 4
-            edges = [round(H * i / n) for i in range(n + 1)]
-            for i in range(n):
-                strip = img.crop((0, edges[i], W, edges[i + 1]))
-                m = pymupdf.Matrix(A4[0], 0, 0, A4[1] * (edges[i + 1] - edges[i]) / H, 0, A4[1] * edges[i] / H)
-                place_image(doc, page, checked_xobject(doc,strip, spec["enc"], spec.get("q", 75)), m)
+            rgb = scan(ink, mode="rgb", seed=seed, skew=skew)
+            bg = Image.fromarray(np.full((H, W, 3), (247, 243, 230), np.uint8), "RGB").resize((W // 3, H // 3))
+            bgx = checked_xobject(doc,bg.filter(ImageFilter.GaussianBlur(2)), "jpeg", q=50)
+            fg = rgb.convert("L").point(lambda v: 255 if v > 150 else 0).convert("1")
+            fgx = checked_xobject(doc,fg, "imagemask")
+            full = pymupdf.Matrix(A4[0], 0, 0, A4[1], 0, 0)
+            place_image(doc, page, bgx, full)
+            place_image(doc, page, fgx, full)
         else:
-            page = doc.new_page(width=A4[0], height=A4[1])
-            if spec.get("ocr") == "under":
-                for w in truth_words:
-                    insert_hidden_text(page, pymupdf.Rect(w["bbox"]), w["text"], render_mode=0)
-            place_image(doc, page, checked_xobject(doc,img, spec["enc"], spec.get("q", 75)), pymupdf.Matrix(A4[0], 0, 0, A4[1], 0, 0))
-        if spec.get("stamp"):
-            page.insert_text((400, 120), "접수 2025. 11. 28.", fontname="korea", fontsize=11, color=(0.1, 0.1, 0.5))
-    if spec.get("ocr") == "hidden" and lay not in ("rotate_flag",):
-        for w in truth_words:
-            insert_hidden_text(page, pymupdf.Rect(w["bbox"]), w["text"])
-    doc.set_metadata({"producer": "pdf-patch synthetic", "creator": vid})
-    path = os.path.join(outdir, f"{vid}.pdf")
-    doc.save(path, garbage=3, deflate=True)
-    with open(os.path.join(outdir, f"{vid}.truth.json"), "w") as f:
+            img = scan(ink, mode=spec["mode"], seed=seed, skew=skew)
+            if lay == "rotate_flag":
+                page = doc.new_page(width=A4[1], height=A4[0])
+                rot = img.transpose(Image.ROTATE_90)  # doc top now on the left
+                place_image(doc, page, checked_xobject(doc,rot, spec["enc"], spec.get("q", 75)), pymupdf.Matrix(A4[1], 0, 0, A4[0], 0, 0))
+                page.set_rotation(90)
+                # unrotated page space: doc point (X, Y) -> (Y, A4w - X)
+                truth_words = [{"text": w["text"], "bbox": [w["bbox"][1], A4[0] - w["bbox"][2], w["bbox"][3], A4[0] - w["bbox"][0]]} for w in truth_words]
+            elif lay == "rot_matrix":
+                page = doc.new_page(width=A4[0], height=A4[1])
+                rot = img.transpose(Image.ROTATE_90)
+                place_image(doc, page, checked_xobject(doc,rot, spec["enc"], spec.get("q", 75)), pymupdf.Matrix(0, A4[1], -A4[0], 0, A4[0], 0))
+            elif lay == "strips":
+                page = doc.new_page(width=A4[0], height=A4[1])
+                n = 4
+                edges = [round(H * i / n) for i in range(n + 1)]
+                for i in range(n):
+                    strip = img.crop((0, edges[i], W, edges[i + 1]))
+                    m = pymupdf.Matrix(A4[0], 0, 0, A4[1] * (edges[i + 1] - edges[i]) / H, 0, A4[1] * edges[i] / H)
+                    place_image(doc, page, checked_xobject(doc,strip, spec["enc"], spec.get("q", 75)), m)
+            else:
+                page = doc.new_page(width=A4[0], height=A4[1])
+                if spec.get("ocr") == "under":
+                    for w in truth_words:
+                        insert_hidden_text(page, pymupdf.Rect(w["bbox"]), w["text"], render_mode=0)
+                place_image(doc, page, checked_xobject(doc,img, spec["enc"], spec.get("q", 75)), pymupdf.Matrix(A4[0], 0, 0, A4[1], 0, 0))
+            if spec.get("stamp"):
+                page.insert_text((400, 120), "접수 2025. 11. 28.", fontname="korea", fontsize=11, color=(0.1, 0.1, 0.5))
+        if spec.get("ocr") == "hidden" and lay not in ("rotate_flag",):
+            for w in truth_words:
+                insert_hidden_text(page, pymupdf.Rect(w["bbox"]), w["text"])
+        doc.set_metadata({"producer": "pdf-patch synthetic", "creator": vid})
+        path = os.path.join(outdir, f"{vid}.pdf")
+        doc.save(path, garbage=3, deflate=True)
+    with open(os.path.join(outdir, f"{vid}.truth.json"), "w", encoding="utf-8") as f:
         json.dump({"id": vid, "spec": spec, "dpi": dpi, "pages": [{"words": truth_words}]}, f, ensure_ascii=False, indent=1)
 
 
