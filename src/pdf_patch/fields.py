@@ -1672,6 +1672,96 @@ _PROSE_BULLET_KWS = (
 )
 _SUB_BULLET_PREFIXES = ("-", "·", "ㆍ", "○", "◦", "•", "※", "▪", "▸", "▶", "1.", "2.", "①", "②")
 _CIRCLED_NUMS = "①②③④⑤⑥⑦⑧⑨⑩"
+_LIC_FIELD_LABEL_EXACT = frozenset({
+    "성명", "성명법인명", "이름", "생년월일", "주민등록번호", "주민번호", "외국인등록번호", "성별",
+    "주소", "소재지", "주소소재지", "우편번호", "연락처", "전화번호", "전화", "휴대전화번호",
+    "휴대폰", "휴대폰번호", "핸드폰", "이메일", "전자우편주소", "email", "팩스", "팩스번호", "fax",
+    "홈페이지", "은행명", "계좌번호", "예금주명", "예금주", "소속", "소속기관",
+    "사업자등록번호", "법인등록번호", "대표자", "대표자성명", "업체명", "기업명", "단체명", "법인명",
+    "학교명", "학교", "현재다니는학교", "학과", "학년", "반", "관계", "학생과의관계", "신청인과의관계",
+    "부서", "직위", "직책", "부서직위", "부서명", "금액", "신청금액",
+    "통보서수령일", "해당자", "접수번호", "접수부서", "접수일자", "접수일", "청구인성명", "신청인성명",
+    "name", "address", "phone", "email", "birthday", "dateofbirth",
+})
+_LIC_FIELD_LABEL_SUFFIXES = (
+    "성명", "등록번호", "전화번호", "계좌번호", "팩스번호", "주민번호", "우편번호",
+    "주소", "은행명", "예금주명", "학교명", "소속기관", "생년월일", "연락처", "과의관계", "수령일",
+)
+_ROW_INDEX_RE = re.compile(r"^[0-9①-⑩]{1,2}\.?$")
+_VALUE_DATE_RE = re.compile(r"\d{2,4}[.\-/년]\s*\d{1,2}[.\-/월]\s*\d{1,2}일?")
+_VALUE_PHONE_RE = re.compile(r"\d{2,4}-\d{3,4}-\d{4}")
+_VALUE_EMAIL_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+_VALUE_NUM_UNIT_RE = re.compile(
+    r"(?:[₩$€£¥]\s*\d[\d,.]*|\d[\d,.]*\s*(?:원|천원|만원|억원|백만원|달러|%|명|개|건|회|일|개월|시간|분|㎡|kg|km|cm|mm))"
+)
+_VALUE_NUMBER_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+\.\d+|\d{3,})$")
+_INCOMPLETE_DATE_RE = re.compile(r"(?:^|[^\d])\s*[월일](?:$|[^\w가-힣])|(?:년\s+월|월\s+일)")
+_PLACEHOLDER_RE = re.compile(r"(?:[Oo○〇]{2,}|_{2,}|\(\s*\)|\[\s*\]|［\s*］|□|☐)")
+
+
+def _is_writing_prompt_text(raw: str, norm: str) -> bool:
+    raw_lstrip = raw.lstrip()
+    if re.match(r"^\([A-Za-z0-9가-힣]\)", raw_lstrip):
+        return False
+    return (
+        raw_lstrip.startswith(("※", "o ", "o’", "o'", "○", "("))
+        and any(k in norm for k in ("기재", "작성", "특성", "경쟁력", "효과", "금액", "해당자", "창립", "추진"))
+    )
+
+
+def _is_explicit_prompt_text(raw: str, norm: str) -> bool:
+    """True when cell text is clearly an inline form prompt/placeholder, not a filled value or header."""
+    stripped = raw.strip()
+    if not stripped:
+        return False
+    if _is_writing_prompt_text(raw, norm):
+        return True
+    if (
+        "(*)" in stripped
+        or stripped.endswith((":", "："))
+        or " :" in stripped
+        or ": " in stripped
+        or bool(re.search(r"[:：]\s*[)）]", stripped))
+    ):
+        return True
+    if _PLACEHOLDER_RE.search(stripped):
+        return True
+    if len(stripped) == 1 and stripped in _CIRCLED_NUMS:
+        return True
+    return False
+
+
+def _is_filled_value_text(raw: str, norm: str) -> bool:
+    """True when cell text is unmistakably a concrete filled value (amount, date, phone, email, number)."""
+    stripped = raw.strip()
+    if not stripped or not norm or "※" in stripped:
+        return False
+    if _is_explicit_prompt_text(raw, norm):
+        return False
+    if norm in _UNIT_ONLY_KWS or _ROW_INDEX_RE.fullmatch(stripped):
+        return False
+    if re.match(r"^\s*[*※]?\s*\d{1,2}[.)]\s+\S", stripped):
+        return False
+    if _INCOMPLETE_DATE_RE.search(stripped):
+        return False
+    if _VALUE_DATE_RE.search(stripped) or _VALUE_PHONE_RE.search(stripped) or _VALUE_EMAIL_RE.search(stripped):
+        return True
+    if len(norm) <= 24 and _VALUE_NUM_UNIT_RE.search(stripped):
+        return True
+    if _VALUE_NUMBER_RE.fullmatch(stripped):
+        return True
+    return False
+
+
+def _is_lic_form_label(raw: str, norm: str) -> bool:
+    """True when text matches a compact form-field label typically used in label-in-cell grids."""
+    if not norm or _is_filled_value_text(raw, norm):
+        return False
+    if norm in _LIC_FIELD_LABEL_EXACT:
+        return True
+    if len(norm) <= 18 and norm.endswith(_LIC_FIELD_LABEL_SUFFIXES):
+        return True
+    return False
 
 
 def _norm_kr(text: str) -> str:
@@ -2250,12 +2340,300 @@ def _scan_instruction_list(parent: pymupdf.Rect, left: list[int], ctx: _PurposeC
     return False
 
 
+@dataclass
+class _TableRoles:
+    header_regions: set[int]
+    filled_value_regions: set[int]
+    filled_table_regions: set[int]
+    row_label_regions: set[int]
+
+
+def _analyze_table_roles(
+    fields: list[Field],
+    rects: list[pymupdf.Rect],
+    parents: list[int | None],
+    ctx: _PurposeContext,
+) -> _TableRoles:
+    """Classify table regions into column headers, already-filled data cells, and fully-filled tables."""
+    n = len(ctx.regions)
+    header_regions: set[int] = set()
+    filled_value_regions: set[int] = set()
+    filled_table_regions: set[int] = set()
+    row_label_regions: set[int] = set()
+    if not n:
+        return _TableRoles(header_regions, filled_value_regions, filled_table_regions, row_label_regions)
+
+    raw_texts = [
+        " ".join(w[4] for w in sorted(ctx.region_words[k], key=lambda w: (round(w[1] / 5), w[0])))
+        for k in range(n)
+    ]
+
+    # Identify regions with label_in_cell sub-cells vs true blank/gap/checkbox fields.
+    lic_regions: set[int] = set()
+    blank_field_regions: set[int] = {
+        k for k in range(n)
+        if ctx.region_empty[k]
+        or _is_unit_or_value_cell(k, ctx)
+        or (ctx.scan_layout and _box_ink_mean(ctx.regions[k], ctx.text_ink) < 0.002)
+    }
+    for f, r, pidx in zip(fields, rects, parents):
+        if pidx is None:
+            continue
+        p = ctx.regions[pidx]
+        if f.kind == "cell":
+            if abs(r) < 0.88 * abs(p):
+                lic_regions.add(pidx)
+            elif ctx.region_empty[pidx]:
+                blank_field_regions.add(pidx)
+        elif f.kind == "gap":
+            if not _is_split_word_gap(f, r, pidx, ctx):
+                if is_unit_token(f.label) or not _is_filled_value_text(raw_texts[pidx], ctx.region_norm_text[pidx]):
+                    blank_field_regions.add(pidx)
+        elif f.kind == "checkbox":
+            # Count bracket checkboxes and table-cell checkboxes (exclude standalone heading boxes).
+            if f.style.get("box") == "bracket" or not (p.width < 2.2 * r.width and p.height < 2.2 * r.height):
+                if not _has_any_kw(_norm_kr(f.label), _DISCLOSURE_HEADING_KWS):
+                    blank_field_regions.add(pidx)
+        elif f.kind == "sign":
+            blank_field_regions.add(pidx)
+
+    has_sig_region = [
+        any(ctx.regions[k].contains((m.tl + m.br) / 2) for m, _ in ctx.sign_markers)
+        for k in range(n)
+    ]
+
+    def is_lic_form_cell(k: int) -> bool:
+        if k not in lic_regions:
+            return False
+        raw = raw_texts[k]
+        norm = ctx.region_norm_text[k]
+        if not raw:
+            return True  # Scanned cell without OCR: cannot rule out a label-in-cell entry.
+        if _is_filled_value_text(raw, norm):
+            return False
+        return _is_explicit_prompt_text(raw, norm) or _is_lic_form_label(raw, norm)
+
+    # Mark concrete filled value cells everywhere (independent of table size).
+    for k in range(n):
+        if k in blank_field_regions or has_sig_region[k]:
+            continue
+        if _is_filled_value_text(raw_texts[k], ctx.region_norm_text[k]):
+            filled_value_regions.add(k)
+
+    for tbl in ctx.region_tables:
+        if tbl.is_info_table or tbl.is_office_table or len(tbl.region_indices) < 2:
+            continue
+        comp = tbl.region_indices
+        col_above: dict[int, list[int]] = {}
+        col_below: dict[int, list[int]] = {}
+        same_row: dict[int, list[int]] = {}
+        for k in comp:
+            rk = ctx.regions[k]
+            above_k: list[int] = []
+            below_k: list[int] = []
+            row_k: list[int] = []
+            for j in comp:
+                rj = ctx.regions[j]
+                if j != k and abs(rj.x0 - rk.x0) <= 6.0 and abs(rj.x1 - rk.x1) <= 6.0:
+                    if rj.y1 <= rk.y0 + 4.0:
+                        above_k.append(j)
+                    elif rj.y0 >= rk.y1 - 4.0:
+                        below_k.append(j)
+                if abs(rj.y0 - rk.y0) <= 5.0 and abs(rj.y1 - rk.y1) <= 5.0:
+                    row_k.append(j)
+            above_k.sort(key=lambda j: ctx.regions[j].y0)
+            below_k.sort(key=lambda j: ctx.regions[j].y0)
+            row_k.sort(key=lambda j: ctx.regions[j].x0)
+            col_above[k] = above_k
+            col_below[k] = below_k
+            same_row[k] = row_k
+
+        # Detect key-value value columns first (e.g. | 성명 | 홍길동 | / | 부서 | 기획팀 | / | 주소 | ... |)
+        # where the left column holds >= 2 form labels and the right column holds values/blanks (zero form labels).
+        kv_value_cols: set[int] = set()
+        kv_label_regions: set[int] = set()
+        seen_cols: set[tuple[int, ...]] = set()
+        for k in comp:
+            col_cells = tuple(col_above[k] + [k] + col_below[k])
+            if len(col_cells) < 2 or col_cells in seen_cols:
+                continue
+            seen_cols.add(col_cells)
+            if any(is_lic_form_cell(c) or has_sig_region[c] for c in col_cells):
+                continue
+            if any(
+                raw_texts[c] and _is_explicit_prompt_text(raw_texts[c], ctx.region_norm_text[c])
+                for c in col_cells
+            ):
+                continue
+            # Require at least one non-blank filled cell in this column.
+            if not any(c not in blank_field_regions and raw_texts[c] for c in col_cells):
+                continue
+            # Must not be labeling an empty column directly to its right.
+            if any(
+                j in blank_field_regions
+                for c in col_cells
+                for j in same_row[c]
+                if j != c and -2.0 <= ctx.regions[j].x0 - ctx.regions[c].x1 <= 8.0
+            ):
+                continue
+            left_peers: list[int] = []
+            for c in col_cells:
+                rc = ctx.regions[c]
+                lps = [
+                    j for j in same_row[c]
+                    if j != c and -2.0 <= rc.x0 - ctx.regions[j].x1 <= 8.0
+                ]
+                if len(lps) == 1:
+                    left_peers.append(lps[0])
+            if len(left_peers) < 2 or any(l in blank_field_regions for l in left_peers):
+                continue
+            if any(ctx.regions[l].width <= 45.0 and _ROW_INDEX_RE.fullmatch(raw_texts[l].strip()) for l in left_peers):
+                continue
+            n_label_left = sum(
+                1 for l in left_peers
+                if _is_lic_form_label(raw_texts[l], ctx.region_norm_text[l])
+                or _has_any_kw(ctx.region_norm_text[l], _APPLICANT_LABEL_KWS)
+            )
+            if n_label_left >= 2 and n_label_left * 2 >= len(left_peers):
+                kv_value_cols.update(col_cells)
+                kv_label_regions.update(left_peers)
+
+        # Pass 1: Leaf column headers (top of their column, multi-column non-blank header row,
+        # sitting above empty/blank or filled data cells rather than label-in-cell form rows).
+        tbl_headers: set[int] = set()
+        for k in comp:
+            if k in kv_value_cols or k in kv_label_regions:
+                continue
+            if k in blank_field_regions or has_sig_region[k] or col_above[k] or not col_below[k]:
+                continue
+            raw_k, norm_k = raw_texts[k], ctx.region_norm_text[k]
+            if raw_k and (
+                _is_explicit_prompt_text(raw_k, norm_k)
+                or _is_filled_value_text(raw_k, norm_k)
+                or _ROW_INDEX_RE.fullmatch(raw_k.strip())
+            ):
+                continue
+            peers = same_row[k]
+            if len(peers) < 2:
+                continue
+            if any(
+                p in blank_field_regions
+                or has_sig_region[p]
+                or (
+                    raw_texts[p]
+                    and (
+                        _is_explicit_prompt_text(raw_texts[p], ctx.region_norm_text[p])
+                        or _ROW_INDEX_RE.fullmatch(raw_texts[p].strip())
+                    )
+                )
+                for p in peers
+            ):
+                continue
+            # Repeated template rows (e.g. | 1 | 성명 | 학교명 | 학년 | repeated 3x) are not headers.
+            if norm_k and any(ctx.region_norm_text[j] == norm_k for j in col_below[k]):
+                continue
+            # If the column or the immediate row below contains genuine label-in-cell form cells
+            # or signature markers, this is a label-in-cell form grid, not a columnar table.
+            row1_below = {col_below[p][0] for p in peers if col_below[p]}
+            if any(is_lic_form_cell(j) or has_sig_region[j] for j in col_below[k]):
+                continue
+            if any(is_lic_form_cell(j) or has_sig_region[j] for j in row1_below):
+                continue
+            tbl_headers.add(k)
+
+        # Pass 2: Spanning group headers directly above >= 2 column headers, and vertically-merged
+        # sibling header cells beside detected column headers.
+        if tbl_headers:
+            for k in comp:
+                if k in tbl_headers or k in blank_field_regions or has_sig_region[k] or col_above[k]:
+                    continue
+                raw_k, norm_k = raw_texts[k], ctx.region_norm_text[k]
+                if raw_k and (_is_explicit_prompt_text(raw_k, norm_k) or _is_filled_value_text(raw_k, norm_k)):
+                    continue
+                rk = ctx.regions[k]
+                sub_children = [
+                    j for j in comp
+                    if j != k
+                    and -2.0 <= ctx.regions[j].y0 - rk.y1 <= 8.0
+                    and ctx.regions[j].x0 >= rk.x0 - 6.0
+                    and ctx.regions[j].x1 <= rk.x1 + 6.0
+                ]
+                if len(sub_children) >= 2 and all(j in tbl_headers for j in sub_children):
+                    tbl_headers.add(k)
+                    continue
+                if col_below[k] and not any(is_lic_form_cell(j) or has_sig_region[j] for j in col_below[k]):
+                    if any(
+                        min(rk.y1, ctx.regions[h].y1) - max(rk.y0, ctx.regions[h].y0) >= 6.0
+                        for h in tbl_headers
+                    ):
+                        tbl_headers.add(k)
+
+        header_regions.update(tbl_headers)
+
+        # Pass 3: Already-filled data cells below detected headers or in key-value value columns.
+        tbl_filled: set[int] = set()
+        for k in comp:
+            if k in tbl_headers or k in blank_field_regions or has_sig_region[k]:
+                continue
+            if k in filled_value_regions or k in kv_value_cols:
+                tbl_filled.add(k)
+                continue
+            if any(a in tbl_headers for a in col_above[k]) and not is_lic_form_cell(k):
+                tbl_filled.add(k)
+
+        # Single-row or non-stacked key-value filled cells (beside a solid left row-label cell).
+        for k in comp:
+            if k in tbl_headers or k in tbl_filled or k in blank_field_regions or has_sig_region[k]:
+                continue
+            raw_k, norm_k = raw_texts[k], ctx.region_norm_text[k]
+            if not raw_k or is_lic_form_cell(k) or _is_explicit_prompt_text(raw_k, norm_k):
+                continue
+            rk = ctx.regions[k]
+            same_row_left = [
+                j for j in same_row[k]
+                if j != k and -2.0 <= rk.x0 - ctx.regions[j].x1 <= 8.0
+            ]
+            same_row_right = [
+                j for j in same_row[k]
+                if j != k and -2.0 <= ctx.regions[j].x0 - rk.x1 <= 8.0
+            ]
+            if any(j in blank_field_regions for j in same_row_right):
+                continue
+            has_row_label_left = any(
+                j not in blank_field_regions
+                and j not in lic_regions
+                and ctx.regions[j].width > 45.0
+                and raw_texts[j]
+                and not _ROW_INDEX_RE.fullmatch(raw_texts[j].strip())
+                for j in same_row_left
+            )
+            if has_row_label_left:
+                tbl_filled.add(k)
+
+        filled_value_regions.update(tbl_filled)
+        row_label_regions.update(kv_label_regions)
+
+        # Pass 4: A table with >= 4 cells, a header row or filled value column, and zero blank or
+        # genuine label-in-cell entry cells is a fully-filled data table, not a form.
+        if len(comp) >= 4 and (tbl_headers or len(tbl_filled) >= 2):
+            has_any_blank = any(k in blank_field_regions or has_sig_region[k] for k in comp)
+            has_any_lic_entry = any(
+                k not in tbl_headers and k not in kv_label_regions and is_lic_form_cell(k)
+                for k in comp
+            )
+            if not has_any_blank and not has_any_lic_entry and tbl_filled:
+                filled_table_regions.update(comp)
+
+    return _TableRoles(header_regions, filled_value_regions, filled_table_regions, row_label_regions)
+
+
 def _classify_single_field(
     f: Field,
     r: pymupdf.Rect,
     parent_idx: int | None,
     all_checkboxes: list[pymupdf.Rect],
     lic_value_regions: set[int],
+    table_roles: _TableRoles,
     ctx: _PurposeContext,
 ) -> tuple[str, float, str]:
     cy = (r.y0 + r.y1) / 2
@@ -2334,6 +2712,24 @@ def _classify_single_field(
         # Otherwise, a full box occupied by printed label/header/text is not a blank field.
         return "not_a_field", 0.93, "filled_label_or_text_cell"
 
+    # 6b. Gap inside an already-filled value cell or filled data table (e.g. "₩   35,000,000원" / "35,000,000   원").
+    if f.kind == "gap" and not has_sig and parent_idx is not None:
+        is_date_time_gap = is_unit_token(f.label) and f.label[:1] in ("년", "월", "일", "시", "분")
+        if not is_date_time_gap:
+            if parent_idx in table_roles.header_regions:
+                return "not_a_field", 0.94, "column_header"
+            if parent_idx in table_roles.filled_table_regions:
+                return "not_a_field", 0.94, "filled_data_table"
+            if not is_unit_token(f.label) and parent_idx in table_roles.filled_value_regions:
+                return "not_a_field", 0.93, "filled_data_cell"
+            if f.label[:1] == "원":
+                before_gap = sorted(
+                    (w for w in ctx.region_words[parent_idx] if r.y0 - 4 <= (w[1] + w[3]) / 2 <= r.y1 + 4 and w[2] <= r.x0 + 3),
+                    key=lambda w: w[0],
+                )
+                if before_gap and re.search(r"\d$", before_gap[-1][4].strip()):
+                    return "not_a_field", 0.93, "filled_data_cell"
+
     # 7. label_in_cell sub-rect structural & textual non-field filters.
     if is_sub_cell and parent is not None and parent_idx is not None:
         is_free_below = r.y0 > parent.y0 + 6.0 and r.x0 <= parent.x0 + 8.0
@@ -2357,12 +2753,7 @@ def _classify_single_field(
             if _scan_instruction_list(parent, nbs["left"], ctx):
                 return "not_a_field", 0.90, "instruction_cell"
         raw_lstrip = parent_raw.lstrip()
-        is_outline_item = bool(re.match(r"^\([A-Za-z0-9가-힣]\)", raw_lstrip))
-        is_writing_prompt = (
-            not is_outline_item
-            and raw_lstrip.startswith(("※", "o ", "o’", "o'", "○", "("))
-            and any(k in parent_norm for k in ("기재", "작성", "특성", "경쟁력", "효과", "금액", "해당자", "창립", "추진"))
-        )
+        is_writing_prompt = _is_writing_prompt_text(parent_raw, parent_norm)
         if not is_writing_prompt:
             if re.match(r"^\s*[*※]?\s*1\.\s*\S", parent_raw) and len(parent_norm) >= 12:
                 return "not_a_field", 0.91, "instruction_cell"
@@ -2387,7 +2778,7 @@ def _classify_single_field(
                 if abs(nb.x0 - parent.x0) <= 6 and abs(nb.x1 - parent.x1) <= 6 and ctx.region_empty[j]:
                     return "not_a_field", 0.94, "column_header"
             # Narrow row-index cell ("1", "2", "3").
-            if parent.width <= 45 and re.fullmatch(r"[0-9①-⑩]{1,2}\.?", parent_raw.strip()):
+            if parent.width <= 45 and _ROW_INDEX_RE.fullmatch(parent_raw.strip()):
                 return "not_a_field", 0.93, "label_cell_artifact"
             # Left/row label stub with value cell(s) to its right.
             if nbs["right"]:
@@ -2407,6 +2798,7 @@ def _classify_single_field(
             and ":" not in parent_raw and "：" not in parent_raw
             and "(*)" not in parent_raw
             and not is_writing_prompt
+            and not _is_filled_value_text(parent_raw, parent_norm)
         ):
             same_row_right = [
                 j for j in nbs["right"]
@@ -2417,13 +2809,36 @@ def _classify_single_field(
                 right_is_value_col = any(
                     (not ctx.region_empty[j])  # explicit unit like "원"
                     or any(
-                        _is_unit_or_value_cell(k, ctx)
+                        _is_unit_or_value_cell(k, ctx) or k in table_roles.filled_value_regions
                         for k in (_region_neighbors(j, ctx.regions)["above"] + _region_neighbors(j, ctx.regions)["below"])
                     )
                     for j in same_row_right
                 )
                 if right_is_value_col:
                     return "not_a_field", 0.92, "row_label_trailing_space"
+
+        # 7f. Table header rows, already-filled data cells, and fully-filled data tables.
+        if parent_idx in table_roles.header_regions:
+            return "not_a_field", 0.95, "column_header"
+        if parent_idx in table_roles.filled_value_regions:
+            reason = "filled_data_table" if parent_idx in table_roles.filled_table_regions else "filled_data_cell"
+            return "not_a_field", 0.95 if reason == "filled_data_table" else 0.94, reason
+        if parent_idx in table_roles.filled_table_regions:
+            return "not_a_field", 0.95, "filled_data_table"
+        if (
+            is_free_right
+            and f.confidence > 0.5
+            and nbs["right"]
+            and ":" not in parent_raw and "：" not in parent_raw
+            and "(*)" not in parent_raw
+            and not is_writing_prompt
+        ):
+            same_row_right = [
+                j for j in nbs["right"]
+                if abs(ctx.regions[j].y0 - parent.y0) <= 5 and abs(ctx.regions[j].y1 - parent.y1) <= 5
+            ]
+            if same_row_right and all(j in table_roles.filled_value_regions for j in same_row_right):
+                return "not_a_field", 0.93, "row_label_trailing_space"
 
     # 8. Empty spacer rows / unused empty cells in label-in-cell grids.
     if f.kind == "cell" and not is_sub_cell and parent is not None and parent_idx is not None:
@@ -2506,17 +2921,29 @@ def _classify_fields_with_context(fields: list[Field], ctx: _PurposeContext) -> 
     rects = [pymupdf.Rect(f.rect) for f in fields]
     parents = [_parent_region_idx(r, ctx.regions) for r in rects]
     all_checkboxes = [r for f, r in zip(fields, rects) if f.kind == "checkbox"]
+    table_roles = _analyze_table_roles(fields, rects, parents, ctx)
 
-    # Track regions that already contain their own wide label_in_cell value area.
+    # Track regions that already contain their own wide label_in_cell value area
+    # (exclude headers, filled data cells/tables, and row labels beside value cells).
+    non_lic_roles = (
+        table_roles.header_regions
+        | table_roles.filled_value_regions
+        | table_roles.filled_table_regions
+        | table_roles.row_label_regions
+    )
     lic_value_regions: set[int] = set()
     for f, r, pidx in zip(fields, rects, parents):
         if f.kind == "cell" and pidx is not None:
+            if pidx in non_lic_roles:
+                continue
             p = ctx.regions[pidx]
             if abs(r) < 0.88 * abs(p) and p.width >= 100 and r.x0 > p.x0 + 8:
                 lic_value_regions.add(pidx)
 
     for f, r, pidx in zip(fields, rects, parents):
-        purpose, conf, reason = _classify_single_field(f, r, pidx, all_checkboxes, lic_value_regions, ctx)
+        purpose, conf, reason = _classify_single_field(
+            f, r, pidx, all_checkboxes, lic_value_regions, table_roles, ctx,
+        )
         f.purpose = purpose
         f.purpose_confidence = round(conf, 3)
         f.reason = reason

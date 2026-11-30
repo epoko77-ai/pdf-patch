@@ -10,6 +10,7 @@ const offlineButton = el('prepare-offline');
 const pending = new Map();
 let worker, sequence = 0, failed, booting, saving;
 let lastProgress, loader, loadingAssets;
+let secondsPerPage = 1, watchdog;
 function loading(key, done = 0, total = 0, seconds = 0) {
   lastProgress = [key, done, total, seconds];
   meter.hidden = false;
@@ -17,7 +18,8 @@ function loading(key, done = 0, total = 0, seconds = 0) {
   if (total) {
     progress.max = total;
     progress.value = done;
-    text += ' · ' + (done / 1e6).toFixed(1) + ' / ' + (total / 1e6).toFixed(1) + ' MB';
+    text += key === 'web.analysis' || key === 'web.starting' ? ' · ' + done + ' / ' + total :
+      ' · ' + (done / 1e6).toFixed(1) + ' / ' + (total / 1e6).toFixed(1) + ' MB';
     if (seconds > 0) text += ' · ' + words()['web.eta'].replace('{s}', seconds);
   } else progress.removeAttribute('value');
   caption.textContent = text;
@@ -51,14 +53,15 @@ async function connectCache() {
     if (controller?.scriptURL !== url.href) return;
     service = controller;
     const status = await cacheStatus(controller).catch(() => null);
-    // A tab with a document keeps its in-memory edits until its next navigation.
-    if (!status?.version || status.version === version || booting || reloading) return;
+    if (!status?.version || status.version === version || controller !== serviceWorker.controller || reloading ||
+        document.documentElement.dataset.activating === status.version) return;
     reloading = true;
     const marker = 'pdf-patch.reload:' + scope.pathname;
     try {
       if (sessionStorage.getItem(marker) === status.version) return;
       sessionStorage.setItem(marker, status.version);
     } catch {}
+    document.documentElement.dataset.reloading = status.version;
     location.reload();
   }
   serviceWorker.addEventListener('controllerchange', checkController);
@@ -116,6 +119,7 @@ async function readAssets(group) {
     loader.onerror = e => reject(Error(e.message || 'Asset loader stopped'));
     loader.onmessageerror = () => reject(Error('Unreadable release asset'));
     loader.onmessage = ({ data }) => {
+      if (group === 'ocr' && watchdog) resetWatchdog();
       if (data.error) reject(Error(data.error));
       else if (data.buffers) resolve(data);
       else {
@@ -133,7 +137,9 @@ async function readAssets(group) {
 
 function stop(error) {
   failed = error;
-  for (const { reject } of pending.values()) reject(error);
+  clearTimeout(watchdog);
+  watchdog = null;
+  for (const job of pending.values()) job.reject(error);
   pending.clear();
   worker?.terminate();
   meter.hidden = false;
@@ -141,12 +147,26 @@ function stop(error) {
   caption.textContent = words()['web.failed'] + ' ' + error.message;
   document.documentElement.dataset.ready = 'false';
 }
+function resetWatchdog() {
+  clearTimeout(watchdog);
+  watchdog = [...pending.values()].some(job => job.watched) ?
+    setTimeout(() => stop(Error(words()['web.stalled'])), 45000) : null;
+}
 function call(data, transfer = []) {
   if (failed) return Promise.reject(failed);
   return new Promise((resolve, reject) => {
     const id = ++sequence;
-    pending.set(id, { resolve, reject });
-    worker.postMessage({ id, ...data }, transfer);
+    const watched = data.op === 'boot' || /^\/api\/(upload|edit-text|blocks|sample|page\/1)(\?|$)/.test(data.path);
+    const job = { resolve, reject, start: performance.now(), watched };
+    pending.set(id, job);
+    if (watched && !watchdog) resetWatchdog();
+    try {
+      worker.postMessage({ id, ...data }, transfer);
+    } catch (error) {
+      pending.delete(id);
+      resetWatchdog();
+      reject(error);
+    }
   });
 }
 
@@ -157,6 +177,8 @@ async function boot() {
   worker.onerror = e => stop(Error(e.message || 'Worker stopped'));
   worker.onmessageerror = () => stop(Error('Unreadable worker message'));
   worker.onmessage = async ({ data }) => {
+    if (failed) return;
+    if (watchdog) resetWatchdog();
     if (data.ocr === 'assets') {
       try {
         offlineButton.disabled = true;
@@ -170,7 +192,22 @@ async function boot() {
     if (data.ocr) { meter.hidden = true; offlineButton.disabled = false; return; }
     const job = pending.get(data.id);
     if (!job) return;
+    if (data.startup) {
+      const {done, total} = data.startup;
+      const eta = Math.ceil((performance.now() - job.start) / 1000 * (total - done) / done);
+      loading('web.starting', done, total, eta);
+      return;
+    }
+    if (data.analysis) {
+      const {done, total} = data.analysis;
+      if (!done) job.analysisStart = performance.now();
+      else secondsPerPage = (performance.now() - job.analysisStart) / (1000 * done);
+      loading('web.analysis', done, total, Math.ceil((total - done) * secondsPerPage));
+      return;
+    }
+    if (job.analysisStart !== undefined) meter.hidden = true;
     pending.delete(data.id);
+    if (job.watched) resetWatchdog();
     if (data.error) job.reject(Error(data.error)); else job.resolve(data);
   };
   await call({ op: 'boot', buffers, wheel }, Object.values(buffers));

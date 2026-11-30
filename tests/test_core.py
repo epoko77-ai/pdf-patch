@@ -151,7 +151,17 @@ def test_ui_requires_token_and_host(forms_dir, tmp_path, request):
 
     session = ui.Session(str(forms_dir / "form01-native.pdf"), str(tmp_path / "o.pdf"))
     request.addfinalizer(lambda: shutil.rmtree(session.tmpdir))
-    with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: None) as httpd:
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: None)
+    except PermissionError:
+        from test_ui_upload import PORT, _dispatch
+
+        handler = ui.make_handler(session, "tok", PORT)
+        for headers, expected in [({}, 403), ({"X-Token": "tok", "Host": "evil.example"}, 403),
+                                  ({"X-Token": "tok"}, 200)]:
+            assert _dispatch(handler, "GET", "/api/info", headers=headers)[0] == expected
+        return
+    with server as httpd:
         port = httpd.server_address[1]
         httpd.RequestHandlerClass = ui.make_handler(session, "tok", port)
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)

@@ -15,7 +15,7 @@ function sealNetwork() {
   }
 }
 
-async function boot({ buffers, wheel }) {
+async function boot({ buffers, wheel, id }) {
   if (started) throw Error('Worker already started');
   started = true;
   const runtime = assetURL('runtime/');
@@ -29,7 +29,9 @@ async function boot({ buffers, wheel }) {
   };
   importScripts(assetURL('runtime/pyodide.js'));
   const py = await loadPyodide({ indexURL: runtime, env: { PDF_PATCH_FONT_DIRS: '/app/pdf_patch/assets/fonts' } });
+  self.postMessage({id, startup: {done: 1, total: 3}});
   await py.loadPackage(['numpy', 'opencv-python', 'fonttools', 'pillow', runtime + wheel]);
+  self.postMessage({id, startup: {done: 2, total: 3}});
   py.FS.mkdir('/app');
   py.unpackArchive(new Uint8Array(buffers['python.zip']), 'zip', { extractDir: '/app' });
   assets.clear();
@@ -74,8 +76,13 @@ async function handle(message) {
 }
 
 let queue = Promise.resolve();
+let activeRequest;
+self.report_pdf_progress = (done, total) => {
+  self.postMessage({ id: activeRequest, analysis: { done, total } });
+};
 self.onmessage = ({ data }) => {
   queue = queue.then(async () => {
+    activeRequest = data.id;
     try {
       const result = await handle(data);
       self.postMessage({ id: data.id, ...result }, result.bytes ? [result.bytes] : []);

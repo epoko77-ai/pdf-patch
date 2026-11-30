@@ -25,14 +25,35 @@ function t(key, values = {}) {
 }
 function request(path, opts = {}) {
   const send = window.pdfPatchTransport?.request || fetch;
-  return send(path, { ...opts, headers: { ...opts.headers, "Accept-Language": lang } }).catch(() => {
+  return send(path, { ...opts, headers: { ...opts.headers, "Accept-Language": lang } }).catch(error => {
+    if (window.pdfPatchTransport) throw error;
     throw new Error(t("ui.connection"));
   });
 }
 
 function setImage(img, path) {
+  if (pendingImages.delete(img)) previewObserver.unobserve(img);
   if (window.pdfPatchTransport) window.pdfPatchTransport.setImage(img, path);
   else img.src = path;
+}
+
+// Blob-backed images need a worker render before the browser has a URL to
+// lazy-load. Queue only nearby pages so the next upload can start promptly.
+let previewObserver;
+const pendingImages = new WeakMap();
+function setPageImage(img, path, defer) {
+  if (!defer || !window.pdfPatchTransport || typeof IntersectionObserver === "undefined") {
+    setImage(img, path);
+    return;
+  }
+  previewObserver ??= new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) {
+      if (!isIntersecting) continue;
+      if (target.isConnected && pendingImages.has(target)) setImage(target, pendingImages.get(target));
+    }
+  }, {rootMargin: "300px"});
+  pendingImages.set(img, path);
+  previewObserver.observe(img);
 }
 
 let mode = 0;
@@ -66,6 +87,7 @@ let draftRevision = 0,
   previewPending = false,
   previewRendering = false;
 let busy = false;
+let pendingEnter = null;
 let selection = null;
 let currentPage = 1;
 let pageObserver = null;
@@ -364,6 +386,7 @@ function setupObserver() {
 }
 
 function renderDocument() {
+  previewObserver?.disconnect();
   closeEditor();
   document.body.append($("editor"));
   stopDrawing();
@@ -419,7 +442,7 @@ function renderDocument() {
       tb.dataset.p = p;
       const timg = document.createElement("img");
       timg.style.aspectRatio = info.sizes[p - 1].join(" / ");
-      setImage(timg, thumbImgUrl(p));
+      setPageImage(timg, thumbImgUrl(p), true);
       timg.loading = "lazy";
       const meta = document.createElement("span");
       meta.className = "thumb-meta";
@@ -445,7 +468,7 @@ function renderDocument() {
     d.className = "page";
     d.dataset.p = p;
     const img = document.createElement("img");
-    setImage(img, pageImgUrl(p));
+    setPageImage(img, pageImgUrl(p), p > 1);
     img.draggable = false;
     const [pw, ph] = info.sizes[p - 1];
     img.style.aspectRatio = `${pw} / ${ph}`;
@@ -528,10 +551,10 @@ function refreshImages(onlyPage = null) {
     if (timg) setImage(timg, thumbImgUrl(onlyPage));
   } else {
     document.querySelectorAll(".page img").forEach((img, i) => {
-      setImage(img, pageImgUrl(i + 1));
+      setPageImage(img, pageImgUrl(i + 1), i > 0);
     });
     document.querySelectorAll("#thumbs .thumb img").forEach((img, i) => {
-      setImage(img, thumbImgUrl(i + 1));
+      setPageImage(img, thumbImgUrl(i + 1), true);
     });
   }
   for (const f of info.fields) fieldElement(f.id)?.classList.toggle("filled", filled(f));
@@ -542,8 +565,14 @@ function post(path, body = {}) {
   return api("/api/" + path, { ...body, doc_id: info?.doc_id, version: info?.version });
 }
 
-async function action(work) {
-  if (busy || uploading) return;
+async function action(work, deferEnter = false) {
+  if (busy || uploading) {
+    if (deferEnter) {
+      setStatus(t("ui.waitingEdit"));
+      if (busy && !uploading) pendingEnter = work;
+    }
+    return;
+  }
   busy = true;
   try {
     await work();
@@ -551,6 +580,9 @@ async function action(work) {
     setStatus(t("ui.error", { message: e.message }), true);
   } finally {
     busy = false;
+    const next = pendingEnter;
+    pendingEnter = null;
+    if (next) await action(next);
   }
 }
 
@@ -877,18 +909,20 @@ async function uploadFile(file) {
     return;
   }
 
-  if (info && info.loaded && (info.can_undo || info.can_redo || designDirty || machineReadableReview.dirty() || isDirty())) {
-    if (!confirm(t("ui.confirmSwitch"))) {
-      return;
-    }
-  }
-
   uploading = true;
   $("open-pdf").disabled = true;
   $("switch-pdf").disabled = true;
-  setStatus(t("ui.analyzing", { file: file.name }));
-
   try {
+    if (info?.loaded && (info.can_undo || info.can_redo || designDirty || machineReadableReview.dirty() || isDirty())) {
+      // window.confirm pauses page execution, including paint and worker replies.
+      const dialog = $("switch-confirm");
+      dialog.returnValue = "";
+      const decision = new Promise(resolve => dialog.addEventListener("close",
+        () => resolve(dialog.returnValue === "open"), { once: true }));
+      dialog.showModal();
+      if (!await decision) return;
+    }
+    setStatus(t("ui.analyzing", { file: file.name }));
     const r = await request(`/api/upload?name=${encodeURIComponent(file.name || "document.pdf")}`, {
       method: "POST",
       headers: { "X-Token": token, "Content-Type": "application/pdf" },
@@ -913,6 +947,9 @@ async function uploadFile(file) {
     $("file-input").value = "";
   }
 }
+
+$("switch-continue").onclick = () => $("switch-confirm").close("open");
+$("switch-cancel").onclick = () => $("switch-confirm").close();
 
 async function download(recipe, checked = false) {
   await commitEditor();
@@ -2435,7 +2472,7 @@ $("query").onkeydown = (e) => {
   }
 };
 document.addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+  if (!$("switch-confirm").open && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     palette();
   }

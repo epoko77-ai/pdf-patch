@@ -533,3 +533,182 @@ def test_rotated_page_purpose_classification():
             fl.classify_field_purpose(rot, 0, probes)
             assert [f.purpose for f in probes] == [f.purpose for f in all_f]
 
+
+def test_filled_data_table_header_row_and_cells_not_fields():
+    # 1) Small 2-column filled table (Chrome "Save as PDF" layout: white background, left-aligned
+    #    header row "항목 | 금액" where "금액" leaves trailing space above filled amount cells).
+    with pymupdf.open() as doc:
+        p = _new_kr_page(doc)
+        p.insert_text((36, 52), "2026년 하반기 업무 협조 요청", fontname="kr", fontsize=14)
+        for i, (item, amount) in enumerate([
+            ("항목", "금액"),
+            ("인건비", "35,000,000원"),
+            ("운영비", "12,500,000원"),
+        ]):
+            y = 145 + i * 24
+            _draw_cell(p, (36, y, 84, y + 24), item, fontsize=11, align="left")
+            _draw_cell(p, (84, y, 171, y + 24), amount, fontsize=11, align="left")
+
+        all_f = fl.detect_fields(doc, 0, signatures=True, purpose=None)
+        app_f = fl.detect_applicant_fields(doc, 0)
+        assert app_f == []
+        assert len(all_f) == 1
+        assert all_f[0].purpose == "not_a_field" and all_f[0].reason == "column_header"
+
+        # classify_field_purpose on probes for header sub-cell and full filled cells agrees.
+        probes = [
+            fl.Field("h_sub", 1, "cell", list(all_f[0].rect), label=all_f[0].label),
+            fl.Field("h_full", 1, "cell", [84, 145, 171, 169]),
+            fl.Field("v_full", 1, "cell", [84, 169, 171, 193]),
+        ]
+        fl.classify_field_purpose(doc, 0, probes)
+        assert all(pr.purpose == "not_a_field" for pr in probes)
+
+        # Rasterized (image-only scan, no OCR) still rejects the header cell.
+        with _rasterize_doc(doc) as scan_doc:
+            assert fl.detect_applicant_fields(scan_doc, 0, ocr=False) == []
+
+    # 2) Wide filled tables (numeric, non-numeric, form-label headers, English, spanning headers,
+    #    and accounting currency gaps) must never offer applicant fields.
+    with pymupdf.open() as doc:
+        p = _new_kr_page(doc)
+        # 2a. Wide 3-column filled table (every cell leaves >40pt trailing space)
+        for i, (a, b, c) in enumerate([
+            ("항목", "금액", "비고"),
+            ("인건비", "5,000원", "상반기"),
+            ("운영비", "12,500,000원", "확정"),
+        ]):
+            y = 50 + i * 24
+            _draw_cell(p, (40, y, 170, y + 24), a, align="left")
+            _draw_cell(p, (170, y, 350, y + 24), b, align="left")
+            _draw_cell(p, (350, y, 520, y + 24), c, align="left")
+
+        # 2b. Wide non-numeric filled table (zero digits anywhere)
+        for i, (a, b, c) in enumerate([
+            ("부서", "담당자", "상태"),
+            ("기획팀", "홍길동", "완료"),
+            ("개발팀", "김영희", "진행중"),
+        ]):
+            y = 145 + i * 24
+            _draw_cell(p, (40, y, 170, y + 24), a, align="left")
+            _draw_cell(p, (170, y, 350, y + 24), b, align="left")
+            _draw_cell(p, (350, y, 520, y + 24), c, align="left")
+
+        # 2c. Filled table whose column headers are common form-field labels
+        for i, (a, b, c) in enumerate([
+            ("학교명", "성명", "연락처"),
+            ("한국대학교", "홍길동", "010-1234-5678"),
+            ("서울고등학교", "김영희", "010-9876-5432"),
+        ]):
+            y = 240 + i * 24
+            _draw_cell(p, (40, y, 190, y + 24), a, align="left")
+            _draw_cell(p, (190, y, 330, y + 24), b, align="left")
+            _draw_cell(p, (330, y, 520, y + 24), c, align="left")
+
+        # 2d. English wide filled table
+        for i, (a, b, c) in enumerate([
+            ("Item", "Qty", "Amount"),
+            ("Labor", "10", "$35,000"),
+            ("Ops", "2", "$12,500"),
+        ]):
+            y = 335 + i * 24
+            _draw_cell(p, (40, y, 180, y + 24), a, align="left")
+            _draw_cell(p, (180, y, 300, y + 24), b, align="left")
+            _draw_cell(p, (300, y, 500, y + 24), c, align="left")
+
+        # 2e. 2-row spanning header over filled budget rows
+        _draw_cell(p, (40, 430, 160, 478), "항목", align="left")
+        _draw_cell(p, (160, 430, 480, 454), "예산 (원)", align="left")
+        _draw_cell(p, (160, 454, 320, 478), "국비", align="left")
+        _draw_cell(p, (320, 454, 480, 478), "지방비", align="left")
+        for i, (a, b, c) in enumerate([
+            ("인건비", "20,000,000", "15,000,000"),
+            ("운영비", "8,000,000", "4,500,000"),
+        ]):
+            y = 478 + i * 24
+            _draw_cell(p, (40, y, 160, y + 24), a, align="left")
+            _draw_cell(p, (160, y, 320, y + 24), b, align="left")
+            _draw_cell(p, (320, y, 480, y + 24), c, align="left")
+
+        # 2f. Filled table with accounting-style internal currency gaps
+        _draw_cell(p, (40, 555, 160, 579), "항목", align="left")
+        _draw_cell(p, (160, 555, 420, 579), "금액", align="left")
+        _draw_cell(p, (40, 579, 160, 603), "인건비", align="left")
+        _draw_cell(p, (160, 579, 420, 603), "₩                     35,000,000원", align="left")
+        _draw_cell(p, (40, 603, 160, 627), "운영비", align="left")
+        _draw_cell(p, (160, 603, 420, 627), "12,500,000                      원", align="left")
+
+        all_f = fl.detect_fields(doc, 0, signatures=True, purpose=None)
+        app_f = fl.detect_applicant_fields(doc, 0)
+        assert app_f == []
+        reasons = {f.reason for f in all_f}
+        assert {"column_header", "filled_data_table"} <= reasons
+
+
+def test_columnar_and_key_value_tables_distinguish_filled_from_blank():
+    with pymupdf.open() as doc:
+        p = _new_kr_page(doc)
+
+        # 1) Blank columnar table with left-aligned headers -> 4 empty cells, 0 headers.
+        for i, (a, b) in enumerate([("항목", "금액"), ("", ""), ("", "")]):
+            y = 40 + i * 24
+            _draw_cell(p, (40, y, 220, y + 24), a, align="left")
+            _draw_cell(p, (220, y, 450, y + 24), b, align="left")
+
+        # 2) Pre-filled item column + empty value column + left-aligned headers -> 2 empty cells.
+        for i, (a, b) in enumerate([("항목", "금액"), ("인건비", ""), ("운영비", "")]):
+            y = 135 + i * 24
+            _draw_cell(p, (40, y, 220, y + 24), a, align="left")
+            _draw_cell(p, (220, y, 450, y + 24), b, align="left")
+
+        # 3) Partially-filled columnar table (1 filled row + 2 empty rows) -> 2 empty cells.
+        for i, (a, b) in enumerate([
+            ("항목", "금액"),
+            ("인건비", "35,000,000원"),
+            ("운영비", ""),
+            ("기타", ""),
+        ]):
+            y = 230 + i * 24
+            _draw_cell(p, (40, y, 220, y + 24), a, align="left")
+            _draw_cell(p, (220, y, 450, y + 24), b, align="left")
+
+        # 4) Fully-filled 2-column key-value table (no header row, non-numeric values) -> 0 fields.
+        for i, (a, b) in enumerate([
+            ("성명", "홍길동"),
+            ("부서", "기획팀"),
+            ("주소", "서울시 강남구"),
+        ]):
+            y = 350 + i * 24
+            _draw_cell(p, (40, y, 160, y + 24), a, align="left")
+            _draw_cell(p, (160, y, 450, y + 24), b, align="left")
+
+        # 5) Partially-filled 2-column key-value table (2 filled + 1 empty) -> 1 empty cell.
+        for i, (a, b) in enumerate([
+            ("성명", "홍길동"),
+            ("연락처", "010-1234-5678"),
+            ("주소", ""),
+        ]):
+            y = 445 + i * 24
+            _draw_cell(p, (40, y, 160, y + 24), a, align="left")
+            _draw_cell(p, (160, y, 450, y + 24), b, align="left")
+
+        # 6) Genuine 2-column label-in-cell form grid -> ALL 4 remain applicant fields.
+        for i, (a, b) in enumerate([
+            ("성명", "주민등록번호"),
+            ("주소", "전화번호"),
+        ]):
+            y = 540 + i * 26
+            _draw_cell(p, (50, y, 290, y + 26), a, align="left")
+            _draw_cell(p, (290, y, 530, y + 26), b, align="left")
+
+        app_f = fl.detect_applicant_fields(doc, 0)
+        by_band = lambda lo, hi: [f for f in app_f if lo <= f.rect[1] < hi]
+        assert len(by_band(40, 120)) == 4
+        assert len(by_band(135, 215)) == 2
+        assert len(by_band(230, 335)) == 2
+        assert len(by_band(350, 430)) == 0
+        assert len(by_band(445, 525)) == 1
+        assert len(by_band(540, 610)) == 4
+        assert len(app_f) == 13
+
+

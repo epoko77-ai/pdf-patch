@@ -90,6 +90,15 @@ def plan(src: str, number: int, item: int | None = None) -> dict:
             raise ValueError("the checklist fixtures must be unrotated")
         targets = {}
         result = {"sizes": [list(pg.rect.br) for pg in doc], "targets": targets}
+        if number == 9:
+            lines = page.get_text("blocks")
+            first, = [b for b in lines if b[4].startswith("관련 부서에서는")]
+            second, = [b for b in lines if b[4].startswith("한 내 미제출")]
+            targets["paragraph"] = list(pdf.Rect(first[:4]) | pdf.Rect(second[:4]))
+            targets["first"] = list(page.search_for("부서에서는")[0])
+            targets["name"] = list(page.search_for("김영희")[0])
+            result["prefill"] = first[4].strip() + " " + second[4].strip()
+            result["second"] = list(second[:4])
         if item == 15:
             site = blank_site(page, number)
             x, y = site["at"]
@@ -519,6 +528,12 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                 stat = {"key": key, "page": index + 1, "rect": list(box), "allowed": list(outer),
                         "changed_px": int(changed[region].sum()), "darker_px": added, "lighter_px": erased}
                 stats.append(stat)
+                if item == 16:
+                    words = [w[4] for w in pb.get_text("words", sort=True) if box.contains(word_center(w))]
+                    if "".join(words) != "".join(t["text"].split()):
+                        errors.append(f"{key}: unexpected remaining text in the paragraph")
+                    if np.min(b[pixels(pdf.Rect(t["second"]), b.shape)]) != 255:
+                        errors.append(f"{key}: second visual line still contains ink")
                 reference = gray_a
                 if item == 15:
                     reference = a[pixels(pdf.Rect(t["reference"]), a.shape)].mean(axis=2)

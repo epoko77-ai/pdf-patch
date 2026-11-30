@@ -8,11 +8,12 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+import js
 import pymupdf
 from js import Object
 from pyodide.ffi import to_js
 
-from pdf_patch import inspector, native_edit, ocr, reflow, ui, verify
+from pdf_patch import inspector, ocr, ui, verify
 from pdf_patch.geometry import page_box
 from observations import observed_pages
 
@@ -65,30 +66,9 @@ class BrowserSession(ui.Session):
                 self._word_cache.popitem(last=False)
         return result
 
-    def correct_text(self, body):
-        apply = ui.applicant.apply
 
-        def checked(src, dst, operations):
-            # _apply still owns the unpublished candidate. Raising here rolls back
-            # the preview, recipe and undo stack together, even after a failed save.
-            op = operations[-1]
-            reports = apply(src, dst, operations)
-            with pymupdf.open(self.preview) as old, pymupdf.open(dst) as new:
-                before = old[op.page - 1].get_displaylist()
-                report = reports[-1]
-                if report.get("affected_rect"):
-                    if op.scope == "page":
-                        report = report | {"affected_rect": list(page_box(new[op.page - 1]))}
-                    reflow.verify_reflow(before, new[op.page - 1], report, op.value, refresh_images=True)
-                else:
-                    native_edit.verify_edit(before, new[op.page - 1], pymupdf.Rect(op.rect), op.value)
-            return reports
-
-        with patch.object(ui.applicant, "apply", checked):
-            return super().correct_text(body)
-
-
-session = BrowserSession(defer_ocr=True, ocr_executor=InlineExecutor())
+session = BrowserSession(defer_ocr=True, ocr_executor=InlineExecutor(),
+                         analysis_progress=getattr(js, "report_pdf_progress", None))
 
 
 class Handler(ui.make_handler(session, "worker", 1)):
@@ -107,8 +87,6 @@ class Handler(ui.make_handler(session, "worker", 1)):
 
 async def with_ocr(req: Handler) -> None:
     """Discover precisely which rendered pages the reader asks ORT to recognize."""
-    from ocr_bridge import recognize
-
     source = None
     needed = set()
     verifying = False
@@ -142,6 +120,7 @@ async def with_ocr(req: Handler) -> None:
         req.do_POST()
     if not needed:
         return
+    from ocr_bridge import recognize
     # Word targeting, region reads, labels, verification and pre-upload checks
     # can request observations. Mutating edits never enter the discovery pass.
     pages = {}

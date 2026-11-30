@@ -36,7 +36,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
   function close() {
     clearTimeout(pendingClick);
     clearActions();
-    draft?.input.remove();
+    draft?.element.remove();
     draft = null;
   }
 
@@ -54,7 +54,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       }, 4500);
       try {
         const result = scope === "blank"
-          ? await post("blank", { page, x: at[0], y: at[1], value: input.value })
+          ? await post("blank", { page, x: at[0], y: at[1], rect, value: input.value })
           : await post("edit-text", { page, rect, value: input.value, layer_rect: layerRect, scope, fit });
         close();
         changed(result, page);
@@ -130,7 +130,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       if (scope !== "page") await targets();
       if (!enabled()) return;
       const first = at && hit(at);
-      const scan = state().info.scanned_pages.includes(page) && (!first || !!first.layer_rect || first.text === null);
+      const scan = state().info.scanned_pages.includes(page) && (!first || !!first.layer_rect || (first.text === null && !first.native));
       const lastWord = end && hit(end);
       if (!scan && first && end && (lastWord ? lastWord.line !== first.line :
           end[1] < first.rect[1] || end[1] > first.rect[3])) scope = "paragraph";
@@ -170,21 +170,49 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       const rect = bounds(selected.map(w => w.rect));
       const layers = selected.map(w => w.layer_rect).filter(Boolean);
       const input = document.createElement(multi ? "textarea" : "input");
-      input.className = "printed-entry" + (multi ? " printed-block" : "");
+      input.className = "printed-entry" + (multi ? " printed-block" : scope === "word" ? " printed-word" : "");
       if (!multi) input.type = "text";
       input.maxLength = multi ? 131072 : 4096;
       input.setAttribute("aria-label", t(multi ? (scope === "page" ? "ui.allText" : "ui.paragraph") :
         scope === "blank" ? "ui.blankText" : "ui.printedText"));
-      position(input, rect, size);
+      const element = multi ? document.createElement("div") : input;
+      if (multi) {
+        element.className = "printed-block-editor";
+        element.append(input);
+      }
+      position(element, rect, size);
       const fontPx = (multi ? 13 : rect[3] - rect[1]) * sheet.getBoundingClientRect().height / size[1] * .85;
-      input.style.fontSize = Math.max(10, fontPx) + "px";
+      input.style.fontSize = Math.max(scope === "blank" ? 10 : 16, fontPx) + "px";
       const loading = selected.some(w => w.text === null);
       const current = draft = { page, rect, scope, at, fit: "auto", layerRect: layers.length ? bounds(layers) : null,
-        input, loading, original: original ?? (loading ? "" : selected.map(w => w.text).join(" ")) };
-      sheet.append(input);
+        input, element, loading, original: original ?? (loading ? "" : selected.map(w => w.text).join(" ")) };
+      const apply = () => action(() => draft === current && enabled() && commit(), true);
+      if (multi) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "primary";
+        button.textContent = t("ui.apply");
+        button.onclick = apply;
+        element.append(button);
+      }
+      sheet.append(element);
       hover.hidden = true;
       input.readOnly = loading;
       input.value = current.original;
+      function sizeWord() {
+        if (scope !== "word") return;
+        const width = sheet.getBoundingClientRect().width;
+        const scale = width / size[0];
+        // Measure the input's full text even after deleting or pasting. Shift
+        // left only when its right edge would otherwise run off the paper.
+        input.style.width = "1px";
+        const desired = Math.min(width, Math.max(200, (input.scrollWidth || 0) + 8,
+          (current.rect[2] - current.rect[0]) * scale));
+        input.style.width = 100 * desired / width + "%";
+        input.style.left = 100 * Math.min(current.rect[0] * scale, width - desired) / width + "%";
+      }
+      sizeWord();
+      input.oninput = sizeWord;
       input.placeholder = loading ? t("ui.readingText") : scope === "blank" ? t("ui.blankText") : "";
       input.focus({ preventScroll: true });
       input.select();
@@ -195,8 +223,8 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
           e.stopPropagation();
           if (e.key === "Enter" && multi && !e.ctrlKey && !e.metaKey) return;
           e.preventDefault();
-          if (e.key === "Enter" && current.loading) return;
-          if (e.key === "Enter") action(commit);
+          if (e.key === "Enter" && current.loading) { status(t("ui.readingText")); return; }
+          if (e.key === "Enter") apply();
           else { close(); status(t("ui.canceled")); }
         }
       };
@@ -243,6 +271,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
           position(input, current.rect, size);
         }
         current.original = input.value = chosen.map(w => w.text).join(" ");
+        sizeWord();
       }).catch(error => { readError = error.message || t("ui.retryRead"); }).finally(() => {
         clearTimeout(timer);
         if (draft !== current) return;

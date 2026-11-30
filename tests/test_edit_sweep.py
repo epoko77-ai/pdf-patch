@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import io
 import json
 import sys
 import types
 from pathlib import Path
 
+import numpy as np
 import pymupdf as pdf
 import pytest
+from PIL import Image
 
 from pdf_patch import fonts, native_edit, overlay
 
@@ -44,6 +47,94 @@ def paragraph():
         pg = doc.new_page(width=230, height=130)
         pg.insert_text((18, 55), "Word nearby", fontsize=14)
         return doc.tobytes()
+
+
+def test_browser_jpx_edits_keep_decoder_rounding_local(editor, monkeypatch):
+    _, request = editor
+    with pdf.open() as text, pdf.open() as scan:
+        page = text.new_page(width=240, height=160)
+        page.insert_text((20, 45), "Original", fontsize=16)
+        word = list(page.search_for("Original")[0])
+        pix = page.get_pixmap(matrix=pdf.Matrix(2, 2))
+        buf = io.BytesIO()
+        Image.frombytes("RGB", (pix.width, pix.height), pix.samples).save(
+            buf, "JPEG2000", irreversible=True, quality_layers=[12])
+        pg = scan.new_page(width=240, height=160)
+        xref = pg.insert_image(pg.rect, stream=buf.getvalue())
+        pg.draw_line((0, 42), (240, 42), color=(1, 0, 0))
+        other = scan.new_page(width=240, height=160)
+        other.insert_image(other.rect, xref=xref)
+        source = scan.tobytes()
+
+    decode = overlay.decode_pixels
+    def worker_decode(doc, xref):
+        data = decode(doc, xref)
+        if doc.xref_get_key(xref, "Filter")[1] == "/JPXDecode":
+            # Two conforming lossy JPX decoders round an exterior sample
+            # differently. The renderer checking the download uses its own decode.
+            data[270, 68:157, 0] ^= 1
+        return data
+    monkeypatch.setattr(overlay, "decode_pixels", worker_decode)
+    monkeypatch.setattr(overlay, "_has_openjpeg", lambda: False)  # Pyodide writes Flate.
+
+    blank = [95, 85, 225, 113]
+    for route, body, area in (
+        ("edit-text", {"rect": word, "scope": "word", "value": "Edited"}, word),
+        ("blank", {"x": 95, "y": 99, "rect": blank, "value": "Again"}, blank),
+    ):
+        assert request("upload", source)[0] == 200
+        assert request(route, {"page": 1, **body})[0] == 200
+        status, output = request("download")
+        assert status == 200 and output.startswith(source)
+        with pdf.open(stream=source) as original, pdf.open(stream=output) as saved:
+            assert saved.version_count == original.version_count + 1
+            assert saved[0].search_for(body["value"])
+            assert saved[1].get_pixmap().samples == original[1].get_pixmap().samples
+            rect = (pdf.Rect(area) * pdf.Matrix(2, 2)).irect
+            def rgb(page):
+                pix = page.get_pixmap(matrix=pdf.Matrix(2, 2))
+                return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+            original[0].get_image_info(xrefs=True)  # Inspect the source before comparing the download.
+            before, after = rgb(original[0]), rgb(saved[0])
+            changed = (before != after).any(axis=2)
+            assert changed[rect.y0:rect.y1, rect.x0:rect.x1].any()
+            changed[rect.y0:rect.y1, rect.x0:rect.x1] = False
+            assert not changed.any()
+            assert np.array_equal(before[84], after[84])  # The overprinted red rule.
+        source = output  # Edit a different region after reopening the first download.
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_split_visual_lines_replaced_as_one_paragraph(editor, rotation):
+    module, request = editor
+    progress = []
+    module.session.analysis_progress = lambda done, total: progress.append((done, total))
+    with pdf.open() as doc:
+        pg = doc.new_page(width=420, height=200)
+        pg.insert_text((22, 70), "First line wraps in the source PDF")
+        pg.insert_text((265, 70), "Neighbor heading", fontname="hebo")
+        pg.insert_text((18, 87), "second visual line ends here.")
+        pg.insert_text((265, 87), "Neighbor value")
+        pg.draw_line((16, 92), (210, 92))
+        pg.insert_text((18, 104), "Keep this ruled row")
+        pg.insert_text((18, 135), "Contact details")
+        pg.set_rotation(rotation)
+        assert pg.get_text("words")[0][5] != next(w[5] for w in pg.get_text("words") if w[4] == "second")
+        source = doc.tobytes()
+    assert request("upload", source)[0] == 200
+    assert progress == [(0, 1), (1, 1)]
+    _, result = request("blocks", {"page": 1})
+    block, = [b for b in result["blocks"] if "second" in b["text"]]
+    assert block["text"] == "First line wraps in the source PDF second visual line ends here."
+    assert request("edit-text", {"page": 1, "scope": "paragraph", "rect": block["rect"],
+                                 "value": "Replacement paragraph."})[0] == 200
+    _, output = request("download")
+    assert output.startswith(source)
+    with pdf.open(stream=output) as after:
+        assert after.version_count == 2
+        text = after[0].get_text()
+        assert "Replacement paragraph." in text and "second" not in text and "wraps" not in text
+        assert all(v in text for v in ["Neighbor heading", "Neighbor value", "Keep this ruled row", "Contact details"])
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 270])

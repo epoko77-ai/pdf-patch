@@ -137,7 +137,9 @@ const sheet = {isConnected:true, append(x){nodes.push(x)}, addEventListener(k, f
  getBoundingClientRect(){return {left:0,top:0,width:310,height:300}}};
 const img = {tagName:'IMG',closest(){return null}};
 globalThis.document={body:{classList:{contains(){return false}}},createElement(tag){return {
- tag, style:{}, setAttribute(){}, select(){},focus(){},remove(){nodes.splice(nodes.indexOf(this),1)}}}};
+ tag, style:{}, children:[], get scrollWidth(){return (this.value || '').length * 10},
+ append(child){this.children.push(child)}, setAttribute(){}, select(){}, focus(){},
+ remove(){nodes.splice(nodes.indexOf(this),1)}}}};
 let task;
 const controller=createPrinted({state:()=>({info,mode:1}), t:k=>k, status(){}, action(fn){task=fn()},
  changed(){}, commitEditor:()=>controller.commit(), post:async (route,body)=>{
@@ -156,21 +158,35 @@ async function click(first, count, end){
  await new Promise(r=>setTimeout(r,count===1&&!end?290:20));await task;
  return nodes.at(-1);
 }
-function key(input,key,ctrlKey=false){input.onkeydown({key,ctrlKey,stopPropagation(){},preventDefault(){}})}
-for(const gesture of ['triple','drag','menu']){
- let input;
- if(gesture==='menu'){await controller.editPage(1);input=nodes.at(-1)}
- else input=await click(point(words[0]),gesture==='triple'?3:1,gesture==='drag'?point(words.find(w=>w.text==='More')):null);
+function key(input,key,opts={}){input.onkeydown({key,...opts,stopPropagation(){},preventDefault(){}})}
+for(const gesture of ['triple','drag','menu','button']){
+ let group;
+ if(gesture==='menu'){await controller.editPage(1);group=nodes.at(-1)}
+ else group=await click(point(words[0]),gesture==='drag'?1:3,gesture==='drag'?point(words.find(w=>w.text==='More')):null);
+ const [input,apply]=group.children;
  assert.equal(input.tag,'textarea');
+ assert.equal(apply.textContent,'ui.apply');
  assert.equal(input.value,gesture==='menu'?blocks.map(b=>b.text).join('\n\n'):blocks[0].text);
  input.value='Edited\nparagraph';
- key(input,'Enter');assert(nodes.includes(input));
- if(gesture==='drag'){key(input,'Escape');assert(!nodes.includes(input));continue}
- key(input,'Enter',true);await task;assert(!nodes.includes(input));
+ key(input,'Enter');assert(nodes.includes(group));
+ if(gesture==='drag'){key(input,'Escape');assert(!nodes.includes(group));continue}
+ if(gesture==='button')apply.onclick();
+ else key(input,'Enter',gesture==='triple'?{metaKey:true}:{ctrlKey:true});
+ await task;assert(!nodes.includes(group));
  assert.equal(writes.at(-1)[1].scope,gesture==='menu'?'page':'paragraph')
 }
 const blank=await click([25,150],1);assert.equal(blank.value,'');blank.value='New';
-key(blank,'Enter');await task;assert.deepEqual(writes.at(-1),['blank',{page:1,x:25,y:150,value:'New'}]);
+key(blank,'Enter');await task;
+const [route,{rect,...body}]=writes.at(-1);
+assert.deepEqual([route,body],['blank',{page:1,x:25,y:150,value:'New'}]);
+assert(rect[0]===25 && rect[1]<150 && rect[2]>25 && rect[3]>150);
+const word=await click(point(words[0]),1);
+const initialWidth=parseFloat(word.style.width)*310/100;
+assert(initialWidth>=199.99 && parseFloat(word.style.fontSize)>=16);
+word.value='Longer replacement in the same word input';word.oninput();
+assert(parseFloat(word.style.width)*310/100>initialWidth);
+key(word,'Enter');await task;
+assert.deepEqual(writes.at(-1)[1].rect,words[0].rect);
 """
     result = subprocess.run([node, "--input-type=module", "-e", script, module.as_uri()],
                             input=json.dumps(payload), capture_output=True, text=True)

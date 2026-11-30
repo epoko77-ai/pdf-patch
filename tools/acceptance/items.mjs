@@ -4,6 +4,8 @@ import path from 'node:path';
 import { choose, fieldValues, filenames, oracle, samples } from './browser.mjs';
 import { wholeParagraph, wholePage, scanLine } from './layout_items.mjs';
 import { blankTyping } from './blank_item.mjs';
+import { chromeParagraph, switchAfterEdit } from './hand_items.mjs';
+import { firstVisitAfterDeploy } from './release_item.mjs';
 
 async function editTitle(j, number) {
   await j.step('Open ' + filenames[number], () => j.open(number));
@@ -425,4 +427,7 @@ export const items = [
   ['Edit all text on the plain page', wholePage],
   ['Shift scan-line ink and explain insufficient space', scanLine],
   ['Type on blank paper beside printed text', blankTyping],
+  ['Replace both Chrome paragraph lines with Command+Enter', chromeParagraph],
+  ['Open a second PDF after a paragraph edit within 10 seconds', switchAfterEdit],
+  ['First visit to a new browser release', firstVisitAfterDeploy, 'web'],
 ];

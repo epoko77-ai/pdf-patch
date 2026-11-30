@@ -10,11 +10,11 @@ import { items } from './items.mjs';
 
 const { values } = parseArgs({ options: {
   fixtures: { type: 'string' }, web: { type: 'string' }, output: { type: 'string' },
-  items: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+  'real-fixtures': { type: 'string' }, items: { type: 'string' }, help: { type: 'boolean', short: 'h' },
 } });
 if (values.help || !values.fixtures) {
-  console.log('node tools/acceptance/run.mjs --fixtures DIR [--web URL] [--output DIR] [--items 12,13,14]\n' +
-    'Runs all ' + items.length + ' checklist items per edition by default. Generate missing fixtures with fixtures/make.py.\n' +
+  console.log('node tools/acceptance/run.mjs --fixtures DIR [--real-fixtures DIR] [--web URL] [--output DIR] [--items 16,17,18]\n' +
+    'Runs checks 1–17 per edition and check 18 on the web. Supply the two hand-test PDFs for checks 16–17.\n' +
     '--output chooses a new run directory. Default: out/acceptance-runs/<timestamp>.');
   process.exit(values.help ? 0 : 2);
 }
@@ -24,6 +24,7 @@ if (selected.some(n => !Number.isInteger(n) || n < 1 || n > items.length) || new
   throw Error('--items requires distinct checklist numbers from 1 through ' + items.length);
 }
 const fixtures = path.resolve(values.fixtures);
+const realFixtures = path.resolve(values['real-fixtures'] || path.join(fixtures, '../realtest'));
 const output = path.resolve(values.output || path.join(root, 'out/acceptance-runs', new Date().toISOString().replace(/:/g, '-')));
 await fs.mkdir(path.dirname(output), { recursive: true });
 await fs.mkdir(output); // Never mix stale evidence from a previous run.
@@ -92,7 +93,7 @@ async function saveReport() {
     const i = number - 1;
     const cells = editions.map(edition => {
       const r = results.find(r => r.item === i + 1 && r.edition === edition);
-      if (!r) return 'Pending';
+      if (!r) return items[i][2] && items[i][2] !== edition ? '—' : 'Pending';
       return '[' + r.status + '](' + (r.video || r.directory + '/') + ') ' +
         (r.pass ? '' : short(r.reason).replaceAll('|', '\\|') + ' ') + '(' + (r.timings.total_ms / 1000).toFixed(1) + ' s)';
     });
@@ -135,7 +136,7 @@ async function runItem(browser, launchError, edition, index) {
         else await dialog.dismiss();
       });
       page.on('pageerror', e => result.observations.push({ page_error: reason(e) }));
-      j = new Journey(page, directory, fixtures, timeout, result);
+      j = new Journey(page, directory, fixtures, timeout, result, realFixtures);
       await page.goto(url, { waitUntil: edition === 'desktop' ? 'networkidle' : 'domcontentloaded', timeout });
       await page.locator('#open-pdf').waitFor();
       await j.crop('before', '#drop-zone');
@@ -194,10 +195,13 @@ try {
 }
 try {
   for (const edition of editions) {
-    for (const number of selected) await runItem(browser, launchError, edition, number - 1);
+    for (const number of selected) {
+      if (!items[number-1][2] || items[number-1][2] === edition)
+        await runItem(browser, launchError, edition, number - 1);
+    }
   }
 } finally {
   await browser?.close();
 }
 console.log(path.join(output, 'summary.md'));
-process.exitCode = results.length === selected.length * editions.length && results.every(r => r.pass) ? 0 : 1;
+process.exitCode = results.length && results.every(r => r.pass) ? 0 : 1;

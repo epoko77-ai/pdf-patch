@@ -12,7 +12,7 @@ export const root = path.resolve(here, '../..');
 export const python = process.env.PDF_PATCH_PYTHON || path.join(root, '.venv/bin/python');
 export const filenames = [null, '1-native-hancom-form.pdf', '2-scan-with-ocr-layer.pdf',
   '3-scan-image-only.pdf', '4-plain-document.pdf', '5-xobject-text.pdf', '6-paragraph.pdf',
-  '7-unfixable.pdf', '8-scan-line.pdf'];
+  '7-unfixable.pdf', '8-scan-line.pdf', 'chrome-saved.pdf', 'hancom-form-02.pdf'];
 export const samples = path.join(root, 'src/pdf_patch/assets/samples');
 export const fieldValues = [
   { key: 'applicant-name', at: [267, 184], text: '김민수' },
@@ -39,6 +39,8 @@ export async function choose(page, selector, filename) {
     page.locator(selector).click(),
   ]);
   await picker.setFiles(filename);
+  if (selector === '#switch-pdf' && await page.locator('#switch-confirm').isVisible())
+    await page.locator('#switch-continue').click();
 }
 
 function loadedImage(selector) {
@@ -65,8 +67,8 @@ function imageDigest({ rect, size, different }) {
 }
 
 export class Journey {
-  constructor(page, directory, fixtures, timeout, result) {
-    Object.assign(this, { page, directory, fixtures, timeout, result });
+  constructor(page, directory, fixtures, timeout, result, realFixtures) {
+    Object.assign(this, { page, directory, fixtures, timeout, result, realFixtures });
     this.currentStep = 'open browser';
   }
 
@@ -89,7 +91,7 @@ export class Journey {
 
   async open(number, evidenceLabel = number) {
     if (this.evidence) await this.paperEvidence('after');
-    let src = path.join(this.fixtures, filenames[number]);
+    let src = path.join(number >= 9 ? this.realFixtures : this.fixtures, filenames[number]);
     if (number === 8 && !existsSync(src)) {
       src = path.join(here, 'fixtures', filenames[number]);
     }

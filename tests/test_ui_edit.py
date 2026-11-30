@@ -6,12 +6,13 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pymupdf
 import pytest
 from PIL import Image, ImageDraw
 
-from pdf_patch import ocr, overlay, ui
+from pdf_patch import fonts, native_edit, ocr, overlay, reflow, ui
 from test_ui_upload import PORT, TOKEN, _dispatch
 
 
@@ -84,6 +85,49 @@ def test_plain_paragraph_history_and_recipe(client, rotation):
     client("upload", source)
     client("recipe", {"recipe": recipe})
     assert_edit(source, client("download"), word["rect"])
+
+
+def test_printed_history_restores_exact_revision_with_filled_name(client, monkeypatch):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=320, height=190)
+        face = Path(fonts.__file__).parent / "assets/fonts/NanumGothic-Regular.ttf"
+        page.insert_font(fontname="Heading", fontbuffer=fonts.subset_font(face, "위임장").buffer)
+        page.insert_text((25, 48), "위임장", fontname="Heading", fontsize=17)
+        source = doc.tobytes()
+    client("upload", source)
+    rect = [25, 105, 200, 134]
+    field = client("free", {"page": 1, "rect": rect})
+    name = "김민수"
+    client("value", {"id": field["id"], "value": name})
+    filled = client("download")
+    filled_page = client("page/1")
+    client("undo", {})
+    client("redo", {})
+    word = next(w for w in client("words", {"page": 1})["words"] if w["text"] == "위임장")
+    # Replacement glyphs require a new subset. DF-prefixed font family names
+    # trigger different hinting on desktop. Force the two cases without retries.
+    prefix = b"\x03\x05"
+    def tagged_uuid():
+        return UUID(bytes=prefix + uuid4().bytes[2:])
+    for module in (native_edit, reflow):
+        monkeypatch.setattr(module, "uuid4", tagged_uuid)
+    client("edit-text", {"page": 1, "rect": word["rect"], "value": "확인서"})
+    edited = client("download")
+    edited_page = client("page/1")
+    with pymupdf.open(stream=filled) as before, pymupdf.open(stream=edited) as after:
+        assert before[0].search_for("위임장") and after[0].search_for("확인서")
+        for doc in (before, after):
+            assert doc[0].get_textbox(rect).strip() == name
+            assert doc.version_count == 2
+        assert before[0].get_pixmap(clip=rect).samples == after[0].get_pixmap(clip=rect).samples
+    assert client("undo", {})["values"] == {field["id"]: name}
+    assert client("page/1") == filled_page
+    undone = client("download")
+    prefix = b"\x12\x06"
+    assert client("redo", {})["values"] == {field["id"]: name}
+    assert client("page/1") == edited_page
+    assert undone == filled
+    assert client("download") == edited
 
 
 @pytest.mark.parametrize("layer", [False, True])

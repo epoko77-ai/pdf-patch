@@ -8,10 +8,20 @@ try {
 document.documentElement.lang = /^ko(?:-|$)/i.test(shellLanguage) ? 'ko' : 'en';
 document.documentElement.dataset.theme = shellTheme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 
+const shellURL = document.currentScript?.src;
+if (shellURL) document.documentElement.dataset.release = new URL(shellURL).pathname.split('/').at(-2);
 navigator.serviceWorker?.addEventListener('message', event => {
-  if (event.data === 'pdf-patch:update-aware') {
-    event.ports[0]?.postMessage(true);
+  const {type, version} = event.data || {};
+  const page = document.documentElement.dataset;
+  if (type === 'pdf-patch:shell-version') {
+    event.ports[0]?.postMessage(page.reloading || page.release);
     event.ports[0]?.close();
+    // The activating worker owns this navigation. A controllerchange can
+    // arrive before or after the handshake.
+    if (version !== page.release) page.activating = version;
+  } else if (type === 'pdf-patch:retry-navigation' && version === page.activating && !page.reloading) {
+    page.reloading = version;
+    location.reload();
   }
 });
 

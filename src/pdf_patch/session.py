@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import groupby
 from pathlib import Path
 import tempfile
 
+import numpy as np
 import pymupdf
 from PIL import Image
 
 from . import clone_edit, fill, native_edit, overlay, reflow, policy, stamp, verify, pdfsec
 from .fields import Field
+from .geometry import PixelRect, placements
 
 
 @dataclass
@@ -39,10 +41,113 @@ class TextEdit:
     scope: str = "fixed"
     fit: str = "auto"
     sample_rect: list[float] | None = None
+    blank_bounds: list[float] | None = None
 
 
 class NoRoom(ValueError):
     """The requested replacement cannot fit within its layout boundaries."""
+
+
+_JPX_PAINT = b"/PdfPatchOriginal Do\n/PdfPatchPixels Do\n"
+
+
+@dataclass
+class _JpxWrite:
+    """Keep the source codestream visible outside the re-encoded image samples."""
+
+    form: int
+    original: int
+    image: int
+    width: int
+    height: int
+    prior_mask: int
+    regions: set[PixelRect] = field(default_factory=set)
+
+    def finish(self, doc: pymupdf.Document) -> None:
+        # Both images use the original Do's CTM and full sample grid. A mask
+        # also avoids renderer-dependent resampling of a clipped subimage.
+        if self.prior_mask:
+            mask = overlay.decode_pixels(doc, self.prior_mask)[:, :, 0]
+        else:
+            mask = np.zeros((self.height, self.width), np.uint8)
+        for r in self.regions:
+            mask[r.y0:r.y1, r.x0:r.x1] = 255
+        alpha = overlay.new_stream_object(doc,
+            f"<< /Type/XObject /Subtype/Image /Width {self.width} /Height {self.height}"
+            " /ColorSpace/DeviceGray /BitsPerComponent 1 >>",
+            np.packbits(mask, axis=1).tobytes(), compress=True)
+        doc.xref_set_key(self.image, "SMask", f"{alpha} 0 R")
+        doc.xref_set_key(self.form, "Resources/XObject/PdfPatchOriginal", f"{self.original} 0 R")
+        doc.update_stream(self.form, _JPX_PAINT)
+
+
+def _jpx_source(doc: pymupdf.Document, image: tuple, scan_edit: bool) -> tuple[int, int, int] | None:
+    """Identify an opaque JPX or reopen a unit-square Form written by finish()."""
+    xref, smask, width, height, _, _, _, name, encoding, owner = image
+    if name == "PdfPatchPixels" and owner and smask:
+        kind, ref = doc.xref_get_key(owner, "Resources/XObject/PdfPatchOriginal")
+        if (kind != "xref" or doc.xref_stream(owner) != _JPX_PAINT
+                or doc.xref_get_key(owner, "BBox")[1] != "[0 0 1 1]"
+                or doc.xref_get_key(xref, "SMask") != ("xref", f"{smask} 0 R")
+                or doc.xref_get_key(smask, "ColorSpace")[1] != "/DeviceGray"
+                or doc.xref_get_key(smask, "Width")[1] != str(width)
+                or doc.xref_get_key(smask, "Height")[1] != str(height)
+                or set(doc.xref_get_keys(owner)) - {"Type", "Subtype", "BBox", "Resources", "Length", "Filter"}):
+            return None
+        return owner, int(ref.split()[0]), smask
+    elif scan_edit and encoding == "JPXDecode" and not smask:
+        if (doc.xref_get_key(xref, "Mask")[0] == "null"
+                and doc.xref_get_key(xref, "SMaskInData")[1] in ("null", "0")
+                and doc.xref_get_key(xref, "ImageMask")[1] != "true"):
+            return xref, xref, 0
+    return None
+
+
+def _stage_jpx(doc: pymupdf.Document, ops: list[Entry | Mark | TextEdit]) -> list[_JpxWrite]:
+    """Give the ordinary scan writer a private image at the original paint position."""
+    targets = {}
+    for op in ops:
+        if isinstance(op, Entry):
+            targets.setdefault(op.field.page, []).append((op.field.rect, False))
+        elif isinstance(op, Mark):
+            targets.setdefault(op.page, []).append((op.rect, False))
+        elif isinstance(op, TextEdit) and op.kind in ("edit_printed", "type_scan"):
+            targets.setdefault(op.page, []).append((op.rect, True))
+    writes = []
+    for number, selections in targets.items():
+        page = doc[number - 1]
+        images = {i[0]: i for i in page.get_images(full=True) if i[8] == "JPXDecode" or i[7] == "PdfPatchPixels"}
+        if not images:
+            continue
+        drawn = placements(page)
+        staged = set()
+        for rect, scan_edit in selections:
+            box = pymupdf.Rect(rect)
+            top = next((p for p in reversed(drawn) if p.bbox.intersects(box)), None)
+            if not top or top.xref in staged or top.xref not in images:
+                continue
+            source = _jpx_source(doc, images[top.xref], scan_edit)
+            if source is None:
+                continue
+            owner, original, prior_mask = source
+            pixels = overlay.clone_stream_object(doc, top.xref)
+            if prior_mask:
+                doc.xref_set_key(pixels, "SMask", "null")
+            form = overlay.new_stream_object(doc,
+                "<< /Type/XObject /Subtype/Form /BBox[0 0 1 1] "
+                f"/Resources<< /XObject<< /PdfPatchPixels {pixels} 0 R >> >> >>", b"/PdfPatchPixels Do")
+            if not overlay.repoint_page_image(doc, page, owner, form):
+                raise ValueError("could not isolate the JPEG 2000 scan")
+            staged.add(top.xref)
+            writes.append(_JpxWrite(form, original, pixels, top.width, top.height, prior_mask))
+    return writes
+
+
+def _record_jpx_write(doc: pymupdf.Document, writes: list[_JpxWrite]) -> None:
+    # changed_region describes the most recent write. Keep separate clips for
+    # successive operations, including stamps and groups of adjacent fields.
+    for write in writes:
+        write.regions.update(overlay.changed_region(write.image, doc=doc))
 
 
 def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) -> list[dict]:
@@ -59,6 +164,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                 permission = pdfsec.OP_EDIT_PRINTED if op.kind == "edit_printed" else pdfsec.OP_EDIT_TEXT
                 break
         with overlay.open_copy(str(src), str(staged), operation=permission) as doc:
+            jpx = _stage_jpx(doc, ops)
             stencils: set[int] = set()
             active_entries: set[str] = set()
             for kind, group in groupby(ops, type):
@@ -80,6 +186,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                     report, entries = fill.fill_document(doc, values, fields, erased, overrides=overrides)
                     reports.extend(report)
                     log.extend(entries)
+                    _record_jpx_write(doc, jpx)
                 elif kind is TextEdit:
                     if log:
                         overlay.write_raster_log(doc, log)
@@ -94,7 +201,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                         elif op.kind == "type_scan":
                             page = doc[op.page - 1]
                             plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False,
-                                                               blank_sample=op.sample_rect)
+                                                               blank_sample=op.sample_rect, blank_bounds=op.blank_bounds)
                             if not plan.ok:
                                 raise NoRoom(plan.suggestion)
                             before = page.get_displaylist()
@@ -109,16 +216,20 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                         if result.get("status") == "no_room":
                             raise NoRoom(result["suggestion"])
                         reports.append(result)
+                        _record_jpx_write(doc, jpx)
                 elif kind is Mark:
                     for op in group:
                         report, entry = stamp.stamp_document(
                             doc, op.artwork, page=op.page, rect=op.rect, applicant_stencils=stencils)
                         reports.append(report)
                         log.append(entry)
+                        _record_jpx_write(doc, jpx)
                 else:
                     raise ValueError("unknown applicant operation")
             if log or not ops:
                 overlay.write_raster_log(doc, log)
+            for image in jpx:
+                image.finish(doc)
             overlay.save_incremental(doc)
         staged.replace(dst)
     return reports

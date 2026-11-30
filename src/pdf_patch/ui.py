@@ -21,8 +21,9 @@ import tempfile
 import threading
 import webbrowser
 from concurrent.futures import Executor, Future
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -39,7 +40,7 @@ from . import kformat, overlay, policy, profile, session as applicant, stamp, ve
 from .assets import samples
 from . import ocr as local_ocr
 from .fields import VALID_PURPOSES, Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
-from .geometry import page_box
+from .geometry import PixelRect, page_box, placements
 from .i18n import LANGUAGES, current_language, catalog, choose_language, diagnostic, language, tr
 
 SCALE = 2.0
@@ -148,6 +149,7 @@ def _remove_quietly(path: str | None) -> None:
 
 def _parse_pdf(
     path: str | None, data: bytes | None = None, *, eager_ocr: bool = False,
+    progress: Callable[[int, int], None] | None = None,
 ) -> tuple:
     """Open `path` (or in-memory `data`), verify it is an unencrypted PDF with >=1 page, and detect fields.
 
@@ -165,20 +167,30 @@ def _parse_pdf(
         if doc.page_count <= 0:
             raise UIError(tr("err.noPages"))
         pages = doc.page_count
-        sizes = [(p.rect.width, p.rect.height) for p in doc]
-        rotations = [p.rotation_matrix for p in doc]
-        scanned = [p.number + 1 for p in doc if filler.is_scanned(p)]
-        image_only = [n for n in scanned if not doc[n - 1].get_text("words")]
-        fields = []
-        for p in range(pages):
-            if eager_ocr and p + 1 in image_only:
+        sizes, rotations, scanned, image_only, fields = [], [], [], [], []
+        if progress:
+            progress(0, pages)
+        for page in doc:
+            p = page.number
+            sizes.append((page.rect.width, page.rect.height))
+            rotations.append(page.rotation_matrix)
+            image_without_text = False
+            if filler.is_scanned(page):
+                scanned.append(p + 1)
+                image_without_text = not page.get_text("words")
+                if image_without_text:
+                    image_only.append(p + 1)
+            if eager_ocr and image_without_text:
                 try:
                     fields.extend(detect_fields(doc, p, ocr=True))
-                    continue
                 except TypeError as exc:
                     if "ocr" not in str(exc):
                         raise
-            fields.extend(detect_fields(doc, p))
+                    fields.extend(detect_fields(doc, p))
+            else:
+                fields.extend(detect_fields(doc, p))
+            if progress:
+                progress(p + 1, pages)
         if eager_ocr:
             image_only = []
         embedded = policy.read_from_xmp(policy.read_catalog_xmp(doc))
@@ -442,7 +454,14 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
     targets = []
 
     def add(rect, value, line, layer_rect=None):
-        targets.append({"rect": list(rect), "text": value, "line": line, "layer_rect": layer_rect})
+        rect = pymupdf.Rect(rect) & page.rect
+        if rect.is_empty:
+            return
+        item = {"rect": list(rect), "text": value, "line": line, "layer_rect": layer_rect}
+        if value and (not value.isprintable() or "\ufffd" in value):
+            item["text"] = None
+            item["native"] = inspector.classify_region(page.parent, page, rect * page.derotation_matrix).route == inspector.NATIVE_TEXT
+        targets.append(item)
 
     for w in observed:
         rect = pymupdf.Rect(w[:4])
@@ -486,6 +505,69 @@ def _region_words(page: pymupdf.Page, box: pymupdf.Rect) -> list[dict]:
     return [{"rect": list((pymupdf.Rect(w[:4]) + offset) & box), "text": w[4]} for w in result]
 
 
+def _check_saved_edit(previous, candidate, edit, report):
+    """Publish only a readable change at the selection in the saved revision."""
+    import numpy as np
+
+    with pymupdf.open(previous) as old, pymupdf.open(candidate) as saved:
+        source, page = old[edit.page-1], saved[edit.page-1]
+        selected = pymupdf.Rect(edit.rect)
+        area = pymupdf.Rect(report.get("affected_rect") or report.get("rect") or selected)
+        if edit.scope == "page":
+            area = page_box(page)
+        if report.get("affected_rect") or edit.kind == "type_scan":
+            reflow.verify_reflow(source.get_displaylist(), page, {"affected_rect": list(area)}, edit.value)
+        else:
+            native_edit.verify_edit(source.get_displaylist(), page, selected, edit.value)
+        if edit.kind == "type_scan":
+            selected = pymupdf.Rect(edit.blank_bounds or area)
+            area = selected
+        else:
+            area |= selected
+        # Rendering a clip can round image samples differently than rendering
+        # the actual page. Compare the saved full pages on the same device grid.
+        scale = min(2., 3072 / max(page.rect.width, page.rect.height))
+        matrix = pymupdf.Matrix(scale, scale)
+        a, b = (p.get_pixmap(matrix=matrix, alpha=False) for p in (source, page))
+        if a.irect != b.irect:
+            raise native_edit.EditNotApplied("saved page dimensions changed")
+        def rgb(pix):
+            return np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+        changed = np.any(rgb(a) != rgb(b), axis=2)
+        def crop(box):
+            r = (box * page.rotation_matrix * matrix).irect & b.irect
+            return changed[r.y0:r.y1, r.x0:r.x1]
+        if not crop(selected).any():
+            raise native_edit.EditNotApplied("no saved pixels changed at the edit")
+        if edit.kind != "edit_text":
+            # A JPEG edit may affect adjacent samples in the intersecting MCU.
+            for pl in placements(source):
+                if not pl.xref or not pl.bbox.intersects(area):
+                    continue
+                if "DCTDecode" not in old.xref_get_key(pl.xref, "Filter")[1]:
+                    continue
+                with Image.open(io.BytesIO(old.extract_image(pl.xref)["image"])) as image:
+                    w = 8 * max(layer[1] for layer in image.layer)
+                    h = 8 * max(layer[2] for layer in image.layer)
+                r = pl.pixel_rect_for(area)
+                area |= pl.page_rect_of(PixelRect(r.x0//w*w, r.y0//h*h,
+                    min(pl.width, -(-r.x1//w)*w), min(pl.height, -(-r.y1//h)*h)))
+        margin = 1/scale
+        crop(area + (-margin, -margin, margin, margin))[:] = False
+        if changed.any():
+            raise native_edit.EditNotApplied("saved pixels changed outside the layout region")
+
+
+@dataclass
+class _Checkpoint:
+    state: tuple
+    revision: str | None
+    report: list[dict]
+
+    def discard(self) -> None:
+        _remove_quietly(self.revision)
+
+
 class Session:
     """State for one local editor. Direct OCR callers can request eager field detection;
     browsers defer label recognition until the user preference is known.
@@ -500,6 +582,7 @@ class Session:
         allow_ocr: bool = True,
         defer_ocr: bool = False,
         ocr_executor: Executor | None = None,
+        analysis_progress: Callable[[int, int], None] | None = None,
     ):
         self.batch_sheet: _BatchSheet | None = None
         self.ocr = bool(ocr)
@@ -508,6 +591,7 @@ class Session:
         self.ocr_pages: list[int] = []
         self.image_only: set[int] = set()
         self._ocr_pool = ocr_executor
+        self.analysis_progress = analysis_progress
         self._ocr_jobs: dict[int, Future] = {}
         self.max_upload_bytes = int(max_upload_bytes)
         self.tmpdir = tempfile.mkdtemp(prefix="pdfpatch-")
@@ -523,8 +607,8 @@ class Session:
         self.detected: list[Field] = []
         self.scanned: list[int] = []
         self.overrides: dict[str, dict] = {}
-        self._past: list[tuple] = []
-        self._future: list[tuple] = []
+        self._past: list[_Checkpoint] = []
+        self._future: list[_Checkpoint] = []
         self._free_seq = 0
         self.values: dict[str, str] = {}
         self.erase: set[str] = set()  # fields whose existing ink is cleared before writing
@@ -611,7 +695,8 @@ class Session:
             self._upload_seq += 1
             tmp_src = os.path.join(self.tmpdir, f"upload-{self._upload_seq}.pdf")
 
-        pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(None, data=data, eager_ocr=self._eager_ocr)
+        pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(
+            None, data=data, eager_ocr=self._eager_ocr, progress=self.analysis_progress)
         try:
             with open(tmp_src, "wb") as fh:
                 fh.write(data)
@@ -737,6 +822,8 @@ class Session:
                 ):
                     self.printed_scans.add(pg.number + 1)
         self.values, self.erase, self.overrides = {}, set(), {}
+        for item in self._past + self._future:
+            item.discard()
         self._past.clear()
         self._future.clear()
         self._free_seq = len(fields)
@@ -802,20 +889,41 @@ class Session:
     def _restore(self, state: tuple) -> None:
         self.fields, self.values, self.erase, self.overrides, self.marks, self.private, self.ops, self.edits = state
 
+    def _checkpoint(self, state: tuple) -> _Checkpoint:
+        # Every preview has the same source prefix. Retain just its accepted
+        # incremental revision, including the exact font subsets and audit log.
+        revision = None
+        if self.preview != self.src:
+            revision = self.preview + ".revision"
+            try:
+                with open(self.preview, "rb") as stream, open(revision, "wb") as tail:
+                    stream.seek(os.path.getsize(self.src))
+                    shutil.copyfileobj(stream, tail)
+            except OSError:
+                _remove_quietly(revision)
+                raise
+        return _Checkpoint(state, revision, self.report)
+
     @contextmanager
-    def _edit(self):
+    def _edit(self, text_edit: applicant.TextEdit | None = None):
         if self.resume_audit:
             raise UIError(tr("ui.resumeFirst"))
         before = self._snapshot()
+        checkpoint = None
         try:
             yield
             if before == self._snapshot():
                 return
-            self._apply()
+            checkpoint = self._checkpoint(before)
+            self._apply(text_edit)
         except Exception:
             self._restore(before)
+            if checkpoint is not None:
+                checkpoint.discard()
             raise
-        self._past.append(before)
+        self._past.append(checkpoint)
+        for item in self._past[:-100] + self._future:
+            item.discard()
         del self._past[:-100]
         self._future.clear()
 
@@ -908,14 +1016,22 @@ class Session:
             prev, following = (self._future, self._past) if redo else (self._past, self._future)
             if not prev:
                 raise UIError(tr("err.redo") if redo else tr("err.undo"))
-            current = self._snapshot()
-            self._restore(prev[-1])
-            try:
-                self._apply()
-            except Exception:
-                self._restore(current)
-                raise
-            prev.pop()
+            current = self._checkpoint(self._snapshot())
+            target = prev[-1]
+            dst = self.src
+            if target.revision is not None:
+                dst = self._next_preview()
+                try:
+                    shutil.copyfile(self.src, dst)
+                    with open(target.revision, "rb") as tail, open(dst, "ab") as stream:
+                        shutil.copyfileobj(tail, stream)
+                except Exception:
+                    current.discard()
+                    _remove_quietly(dst)
+                    raise
+            self._restore(target.state)
+            self._set_preview(dst, target.report)
+            prev.pop().discard()
             following.append(current)
             return self._info_unlocked()
 
@@ -1059,17 +1175,24 @@ class Session:
             route = inspector.classify_region(doc, pg, probe * inv).route
             if route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
                 runs = [pymupdf.Rect(r[:4]) for r in _ink_words(pg)]
+                # Logo and illustration contours can be hundreds of points tall.
+                # Match the body text height offered by the blank-paper editor.
+                runs = [r for r in runs if 4 <= r.height <= 36 and r.width >= .25*r.height]
                 def distance(r):
                     return max(r.x0-pt.x, pt.x-r.x1, 0)**2 + 4*((r.y0+r.y1)/2-pt.y)**2
                 near = min(runs, key=distance) if runs else pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
                 height = min(72., max(6., near.height))
                 box = pymupdf.Rect(pt.x, pt.y-height/2, pt.x+1, pt.y+height/2) & pg.rect
+                bounds = self._box(page, body["rect"], displayed=True) if "rect" in body else None
+                if bounds is not None and not bounds.contains(pt):
+                    raise UIError(tr("err.inside"))
                 edit = self._text_record("type_scan", page, list(box * inv), value, scope="blank",
-                                         sample_rect=list((near & pg.rect) * inv))
+                                         sample_rect=list((near & pg.rect) * inv),
+                                         blank_bounds=list(bounds * inv) if bounds is not None else None)
             else:
                 field = infer_style_at(doc, page - 1, pt * inv, f"p{page}-u{self._free_seq+1:02d}")
                 edit = None
-        with self._edit():
+        with self._edit(edit):
             if edit:
                 self._append_text(edit)
             else:
@@ -1085,7 +1208,7 @@ class Session:
         self.ops.append((key, edit.kind))
 
     def _text_record(self, kind, page, rect, value, layer_rect=None, scope="fixed", fit="auto",
-                     sample_rect=None) -> applicant.TextEdit:
+                     sample_rect=None, blank_bounds=None) -> applicant.TextEdit:
         self._allow_design()
         multi = scope in ("paragraph", "page")
         if (kind not in ("edit_text", "edit_printed", "type_scan") or scope not in ("fixed", "word", "paragraph", "page", "blank")
@@ -1099,7 +1222,11 @@ class Session:
             layer_rect = list(self._box(page, layer_rect, displayed=False))
         if sample_rect is not None:
             sample_rect = list(self._box(page, sample_rect, displayed=False))
-        return applicant.TextEdit(page, list(box), value, kind, layer_rect, scope, fit, sample_rect)
+        if blank_bounds is not None:
+            if scope != "blank":
+                raise UIError(tr("err.request"))
+            blank_bounds = list(self._box(page, blank_bounds, displayed=False))
+        return applicant.TextEdit(page, list(box), value, kind, layer_rect, scope, fit, sample_rect, blank_bounds)
 
     def correct_text(self, body: dict) -> dict:
         self._allow_design()
@@ -1116,7 +1243,7 @@ class Session:
             raise UIError(tr("ui.editSelection"))
         edit = self._text_record(kind, page, list(rect), body["value"], body.get("layer_rect"),
                                  body.get("scope", "word"), body.get("fit", "auto"))
-        with self._edit():
+        with self._edit(edit):
             self._append_text(edit)
         return self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
 
@@ -1139,25 +1266,29 @@ class Session:
                 result.append(applicant.Mark(field.page, rec.get("rect", field.rect), _artwork(rec)))
         return result
 
-    def _apply(self) -> None:
-        if not self.ops and not self.resumed:
-            old, self.preview, self.report = self.preview, self.src, []
-            self.version += 1
-            if old and old != self.src:
-                _remove_quietly(old)
-            return
+    def _next_preview(self) -> str:
+        return os.path.join(self.tmpdir, f"preview-{self.doc_id}-{self.version + 1}.pdf")
+
+    def _set_preview(self, dst: str, report: list[dict]) -> None:
+        old, self.preview, self.report = self.preview, dst, report
+        self.version += 1
+        if old and old != self.src:
+            _remove_quietly(old)
+
+    def _apply(self, text_edit: applicant.TextEdit | None = None) -> None:
         assert self.src is not None
-        next_version = self.version + 1
-        dst = os.path.join(self.tmpdir, f"preview-{self.doc_id}-{next_version}.pdf")
+        if not self.ops and not self.resumed:
+            self._set_preview(self.src, [])
+            return
+        dst = self._next_preview()
         try:
             report = applicant.apply(self.src, dst, self._operations())
+            if text_edit is not None:
+                _check_saved_edit(self.preview, dst, text_edit, report[-1])
         except Exception:
             _remove_quietly(dst)
             raise
-        old, self.preview, self.report = self.preview, dst, report
-        self.version = next_version
-        if old and old != self.src:
-            _remove_quietly(old)  # A locked preview can be cleaned up with the session directory.
+        self._set_preview(dst, report)
 
     def render(self, page: int, *, scale: float = SCALE, original: bool = False) -> bytes:
         with self.lock:

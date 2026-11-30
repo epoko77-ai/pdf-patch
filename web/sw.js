@@ -32,34 +32,30 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
   // An already open editor can still need its own lazy OCR assets after another tab updates.
   const workers = await self.clients.matchAll({ type: 'worker', includeUncontrolled: true });
   const live = new Set(workers.map(client => releaseFor(client.url)));
-  let legacyStart = false;
   for (const key of await caches.keys()) {
     if (!key.startsWith(prefix) || key === cacheName || live.has(key.slice(prefix.length))) continue;
-    const old = await (await caches.open(key)).match(index);
-    if (old && !legacyStart) legacyStart = (await old.text()).includes('<nav class="modes"');
     await caches.delete(key);
   }
   await self.clients.claim();
-  // The old tabbed shell had no controllerchange listener. Migrate an idle copy once.
-  if (legacyStart && !workers.length) {
-    const windows = await self.clients.matchAll({ type: 'window' });
-    await Promise.all(windows.map(async client => {
-      const url = new URL(client.url);
-      if (![scope, index].includes(url.origin + url.pathname)) return;
-      if (await recognizesUpdates(client) || (await self.clients.matchAll({ type: 'worker', includeUncontrolled: true })).length) return;
-      // Do not hold activation open waiting for a navigation handled by this worker.
-      client.navigate(client.url).catch(() => {});
-    }));
-  }
+  const windows = await self.clients.matchAll({ type: 'window' });
+  await Promise.all(windows.map(async client => {
+    const url = new URL(client.url);
+    if (![scope, index].includes(url.origin + url.pathname) || await currentShell(client)) return;
+    // Navigation fetches may need this worker to finish activation.
+    client.navigate(client.url).catch(() => {
+      try { client.postMessage({type: 'pdf-patch:retry-navigation', version}); }
+      catch {} // The tab may have closed during the navigation.
+    });
+  }));
 })()));
 
-function recognizesUpdates(client) {
+function currentShell(client) {
   const { port1, port2 } = new MessageChannel();
   return new Promise(resolve => {
     function finish(ready) { clearTimeout(timer); port1.close(); resolve(ready); }
     const timer = setTimeout(() => finish(false), 500);
-    port1.onmessage = () => finish(true);
-    try { client.postMessage('pdf-patch:update-aware', [port2]); }
+    port1.onmessage = event => finish(event.data === version);
+    try { client.postMessage({type: 'pdf-patch:shell-version', version}, [port2]); }
     catch { finish(true); } // The window can close between enumeration and delivery.
   });
 }

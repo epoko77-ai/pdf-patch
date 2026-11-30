@@ -10,7 +10,7 @@ const html = v => '<script src="./v/' + v + '/shell.js"></script>';
 
 test('fresh index and manifest, immediate activation and offline reuse', async () => {
   const template = await readFile(new URL('../../web/sw.js', import.meta.url), 'utf8');
-  const stores = new Map(), net = new Map(), requests = [], windows = [];
+  const stores = new Map(), net = new Map(), requests = [], windows = [], workers = [];
   const caches = {
     async keys() { return [...stores.keys()]; },
     async delete(name) { return stores.delete(name); },
@@ -36,7 +36,7 @@ test('fresh index and manifest, immediate activation and offline reuse', async (
     const events = {};
     const self = {
       registration: { scope, async update() { updates++; await installNew(); return {}; } },
-      clients: { async matchAll({ type }) { return type === 'window' ? windows : []; }, async claim() { claims++; } },
+      clients: { async matchAll({ type }) { return type === 'window' ? windows : workers; }, async claim() { claims++; } },
       async skipWaiting() { waits++; },
       addEventListener(name, cb) { events[name] = cb; },
     };
@@ -73,18 +73,23 @@ test('fresh index and manifest, immediate activation and offline reuse', async (
   const beforeUnknown = requests.length;
   assert.equal((await oldWorker.get('v/' + next + '/private.pdf')).type, 'error');
   assert.equal(requests.length, beforeUnknown);
-  // The deployed tabbed UI predates controllerchange. Only reload idle legacy app windows.
-  const oldCache = await caches.open('pdf-patch:' + scope + ':' + first);
-  await oldCache.put(scope + 'index.html', new Response('<nav class="modes"></nav>'));
+  // An active editor worker and an unrecognized old shell must not suppress migration.
+  workers.push({ url: scope + 'v/' + first + '/worker.js' });
   const navigations = [];
-  for (const [url, recognizes] of [[scope, false], [scope + 'index.html', true], [scope + 'other', false]]) {
+  for (const [url, release] of [[scope, null], [scope + '?edit', first], [scope + 'index.html', next],
+    [scope + 'other', null]]) {
     windows.push({ url, async navigate(to) { navigations.push(to); },
-      postMessage(_, [port]) { if (recognizes) port.postMessage(true); port.close(); } });
+      postMessage(message, [port]) {
+        assert.equal(message.type, 'pdf-patch:shell-version');
+        assert.equal(message.version, next);
+        if (release) port.postMessage(release);
+        port.close();
+      } });
   }
   await newWorker.lifecycle('activate');
-  assert.deepEqual(navigations, [scope]);
+  assert.deepEqual(navigations.sort(), [scope, scope + '?edit']);
   assert.equal(claims, 2);
-  assert.equal(stores.size, 1);
+  assert.equal(stores.size, 2);
 
   for (const [key, mode, url] of [['', 'navigate', 'index.html'], ['index.html', 'cors', 'index.html'],
     [b.manifest, 'cors', b.manifest]]) {
@@ -101,7 +106,28 @@ test('fresh index and manifest, immediate activation and offline reuse', async (
   }
 });
 
-test('a newly controlling version reloads an idle tab once', async () => {
+test('the shell gives the activating worker the displayed release and retries a failed navigation once', async () => {
+  const script = await readFile(new URL('../../web/shell.js', import.meta.url), 'utf8');
+  const document = {currentScript: {src: scope + 'v/' + first + '/shell.js'}, addEventListener() {},
+    documentElement: {dataset: {}}};
+  const sw = new EventTarget();
+  let reloads = 0;
+  vm.runInNewContext(script, {document, window: {}, navigator: {language: 'ko', serviceWorker: sw},
+    location: {reload() { reloads++; }}, matchMedia: () => ({}), URL, AbortController});
+  const data = {type: 'pdf-patch:shell-version', version: next};
+  const {port1, port2} = new MessageChannel();
+  const reply = new Promise(resolve => { port1.onmessage = e => resolve(e.data); });
+  sw.dispatchEvent(Object.assign(new Event('message'), {data, ports: [port2]}));
+  assert.equal(await reply, first);
+  port1.close();
+  assert.equal(document.documentElement.dataset.activating, next);
+  for (let i = 0; i < 2; i++) sw.dispatchEvent(Object.assign(new Event('message'), {
+    data: {type: 'pdf-patch:retry-navigation', version: next},
+  }));
+  assert.equal(reloads, 1);
+});
+
+test('native analysis reports progress, stalls visibly, and a running editor updates once', async () => {
   const app = await readFile(new URL('../../web/app.mjs', import.meta.url), 'utf8');
   const events = new EventTarget(), nodes = new Map(), memo = new Map();
   const location = { reloads: 0, reload() { this.reloads++; } };
@@ -116,15 +142,34 @@ test('a newly controlling version reloads an idle tab once', async () => {
     return { active: events.controller, async update() { updates++; } };
   };
   const document = {
-    documentElement: { lang: 'en' }, addEventListener() {},
+    documentElement: { lang: 'en', dataset: {} }, head: { append() {} }, createElement: () => ({}), addEventListener() {},
     getElementById(id) {
-      if (!nodes.has(id)) nodes.set(id, { textContent: '{"en":{}}', dataset: {}, append() {} });
+      if (!nodes.has(id)) nodes.set(id, { textContent: JSON.stringify({en: {
+        'web.analysis': 'Analyzing', 'web.eta': 'about {s}s', 'web.failed': 'Stopped', 'web.stalled': 'Watchdog expired',
+      }}), dataset: {}, append() {}, removeAttribute() {} });
       return nodes.get(id);
     },
   };
+  let stalled, editor, upload;
+  const groups = [];
+  class Worker {
+    constructor(url) { this.assets = url.pathname.endsWith('/assets.js'); if (!this.assets) editor = this; }
+    postMessage(data) {
+      if (this.assets) {
+        groups.push(data.group);
+        queueMicrotask(() => this.onmessage({ data: { buffers: {}, wheel: 'test' } }));
+      } else if (data.op === 'boot') queueMicrotask(() => this.onmessage({ data: { id: data.id } }));
+      else upload = data.id;
+    }
+    terminate() { this.terminated = true; }
+  }
   const context = vm.createContext({ window: {}, document, navigator: { serviceWorker: events }, location,
     sessionStorage: { getItem: k => memo.get(k), setItem: (k, v) => memo.set(k, v) },
-    URL, MessageChannel, setTimeout, clearTimeout });
+    URL, MessageChannel, Worker, performance, Response, clearTimeout,
+    setTimeout(fn, ms) {
+      if (ms === 45000) { stalled = fn; return; }
+      return setTimeout(fn, ms);
+    } });
   const sharedUI = new vm.SourceTextModule('', { context });
   await sharedUI.link(() => {});
   await sharedUI.evaluate();
@@ -137,6 +182,13 @@ test('a newly controlling version reloads an idle tab once', async () => {
   await idle();
   assert.equal(updates, 1);
   assert.equal(location.reloads, 0);
+  const result = context.window.pdfPatchTransport.request('/api/upload?name=test.pdf', {method: 'POST'});
+  await idle();
+  assert.equal(document.documentElement.dataset.ready, 'true');
+  assert.deepEqual(groups, ['core']);
+  assert.ok(upload);
+  editor.onmessage({ data: {id: upload, analysis: {done: 0, total: 1}} });
+  assert.match(nodes.get('load-caption').textContent, /Analyzing · 0 \/ 1 · about 1s/);
   for (const v of [first, next, next]) {
     events.controller = controller(v);
     events.dispatchEvent(new Event('controllerchange'));
@@ -144,4 +196,9 @@ test('a newly controlling version reloads an idle tab once', async () => {
     assert.equal(location.reloads, v === first ? 0 : 1);
   }
   assert.deepEqual([...memo.values()], [next]);
+  stalled();
+  await assert.rejects(result, /Watchdog expired/);
+  assert.equal(editor.terminated, true);
+  assert.equal(nodes.get('load-meter').hidden, false);
+  assert.match(nodes.get('load-caption').textContent, /Watchdog expired/);
 });
