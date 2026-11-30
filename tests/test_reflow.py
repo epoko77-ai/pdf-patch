@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import math
 import os
+import re
 import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -1170,9 +1171,14 @@ def test_df_subset_prefix_does_not_fail_or_change_size(tmp_path, monkeypatch):
             assert sp["size"] == pytest.approx(11.5, abs=0.05)
 
 
-@pytest.mark.xfail(strict=True, reason="REFLOW3: fallback fitting changes the font size when only non-bundled fonts (e.g. Malgun-like 1000-em) are available; must keep size and fit via the text matrix")
+def _stream_tf_sizes(page: pymupdf.Page) -> list[float]:
+    """Return every ``Tf`` font size emitted in ``page``'s content stream."""
+    raw = page.read_contents().decode("latin1", "replace")
+    return [float(m) for m in re.findall(r"/[^\s/\[\]()<>]+\s+([+-]?\d+(?:\.\d+)?)\s+Tf\b", raw)]
+
+
 def test_coloured_paragraph_preserves_size_across_windows_like_font_sets(tmp_path, monkeypatch):
-    """Line reflow and whole-paragraph rewrite keep original size across Windows-like and fallback font sets."""
+    """Line reflow and whole-paragraph rewrite keep original Tf and span size across Windows-like and fallback font sets."""
     bundled = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
     lines = ["신청인은 본 서류를 기한 내에 제출할", "것을 서약합니다."]
     new_word = "증빙서류일체를"
@@ -1214,24 +1220,288 @@ def test_coloured_paragraph_preserves_size_across_windows_like_font_sets(tmp_pat
             rect = doc[0].search_for("서류를")[0]
             block_rect = reflow.paragraph_targets(doc[0])[0]["rect"]
 
-        # 1. Line reflow preserving color, size, and vertical em height.
+        # 1. Line reflow preserving color, Tf size, and span size.
         rep = reflow.reflow_text(str(src), str(dst), 1, rect, new_word)
         assert rep["status"] == "ok", f"{label}: {rep}"
         with pymupdf.open(dst) as doc:
             _assert_no_overlap(doc[0].get_text("words"))
+            tfs = _stream_tf_sizes(doc[0])
+            assert tfs and all(s == pytest.approx(11.5, abs=0.01) for s in tfs), f"{label}: Tf={tfs}"
             spans = doc[0].get_texttrace()
             assert spans
             for sp in spans:
                 assert sp["color"] == pytest.approx(navy, abs=0.01), label
                 assert sp["size"] == pytest.approx(11.5, abs=0.05), f"{label}: got {sp['size']}"
 
-        # 2. Whole-paragraph rewrite preserving color, size, and vertical em height.
+        # 2. Whole-paragraph rewrite preserving color, Tf size, and span size.
         with pymupdf.open(src) as doc:
             rep_p = reflow.edit_blocks_document(doc, 1, block_rect, para_rewrite, scope="paragraph")
             assert rep_p["status"] == "ok" and rep_p["font_scale"] == pytest.approx(1.0), f"{label}: {rep_p}"
             _assert_no_overlap(doc[0].get_text("words"))
+            tfs_p = _stream_tf_sizes(doc[0])
+            assert tfs_p and all(s == pytest.approx(11.5, abs=0.01) for s in tfs_p), f"{label} para: Tf={tfs_p}"
             spans_p = doc[0].get_texttrace()
             assert spans_p
             for sp in spans_p:
                 assert sp["color"] == pytest.approx(navy, abs=0.01), label
                 assert sp["size"] == pytest.approx(11.5, abs=0.05), f"{label} para: got {sp['size']}"
+
+
+def _make_bold_type3_title_pdf(path: Path, *, scale_y: float = 0.88, fontsize: float = 16.0) -> Path:
+    """Build a synthetic anonymous bold Type 3 Hangul title PDF (reproducing Hancom title acceptance item 1)."""
+    bundled = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
+    face = ImageFont.truetype(str(bundled / "NanumGothic-Regular.ttf"), 128)
+    alphabet = "위임장인서"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=220, height=110)
+        procedures = []
+        for code, ch in enumerate(alphabet, 1):
+            mask, (x, y) = face.getmask2(ch, mode="L", anchor="ls", stroke_width=4, stroke_filled=True)
+            w, h = mask.size
+            scaled_h = max(1, int(round(h * scale_y)))
+            scaled_y = int(round(y * scale_y))
+            resized = mask.resize((w, scaled_h), Image.Resampling.BILINEAR)
+            bitmap = np.asarray(resized).reshape(scaled_h, w) > 127
+            bits = np.packbits(bitmap, axis=1).tobytes().hex()
+            stream = (
+                f"128 0 -8 -32 136 144 d1 q {w} 0 0 {scaled_h} {x} {-scaled_y - scaled_h} cm "
+                f"BI /W {w} /H {scaled_h} /IM true /BPC 1 /D [1 0] /F /AHx ID {bits}> EI Q"
+            )
+            ref = overlay.new_stream_object(doc, "<<>>", stream.encode())
+            procedures.append(f"/g{code} {ref} 0 R")
+        mappings = " ".join(f"<{code:02x}><{ord(ch):04x}>" for code, ch in enumerate(alphabet, 1))
+        cmap = overlay.new_stream_object(
+            doc,
+            "<<>>",
+            (
+                "begincmap 1 begincodespacerange <00> <ff> "
+                f"endcodespacerange 5 beginbfchar {mappings} endbfchar endcmap"
+            ).encode(),
+        )
+        font_xref = doc.get_new_xref()
+        doc.update_object(
+            font_xref,
+            f"""<< /Type /Font /Subtype /Type3 /Name /T4
+            /FontBBox [-8 -32 136 144] /FontMatrix [.0078125 0 0 .0078125 0 0]
+            /Encoding << /Type /Encoding /Differences [1 /g1 /g2 /g3 /g4 /g5] >>
+            /FirstChar 1 /LastChar 5 /Widths [128 128 128 128 128]
+            /Resources << >> /ToUnicode {cmap} 0 R /CharProcs << {' '.join(procedures)} >> >>""",
+        )
+        doc.xref_set_key(page.xref, "Resources", f"<< /Font << /T4 {font_xref} 0 R >> >>")
+        page.set_contents(
+            overlay.new_stream_object(
+                doc, "<<>>", f"BT /T4 {fontsize:g} Tf 40 60 Td [<01> -40 <02> -40 <03>] TJ ET".encode()
+            )
+        )
+        doc.save(path)
+    return path
+
+
+def test_bold_type3_title_reflow_matches_glyph_ink_and_keeps_tf_size(tmp_path, monkeypatch):
+    """Hancom-like Type 3 bold title edit fits ink height/weight via Tm+stroke while keeping Tf and span size constant."""
+    from acceptance.pdf_oracle import compare_title
+
+    bundled = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
+    src = _make_bold_type3_title_pdf(tmp_path / "t3_title.pdf", scale_y=0.88, fontsize=16.0)
+    win_dir = tmp_path / "win_title"
+    win_dir.mkdir()
+    _make_synthetic_win_sans(win_dir / "malgun.ttf", "위임장확인서신 ")
+
+    # Test bundled-only, default host, and Malgun-only font directories.
+    font_modes: list[tuple[str, str | None]] = [
+        ("bundled", str(bundled)),
+        ("default", None),
+        ("malgun_only", str(win_dir)),
+    ]
+    for mode_label, font_dirs in font_modes:
+        if font_dirs is None:
+            monkeypatch.delenv("PDF_PATCH_FONT_DIRS", raising=False)
+        else:
+            monkeypatch.setenv("PDF_PATCH_FONT_DIRS", font_dirs)
+        fonts._index.cache_clear()
+
+        dst = tmp_path / f"t3_title_{mode_label}.pdf"
+        with pymupdf.open(src) as doc:
+            rect = doc[0].search_for("위임장")[0]
+
+        rep = reflow.reflow_text(str(src), str(dst), 1, rect, "확인서")
+        assert rep["status"] == "ok", f"{mode_label}: {rep}"
+        assert set(rep["resources"]) == {"T4", "PatchFont1"}, f"{mode_label}: {rep}"
+        assert dst.read_bytes().startswith(src.read_bytes())
+
+        with pymupdf.open(src) as doc_a, pymupdf.open(dst) as doc_b:
+            pa, pb = doc_a[0], doc_b[0]
+            # Exact acceptance item 1 oracle: face class, stem width (0.85..1.15),
+            # ink height (0.95..1.05), baseline (±0.5 pt), zero width overflow.
+            metrics, failures = compare_title(pa, pb, rect, "위임장", "확인서")
+            assert not failures, f"{mode_label}: {failures} ({metrics['after']})"
+            assert 0.95 <= metrics["after"]["glyphs"][0]["height_ratio"] <= 1.05
+
+            # Tf size in the content stream AND trace span size remain exactly 16.0 pt.
+            tfs = _stream_tf_sizes(pb)
+            assert tfs and all(s == pytest.approx(16.0, abs=0.01) for s in tfs), f"{mode_label}: Tf={tfs}"
+            spans = pb.get_texttrace()
+            for sp in spans:
+                assert sp["size"] == pytest.approx(16.0, abs=0.05), f"{mode_label}: span size={sp['size']}"
+
+            # Vertical scale fit is carried in Tm (not Tf): verify a non-unit vertical Tm exists for '확'.
+            raw = pb.read_contents().decode("latin1", "replace")
+            tm_dy = [
+                float(m.group(1))
+                for m in re.finditer(r"\b1\s+0\s+0\s+([0-9.]+)\s+[0-9.-]+\s+[0-9.-]+\s+Tm\b", raw)
+            ]
+            assert any(0.65 <= dy < 0.98 for dy in tm_dy), f"{mode_label}: expected vertical fit in Tm, got {tm_dy}"
+
+            # Bundled and Malgun-only regular faces must apply stroke weight emulation (type 1 paint).
+            if mode_label in ("bundled", "malgun_only"):
+                patch_types = {sp["type"] for sp in spans if sp["font"] != "T4"}
+                assert patch_types == {0, 1}, f"{mode_label}: expected fill+stroke, got {patch_types}"
+
+        # Re-editing the edited title keeps Tf/size consistent and passes compare_title.
+        dst2 = tmp_path / f"t3_title_{mode_label}_2nd.pdf"
+        with pymupdf.open(dst) as doc:
+            rect2 = pymupdf.Rect(next(w[:4] for w in doc[0].get_text("words") if w[4] == "확인서"))
+        rep2 = reflow.reflow_text(str(dst), str(dst2), 1, rect2, "신인서")
+        assert rep2["status"] == "ok", f"{mode_label} 2nd: {rep2}"
+        with pymupdf.open(src) as doc_a, pymupdf.open(dst2) as doc_b:
+            _, failures2 = compare_title(doc_a[0], doc_b[0], rect, "위임장", "신인서")
+            assert not failures2, f"{mode_label} 2nd: {failures2}"
+            for sp in doc_b[0].get_texttrace():
+                assert sp["size"] == pytest.approx(16.0, abs=0.05), f"{mode_label} 2nd: size={sp['size']}"
+
+
+def test_whole_page_nbsp_font_oracle_and_fit_clamping(tmp_path):
+    """Whole-page multi-block edit without ASCII space keeps block font/size/leading; fit clamps stay bounded."""
+    # 1. Verify _fit_face and _fit_syllable clamp scales to [0.65, 1.5], stroke to [0.0, 0.16], and keep sx=1.0.
+    tiny = fonts.Ink(top=-0.20, bottom=0.0, vertical=0.05, horizontal=0.05, advance=0.50, gap_y=0.05)
+    huge = fonts.Ink(top=-0.95, bottom=0.05, vertical=0.45, horizontal=0.45, advance=1.20, gap_y=0.20)
+    fit_up, _ = reflow._fit_face({"가": huge}, {"가": tiny})
+    fit_dn, _ = reflow._fit_face({"가": tiny}, {"가": huge})
+    assert fit_up.x == pytest.approx(1.0) and fit_up.y == pytest.approx(1.5) and fit_up.stroke == pytest.approx(0.16)
+    assert fit_dn.x == pytest.approx(1.0) and fit_dn.y == pytest.approx(0.65) and fit_dn.stroke == pytest.approx(0.0)
+    syl_up = reflow._fit_syllable(fit_up, [huge], tiny, 1000)
+    syl_dn = reflow._fit_syllable(fit_dn, [tiny], huge, 1000)
+    assert syl_up.x == pytest.approx(1.0) and 0.65 <= syl_up.y <= 1.5 and 0.0 <= syl_up.stroke <= 0.16
+    assert syl_dn.x == pytest.approx(1.0) and 0.65 <= syl_dn.y <= 1.5 and 0.0 <= syl_dn.stroke <= 0.16
+
+    # 2. Reproduce acceptance item 13: multi-block Korean document whose embedded font has NBSP (\xa0)
+    #    but lacks ASCII space (' '), forcing Helvetica space emission during whole-page rewrite.
+    bundled = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
+    fpath = str(bundled / "NanumMyeongjo-Regular.ttf")
+    blocks_src = [
+        "2026년도\xa0정보화\xa0사업\xa0안내",
+        "1.\xa0추진\xa0배경:\xa0행정\xa0문서의\xa0디지털\xa0전환을\xa0위해\xa0시스템을\xa0개편합니다.",
+        "2.\xa0사업\xa0기간:\xa02026년\xa04월\xa01일부터\xa02026년\xa012월\xa031일까지입니다.",
+        "3.\xa0담당\xa0부서:\xa0정보화담당관실\xa0담당자\xa0홍길동\xa0주무관.",
+        "4.\xa0문의\xa0사항은\xa0위\xa0담당\xa0부서로\xa0연락하여\xa0주시기\xa0바랍니다.",
+    ]
+    extra_text = "신청인은 새 안내 자료에서 접수 일정과 변경 내용을 확인할 수 있습니다. 김민수 문의하실 때에는 접수 번호를 함께 알려 주시기 바랍니다."
+    # Subset WITHOUT ASCII space (' ') to force the Helvetica space path (just like 4-plain-document.pdf).
+    from fontTools import subset as ft_subset
+
+    chars_no_ascii_space = "".join(sorted({c for c in "".join(blocks_src) + extra_text if c != " "}))
+    with TTFont(fpath, fontNumber=0, recalcTimestamp=False) as tt:
+        opts = ft_subset.Options()
+        opts.hinting = False
+        sub = ft_subset.Subsetter(opts)
+        sub.populate(unicodes=[ord(c) for c in chars_no_ascii_space])
+        sub.subset(tt)
+        buf = io.BytesIO()
+        tt.save(buf)
+    font_bytes = buf.getvalue()
+
+    src = tmp_path / "plain_nbsp.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=595, height=400)
+        pg.insert_font(fontname="NM", fontbuffer=font_bytes)
+        pg.insert_text((72, 80), blocks_src[0], fontname="NM", fontsize=16.0)
+        y = 125.0
+        for btxt in blocks_src[1:]:
+            pg.insert_text((72, y), btxt, fontname="NM", fontsize=11.0)
+            y += 28.0
+        doc.save(src)
+
+    with pymupdf.open(src) as doc:
+        pg = doc[0]
+        targets = reflow.paragraph_targets(pg)
+        assert len(targets) == 5
+        initial = "\n\n".join(t["text"] for t in targets)
+        edited = (
+            initial
+            .replace("개편합니다.", "개편합니다. 신청인은 새 안내 자료에서 접수 일정과 변경 내용을 확인할 수 있습니다.")
+            .replace("홍길동", "김민수")
+            .replace("주무관.", "주무관. 문의하실 때에는 접수 번호를 함께 알려 주시기 바랍니다.")
+        )
+        region = pymupdf.Rect(targets[1]["rect"]) | pymupdf.Rect(targets[-1]["rect"])
+        rep = reflow.edit_blocks_document(doc, 1, region, edited, scope="page")
+        assert rep["status"] == "ok" and rep["font_scale"] == pytest.approx(1.0)
+
+        # Verify layout_oracle-equivalent block invariants: every word belongs solely to
+        # NanumMyeongjo (no Helvetica space encroaching on word boxes) and keeps 11 pt vertical height.
+        raw = pg.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+        span_map = {
+            (b["number"], li): line["spans"]
+            for b in raw["blocks"]
+            if b["type"] == 0
+            for li, line in enumerate(b["lines"])
+        }
+        words = pg.get_text("words")
+        _assert_no_overlap(words)
+        body_words = [w for w in words if w[1] > 100.0]
+        assert body_words
+        for w in body_words:
+            wr = pymupdf.Rect(w[:4])
+            hits = [s for s in span_map[w[5], w[6]] if (pymupdf.Rect(s["bbox"]) & wr).width > 0.01]
+            assert hits
+            for s in hits:
+                clean_font = re.sub(r"^[A-Z]{6}\+|[- ]?Regular$", "", s["font"])
+                assert clean_font == "NanumMyeongjo", f"word {w[4]!r} hit wrong font {s['font']!r}"
+                assert abs(pymupdf.Rect(s["bbox"]).height - 11.0) <= 0.5
+        tfs = [s for s in _stream_tf_sizes(pg) if s < 14.0]
+        assert tfs and all(s == pytest.approx(11.0, abs=0.01) for s in tfs)
+
+
+def test_rotated_substitute_glyph_vertical_tm_matches_mupdf_and_pdfium(tmp_path, monkeypatch):
+    """Vertical Tm fit on a 90-degree rotated page preserves Tf, trace size, and renders cleanly in MuPDF + PDFium."""
+    pdfium = pytest.importorskip("pypdfium2")
+    bundled = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
+    win_dir = tmp_path / "rot_win"
+    win_dir.mkdir()
+    _make_synthetic_win_sans(win_dir / "malgun.ttf", "신청인은 본 서류를 제출할 증빙서류일체를 ")
+
+    sub = fonts.subset_font(str(bundled / "NanumGothic-Regular.ttf"), "신청인은 본 서류를 제출할 ")
+    src = tmp_path / "rot90_fit.pdf"
+    dst = tmp_path / "rot90_fit_out.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=320, height=420)
+        pg.set_rotation(90)
+        origin = pymupdf.Point(50.0, 100.0) * pg.derotation_matrix
+        overlay.write_upright_text(pg, origin, "신청인은 본 서류를 제출할", sub, 12.0)
+        doc.save(src)
+
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", str(win_dir))
+    fonts._index.cache_clear()
+
+    with pymupdf.open(src) as doc:
+        rect = doc[0].search_for("서류를")[0]
+    rep = reflow.reflow_text(str(src), str(dst), 1, rect, "증빙서류일체를")
+    assert rep["status"] == "ok" and dst.read_bytes().startswith(src.read_bytes())
+
+    with pymupdf.open(dst) as doc:
+        pg = doc[0]
+        assert pg.rotation == 90
+        tfs = _stream_tf_sizes(pg)
+        assert tfs and all(s == pytest.approx(12.0, abs=0.01) for s in tfs)
+        for sp in pg.get_texttrace():
+            assert sp["size"] == pytest.approx(12.0, abs=0.05)
+        tp = pg.get_textpage(matrix=pg.rotation_matrix, clip=pg.rect)
+        words = tp.extractWORDS()
+        _assert_no_overlap(words)
+        assert [w[4] for w in words] == ["신청인은", "본", "증빙서류일체를", "제출할"]
+        assert (np.frombuffer(pg.get_pixmap(matrix=pymupdf.Matrix(2, 2), colorspace=pymupdf.csGRAY).samples, np.uint8) < 180).any()
+
+    with pdfium.PdfDocument(dst) as pdoc:
+        txt = pdoc[0].get_textpage().get_text_bounded()
+        assert "증빙서류일체를" in txt and "제출할" in txt
+        rendered = np.asarray(pdoc[0].render(scale=2).to_pil().convert("L"))
+        assert (rendered < 180).any()
