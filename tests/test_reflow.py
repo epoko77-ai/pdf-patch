@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import io
 import math
+import os
+import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from uuid import UUID
 
 import numpy as np
 import pymupdf
@@ -1110,3 +1113,130 @@ def test_coloured_paragraph_preserves_color_and_size(tmp_path):
         for sp in spans:
             assert sp["color"] == pytest.approx(navy, abs=0.01)
             assert sp["size"] == pytest.approx(11.5, abs=0.1)
+
+
+def _make_synthetic_win_sans(dst: Path, chars: str) -> Path:
+    """Create a minimal Windows-like 1000-em 'Malgun Gothic' TTF in ``dst`` from bundled FormSansKR."""
+    bundled = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
+    sub = fonts.subset_font(str(bundled / "FormSansKR.ttf.xz"), chars + " ")
+    with TTFont(io.BytesIO(sub.buffer)) as tt:
+        cmap = tt.getBestCmap() or {}
+        hmtx = tt["hmtx"].metrics
+        for cp, gname in cmap.items():
+            if 0xAC00 <= cp <= 0xD7AF:
+                _, lsb = hmtx[gname]
+                hmtx[gname] = (1000, lsb)
+        for rec in tt["name"].names:
+            if rec.nameID in (1, 4, 16):
+                rec.string = "Malgun Gothic"
+            elif rec.nameID == 6:
+                rec.string = "MalgunGothic"
+        tt.save(dst)
+    return dst
+
+
+def test_df_subset_prefix_does_not_fail_or_change_size(tmp_path, monkeypatch):
+    """A DF-prefixed random subset tag must not trigger FreeType tricky-font failure or alter font size."""
+    bundled = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", str(bundled))
+    fonts._index.cache_clear()
+
+    fpath = str(bundled / "NanumGothic-Regular.ttf")
+    lines = ["신청인은 본 서류를 기한 내에 제출할", "것을 서약합니다."]
+    sub = fonts.subset_font(fpath, "".join(lines) + " ")
+    src = tmp_path / "df_color.pdf"
+    dst = tmp_path / "df_color_out.pdf"
+    navy = (0.1, 0.25, 0.65)
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=420, height=240)
+        pg.insert_font(fontname="KorF", fontbuffer=sub.buffer)
+        for i, ln in enumerate(lines):
+            pg.insert_text((50, 90 + i * 18), ln, fontname="KorF", fontsize=11.5, color=navy)
+        doc.save(src)
+
+    # Force uuid4() to produce bytes whose base-26 tag starts with "DF" (b"\x03\x05").
+    monkeypatch.setattr(reflow, "uuid4", lambda: UUID(bytes=b"\x03\x05\x00\x00\x00\x00" + b"\x01" * 10))
+    with pymupdf.open(src) as doc:
+        rect = doc[0].search_for("서류를")[0]
+    rep = reflow.reflow_text(str(src), str(dst), 1, rect, "증빙서류일체를")
+    assert rep["status"] == "ok" and rep["wrapped_lines"] == 1
+    assert rep["font"] == "NanumGothic-Regular.ttf" and rep["font_exact"] is True
+
+    with pymupdf.open(dst) as doc:
+        spans = doc[0].get_texttrace()
+        assert spans
+        for sp in spans:
+            assert sp["color"] == pytest.approx(navy, abs=0.01)
+            assert sp["size"] == pytest.approx(11.5, abs=0.05)
+            for ch in sp["chars"]:
+                assert (ch[3][3] - ch[3][1]) == pytest.approx(11.5, abs=0.05)
+
+
+def test_coloured_paragraph_preserves_size_across_windows_like_font_sets(tmp_path, monkeypatch):
+    """Line reflow and whole-paragraph rewrite keep original size across Windows-like and fallback font sets."""
+    bundled = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
+    lines = ["신청인은 본 서류를 기한 내에 제출할", "것을 서약합니다."]
+    new_word = "증빙서류일체를"
+    para_rewrite = "신청인은 관련 증빙서류 일체를 기한 내에 제출할 것을 엄숙히 서약합니다."
+    all_chars = "".join([*lines, new_word, para_rewrite, " "])
+
+    win_dir = tmp_path / "win_fonts"
+    win_dir.mkdir()
+    malgun = _make_synthetic_win_sans(win_dir / "malgun.ttf", all_chars)
+
+    formsans_dir = tmp_path / "formsans_only"
+    formsans_dir.mkdir()
+    shutil.copy(bundled / "FormSansKR.ttf.xz", formsans_dir / "FormSansKR.ttf.xz")
+
+    navy = (0.1, 0.25, 0.65)
+    cases = [
+        ("nanum_in_win_plus_bundled", str(bundled / "NanumGothic-Regular.ttf"), f"{bundled}{os.pathsep}{win_dir}"),
+        ("nanum_in_win_first", str(bundled / "NanumGothic-Regular.ttf"), f"{win_dir}{os.pathsep}{bundled}"),
+        ("nanum_with_malgun_only_1000em", str(bundled / "NanumGothic-Regular.ttf"), str(win_dir)),
+        ("nanum_with_formsans_only_920em", str(bundled / "NanumGothic-Regular.ttf"), str(formsans_dir)),
+        ("malgun_with_bundled_940em", str(malgun), str(bundled)),
+    ]
+
+    for label, src_font, font_dirs in cases:
+        sub = fonts.subset_font(src_font, "".join(lines) + " ")
+        src = tmp_path / f"{label}.pdf"
+        dst = tmp_path / f"{label}_out.pdf"
+        with pymupdf.open() as doc:
+            pg = doc.new_page(width=420, height=240)
+            pg.insert_font(fontname="KorF", fontbuffer=sub.buffer)
+            for i, ln in enumerate(lines):
+                pg.insert_text((50, 90 + i * 18), ln, fontname="KorF", fontsize=11.5, color=navy)
+            doc.save(src)
+
+        monkeypatch.setenv("PDF_PATCH_FONT_DIRS", font_dirs)
+        fonts._index.cache_clear()
+
+        with pymupdf.open(src) as doc:
+            rect = doc[0].search_for("서류를")[0]
+            block_rect = reflow.paragraph_targets(doc[0])[0]["rect"]
+
+        # 1. Line reflow preserving color, size, and vertical em height.
+        rep = reflow.reflow_text(str(src), str(dst), 1, rect, new_word)
+        assert rep["status"] == "ok", f"{label}: {rep}"
+        with pymupdf.open(dst) as doc:
+            _assert_no_overlap(doc[0].get_text("words"))
+            spans = doc[0].get_texttrace()
+            assert spans
+            for sp in spans:
+                assert sp["color"] == pytest.approx(navy, abs=0.01), label
+                assert sp["size"] == pytest.approx(11.5, abs=0.05), f"{label}: got {sp['size']}"
+                for ch in sp["chars"]:
+                    assert (ch[3][3] - ch[3][1]) == pytest.approx(11.5, abs=0.05), label
+
+        # 2. Whole-paragraph rewrite preserving color, size, and vertical em height.
+        with pymupdf.open(src) as doc:
+            rep_p = reflow.edit_blocks_document(doc, 1, block_rect, para_rewrite, scope="paragraph")
+            assert rep_p["status"] == "ok" and rep_p["font_scale"] == pytest.approx(1.0), f"{label}: {rep_p}"
+            _assert_no_overlap(doc[0].get_text("words"))
+            spans_p = doc[0].get_texttrace()
+            assert spans_p
+            for sp in spans_p:
+                assert sp["color"] == pytest.approx(navy, abs=0.01), label
+                assert sp["size"] == pytest.approx(11.5, abs=0.05), f"{label} para: got {sp['size']}"
+                for ch in sp["chars"]:
+                    assert (ch[3][3] - ch[3][1]) == pytest.approx(11.5, abs=0.05), label
