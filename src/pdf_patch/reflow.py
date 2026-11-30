@@ -759,21 +759,40 @@ def _class_from_ink(font: _Font, samples: dict[str, fonts.Ink]) -> str:
 
 
 def _fit_face(source: dict[str, fonts.Ink], reference: dict[str, fonts.Ink]) -> tuple[_Fit, float]:
-    """Score stem similarity and align baseline/weight without changing the font size."""
     pairs = [(source[ch], ink) for ch, ink in reference.items() if ch in source]
     if not pairs:
         return _Fit(), float("inf")
-    residuals = [
-        old - new
-        for a, b in pairs
-        for old, new in ((a.vertical, b.vertical), (a.horizontal, b.horizontal))
-        if old and new
-    ]
-    residual = median(residuals) if residuals else 0.0
-    stroke = min(0.16, max(0.0, residual)) if residual > 0.02 else 0.0
-    down = median(a.bottom - b.bottom for a, b in pairs) - stroke / 2
-    down = min(0.15, max(-0.15, down))
-    return _Fit(1.0, 1.0, down, stroke), abs(residual)
+    advances = [a.advance / b.advance for a, b in pairs if a.advance and b.advance]
+    sx = min(1.5, max(0.65, median(advances))) if advances else 1.0
+    stroke = 0.0
+    residual = 0.0
+    for _ in range(3):
+        sy = median((a.bottom - a.top - stroke) / max(b.bottom - b.top, 1e-4) for a, b in pairs)
+        sy = min(1.5, max(0.65, sy))
+        residuals = [
+            old - new * scale
+            for a, b in pairs
+            for old, new, scale in ((a.vertical, b.vertical, sx), (a.horizontal, b.horizontal, sy))
+            if old and new
+        ]
+        residual = median(residuals) if residuals else 0.0
+        stroke = min(0.16, max(0.0, residual)) if residual > 0.009 else 0.0
+    down = median(a.bottom - sy * b.bottom for a, b in pairs) - stroke / 2
+    return _Fit(sx, sy, down, stroke), abs(residual)
+
+
+def _fit_syllable(fit: _Fit, source: list[fonts.Ink], ink: fonts.Ink | None, width: int) -> _Fit:
+    if not source or ink is None or width <= 0:
+        return fit
+    top, bottom = (median(getattr(m, edge) for m in source) for edge in ("top", "bottom"))
+    sx = median(m.advance for m in source) * 1000 / width
+    stems = [m.vertical for m in source if m.vertical]
+    stroke = fit.stroke
+    if stems and ink.vertical:
+        lower = 0.93 * median(stems) - ink.vertical * sx
+        stroke = min(stroke, max(lower, 0.5 * ink.gap_y * fit.y))
+    sy = min(1.5, max(0.65, (bottom - top - stroke) / max(ink.bottom - ink.top, 1e-4)))
+    return _Fit(sx, sy, bottom - ink.bottom * sy - stroke / 2, stroke)
 
 
 class _FontEncodingError(ValueError):
@@ -792,13 +811,13 @@ def _encoded_subset(path: str, number: int, text: str) -> tuple[bytes, dict[str,
             )
         options = subset.Options()
         options.drop_tables.append("meta")
-        options.hinting = False
         sub = subset.Subsetter(options=options)
         sub.populate(text=text)
         sub.subset(tt)
         fonts._distinct_glyph_ids(tt)
         prefix = "".join(chr(65 + b % 26) for b in uuid4().bytes[:6]) + "+"
-        # FreeType/MuPDF treat DF-prefixed PostScript names as DynaFont tricky fonts.
+        # FreeType/MuPDF treat DF-prefixed PostScript names as DynaFont "tricky" fonts, which changed glyph
+        # rendering and the fitted size about once in 676 runs. Never emit that prefix.
         if prefix.startswith("DF"):
             prefix = "XF" + prefix[2:]
         for entry in tt["name"].names:
@@ -830,49 +849,6 @@ def _install_font(page: pymupdf.Page, data: bytes) -> _Font:
     return _Font.load(page, next(f for f in page.get_fonts() if f[4] == name))
 
 
-def _fallback_groups(
-    family: str,
-    font_class: str,
-    samples: dict[str, fonts.Ink],
-) -> tuple[fonts.FontChain, list[list[tuple[str, int, _Fit]]]]:
-    """Return deterministically ordered fallback candidate groups shared by plan and apply."""
-    from fontTools.ttLib import TTLibError
-
-    chain = fonts.resolve(family, font_class)
-    same_class = "FormSerifKR" if font_class == "serif" else "FormSansKR"
-    preferred = [chain.primary]
-    if not chain.exact:
-        preferred.extend(p for p in chain.paths if Path(p).name.startswith(same_class))
-    raw_groups = [preferred, *([p] for p in chain.paths if p not in preferred)]
-
-    ordered_groups: list[list[tuple[str, int, _Fit]]] = []
-    for group in raw_groups:
-        faces = list(dict.fromkeys(face for path in group for face in fonts.style_faces(path)))
-        scored: list[tuple[int, float, str, int, _Fit]] = []
-        for idx, (path, number) in enumerate(faces):
-            try:
-                fit, cost = _fit_face(samples, fonts.face_ink(path, number, samples))
-            except (OSError, TTLibError):
-                continue
-            if chain.exact and path == chain.primary and number == 0 and cost < 0.01:
-                fit = _Fit()
-            scored.append((idx, cost, path, number, fit))
-        if not scored:
-            continue
-        min_cost = min(item[1] for item in scored)
-        primary = next((item for item in scored if item[2] == chain.primary and item[3] == 0), None)
-        if primary is not None and primary[1] <= min_cost + 0.008:
-            rest = sorted(
-                (item for item in scored if item is not primary),
-                key=lambda item: (round(item[1], 3), item[0]),
-            )
-            ranked = [primary, *rest]
-        else:
-            ranked = sorted(scored, key=lambda item: (round(item[1], 3), item[0]))
-        ordered_groups.append([(path, number, fit) for _, _, path, number, fit in ranked])
-    return chain, ordered_groups
-
-
 def _fallback_install(
     pg: pymupdf.Page,
     family: str,
@@ -882,14 +858,28 @@ def _fallback_install(
 ) -> dict[str, _Letter]:
     from fontTools.ttLib import TTFont, TTLibError
 
-    chain, groups = _fallback_groups(family, font_class, samples)
+    chain = fonts.resolve(family, font_class)
+    hangul = [m for ch, m in samples.items() if "가" <= ch <= "힣"]
     remaining = dict.fromkeys(missing)
     result: dict[str, _Letter] = {}
     error: Exception | None = None
-    for candidates in groups:
+    same_class = "FormSerifKR" if font_class == "serif" else "FormSansKR"
+    preferred = [chain.primary]
+    if not chain.exact:
+        preferred.extend(p for p in chain.paths if Path(p).name.startswith(same_class))
+    groups = [preferred, *([p] for p in chain.paths if p not in preferred)]
+    for group in groups:
         if not remaining:
             break
-        for path, number, fit in candidates:
+        candidates = []
+        faces = dict.fromkeys(face for path in group for face in fonts.style_faces(path))
+        for path, number in faces:
+            try:
+                fit, cost = _fit_face(samples, fonts.face_ink(path, number, samples))
+            except (OSError, TTLibError):
+                continue
+            candidates.append((cost, path, number, fit))
+        for _, path, number, fit in sorted(candidates, key=lambda item: item[0]):
             try:
                 with TTFont(fonts._source(path), fontNumber=number, lazy=True) as tt:
                     cmap = tt.getBestCmap() or {}
@@ -904,9 +894,12 @@ def _fallback_install(
                 error = exc
                 continue
             face = _install_font(pg, data)
+            syllables = [ch for ch in codes if "가" <= ch <= "힣" and hangul]
+            inks = fonts.face_ink(path, number, syllables) if syllables else {}
             for ch, code in codes.items():
+                shape = _fit_syllable(fit, hangul, inks.get(ch), face.width(code))
                 result[ch] = _Letter(
-                    face, code, Path(path).name, chain.exact and path == chain.primary and number == 0, fit
+                    face, code, Path(path).name, chain.exact and path == chain.primary, shape
                 )
                 del remaining[ch]
             if not remaining:
@@ -927,13 +920,27 @@ def _fallback_measure_em(
     """Read-only per-character em-normalized advance width matching ``_fallback_install``."""
     from fontTools.ttLib import TTFont, TTLibError
 
-    _, groups = _fallback_groups(family, font_class, samples)
+    chain = fonts.resolve(family, font_class)
+    hangul = [m for ch, m in samples.items() if "가" <= ch <= "힣"]
     remaining = dict.fromkeys(chars)
     advances: dict[str, float] = {}
-    for candidates in groups:
+    same_class = "FormSerifKR" if font_class == "serif" else "FormSansKR"
+    preferred = [chain.primary]
+    if not chain.exact:
+        preferred.extend(p for p in chain.paths if Path(p).name.startswith(same_class))
+    groups = [preferred, *([p] for p in chain.paths if p not in preferred)]
+    for group in groups:
         if not remaining:
             break
-        for path, number, _ in candidates:
+        candidates = []
+        faces = dict.fromkeys(face for path in group for face in fonts.style_faces(path))
+        for path, number in faces:
+            try:
+                fit, cost = _fit_face(samples, fonts.face_ink(path, number, samples))
+            except (OSError, TTLibError):
+                continue
+            candidates.append((cost, path, number, fit))
+        for _, path, number, fit in sorted(candidates, key=lambda item: item[0]):
             try:
                 with TTFont(fonts._source(path), fontNumber=number, lazy=True) as tt:
                     cmap = tt.getBestCmap() or {}
@@ -942,9 +949,13 @@ def _fallback_measure_em(
                     matched = [ch for ch in list(remaining) if ord(ch) in cmap]
                     if not matched:
                         continue
+                    syllables = [ch for ch in matched if "가" <= ch <= "힣" and hangul]
+                    inks = fonts.face_ink(path, number, syllables) if syllables else {}
                     for ch in matched:
                         gname = cmap[ord(ch)]
-                        advances[ch] = hmtx[gname][0] / em
+                        w_raw = hmtx[gname][0] / em
+                        shape = _fit_syllable(fit, hangul, inks.get(ch), int(round(w_raw * 1000)))
+                        advances[ch] = w_raw * shape.x
                         del remaining[ch]
             except (OSError, TTLibError):
                 continue
@@ -2877,9 +2888,6 @@ def _build_native_replacement_stream(
         stream.append(f"{tm_prefix} {_number(p_pdf.x)} {_number(p_pdf.y)} Tm <{code_hex}> Tj")
 
     # Emit placements in reading order: (line_index, x0).
-    a_r_read_anchor = pymupdf.Rect(anchor_char[3]) * plan.to_reading
-    anchor_source_em = float(a_r_read_anchor.height) or 12.0
-    anchor_orig_hs = float(anchor_span["size"]) / anchor_source_em
     ordered_placements = sorted(plan.placements, key=lambda p: (p.line_index, p.x0))
     prev_pw: PlacedWord | None = None
     for pw in ordered_placements:
@@ -2889,20 +2897,16 @@ def _build_native_replacement_stream(
             gap = pw.x0 - prev_pw.x1
             if gap > 0.1:
                 sp_em = pw.size or prev_pw.size or 10.0
-                sp_w = space_letter.font.width(space_letter.code) * sp_em * anchor_orig_hs / 1000.0
+                sp_w = space_letter.font.width(space_letter.code) * sp_em / 1000.0
                 if sp_w <= 0.1:
-                    sp_w = 0.25 * sp_em * anchor_orig_hs
-                sp_scale = (
-                    pw.scale_x
-                    if sp_w * pw.scale_x <= gap + 0.25
-                    else max(0.1, min(pw.scale_x, gap / max(sp_w, 1e-4)))
-                )
+                    sp_w = 0.25 * sp_em
+                sp_scale = max(0.1, min(2.0, gap / sp_w))
                 emit_glyph(
                     font=space_letter.font,
                     code_int=space_letter.code,
                     fit=_Fit(),
                     em=sp_em,
-                    orig_hscale=anchor_orig_hs,
+                    orig_hscale=1.0,
                     scale_x=sp_scale,
                     mode=0,
                     fill_span=anchor_span,
@@ -3113,7 +3117,7 @@ def _fallback_plan(page, plan, picked, spans, word_indices):
             size = word.size * part.scale
             writer.append(pen, part.text, font=face, fontsize=size)
             pen.x += face.text_length(part.text, fontsize=size)
-        scale = min(1.0, word.width / max(.01, pen.x-pivot.x))
+        scale = word.width / max(.01, pen.x-pivot.x)
         if scale < MIN_HORIZONTAL_SCALE - .015:
             raise ValueError("replacement face cannot fit the planned width")
         color = span["color"]
