@@ -346,10 +346,24 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
 
 // Keep feedback at the paper click while an editor waits for words, a hit test,
 // or a previous edit. Only the regional reader can confirm an empty OCR result.
-export function createPageEditor(opts, { createScan, blankRect, styleBlankInput }) {
+export function createPageEditor(opts, { createScan, blankRect }) {
   let click = null, opening = null;
+  function unrecognizedCopy() {
+    const korean = String(opts.lang?.() || "ko").toLowerCase().startsWith("ko");
+    return {
+      label: korean ? "새 글 입력" : "Add text",
+      note: korean ? "이 위치에서 읽을 글자를 찾지 못했습니다. 새 글을 입력하세요." :
+        "No text found here. Type to add text at this spot.",
+    };
+  }
   const base = createPrinted({ ...opts, action: paperAction });
-  const scan = createScan({ ...opts, action: paperAction, post: scanPost, status: scanStatus });
+  const scan = createScan({
+    ...opts,
+    action: paperAction,
+    post: scanPost,
+    status: scanStatus,
+    blankCopy: kind => (kind === "coarse-ocr" ? unrecognizedCopy() : null),
+  });
   const editor = scan.wrap(base);
 
   function paperAction(work, deferEnter) {
@@ -403,27 +417,14 @@ export function createPageEditor(opts, { createScan, blankRect, styleBlankInput 
     const input = click?.read;
     const entry = opening?.sheet.querySelector(".printed-entry");
     if (entry && opening.pending) opening.pending.hidden = true;
-    const korean = opts.lang() === "ko";
-    const label = korean ? "새 글 입력" : "Add text";
-    const note = korean ? "이 위치에서 읽을 글자를 찾지 못했습니다. 새 글을 입력하세요." :
-      "No text found here. Type to add text at this spot.";
     if (input?.isConnected && !input.readOnly) {
       click.read = null;
-      if (!error && !input.value && !click.drag) {
+      if (!error && !input.value && !click.drag && opts.state().info.allow_ocr !== false) {
         const { sheet, page, at, size } = click;
-        scan.close();
         const rect = blankRect(at, [], size);
-        const blank = base.openBlank(sheet, page, at, rect, size, label, note);
-        styleBlankInput(blank, rect, sheet.getBoundingClientRect().height, size[1]);
+        scan.openBlank(sheet, page, at, rect, size, unrecognizedCopy());
         return;
       }
-    }
-    if (!error && entry?.getAttribute("aria-label") === opts.t("ui.blankText")) {
-      entry.placeholder = label;
-      entry.setAttribute("aria-label", label);
-      entry.setAttribute("aria-describedby", "status");
-      opts.status(note);
-      return;
     }
     opts.status(message, error);
   }

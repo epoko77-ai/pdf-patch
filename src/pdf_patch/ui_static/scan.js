@@ -117,7 +117,7 @@ export function styleBlankInput(input, rect, sheetHeight, pageHeight) {
 export function needsInkVerification(first, scan, end) {
   if (!scan || !first || first.native || end) return false;
   if (first.text === null) return true;
-  if (first.layer_rect) return false;
+  if (String(first.line || "").startsWith("text-")) return false;
   if (first.rect && first.rect.length === 4) {
     const bw = first.rect[2] - first.rect[0];
     const bh = first.rect[3] - first.rect[1];
@@ -390,6 +390,7 @@ export function createScan({
   transport = () => (typeof window !== "undefined" ? window.pdfPatchTransport : null),
   stallTimeoutMs = STALL_TIMEOUT_MS,
   maxWaitMs = MAX_OCR_WAIT_MS,
+  blankCopy = null,
 }) {
   let draft = null;
   let pendingClick = null;
@@ -492,6 +493,43 @@ export function createScan({
     return !!draft && !draft.loading && draft.input.value !== draft.original;
   }
 
+  function openBlank(sheet, page, at, rect, size, { label, note } = {}) {
+    close();
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = "";
+    input.className = "printed-entry";
+    const textLabel = label || t("ui.blankText");
+    input.placeholder = textLabel;
+    input.setAttribute("aria-label", textLabel);
+    input.setAttribute("aria-describedby", "status");
+    input.maxLength = 4096;
+    position(input, rect, size);
+    const sheetHeight = sheet.getBoundingClientRect().height;
+    styleBlankInput(input, rect, sheetHeight, size[1]);
+    const current = draft = {
+      page, rect, scope: "blank", at, fit: "auto",
+      layerRect: null, input, element: input, loading: false, original: "",
+    };
+    const isEnabled = () => state().mode === 1 && !state().info.issued &&
+      !document.body.classList.contains("draw-mode") && sheet.isConnected;
+    const apply = () => action(() => draft === current && isEnabled() && commit(), true);
+    input.onkeydown = e => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.stopPropagation();
+        e.preventDefault();
+        if (e.key === "Enter") apply();
+        else { close(); status(t("ui.canceled")); }
+      }
+    };
+    sheet.append(input);
+    input.focus({ preventScroll: true });
+    input.select();
+    status(note || t("ui.printedKeys"));
+    return input;
+  }
+
   async function commit() {
     if (!draft) return;
     if (draft.loading) { close(); return; }
@@ -507,11 +545,14 @@ export function createScan({
           // CSS subpixel rounding cannot spill rendered ink outside editorRect.
           const padY = Math.min(0.75, Math.max(0, (rect[3] - rect[1] - 6) * 0.25));
           const padR = Math.min(0.75, Math.max(0, (rect[2] - rect[0] - 8) * 0.1));
+          const midY = (rect[1] + rect[3]) / 2;
+          const symmetric = Math.abs(midY - at[1]) < 1e-6;
+          const safeHalfY = Math.max(1, (rect[3] - rect[1]) / 2 - padY);
           const safeRect = [
             rect[0],
-            Math.min(at[1] - 1, rect[1] + padY),
+            symmetric ? at[1] - safeHalfY : Math.min(at[1] - 1, rect[1] + padY),
             Math.max(at[0] + 4, rect[2] - padR),
-            Math.max(at[1] + 1, rect[3] - padY),
+            symmetric ? at[1] + safeHalfY : Math.max(at[1] + 1, rect[3] - padY),
           ];
           try {
             result = await post("blank", { page, x: at[0], y: at[1], rect: safeRect, value: input.value });
@@ -566,7 +607,12 @@ export function createScan({
       if (!ink) {
         resolvedScope = "blank";
         resolvedSelected = [{ rect: blankRect(at, words, size), text: "" }];
-        return { scope: resolvedScope, selected: resolvedSelected, missed: false };
+        return {
+          scope: resolvedScope,
+          selected: resolvedSelected,
+          missed: false,
+          blankKind: first.text === null ? "paper" : "coarse-ocr",
+        };
       }
     }
 
@@ -601,6 +647,7 @@ export function createScan({
       if (!ink) {
         resolvedScope = "blank";
         resolvedSelected = [{ rect: blankRect(at, words, size), text: "" }];
+        return { scope: resolvedScope, selected: resolvedSelected, missed, blankKind: "paper" };
       } else {
         const region = clipRect(
           end ? bounds([[...at, ...at], [...end, ...end]]) : [at[0] - 42, at[1] - 10, at[0] + 42, at[1] + 10],
@@ -755,7 +802,7 @@ export function createScan({
         readError || t(current.original ? "ui.printedKeys" : "ui.typePrinted"),
         !!readError,
       );
-      if (typeof document !== "undefined" && document.activeElement === input) input.select();
+      if (isCurrent() && typeof document !== "undefined" && document.activeElement === input) input.select();
     });
   }
 
@@ -959,16 +1006,24 @@ export function createScan({
       if (!selected.length && field) { openField(field); return; }
 
       let missed = !selected.length;
+      let blankKind = null;
       if (!multi) {
         const resolved = await resolveTarget({ page, at, end, whole, words, size, scan, first, selected, scope });
         if (!enabled()) return;
         scope = resolved.scope;
         selected = resolved.selected;
         missed = resolved.missed;
+        blankKind = resolved.blankKind || null;
         if (scope === "blank" && field) { openField(field); return; }
       }
 
       const rect = bounds(selected.map(w => w.rect));
+      if (scope === "blank") {
+        hover.hidden = true;
+        const copy = typeof blankCopy === "function" ? blankCopy(blankKind) : null;
+        openBlank(sheet, page, at, rect, size, copy || {});
+        return;
+      }
       const layers = selected.map(w => w.layer_rect).filter(Boolean);
       const loading = selected.some(w => w.text === null);
       const input = document.createElement(multi ? "textarea" : "input");
@@ -1201,6 +1256,7 @@ export function createScan({
     resolveTarget,
     readRegion,
     bindPage,
+    openBlank,
     wrap,
     close,
     commit,

@@ -192,3 +192,113 @@ test('a click during a write survives the previous editor closing', async t => {
   key('Escape');
   app.close();
 });
+
+test('blank paper on a scan page probes ink, sizes from nearest printed line, and insets commit', async () => {
+  const hits = [], blanks = [];
+  const saved = deferred();
+  const { app, sheet, click, key, messages } = paper(async (route, body) => {
+    if (route === 'words') {
+      return {
+        words: [
+          { text: 'BIG', line: 'ocr-0-0', rect: [10, 10, 390, 90] },
+          { text: '성명', line: 'ocr-1-0', rect: [40, 188, 120, 212] },
+        ],
+      };
+    }
+    if (route === 'hit') { hits.push(body.rect); return { ink: false }; }
+    assert.equal(route, 'blank');
+    blanks.push(body);
+    return {};
+  }, saved.resolve);
+  const start = performance.now();
+  click(200, 200);
+  assert.ok(sheet.querySelector('.paper-pending').querySelector('progress'));
+  assert.ok(performance.now() - start < 1000);
+  await delay(310);
+  assert.deepEqual(hits, [[198, 198, 202, 202]]);
+  const input = sheet.querySelector('.printed-entry');
+  assert.equal(input, document.activeElement);
+  assert.equal(input.getAttribute('aria-label'), 'ui.blankText');
+  assert.equal(input.value, '');
+  assert.equal(input.style.minHeight, '0');
+  assert.equal(input.style.boxSizing, 'border-box');
+  // Height sized from nearest 24 pt printed line (24 * 1.3 = 31.2 pt), not default 13 pt.
+  assert.ok(Math.abs(parseFloat(input.style.height) - 100 * 31.2 / 600) < 1e-4);
+  assert.equal(messages.at(-1)[0], 'ui.printedKeys');
+  input.value = '홍길동';
+  key('Enter');
+  await saved.promise;
+  assert.equal(blanks.length, 1);
+  assert.equal(blanks[0].x, 200);
+  assert.equal(blanks[0].y, 200);
+  assert.equal(blanks[0].rect[0], 200);
+  assert.equal((blanks[0].rect[1] + blanks[0].rect[3]) / 2, 200);
+  assert.ok(blanks[0].rect[2] - blanks[0].rect[0] < 200);
+  assert.ok(blanks[0].rect[3] - blanks[0].rect[1] < 31.2);
+  app.close();
+});
+
+test('oversized optical box with layer_rect probes ink for both blank paper and printed ink', async () => {
+  let ink = false;
+  const hits = [];
+  const { app, sheet, click, key } = paper(async (route, body) => {
+    if (route === 'words') {
+      return {
+        words: [
+          { text: 'FAIRBANKS', line: 'ocr-3-0', rect: [60, 80, 360, 260], layer_rect: [60, 80, 360, 260] },
+          { text: 'Author', line: 'ocr-4-0', rect: [60, 300, 140, 320] },
+        ],
+      };
+    }
+    assert.equal(route, 'hit');
+    hits.push(body.rect);
+    return { ink };
+  });
+  click(89, 116);
+  await delay(310);
+  assert.deepEqual(hits, [[83, 110, 95, 122]]);
+  const blankInput = sheet.querySelector('.printed-entry');
+  assert.equal(blankInput.getAttribute('aria-label'), '새 글 입력');
+  assert.equal(blankInput.value, '');
+  // Ignores 180 pt coarse box and adopts nearest 20 pt line (20 * 1.3 = 26 pt).
+  assert.ok(Math.abs(parseFloat(blankInput.style.height) - 100 * 26 / 600) < 1e-4);
+  key('Escape');
+
+  ink = true;
+  click(150, 150);
+  await delay(310);
+  assert.equal(hits.length, 2);
+  const wordInput = sheet.querySelector('.printed-entry');
+  assert.equal(wordInput.getAttribute('aria-label'), 'ui.printedText');
+  assert.equal(wordInput.value, 'FAIRBANKS');
+  key('Escape');
+  app.close();
+});
+
+test('textless cover insertion falls back to fixed edit-text when blank returns no_room', async () => {
+  const routes = [];
+  const saved = deferred();
+  const { app, sheet, click, key } = paper(async (route, body) => {
+    routes.push([route, body]);
+    if (route === 'words') return { words: [] };
+    if (route === 'hit') return { ink: true };
+    if (route === 'read-region') return { words: [] };
+    if (route === 'blank') throw Object.assign(new Error('no_room'), { code: 'no_room' });
+    assert.equal(route, 'edit-text');
+    assert.equal(body.scope, 'fixed');
+    assert.equal(body.value, '새 글');
+    return {};
+  }, saved.resolve);
+  click(73, 110);
+  await delay(310);
+  const input = sheet.querySelector('.printed-entry');
+  assert.equal(input.getAttribute('aria-label'), '새 글 입력');
+  input.value = '새 글';
+  key('Enter');
+  await saved.promise;
+  assert.equal(sheet.querySelector('.printed-entry'), null);
+  const names = routes.map(([r]) => r);
+  assert.ok(names.includes('blank') && names.includes('edit-text'));
+  assert.equal(names.indexOf('edit-text'), names.indexOf('blank') + 1);
+  app.close();
+});
