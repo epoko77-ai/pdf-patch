@@ -2,6 +2,7 @@
 
 Example: tools/acceptance/sweep_oracle.py --site /tmp/site --output /tmp/sweep --plan /tmp/clicks.json --jobs 4
 Create a release with tools/wasm_build.py first. Keep --plan unchanged across builds. Each JSONL row is independently resumable.
+Use separate output directories for different builds. Pass --baseline DIR to compare complete runs.
 """
 from __future__ import annotations
 
@@ -28,33 +29,35 @@ if os.environ.get("SWEEP_SOURCE"):
 from pdf_patch import inspector, ocr, ui
 
 
-def samples(file):
+def samples(file, *, describe=False):
     with pdf.open(file) as doc:
         pages = []
         for page in range(min(len(doc), 2)):
             pg = doc[page]
             native = [w for w in ui._native_words(pg) if any(c.isalnum() for c in w[4])]
-            boxes = [pdf.Rect(w[:4]) * pg.rotation_matrix for w in native]
-            boxes = [r for r in boxes if r.width > 1 and r.height > 1 and r in pg.rect]
+            candidates = [(pdf.Rect(w[:4]) * pg.rotation_matrix, "text_layer", w[4]) for w in native]
+            candidates = [(r, kind, token) for r, kind, token in candidates
+                          if r.width > 1 and r.height > 1 and r in pg.rect]
             # Preserve the existing layer samples, then fill sparse or off-page
             # layers from visual observations. This also covers mixed pages.
-            if len(boxes) < 5 and pg.get_image_info():
+            if len(candidates) < 5 and pg.get_image_info():
                 observed = ocr.page_words(pg) if ocr.available() else []
-                more = [pdf.Rect(w[:4]) * pg.rotation_matrix for w in observed]
-                for r in more:
+                for w in observed:
+                    r = pdf.Rect(w[:4]) * pg.rotation_matrix
                     center = (r.tl + r.br) / 2
-                    if not r.is_empty and r in pg.rect and not any(center in b for b in boxes):
-                        boxes.append(r)
-                if len(boxes) < 5:
+                    if not r.is_empty and r in pg.rect and not any(center in b for b, _, _ in candidates):
+                        candidates.append((r, "offline_ocr", w[4]))
+                if len(candidates) < 5:
                     for w in ui._ink_words(pg):
                         r = pdf.Rect(w[:4])
-                        if not any((r.tl + r.br) / 2 in b for b in boxes):
-                            boxes.append(r)
-            count = min(5, len(boxes))
+                        if not any((r.tl + r.br) / 2 in b for b, _, _ in candidates):
+                            candidates.append((r, "ink_only", None))
+            count = min(5, len(candidates))
             points = []
             for i in range(count):
-                r = boxes[round(i * (len(boxes) - 1) / max(1, count - 1))]
-                points.append(list((r.tl + r.br) / 2))
+                r, kind, token = candidates[round(i * (len(candidates) - 1) / max(1, count - 1))]
+                click = list((r.tl + r.br) / 2)
+                points.append({"click": click, "source": kind, "text": token} if describe else click)
             pages.append(points)
         return pages
 
@@ -116,11 +119,13 @@ class Browser:
         if not line:
             raise RuntimeError(f"worker exited ({self.proc.poll()})")
         reply = json.loads(line)
+        self.release = reply.get("release")
         data = reply["response"]
         if reply.get("status") != 200:
             detail = reply.get("exception") or data.get("error", str(data))
             error = ValueError(detail)
             error.code = data.get("code")
+            error.response = data
             raise error
         return base64.b64decode(data["pdf"]) if route == "download" else data
 
@@ -166,9 +171,11 @@ def verify(source, data, page, rect, value):
         flags = pdf.TEXTFLAGS_SEARCH & ~pdf.TEXT_DEHYPHENATE
         hits = [h for h in new.search_for(value, flags=flags) if h.intersects(box)]
         hit = max(hits, key=lambda h: abs(h & box), default=None)
-        read = hit is not None
+        read = hit is not None and value in new.get_textbox(hit + (-1, -1, 1, 1))
+        # A mixed-font search hit can cover only the first part of a word.
         word_boxes = [pdf.Rect(w[:4]) for w in new.get_text("words") if value in w[4] and box.intersects(w[:4])]
-        if word_boxes and read:
+        if word_boxes and hit is not None:
+            read = True
             hit |= max(word_boxes, key=lambda w: abs(w & box))
         paint_box = (box | hit) * new.rotation_matrix if read else rect
         params = {"clip": paint_box, "matrix": pdf.Matrix(2, 2), "alpha": False}
@@ -180,25 +187,32 @@ def verify(source, data, page, rect, value):
 def deadline(seconds):
     def alarm(*_):
         raise TimeoutError(f"exceeded {seconds}s")
+
+    def restart(limit):
+        nonlocal seconds
+        seconds = limit
+        signal.alarm(seconds)
+
     old = signal.signal(signal.SIGALRM, alarm)
-    signal.alarm(seconds)
+    restart(seconds)
     try:
-        yield
+        yield restart
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
 
 
 def run_file(job):
-    file, clicks, edition, site, dest, seconds, retry = job
+    file, clicks, edition, site, dest, seconds, upload_seconds, retry = job
     source = file.read_bytes()
     path = dest / (file.stem + "." + edition + ".jsonl")
     seen = set()
     if path.exists():
         records = list(map(json.loads, path.read_text().splitlines()))
+        locations = [[item["click"] if isinstance(item, dict) else item for item in points] for points in clicks]
         valid = [r for r in records if (
             (r["variant"] == "none" and not clicks[r["page"]-1]) or
-            (r["index"] < len(clicks[r["page"]-1]) and r["click"] == clicks[r["page"]-1][r["index"]]))
+            (r["index"] < len(locations[r["page"]-1]) and r["click"] == locations[r["page"]-1][r["index"]]))
             and not (retry and r["outcome"] != "changed")]
         if len(valid) != len(records):
             temp = path.with_suffix(".tmp")
@@ -211,7 +225,8 @@ def run_file(job):
             for page, points in enumerate(clicks, 1):
                 words = None
                 setup_error = None
-                for idx, at in enumerate(points or [None]):
+                for idx, sample in enumerate(points or [None]):
+                    at = sample["click"] if isinstance(sample, dict) else sample
                     target = None
                     for variant in (("single", "long") if at is not None else ("none",)):
                         key = (page, idx, variant)
@@ -220,15 +235,21 @@ def run_file(job):
                         start = time.monotonic()
                         row = dict(file=str(file), edition=edition, page=page, index=idx, click=at, variant=variant,
                                    route="unknown", stage="upload")
+                        if isinstance(sample, dict):
+                            row.update(sample_source=sample.get("source"), sample_text=sample.get("text"))
                         try:
-                            with deadline(seconds):
+                            with deadline(upload_seconds if api is None else seconds) as restart:
                                 if setup_error:
                                     row["stage"], exc = setup_error
                                     raise exc
                                 if api is None:
                                     api = Browser(site) if edition == "browser" else Desktop()
                                     state = api.call("upload", file=file)
+                                    row["open_ms"] = round(1000 * (time.monotonic() - start))
+                                    restart(seconds)
                                     words = None
+                                if edition == "browser":
+                                    row["release"] = api.release
                                 row["stage"] = "words"
                                 if at is None:
                                     row["route"], row["stage"] = "no_words", "sampling"
@@ -245,6 +266,10 @@ def run_file(job):
                                     "Y" if old.startswith("X") else "X")
                                 value = letter + old[1:] if variant == "single" else old + letter * 2
                                 row.update(rect=target["rect"], prefill=old, value=value)
+                                if row.get("sample_text") is not None:
+                                    row["prefill_matches_sample"] = row["sample_text"] == old
+                                if target.get("read_error"):
+                                    row["read_error"] = target["read_error"]
                                 pg = doc[page-1]
                                 row["route"] = inspector.classify_region(doc, pg, pdf.Rect(target["rect"]) * pg.derotation_matrix).route
                                 row["stage"] = "apply"
@@ -261,6 +286,8 @@ def run_file(job):
                                 state = api.call("undo", {})
                         except Exception as e:
                             row.update(exception=str(e), code=getattr(e, "code", None), outcome="timeout" if isinstance(e, TimeoutError) else "exception")
+                            if getattr(e, "response", None):
+                                row["response"] = e.response
                             if row["stage"] in ("upload", "words"):
                                 setup_error = (row["stage"], e)
                             if isinstance(e, TimeoutError) or row["stage"] in ("upload", "download"):
@@ -276,7 +303,7 @@ def run_file(job):
 
 
 def plan_file(file):
-    return str(file), samples(file)
+    return str(file), samples(file, describe=True)
 
 
 def write_report(directory):
@@ -301,20 +328,46 @@ def write_report(directory):
     report = {"files": len({r["file"] for r in records}),
               "pages": len({(r["file"], r["page"]) for r in records}),
               "pages_without_targets": sorted({(r["file"], r["page"]) for r in records if r["variant"] == "none"}),
+              "empty_prefill": dict(Counter(r["edition"] for r in records if r.get("prefill") == "")),
               "counts": summary, "attempts": records}
     (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
     for row in summary:
         print(row["edition"], row["route"], row["outcome"], row["count"])
+    return report
+
+
+def comparison(before, after):
+    """Compare the same click and variant even when the selected route changed."""
+    def keys(report):
+        return Counter((r["file"], r["edition"], r["page"], r["index"], tuple(r["click"] or ()), r["variant"])
+                       for r in report["attempts"])
+
+    if keys(before) != keys(after):
+        raise ValueError("before and after reports cover different clicks, variants or editions")
+    counts = [{(r["edition"], r["route"], r["outcome"]): r["count"] for r in report["counts"]}
+              for report in (before, after)]
+    header = " | ".join(f"{stage} {outcome}" for stage in ("before", "after")
+                        for outcome in ("changed", "unchanged", "exception", "timeout"))
+    table = [f"| edition | route | {header} |", "|" + "---|" * 10]
+    routes = sorted({(edition, route) for count in counts for edition, route, _ in count})
+    for edition, route in routes:
+        values = [str(count.get((edition, route, outcome), 0)) for count in counts
+                  for outcome in ("changed", "unchanged", "exception", "timeout")]
+        table.append("| " + " | ".join([edition, route, *values]) + " |")
+    return "\n".join(table)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--site", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, help="compare with this earlier output directory")
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--retry", action="store_true", help="rerun prior unverified rows")
     parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--upload-timeout", type=int, default=300,
+                        help="independent cold worker startup and entire document field-detection budget")
     parser.add_argument("--edition", choices=["browser", "desktop", "both"], default="both")
     parser.add_argument("corpus", type=Path, nargs="?", default=Path("corpus"))
     args = parser.parse_args()
@@ -327,10 +380,13 @@ def main():
             plan = dict(pool.map(plan_file, files))
             args.plan.write_text(json.dumps(plan))
         editions = ["browser", "desktop"] if args.edition == "both" else [args.edition]
-        jobs = [(p, plan[str(p)], e, args.site, args.output, args.timeout, args.retry) for p in files for e in editions]
+        jobs = [(p, plan[str(p)], e, args.site, args.output, args.timeout, args.upload_timeout, args.retry)
+                for p in files for e in editions]
         for name in pool.map(run_file, jobs):
             print(name, flush=True)
-    write_report(args.output)
+    report = write_report(args.output)
+    if args.baseline:
+        print(comparison(json.loads((args.baseline / "report.json").read_text()), report))
 
 
 if __name__ == "__main__":

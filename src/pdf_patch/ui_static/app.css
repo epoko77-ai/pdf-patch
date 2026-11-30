@@ -271,3 +271,10 @@ body:has(#drop-overlay:not([hidden])) .review-bar { outline: 3px dashed var(--fo
 .page:has(.word-hover:not([hidden])) { cursor: text; user-select: none }
 #no-policy { padding-block: 1rem }
 #verify-examples button[aria-pressed=true] { outline: 2px solid var(--focus) }
+
+.printed-entry.printed-block { min-width: min(16em, 90%); min-height: 6em; padding: .4em;
+  line-height: 1.35; resize: vertical; white-space: pre-wrap; }
+#edit-actions button { margin: .15em .35em .15em 0; }
+#feedback:has(#status.error) { position: fixed; bottom: .8rem; left: 50%; transform: translateX(-50%);
+  z-index: 12; width: max-content; max-width: 94vw; padding: .4em; border: 1px solid var(--edge);
+  border-radius: .45rem; background: var(--well); }

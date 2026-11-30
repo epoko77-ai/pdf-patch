@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import inspect
 import io
 import json
 import math
 from pathlib import Path
 import re
+from statistics import median
 import sys
 
 import numpy as np
@@ -17,6 +19,14 @@ import pymupdf as pdf
 from pdf_patch import fields
 from pdf_patch.geometry import PixelRect, placements
 from pdf_patch.inspector import text_spans
+
+if __package__:
+    from .layout_oracle import compare_native, compare_scan, edit_spec, paragraph_rows
+else:
+    if __name__ == "__main__":
+        # The runner uses python -I. Load the adjacent oracle from this checkout.
+        sys.path.append(str(Path(__file__).resolve().parent))
+    from layout_oracle import compare_native, compare_scan, edit_spec, paragraph_rows
 
 
 SCALE = 2  # 144 dpi. Allow one device sample for rounding / interpolation.
@@ -48,13 +58,53 @@ AREAS = {
     ],
 }
 APPLICANT = {"applicant", "signature", "checkbox"}
+# Fixture 6's body column, including room for a fourth baseline. The cell
+# below the paragraph and both side margins must render byte-for-byte the same.
+PARAGRAPH = pdf.Rect(40, 70, 330, 146)
+BLANK_TEXT = "2026. 11. 30. 확인"
 
 
-def plan(src: str, number: int) -> dict:
+def blank_site(page: pdf.Page, number: int) -> dict:
+    """Use the empty continuation of a known printed line in each owner's fixture."""
+    if number == 3:
+        # The last word of the large heading is 위임장. Its ink is visible only in the scan.
+        reference = pdf.Rect(361, 80, 413, 101)
+        at = [423, 90]
+        if page.get_text("words") or not page.get_images():
+            raise ValueError("fixture 3 must be an image-only scan")
+    elif number == 4:
+        reference, = page.search_for("바랍니다.")
+        at = [reference.x1 + 13, (reference.y0 + reference.y1) / 2]
+        if not visible_fonts(page, reference):
+            raise ValueError("expected a visible final body line in the plain document")
+    else:
+        raise ValueError("blank typing requires fixture 3 or 4")
+    return {"at": at, "reference": list(reference), "text": BLANK_TEXT, "scan": number == 3}
+
+
+def plan(src: str, number: int, item: int | None = None) -> dict:
     """Identify the intended word independently of the UI hit-test or output."""
     with pdf.open(src) as doc:
         page = doc[0]
+        if any(pg.rotation for pg in doc):
+            raise ValueError("the checklist fixtures must be unrotated")
         targets = {}
+        result = {"sizes": [list(pg.rect.br) for pg in doc], "targets": targets}
+        if item == 15:
+            site = blank_site(page, number)
+            x, y = site["at"]
+            # Allow pointer rounding to CSS pixels, and check every detected purpose.
+            probe = pdf.Rect(x - 2, y - 2, x + 2, y + 2)
+            if any(pdf.Rect(f.rect).intersects(probe) for f in fields.detect_fields(doc, 0, signatures=True)):
+                raise ValueError("blank click intersects a detected field")
+            h = pdf.Rect(site["reference"]).height / 2
+            blank = pdf.Rect(x, y - h, min(x + 220, page.rect.x1), y + h)
+            paper = page.get_pixmap(clip=blank, matrix=pdf.Matrix(SCALE, SCALE), colorspace=pdf.csGRAY)
+            gray = np.frombuffer(paper.samples, np.uint8)
+            if np.any(gray < np.percentile(gray, 90) - 40):
+                raise ValueError("expected empty paper beside the reference line")
+            targets.update(blank=list(blank), reference=site["reference"])
+            return {**result, "edit": site}
         if number in (1, 2):
             # Main bold title, below the running header which also says 위임장.
             matches = [r for r in page.search_for("위임장") if 70 < r.y0 < 100]
@@ -71,9 +121,23 @@ def plan(src: str, number: int) -> dict:
                 if len(hits) != 1:
                     raise ValueError(f"expected one {word}")
                 targets[key] = list(hits[0])
-        if any(pg.rotation for pg in doc):
-            raise ValueError("the four checklist fixtures must be unrotated")
-        return {"sizes": [list(pg.rect.br) for pg in doc], "targets": targets}
+        cases = {5: {"form_word": "방문"}, 6: {"paragraph": "신청서"},
+                 7: {"outline": "접수증", "reference": "100"}}
+        for key, token in cases.get(number, {}).items():
+            word, = [w for w in page.get_text("words") if w[4] == token]
+            targets[key] = list(word[:4])
+        if number == 5 and (not page.get_xobjects() or any(f[6] == 0 for f in page.get_fonts(full=True))):
+            raise ValueError("fixture 5 must paint its text inside a Form XObject")
+        if number == 7:
+            box = pdf.Rect(targets["outline"])
+            if visible_fonts(page, box) or not any(d["rect"].intersects(box) for d in page.get_drawings()):
+                raise ValueError("fixture 7 must paint the searchable word as vector outlines")
+        if number == 6:
+            result["paragraph_box"] = list(PARAGRAPH)
+        if item in (12, 13, 14):
+            result["edit"] = edit_spec(page, item)
+            result["targets"]["edit_region"] = result["edit"]["region"]
+        return result
 
 
 def audit_offers(src: str, offered: list[dict]) -> dict:
@@ -258,6 +322,146 @@ def texture(gray: np.ndarray) -> dict:
     return {"contrast": round(contrast, 2), "edge_fraction": round(edges, 3)}
 
 
+def word_center(word: tuple) -> pdf.Point:
+    rect = pdf.Rect(word[:4])
+    return (rect.tl + rect.br) / 2
+
+
+def compare_blank(page: pdf.Page, target: dict, box: pdf.Rect, reference: np.ndarray,
+                  gray_a: np.ndarray, gray_b: np.ndarray) -> tuple[dict, list[str]]:
+    """Compare painted Hangul bodies and the four searchable tokens at the paper click."""
+    errors = []
+    x, y = target["at"]
+    if not (box + (-2, -2, 2, 2)).contains(pdf.Point(x, y)):
+        errors.append("typed box missed the paper click")
+    contrast = texture(reference)["contrast"]
+    threshold = max(24., .5 * contrast)
+    ref_ink = reference < np.percentile(reference, 90) - threshold
+    ink = gray_a - gray_b > threshold
+
+    def height(mask):
+        rows = np.flatnonzero(mask.any(axis=1))
+        return (int(rows[-1] - rows[0]) + 1) / SCALE if rows.size else 0.
+
+    ref_height = height(ref_ink)
+    # Check visible ink against each token, including the Hangul suffix. Search
+    # metrics on a hidden layer can extend above and below the actual scan ink.
+    words = [w for w in page.get_text("words") if box.contains(word_center(w))]
+    if [w[4] for w in words] != BLANK_TEXT.split():
+        errors.append("typed box does not contain exactly the four expected searchable words")
+    elif np.ptp([word_center(w).y for w in words]) > ref_height / 2:
+        errors.append("expected the phrase on one line")
+    origin = pdf.Point(math.floor(box.x0 * SCALE) / SCALE, math.floor(box.y0 * SCALE) / SCALE)
+    phrase = pdf.Rect()
+    new_height = 0.
+    for w in words:
+        local = pdf.Rect(w[:4]) - (origin.x, origin.y, origin.x, origin.y)
+        region = pixels(local, ink.shape)
+        if not ink[region].any():
+            errors.append(f"no visible ink at searchable word {w[4]}")
+        if w[4] == "확인":
+            new_height = height(ink[region])
+        phrase |= local
+    if ink.any():
+        ys, xs = np.nonzero(ink)
+        # The hidden font may have slightly different bearings from the scan.
+        bounds = pdf.Rect(xs.min() / SCALE, ys.min() / SCALE, (xs.max() + 1) / SCALE, (ys.max() + 1) / SCALE)
+        margin = max(1., ref_height * .25)
+        if phrase.is_empty or not (phrase + (-margin, -margin, margin, margin)).contains(bounds):
+            errors.append("visible ink detached from searchable phrase")
+        left = origin.x + xs.min() / SCALE
+        center_y = origin.y + (ys.min() + ys.max() + 1) / (2 * SCALE)
+        if max(abs(left - x), abs(center_y - y)) > max(2., ref_height / 2):
+            errors.append("visible text displaced from click")
+    ratio = new_height / ref_height if ref_height else 0.
+    if not .8 <= ratio <= 1.2:
+        errors.append(f"Hangul ink height {new_height:g} pt vs nearby {ref_height:g} pt exceeds ±20%")
+
+    if target["scan"]:
+        if any(kind not in ("fill-image", "ignore-text") and pdf.Rect(bounds).intersects(box)
+               for kind, bounds in page.get_bboxlog()):
+            errors.append("visible overlay drawn on the scan")
+    else:
+        visible = "".join(c for span in text_spans(page) if span.visibility == "visible"
+                          for c, _, r in span.chars if box.contains((pdf.Rect(r).tl + pdf.Rect(r).br) / 2))
+        if "".join(visible.split()) != "".join(BLANK_TEXT.split()) or any(
+            pdf.Rect(im["bbox"]).intersects(box) for im in page.get_image_info()
+        ):
+            errors.append("expected the typed phrase as visible vector text")
+    return {"reference_rect": target["reference"], "click_pt": [x, y], "reference_height_pt": ref_height,
+            "typed_height_pt": new_height, "height_ratio": ratio}, errors
+
+
+def paragraph_words(page: pdf.Page, space: float) -> Iterator[tuple]:
+    """Read visible words, including ones separated only by text positioning."""
+    for block in page.get_text("rawdict", clip=PARAGRAPH)["blocks"]:
+        for line in block.get("lines", []):
+            chars, box = [], pdf.Rect()
+            for span in line["spans"]:
+                if not span["alpha"] or not span["char_flags"] & (8 | 16):  # filled or stroked
+                    continue
+                for char in span["chars"]:
+                    rect, c = pdf.Rect(char["bbox"]), char["c"]
+                    if chars and (c.isspace() or rect.x0 - box.x1 > space / 2):
+                        yield (*box, "".join(chars))
+                        chars, box = [], pdf.Rect()
+                    if not c.isspace():
+                        chars.append(c)
+                        box |= rect
+            if chars:
+                yield (*box, "".join(chars))
+
+
+def compare_paragraph(before: pdf.Page, after: pdf.Page, target: dict) -> tuple[dict, list[str]]:
+    """Check the full word sequence, displacement, collisions and measured spacing."""
+    tolerance = pdf.Rect(target["rect"]).height * .4
+    original = paragraph_rows(before.get_text("words", clip=PARAGRAPH), tolerance)
+    normal = median(b[0] - a[2] for row in original for a, b in zip(row, row[1:]))
+    edited = paragraph_rows(paragraph_words(after, normal), tolerance)
+    source = [w for row in original for w in row]
+    output = [w for row in edited for w in row]
+    expected = [w[4] for w in source]
+    i = expected.index(target["old"])
+    expected[i] = target["text"]
+    measured = [b[0] - a[2] for row in edited for a, b in zip(row, row[1:])]
+    stats = {"source_rows": [[w[4] for w in row] for row in original],
+             "output_rows": [[w[4] for w in row] for row in edited],
+             "normal_gap_pt": normal, "max_gap_pt": max(measured, default=None)}
+    errors = []
+    if target["paragraph"] == "short" and measured and max(measured) > 1.5 * normal:
+        errors.append(f"largest gap {max(measured):.2f} pt exceeds 1.5 × {normal:.2f} pt")
+    for j, w in enumerate(output):
+        for other in output[:j]:
+            overlap = pdf.Rect(w[:4]) & pdf.Rect(other[:4])
+            if overlap.width > .01 and overlap.height > .01:
+                errors.append(f"overlapping word boxes: {other[4]} / {w[4]}")
+    if expected != [w[4] for w in output]:
+        return stats, errors + ["paragraph words missing, duplicated or out of reading order"]
+
+    # A long word should move its immediate neighbour along the first line
+    # and push a later word over the line break. A short one pulls the next
+    # word back into the vacated space. Measure against the untouched input.
+    following = []
+    for old, new in zip(source[i + 1:], output[i + 1:]):
+        dx = new[0] - old[0]
+        dy = (new[1] + new[3] - old[1] - old[3]) / 2
+        following.append({"word": old[4], "dx_pt": dx, "dy_pt": dy})
+    stats["following"] = following
+    neighbor = following[0]
+    if target["paragraph"] == "long":
+        if neighbor["dx_pt"] <= 1 or abs(neighbor["dy_pt"]) > tolerance:
+            errors.append("next word did not move right on the first line")
+        original_tail = {w[4] for w in original[0][i + 1:]}
+        if len(edited) < 2 or not original_tail.intersection(w[4] for w in edited[1]):
+            errors.append("no following word wrapped from the first line")
+        if any(d["dy_pt"] < -tolerance or (abs(d["dy_pt"]) <= tolerance and d["dx_pt"] < -1)
+               for d in following):
+            errors.append("a following word moved backwards during expansion")
+    elif neighbor["dx_pt"] >= -1 or abs(neighbor["dy_pt"]) > tolerance:
+        errors.append("next word did not close the space left by the shorter replacement")
+    return stats, errors
+
+
 def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
     """Compare all pages, including untouched pages, and measure every target separately."""
     errors, stats, page_stats = [], [], []
@@ -282,11 +486,30 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
             allowed = np.zeros_like(changed)
             images = placements(pa)
             for t in [t for t in targets if t["page"] == index + 1]:
-                key, box = t["key"], pdf.Rect(t["rect"])
+                item = t.get("checklist")
+                if item == 15:
+                    t = {**t, **blank_site(pa, t["fixture"])}
+                if item in (12, 13, 14):
+                    if item == 14:
+                        areas, detail, failures = compare_scan(pb, a, b, SCALE)
+                    else:
+                        areas, detail, failures = compare_native(pa, pb, item, SCALE)
+                    for area in areas:
+                        allowed[pixels(area, a.shape)] = True
+                    stats.append({"key": t["key"], "page": index + 1, "allowed": [list(r) for r in areas],
+                                  **detail})
+                    errors.extend(f"{t['key']}: {f}" for f in failures)
+                    for block in detail.get("blocks", []):
+                        if block["text_changed"]:
+                            crop = pixels(pdf.Rect(block["source"]) | pdf.Rect(block["output"]), a.shape)
+                            if not changed[crop].any():
+                                errors.append(f"{t['key']}: edited block has no visible change")
+                    continue
+                key, box = t["key"], PARAGRAPH if t.get("paragraph") else pdf.Rect(t["rect"])
                 if box.is_empty or not pa.rect.contains(box):
                     errors.append(f"{key}: invalid target {box}")
                     continue
-                outer = allowed_box(pa, box, images)
+                outer = box if t.get("paragraph") else allowed_box(pa, box, images)
                 allowed[pixels(outer, a.shape)] = True
                 region = pixels(box, a.shape)
                 aa, bb = a[region], b[region]
@@ -296,15 +519,25 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                 stat = {"key": key, "page": index + 1, "rect": list(box), "allowed": list(outer),
                         "changed_px": int(changed[region].sum()), "darker_px": added, "lighter_px": erased}
                 stats.append(stat)
+                reference = gray_a
+                if item == 15:
+                    reference = a[pixels(pdf.Rect(t["reference"]), a.shape)].mean(axis=2)
+                    stat["blank"], failures = compare_blank(pb, t, box, reference, gray_a, gray_b)
+                    errors.extend(f"{key}: {f}" for f in failures)
+                if t.get("paragraph"):
+                    stat["layout"], failures = compare_paragraph(pa, pb, t)
+                    errors.extend(f"{key}: {f}" for f in failures)
                 for label, arr in [("before", a), ("after", b)]:
                     crop = pixels(box + (-8, -8, 8, 8), a.shape)
                     Image.fromarray(arr[crop]).save(Path(directory) / f"{key}-{label}.png")
                 if added < 4 or (t.get("old") and erased < 4):
                     errors.append(f"{key}: insufficient visible ink change (+{added}/-{erased} pixels)")
                 if t.get("text"):
-                    if not search_here(pb, t["text"], outer):
+                    # Blank typing's searchable phrase still belongs to the editor box.
+                    search_box = box if item == 15 else outer
+                    if not search_here(pb, t["text"], search_box):
                         errors.append(f"{key}: replacement not searchable in target")
-                    if search_here(pa, t["text"], outer):
+                    if search_here(pa, t["text"], search_box):
                         errors.append(f"{key}: replacement already present in original target")
                 if t.get("old") and search_here(pb, t["old"], outer):
                     errors.append(f"{key}: original text still searchable in target")
@@ -318,7 +551,7 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                     except ValueError as exc:
                         errors.append(f"{key}: cannot measure title ink ({exc})")
                 if t.get("scan"):
-                    old, new = texture(gray_a), texture(gray_b)
+                    old, new = texture(reference), texture(gray_b)
                     stat["texture"] = [old, new]
                     if (not old["contrast"] or not .60 <= new["contrast"] / old["contrast"] <= 1.4
                             or abs(old["edge_fraction"] - new["edge_fraction"]) > .3):
@@ -339,6 +572,15 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                     if red < 8:
                         errors.append(f"{key}: red seal missing in placement")
             exterior = int((changed & ~allowed).sum())
+            if any(t.get("checklist") == 15 for t in targets):
+                boxes = [pdf.Rect(t["rect"]) for t in targets if t["page"] == index + 1]
+
+                def untouched_words(page):
+                    return [w[:5] for w in page.get_text("words")
+                            if not any(r.contains(word_center(w)) for r in boxes)]
+
+                if untouched_words(pa) != untouched_words(pb):
+                    errors.append(f"page {index + 1}: searchable text changed outside the typed box")
             page_stats.append({"page": index + 1, "outside_changed_px": exterior})
             if exterior:
                 errors.append(f"page {index + 1}: {exterior} changed pixels outside targets")

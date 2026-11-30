@@ -1,7 +1,8 @@
-// User actions go through Playwright. The sole direct application request is GET
-// /api/info, to correlate rendered field offers with the app's purpose metadata.
+// User actions go through Playwright. Read-only probes inspect field metadata
+// and, while a rejected draft is still open, the committed PDF.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +11,8 @@ export const here = path.dirname(fileURLToPath(import.meta.url));
 export const root = path.resolve(here, '../..');
 export const python = process.env.PDF_PATCH_PYTHON || path.join(root, '.venv/bin/python');
 export const filenames = [null, '1-native-hancom-form.pdf', '2-scan-with-ocr-layer.pdf',
-  '3-scan-image-only.pdf', '4-plain-document.pdf'];
+  '3-scan-image-only.pdf', '4-plain-document.pdf', '5-xobject-text.pdf', '6-paragraph.pdf',
+  '7-unfixable.pdf', '8-scan-line.pdf'];
 export const samples = path.join(root, 'src/pdf_patch/assets/samples');
 export const fieldValues = [
   { key: 'applicant-name', at: [267, 184], text: '김민수' },
@@ -85,14 +87,20 @@ export class Journey {
     if (this.result.edition === 'desktop') await this.page.waitForLoadState('networkidle', { timeout: this.timeout });
   }
 
-  async open(number) {
+  async open(number, evidenceLabel = number) {
     if (this.evidence) await this.paperEvidence('after');
-    const src = path.join(this.fixtures, filenames[number]);
-    this.plan = oracle('plan', { src, number });
+    let src = path.join(this.fixtures, filenames[number]);
+    if (number === 8 && !existsSync(src)) {
+      src = path.join(here, 'fixtures', filenames[number]);
+    }
+    const oldSheet = this.src === src ? await this.page.locator('.page[data-p="1"]').elementHandle() : null;
+    this.plan = oracle('plan', { src, number, item: this.result.item });
     this.src = src;
     const page = this.page;
     const switcher = page.locator('#switch-pdf');
     await choose(page, await switcher.isVisible() ? '#switch-pdf' : '#open-pdf', src);
+    // The filename alone is already true while a second copy of fixture 6 loads.
+    if (oldSheet) await page.waitForFunction(sheet => !sheet.isConnected, oldSheet, { timeout: this.timeout });
     await this.loaded(path.basename(src));
     if (!this.evidence) {
       const coach = page.locator('#coach');
@@ -102,9 +110,10 @@ export class Journey {
     }
     assert.ok(!await page.locator('#coach').isVisible(), 'coach repeated after dismissal');
     const regions = { ...this.plan.targets };
+    if (this.plan.paragraph_box) regions.body = this.plan.paragraph_box;
     if ([5, 6, 8].includes(this.result.item)) regions.applicant = [134, 170, 538, 246];
     if (this.result.item === 6) regions.signature = [335, 505, 540, 550];
-    this.evidence = { number, regions };
+    this.evidence = { number: evidenceLabel, regions };
     await this.paperEvidence('before');
   }
 
@@ -137,14 +146,14 @@ export class Journey {
     await this.idle();
   }
 
-  async clickPaper(rect) {
+  async clickPaper(rect, clickCount = 1) {
     const sheet = this.page.locator('.page[data-p="1"]');
     const box = await sheet.boundingBox();
     const [w, h] = this.plan.sizes[0];
     const x = (rect[0] + rect[2]) / 2 * box.width / w;
     const y = (rect[1] + rect[3]) / 2 * box.height / h;
     // Clicking the sheet permits its real topmost descendant to receive the event.
-    await sheet.click({ position: { x, y } });
+    await sheet.click({ position: { x, y }, clickCount });
   }
 
   async readDigest(rect) {
@@ -295,6 +304,19 @@ export class Journey {
     for (const error of result.errors) this.result.failures.push(label + ' — ' + error);
     if (await page.locator('#dialog[open]').isVisible()) await page.locator('#dialog-close').click();
     await this.idle();
+    return dest;
+  }
+
+  async committedPdf() {
+    // The download button would try to submit the rejected draft again.
+    const bytes = await this.page.evaluate(async () => {
+      const request = window.pdfPatchTransport?.request || fetch;
+      const token = new URL(location.href).searchParams.get('t') || '';
+      const response = await request('/api/download', { headers: { 'X-Token': token } });
+      if (!response.ok) throw Error('Cannot read committed PDF (HTTP ' + response.status + ')');
+      return Array.from(new Uint8Array(await response.arrayBuffer()));
+    });
+    return Buffer.from(bytes);
   }
 
   async crop(name, selector) {

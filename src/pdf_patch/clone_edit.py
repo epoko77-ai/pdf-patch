@@ -1645,7 +1645,7 @@ def _edit_printed_doc(
 
 def edit_printed_document(
     doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
-    ocr: bool = True, font_class: str | None = None, layer_rect=None,
+    ocr: bool = True, font_class: str | None = None, layer_rect=None, reflow: bool = False,
 ) -> dict[str, Any]:
     """Edit the scan pixels and synchronize the selected hidden run in the current document."""
     r = pymupdf.Rect(rect)
@@ -1678,12 +1678,20 @@ def edit_printed_document(
                 break
         pg.set_rotation((rotation + (270 if down else 90)) % 360)
     try:
-        report = _edit_printed_doc(doc, page, r, new_text, align=align, use_ocr=ocr,
-                                   font_class=font_class, layer_rect=layer_rect)
+        if reflow:
+            from . import reflow as _reflow
+            report = _reflow.edit_scan_document(doc, page, r, new_text, align=align,
+                use_ocr=ocr, font_class=font_class, layer_rect=layer_rect)
+        else:
+            report = _edit_printed_doc(doc, page, r, new_text, align=align, use_ocr=ocr,
+                                       font_class=font_class, layer_rect=layer_rect)
     finally:
         if pg.rotation != rotation:
             pg.set_rotation(rotation)
-    verify_edit(before, doc[page - 1], r, new_text, refresh_images=True)
+    if reflow:
+        _reflow.verify_reflow(before, doc[page - 1], report, new_text, refresh_images=True)
+    else:
+        verify_edit(before, doc[page - 1], r, new_text, refresh_images=True)
     return report
 
 
@@ -1697,6 +1705,7 @@ def edit_printed(
     align: str = "auto",
     ocr: bool = True,
     font_class: str | None = None,
+    reflow: bool = False,
 ) -> dict[str, Any]:
     """Replace printed content inside ``rect`` on a scanned page by cloning same-page glyphs.
 
@@ -1731,8 +1740,10 @@ def edit_printed(
         staged = os.path.join(tmp, "edit_printed.pdf")
         with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_PRINTED) as doc:
             report = edit_printed_document(
-                doc, page, rect, new_text, align=align, ocr=ocr, font_class=font_class,
+                doc, page, rect, new_text, align=align, ocr=ocr, font_class=font_class, reflow=reflow,
             )
+            if report.get("status") == "no_room":
+                return report
             warns = pdfsec.doc_warnings(doc)
             if warns:
                 report["warnings"] = warns

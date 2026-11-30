@@ -10,15 +10,19 @@ import { items } from './items.mjs';
 
 const { values } = parseArgs({ options: {
   fixtures: { type: 'string' }, web: { type: 'string' }, output: { type: 'string' },
-  help: { type: 'boolean', short: 'h' },
+  items: { type: 'string' }, help: { type: 'boolean', short: 'h' },
 } });
 if (values.help || !values.fixtures) {
-  console.log('node tools/acceptance/run.mjs --fixtures DIR [--web URL] [--output DIR]\n' +
-    'Runs eight checklist items per edition. DIR must contain the four numbered owner PDFs.\n' +
+  console.log('node tools/acceptance/run.mjs --fixtures DIR [--web URL] [--output DIR] [--items 12,13,14]\n' +
+    'Runs all ' + items.length + ' checklist items per edition by default. Generate missing fixtures with fixtures/make.py.\n' +
     '--output chooses a new run directory. Default: out/acceptance-runs/<timestamp>.');
   process.exit(values.help ? 0 : 2);
 }
 if (values.web && !['http:', 'https:'].includes(new URL(values.web).protocol)) throw Error('--web requires an HTTP(S) URL');
+const selected = values.items === undefined ? items.map((_, i) => i + 1) : values.items.split(',').map(Number);
+if (selected.some(n => !Number.isInteger(n) || n < 1 || n > items.length) || new Set(selected).size !== selected.length) {
+  throw Error('--items requires distinct checklist numbers from 1 through ' + items.length);
+}
 const fixtures = path.resolve(values.fixtures);
 const output = path.resolve(values.output || path.join(root, 'out/acceptance-runs', new Date().toISOString().replace(/:/g, '-')));
 await fs.mkdir(path.dirname(output), { recursive: true });
@@ -84,7 +88,8 @@ async function saveReport() {
   await fs.writeFile(path.join(output, 'report.json'), JSON.stringify({ items: results }, null, 2) + '\n');
   const rows = ['| Checklist item | ' + editions.join(' | ') + ' |',
     '| --- | ' + editions.map(() => '---').join(' | ') + ' |'];
-  for (let i = 0; i < items.length; i++) {
+  for (const number of selected) {
+    const i = number - 1;
     const cells = editions.map(edition => {
       const r = results.find(r => r.item === i + 1 && r.edition === edition);
       if (!r) return 'Pending';
@@ -189,10 +194,10 @@ try {
 }
 try {
   for (const edition of editions) {
-    for (let i = 0; i < items.length; i++) await runItem(browser, launchError, edition, i);
+    for (const number of selected) await runItem(browser, launchError, edition, number - 1);
   }
 } finally {
   await browser?.close();
 }
 console.log(path.join(output, 'summary.md'));
-process.exitCode = results.length === items.length * editions.length && results.every(r => r.pass) ? 0 : 1;
+process.exitCode = results.length === selected.length * editions.length && results.every(r => r.pass) ? 0 : 1;

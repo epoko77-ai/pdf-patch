@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { choose, fieldValues, filenames, oracle, samples } from './browser.mjs';
+import { wholeParagraph, wholePage, scanLine } from './layout_items.mjs';
+import { blankTyping } from './blank_item.mjs';
 
 async function editTitle(j, number) {
   await j.step('Open ' + filenames[number], () => j.open(number));
@@ -287,6 +289,124 @@ async function stateAndNavigation(j) {
   });
 }
 
+async function formText(j) {
+  await j.step('Open Korean paragraphs in nested Forms', () => j.open(5));
+  const edit = await j.step('Click 방문 in the Form and enter 우편', () => j.printed('form_word', '방문', '우편'));
+  await j.step('Read back the Form edit and inspect its ink', () => j.save('form-word', [edit]));
+}
+
+async function paragraph(j) {
+  // Start from identical geometry for each trial, even when expansion failed.
+  for (const [direction, replacement] of [['long', '주민등록사실확인서'], ['short', '표']]) {
+    await j.attempt('Measure ' + direction + ' replacement of 신청서', async () => {
+      await j.open(6, '6-' + direction);
+      const edit = await j.printed('paragraph', '신청서', replacement);
+      const key = 'paragraph-' + direction;
+      await j.save(key, [{ ...edit, key, paragraph: direction }]);
+    });
+  }
+}
+
+// Executed in the browser. Both the explanation and its recovery control must
+// be on screen together. An unrelated toolbar button cannot satisfy this check.
+function editFeedback(mode) {
+  function visible(el) {
+    const rect = el.getBoundingClientRect();
+    return el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.left < innerWidth &&
+      rect.bottom > 0 && rect.top < innerHeight;
+  }
+  const panels = 'dialog[open], [role=dialog], [role=alertdialog], .error-panel, .edit-error, #edit-error';
+  const notices = '[role=alert], [role=status], [aria-live], .error, ' + panels;
+  const controls = 'button, a[href], [role=button], [role=link]';
+  const shape = /윤곽|외곽선|벡터|도형|그림|선으로 그|경로로|outlin(?:e|ed)|vector/i;
+  const koSelection = /(?:글자|텍스트|문자|단어|선택 영역).{0,30}(?:찾지 못|찾을 수 없|분리할 수 없|분리하지 못|인식할 수 없|읽지 못)|(?:글자|텍스트|문자|단어)(?: 정보| 레이어)?[이가은는]?\s*없/;
+  const enSelection = /no (?:editable |selectable )?(?:text|word)|(?:text|word|glyph).{0,32}(?:not found|be isolated|be selected)|(?:cannot|could not|unable to) (?:isolate|find|select|recognize)/i;
+  let explanation = '';
+  for (const notice of document.querySelectorAll(notices)) {
+    if (!visible(notice)) continue;
+    // The action label alone cannot stand in for a reason.
+    const walker = document.createTreeWalker(notice, NodeFilter.SHOW_TEXT);
+    let reason = '';
+    while (walker.nextNode()) {
+      const parent = walker.currentNode.parentElement;
+      if (!parent.closest(controls) && visible(parent)) reason += walker.currentNode.textContent;
+    }
+    reason = reason.trim();
+    if (!shape.test(reason) && !koSelection.test(reason) && !enSelection.test(reason)) continue;
+    explanation = reason;
+    const group = notice.closest(panels + ', [role=group]') || notice;
+    const actions = [...group.querySelectorAll(controls)];
+    const sibling = notice.nextElementSibling;
+    const pair = notice.parentElement?.children.length === 2 && notice.parentElement.matches('div, section, aside');
+    const linkedSibling = notice.id && sibling?.id.startsWith(notice.id + '-');
+    if (sibling && (pair || linkedSibling)) {
+      if (sibling.matches(controls)) actions.push(sibling);
+      else if (linkedSibling || sibling.matches('.actions, [role=group]')) actions.push(...sibling.querySelectorAll(controls));
+    }
+    if (notice.id) actions.push(...document.querySelectorAll(
+      '[aria-describedby~="' + CSS.escape(notice.id) + '"], [aria-controls~="' + CSS.escape(notice.id) + '"]'));
+    for (const el of actions) {
+      if (!el.matches(controls) || !visible(el) || el.matches(':disabled') || el.closest('[inert], [aria-disabled=true]')) continue;
+      const labels = (el.getAttribute('aria-labelledby') || '').split(/\s+/)
+        .map(id => document.getElementById(id)?.textContent || '').join(' ').trim();
+      const action = (labels || el.getAttribute('aria-label') || el.innerText || el.title || '').trim();
+      if (action && !/^(확인|닫기|취소|ok|close|cancel|dismiss|×)$/i.test(action)) return { reason, action };
+    }
+  }
+  if (mode === 'diagnose') return { reason: explanation, action: null };
+  const input = document.querySelector('.printed-entry');
+  return mode === 'select' && input && visible(input) && !input.readOnly ? { editor: true } : false;
+}
+
+async function unfixable(j) {
+  await j.step('Open outlined text with a searchable layer', () => j.open(7));
+  const baseline = await j.step('Save a known edit to the separate reference number', async () => {
+    const reference = await j.printed('reference', '100', '101');
+    return readFile(await j.save('baseline', [reference]));
+  });
+  const fullPage = [0, 0, ...j.plan.sizes[0]];
+  const original = await j.readDigest(fullPage);
+  await j.attempt('Show a reason and recovery control within five seconds', async () => {
+    const page = j.page;
+    assert.ok(!await page.evaluate(editFeedback, 'commit'), 'unexpected pre-existing edit error');
+    let start = performance.now();
+    async function wait(mode) {
+      const remaining = 5000 - (performance.now() - start);
+      if (remaining > 0) {
+        try {
+          const handle = await page.waitForFunction(editFeedback, mode, { timeout: remaining });
+          return await handle.jsonValue();
+        } catch (error) {
+          if (error.name !== 'TimeoutError') throw error;
+        }
+      }
+      const observed = await page.evaluate(editFeedback, 'diagnose');
+      j.result.observations.push({ feedback_at_timeout: observed });
+      throw Error(observed.reason ? 'No visible recovery control within 5 s' : 'No visible explanation within 5 s');
+    }
+    await j.clickPaper(j.plan.targets.outline);
+    let feedback = await wait('select');
+    if (feedback.editor) {
+      const input = page.locator('.printed-entry');
+      await input.fill('확인증');
+      start = performance.now();
+      await input.press('Enter');
+      feedback = await wait('commit');
+    }
+    j.result.observations.push({ ...feedback, elapsed_ms: Math.round(performance.now() - start) });
+    await page.screenshot({ path: path.join(j.directory, 'error.png') });
+  });
+  await j.step('Compare the full page and committed PDF with the saved baseline', async () => {
+    const current = await j.committedPdf();
+    await writeFile(path.join(j.directory, 'after-attempt.pdf'), current);
+    const unchanged = baseline.equals(current);
+    const samePage = await j.readDigest(fullPage) === original;
+    j.result.observations.push({ bytes_identical: unchanged, page_pixels_identical: samePage });
+    assert.ok(unchanged && samePage, 'rejected edit changed the PDF or page preview');
+  });
+}
+
 export const items = [
   ['Hancom title', j => editTitle(j, 1)],
   ['Scan with OCR layer', j => editTitle(j, 2)],
@@ -298,4 +418,11 @@ export const items = [
   ['Fill, edit and seal in one revision', combined],
   ['Receipt samples and policy-free submission', receipt],
   ['Next steps, undo/redo and KO/EN state', stateAndNavigation],
+  ['Edit text inside a Form XObject', formText],
+  ['Expand and shorten a Korean paragraph', paragraph],
+  ['Explain a rejected edit and preserve the document', unfixable],
+  ['Replace a whole paragraph', wholeParagraph],
+  ['Edit all text on the plain page', wholePage],
+  ['Shift scan-line ink and explain insufficient space', scanLine],
+  ['Type on blank paper beside printed text', blankTyping],
 ];

@@ -11,7 +11,7 @@ from pathlib import Path
 import pymupdf as pdf
 import pytest
 
-from pdf_patch import native_edit, overlay
+from pdf_patch import fonts, native_edit, overlay
 
 
 @pytest.fixture
@@ -61,13 +61,137 @@ def test_shared_nested_form_instantiated_at_click(tmp_path, rotation):
         rect = doc[0].search_for("Word")[0]
         sibling = doc[1].get_pixmap().samples
         other = doc[0].search_for("Word")[1]
-    native_edit.edit_text(str(src), str(dst), 1, rect, "Changed")
+    report = native_edit.edit_text(str(src), str(dst), 1, rect, "Ward")
+    assert report["strategy"] == "reuse"
     assert dst.read_bytes().startswith(src.read_bytes())
     with pdf.open(dst) as doc:
         assert doc[0].rotation == rotation
-        assert doc[0].search_for("Changed")[0].intersects(rect)
+        assert doc[0].search_for("Ward")[0].intersects(rect)
         assert doc[0].search_for("Word") == [other]
         assert doc[1].get_pixmap().samples == sibling
+
+
+def wrapped_document(style, render_mode=0):
+    """Synthetic export structures. No office application or sample PDF is needed."""
+    with pdf.open() as part:
+        pg = part.new_page(width=260, height=120)
+        name = "cour" if style == "libreoffice" else "helv"
+        text = "신청서 작성 이름 주소 연락처" if style == "hancom" else "Word nearby Alpha Beta Gamma"
+        if style == "hancom":
+            name = "F1"
+            face = Path(native_edit.__file__).parent / "assets/fonts/NanumGothic-Regular.ttf"
+            pg.insert_font(fontname=name, fontbuffer=fonts.subset_font(str(face), text).buffer)
+        pg.insert_text((12, 52), text, fontname=name, fontsize=14, color=(0, .25, .5),
+                       render_mode=render_mode)
+        source = part.tobytes()
+    with pdf.open(stream=source) as part, pdf.open() as doc:
+        pg = doc.new_page(width=360, height=200)
+        pg.show_pdf_page(pdf.Rect(15, 8, 340, 158), part)
+        if style == "chrome":
+            pg.set_cropbox(pdf.Rect(5, 5, 350, 190))
+        if style == "libreoffice":
+            pg.set_rotation(180)
+        if style == "word":
+            # Word-like grouped drawing inside another transformed Form.
+            with pdf.open() as group:
+                group.new_page(width=400, height=230).show_pdf_page(pdf.Rect(12, 9, 390, 219), doc)
+                return group.tobytes()
+        return doc.tobytes()
+
+
+@pytest.mark.parametrize("style", ["word", "chrome", "libreoffice", "hancom"])
+def test_wrapped_export_uses_scoped_font_and_preserves_link(editor, style):
+    _, call = editor
+    with pdf.open(stream=wrapped_document(style)) as doc:
+        pg = doc[0]
+        old, new = ("신청서", "서청신") if style == "hancom" else ("Word", "Ward")
+        rect = pg.search_for(old)[0]
+        pg.insert_link({"kind": pdf.LINK_URI, "from": rect, "uri": "https://example.org/"})
+        source = doc.tobytes()
+    assert call("upload", source)[0] == 200
+    word = next(w for w in call("words", {"page": 1})[1]["words"] if w["text"] == old)
+    status, body = call("edit-text", {"page": 1, "rect": word["rect"], "value": new})
+    assert status == 200, body
+    data = call("download")[1]
+    assert data.startswith(source)
+    with pdf.open(stream=data) as edited, pdf.open(stream=source) as original:
+        pg = edited[0]
+        assert len(pg.search_for(new)) == 1 and not pg.search_for(old)
+        assert pg.get_links() == original[0].get_links()
+        assert pg.get_pixmap().samples != original[0].get_pixmap().samples
+        assert pg.get_texttrace()[-1]["font"] == original[0].get_texttrace()[0]["font"]
+
+
+def test_unindexable_form_falls_back_at_original_baseline(tmp_path):
+    src, dst = tmp_path / "form.pdf", tmp_path / "out.pdf"
+    # Fill-and-clip text is visible, but cannot be replayed as a normal Tj run.
+    src.write_bytes(wrapped_document("word", render_mode=4))
+    with pdf.open(src) as doc:
+        rect = doc[0].search_for("Word")[0]
+        style = doc[0].get_texttrace()[0]
+    report = native_edit.edit_text(src, dst, 1, rect, "Edit")
+    assert report["strategy"] == "installed"
+    with pdf.open(dst) as doc:
+        span = doc[0].get_texttrace()[-1]
+        assert span["color"] == pytest.approx(style["color"])
+        assert span["chars"][0][2] == pytest.approx(style["chars"][0][2], abs=.02)
+        assert doc[0].search_for("Edit") and not doc[0].search_for("Word")
+
+
+def test_upside_down_form_word_reads_in_paint_order_in_pdfium(tmp_path):
+    pdfium = pytest.importorskip("pypdfium2")
+    source = tmp_path / "upside-down.pdf"
+    source.write_bytes(wrapped_document("libreoffice"))
+    for old, new in [("Alpha", "Xlpha"), ("Xlpha", "NewWord")]:
+        with pdf.open(source) as doc:
+            target = doc[0].search_for(old)[0]
+        output = tmp_path / (new + ".pdf")
+        native_edit.edit_text(source, output, 1, target, new)
+        with pdfium.PdfDocument(output) as doc:
+            text = doc[0].get_textpage().get_text_bounded()
+            assert new in text and old not in text
+        source = output
+
+
+def test_middle_word_in_second_do_keeps_original_form_streams(tmp_path):
+    src, dst = tmp_path / "repeat.pdf", tmp_path / "out.pdf"
+    with pdf.open(stream=wrapped_document("chrome")) as part, pdf.open() as doc:
+        pg = doc.new_page(width=780, height=240)
+        pg.show_pdf_page(pdf.Rect(0, 0, 360, 200), part)
+        name = pg.get_xobjects()[0][1]
+        data = pg.read_contents() + f" q 1 0 0 1 390 0 cm /{name} Do Q".encode()
+        pg.set_contents(overlay.new_stream_object(doc, "<<>>", data))
+        streams = {ref: doc.xref_stream_raw(ref) for ref, *_ in pg.get_xobjects()}
+        first, second = pg.search_for("Alpha")
+        neighbour = pg.search_for("Beta")
+        ink = pg.get_pixmap(clip=neighbour[1], matrix=pdf.Matrix(2, 2)).samples
+        doc.save(src)
+    report = native_edit.edit_text(src, dst, 1, second, "Omega")
+    assert report["strategy"] == "reuse"
+    with pdf.open(dst) as doc:
+        pg = doc[0]
+        assert pg.search_for("Alpha") == [first]
+        assert pg.search_for("Omega")[0].intersects(second)
+        assert len(pg.search_for("Beta")) == 2
+        for new, old in zip(pg.search_for("Beta"), neighbour):
+            assert tuple(new) == pytest.approx(tuple(old), abs=.0001)
+        assert pg.get_pixmap(clip=neighbour[1], matrix=pdf.Matrix(2, 2)).samples == ink
+        assert all(doc.xref_stream_raw(ref) == raw for ref, raw in streams.items())
+
+
+def test_coincident_form_overprints_remove_every_copy(tmp_path):
+    src, dst = tmp_path / "double.pdf", tmp_path / "out.pdf"
+    with pdf.open(stream=wrapped_document("chrome")) as doc:
+        pg = doc[0]
+        stream = pg.read_contents()
+        pg.set_contents(overlay.new_stream_object(doc, "<<>>", stream + b"\n" + stream))
+        rect = pg.search_for("Alpha")[0]
+        doc.save(src)
+    native_edit.edit_text(src, dst, 1, rect, "Omega")
+    with pdf.open(dst) as doc:
+        pg = doc[0]
+        assert pg.search_for("Omega") and not pg.search_for("Alpha")
+        assert pg.get_text().count("nearby") == 2
 
 
 def test_native_sideways_word_keeps_direction(tmp_path):
@@ -138,16 +262,19 @@ def test_browser_errors_and_mixed_font_extension(editor):
     assert code == 400 and error["code"] == "font_unavailable"
 
 
-def test_image_only_partial_page_and_region_ocr_error(editor, monkeypatch):
+@pytest.mark.parametrize("header", ["", "Header"])
+def test_image_only_partial_page_and_region_ocr_error(editor, monkeypatch, header):
     _, call = editor
     with pdf.open(stream=paragraph()) as original, pdf.open() as scan:
         pg = scan.new_page(width=320, height=130)
         pg.insert_image(pdf.Rect(0, 0, 230, 130), pixmap=original[0].get_pixmap(matrix=pdf.Matrix(2, 2)))
+        if header:
+            pg.insert_text((240, 22), header)
         source = scan.tobytes()
     assert call("upload", source)[0] == 200
     targets = call("words", {"page": 1})[1]["words"]
-    assert targets and all(w["text"] is None for w in targets)
-    rect = targets[0]["rect"]
+    assert [w["text"] for w in targets if w["text"]] == ([header] if header else [])
+    rect = next(w["rect"] for w in targets if w["text"] is None)
 
     async def fail(*args, **kw):
         raise RuntimeError("test reader failure")
@@ -164,6 +291,16 @@ def test_unreadable_cid_prefill_requests_crop(editor, monkeypatch):
     monkeypatch.setattr(module.ui.Session, "word_targets", lambda self, page: [
         {"text": "\0A\0B", "rect": [15, 30, 90, 60], "line": "text-0", "layer_rect": None}])
     assert call("words", {"page": 1})[1]["words"][0]["text"] is None
+
+
+def test_cached_word_targets_keep_document_and_page_checks(editor, monkeypatch):
+    module, call = editor
+    assert call("words", {"page": 1})[0] == 400
+    assert call("upload", paragraph())[0] == 200
+    assert call("words", {"page": 1})[0] == 200
+    assert call("words", {"page": True})[0] == 400
+    monkeypatch.setattr(module.session, "policy", object())
+    assert call("words", {"page": 1})[0] == 400
 
 
 def test_broken_cid_resource_uses_interpreters_actual_widths(tmp_path):
@@ -252,3 +389,15 @@ def test_direct_courier_resource_retains_monospaced_advances(tmp_path):
     native_edit.edit_text(src, dst, 1, rect, "Xttp://old")
     with pdf.open(dst) as doc:
         assert doc[0].get_text().strip() == "Xttp://old"
+
+
+def test_browser_without_font_files_can_add_korean_and_legacy_punctuation(tmp_path, monkeypatch):
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", str(tmp_path))
+    monkeypatch.setattr(fonts, "sys", types.SimpleNamespace(platform="emscripten"))
+    src, dst = tmp_path / "latin.pdf", tmp_path / "korean.pdf"
+    src.write_bytes(paragraph())
+    with pdf.open(src) as doc:
+        rect = doc[0].search_for("Word")[0]
+    native_edit.edit_text(src, dst, 1, rect, "가‧나")
+    with pdf.open(dst) as doc:
+        assert doc[0].search_for("가‧나")[0].intersects(rect)

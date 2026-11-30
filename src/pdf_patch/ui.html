@@ -23,6 +23,7 @@
       <details id="advanced">
         <summary data-i18n="ui.advanced"></summary>
         <div id="advanced-options">
+          <button type="button" id="edit-page" hidden data-i18n="ui.allText"></button>
           <button type="button" data-mode="2" data-i18n="ui.designMenu"></button>
           <button type="button" data-mode="3" data-i18n="ui.verifyMode"></button>
           <button type="button" data-mode="4" data-i18n="ui.machineMode"></button>
@@ -42,6 +43,7 @@
     <div id="feedback">
       <p id="ocr-progress" role="status" hidden data-i18n="ui.ocrBusy"></p>
       <div id="status" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="edit-actions" role="group" hidden></div>
     </div>
 
     <input id="file-input" type="file" accept="application/pdf,.pdf" hidden data-i18n-aria-label="ui.choose" />

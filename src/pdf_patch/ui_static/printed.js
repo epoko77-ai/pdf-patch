@@ -1,6 +1,27 @@
 // Pointer coordinates and all overlays use the displayed page, in PDF points.
 export function createPrinted({ state, post, t, action, commitEditor, openField, changed, status }) {
   let draft = null, pendingClick = null;
+  const pageEditors = new Map();
+
+  function clearActions() {
+    const el = document.getElementById?.("edit-actions");
+    if (el) { el.replaceChildren(); el.hidden = true; }
+  }
+
+  function recovery(choices) {
+    clearActions();
+    const el = document.getElementById?.("edit-actions");
+    if (!el) return;
+    for (const [label, fn] of choices) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = t(label);
+      button.setAttribute("aria-describedby", "status");
+      button.onclick = () => action(fn);
+      el.append(button);
+    }
+    el.hidden = false;
+  }
 
   function bounds(rects) {
     return [Math.min(...rects.map(r => r[0])), Math.min(...rects.map(r => r[1])),
@@ -14,6 +35,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
 
   function close() {
     clearTimeout(pendingClick);
+    clearActions();
     draft?.input.remove();
     draft = null;
   }
@@ -26,11 +48,32 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
     if (!draft) return;
     if (draft.loading) { close(); return; }
     if (dirty()) {
-      const { page, rect, input, layerRect } = draft;
-      const result = await post("edit-text", { page, rect, value: input.value, layer_rect: layerRect });
-      close();
-      changed(result, page);
-      status(t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
+      const { page, rect, input, layerRect, scope, at, fit } = draft;
+      const waiting = setTimeout(() => {
+        if (draft?.input === input) status(t("ui.waitingEdit"));
+      }, 4500);
+      try {
+        const result = scope === "blank"
+          ? await post("blank", { page, x: at[0], y: at[1], value: input.value })
+          : await post("edit-text", { page, rect, value: input.value, layer_rect: layerRect, scope, fit });
+        close();
+        changed(result, page);
+        status(t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
+      } catch (error) {
+        const options = [[error.code === "no_room" ? "ui.editShorter" : "ui.chooseWord", () => {
+          if (error.code === "no_room") { input.focus(); input.select(); clearActions(); }
+          else close();
+        }]];
+        if (error.code === "no_room" && ["paragraph", "page"].includes(scope)) {
+          for (const mode of ["shrink", "extend"])
+            options.push(["ui." + mode, () => { draft.fit = mode; return commit(); }]);
+          options.push(["ui.cancel", close]);
+        }
+        recovery(options);
+        throw error;
+      } finally {
+        clearTimeout(waiting);
+      }
     } else close();
   }
 
@@ -81,61 +124,98 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       return el === sheet || el.tagName === "IMG" || !!el.closest(".field-target");
     }
 
-    async function open(at, end, whole, field) {
+    async function open(at, end, whole, field, scope = "word") {
       await commitEditor();
       if (!enabled()) return;
-      if (state().info.scanned_pages.includes(page) && !words.length) status(t("ui.readingText"));
-      await targets();
+      if (scope !== "page") await targets();
       if (!enabled()) return;
-      let selected = range(hit(at), end, whole);
+      const first = at && hit(at);
+      const scan = state().info.scanned_pages.includes(page) && (!first || !!first.layer_rect || first.text === null);
+      const lastWord = end && hit(end);
+      if (!scan && first && end && (lastWord ? lastWord.line !== first.line :
+          end[1] < first.rect[1] || end[1] > first.rect[3])) scope = "paragraph";
+      if (scope === "paragraph" && scan) scope = "word";
+      const multi = scope === "paragraph" || scope === "page";
+      let selected = range(first, end, whole);
+      let original;
+      if (multi) {
+        const { blocks } = await post("blocks", { page });
+        if (!enabled()) return;
+        selected = scope === "page" ? blocks : blocks.filter(b => distance(b.rect, at) === 0).slice(0, 1);
+        if (!selected.length) throw new Error(t("ui.noBlocks"));
+        original = selected.map(b => b.text).join("\n\n");
+      }
       const missed = !selected.length;
-      if (!selected.length) {
+      if (missed) {
         if (field) { openField(field); return; }
-        if (!state().info.scanned_pages.includes(page)) { status(t("ui.selectPrinted")); return; }
-        // Faint or touching words can escape ink segmentation. Recognize the
-        // drawn rectangle, or a small neighbourhood around a single click.
-        const region = end ? bounds([[...at, ...at], [...end, ...end]]) :
-          [at[0] - 42, at[1] - 12, at[0] + 42, at[1] + 12];
-        const clipped = region.map((v, i) => Math.max(0, Math.min(v, size[i % 2])));
-        if (clipped[2] - clipped[0] < 1 || clipped[3] - clipped[1] < 1) return;
-        selected = [{ rect: clipped, text: null }];
+        // A drawn region can recover faint text with regional OCR. An empty
+        // click creates a draft only; Escape leaves history and fields alone.
+        const clipped = r => r.map((v, i) => Math.max(0, Math.min(v, size[i % 2])));
+        const ink = scan && (end || (await post("hit", { page,
+          rect: clipped([at[0]-2, at[1]-2, at[0]+2, at[1]+2]) })).ink);
+        if (!ink) {
+          scope = "blank";
+          const nearby = words.reduce((best, w) => !best || distance(w.rect, at) < distance(best.rect, at) ? w : best, null);
+          const h = Math.min(36, Math.max(8, nearby ? nearby.rect[3]-nearby.rect[1] : 13));
+          selected = [{ rect: [at[0], Math.max(0, at[1]-h*.65), Math.min(size[0], at[0]+220),
+            Math.min(size[1], at[1]+h*.65)], text: "" }];
+        } else {
+          const region = clipped(end ? bounds([[...at, ...at], [...end, ...end]]) :
+            [at[0]-42, at[1]-10, at[0]+42, at[1]+10]);
+          if (region[2] - region[0] < 1 || region[3] - region[1] < 1)
+            throw new Error(t("ui.editSelection"));
+          selected = [{ rect: region, text: null }];
+        }
       }
       const rect = bounds(selected.map(w => w.rect));
       const layers = selected.map(w => w.layer_rect).filter(Boolean);
-      const input = document.createElement("input");
-      input.className = "printed-entry";
-      input.type = "text";
-      input.maxLength = 4096;
-      input.setAttribute("aria-label", t("ui.printedText"));
+      const input = document.createElement(multi ? "textarea" : "input");
+      input.className = "printed-entry" + (multi ? " printed-block" : "");
+      if (!multi) input.type = "text";
+      input.maxLength = multi ? 131072 : 4096;
+      input.setAttribute("aria-label", t(multi ? (scope === "page" ? "ui.allText" : "ui.paragraph") :
+        scope === "blank" ? "ui.blankText" : "ui.printedText"));
       position(input, rect, size);
-      const fontPx = (rect[3] - rect[1]) * sheet.getBoundingClientRect().height / size[1] * .85;
+      const fontPx = (multi ? 13 : rect[3] - rect[1]) * sheet.getBoundingClientRect().height / size[1] * .85;
       input.style.fontSize = Math.max(10, fontPx) + "px";
       const loading = selected.some(w => w.text === null);
-      const current = draft = { page, rect, layerRect: layers.length ? bounds(layers) : null,
-        input, loading, original: loading ? "" : selected.map(w => w.text).join(" ") };
+      const current = draft = { page, rect, scope, at, fit: "auto", layerRect: layers.length ? bounds(layers) : null,
+        input, loading, original: original ?? (loading ? "" : selected.map(w => w.text).join(" ")) };
       sheet.append(input);
       hover.hidden = true;
       input.readOnly = loading;
       input.value = current.original;
-      input.placeholder = loading ? t("ui.readingText") : "";
+      input.placeholder = loading ? t("ui.readingText") : scope === "blank" ? t("ui.blankText") : "";
       input.focus({ preventScroll: true });
       input.select();
+      status(t(multi ? "ui.blockKeys" : "ui.printedKeys"));
       input.onkeydown = e => {
         if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter" || e.key === "Escape") {
-          e.preventDefault();
           e.stopPropagation();
+          if (e.key === "Enter" && multi && !e.ctrlKey && !e.metaKey) return;
+          e.preventDefault();
           if (e.key === "Enter" && current.loading) return;
           if (e.key === "Enter") action(commit);
           else { close(); status(t("ui.canceled")); }
         }
       };
-      input.ondblclick = e => {
-        if (dirty()) return;
-        e.preventDefault();
-        close();
-        action(() => open(at, null, true, null));
-      };
+      if (!multi && scope !== "blank") {
+        input.ondblclick = e => {
+          if (dirty()) return;
+          e.preventDefault();
+          close();
+          action(() => open(at, null, true, null));
+        };
+        const opened = Date.now();
+        input.onclick = e => {
+          // The browser can restart its click count when the line input takes
+          // the place of the paper under the pointer between clicks two and three.
+          if ((e.detail < 3 && !(whole && Date.now()-opened < 450)) || scan || dirty()) return;
+          close();
+          action(() => open(at, null, true, null, "paragraph"));
+        };
+      }
       if (!loading) return;
       status(t("ui.readingText"));
       // Escape or another selection can dismiss a slow recognition request.
@@ -144,8 +224,15 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       const context = !missed && !whole && !end ? words.filter(w => w.line === selected[0].line &&
         w.text === null && Math.max(rect[0] - w.rect[2], w.rect[0] - rect[2]) < rect[3] - rect[1]) : [];
       const readRect = bounds([rect, ...context.map(w => w.rect)]);
+      let readError = "";
+      const timer = setTimeout(() => {
+        if (draft !== current || !current.loading) return;
+        current.loading = input.readOnly = false;
+        input.placeholder = t("ui.typePrinted");
+        status(t("ui.retryRead"));
+      }, 4500);
       post("read-region", { page, rect: readRect }).then(({ words: found }) => {
-        if (draft !== current) return;
+        if (draft !== current || input.value !== current.original) return;
         let chosen = found;
         if (!whole && !end && found.length && (missed || context.length > 1 || found.length > 1)) {
           const nearest = found.reduce((a, b) => distance(a.rect, at) <= distance(b.rect, at) ? a : b);
@@ -156,11 +243,12 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
           position(input, current.rect, size);
         }
         current.original = input.value = chosen.map(w => w.text).join(" ");
-      }).catch(() => {}).finally(() => {
+      }).catch(error => { readError = error.message || t("ui.retryRead"); }).finally(() => {
+        clearTimeout(timer);
         if (draft !== current) return;
         current.loading = input.readOnly = false;
         input.placeholder = current.original ? "" : t("ui.typePrinted");
-        status(t(current.original ? "ui.printedKeys" : "ui.typePrinted"));
+        status(readError || t(current.original ? "ui.printedKeys" : "ui.retryRead"), !!readError);
         if (document.activeElement === input) input.select();
       });
     }
@@ -192,8 +280,11 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       if (field && (field.closest(".filled") || (key === revision() && words.length && !hit(at)))) return;
       e.stopPropagation();
       clearTimeout(pendingClick);
-      pendingClick = setTimeout(() => action(() => open(at, end, whole, field)), whole || end ? 0 : 275);
+      const scope = e.detail >= 3 ? "paragraph" : "word";
+      pendingClick = setTimeout(() => action(() => open(at, end, whole, field, scope)), whole || end ? 0 : 275);
     }, true);
+    if (page === 1) pageEditors.clear();
+    pageEditors.set(page, () => open(null, null, false, null, "page"));
   }
-  return { bind, close, commit, dirty };
+  return { bind, close, commit, dirty, editPage: page => pageEditors.get(page)?.() };
 }

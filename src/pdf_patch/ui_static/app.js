@@ -115,7 +115,7 @@ async function api(path, body) {
   try {
     j = await r.json();
   } catch (_) {}
-  if (!r.ok || j.error) throw new Error(j.error || t("ui.http", { status: r.status }));
+  if (!r.ok || j.error) throw Object.assign(new Error(j.error || t("ui.http", { status: r.status })), { code: j.code });
   return j;
 }
 
@@ -142,6 +142,7 @@ function updateHeaderControls() {
   const loaded = !!(info && info.loaded);
   $("ocr-option").hidden = mode === 4 || info?.allow_ocr === false;
   const edit = loaded && mode === 1;
+  $("edit-page").hidden = !edit || info.issued;
   const work = edit || (loaded && mode === 2);
   $("start-view").hidden = loaded || ![0, 1].includes(mode);
   $("workspace").hidden = !work && mode !== 2;
@@ -197,6 +198,7 @@ function showCoach() {
 function updateActivePage(p) {
   if (!info || !info.loaded) return;
   currentPage = Math.max(1, Math.min(info.pages, p));
+  $("edit-page").hidden = mode !== 1 || info.issued;
   $("page-indicator").textContent = `${currentPage} / ${info.pages}`;
   $("prev-page").disabled = currentPage <= 1;
   $("next-page").disabled = currentPage >= info.pages;
@@ -896,7 +898,7 @@ async function uploadFile(file) {
     try {
       j = await r.json();
     } catch (_) {}
-    if (!r.ok || j.error) throw new Error(j.error || t("ui.http", { status: r.status }));
+    if (!r.ok || j.error) throw Object.assign(new Error(j.error || t("ui.http", { status: r.status })), { code: j.code });
     info = j;
     if (![2, 4, 5].includes(mode)) mode = 1;
     showStartError("");
@@ -1242,6 +1244,7 @@ languagePicker.onkeydown = (e) => {
 };
 
 const advanced = $("advanced");
+$("edit-page").onclick = () => action(() => printed.editPage(currentPage));
 advanced.addEventListener("click", e => {
   if (e.target.closest("button")) advanced.open = false;
 });

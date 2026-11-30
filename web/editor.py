@@ -1,8 +1,8 @@
 """Dispatch browser messages through the desktop UI handler using only MEMFS and byte streams."""
 import io
 import json
+from collections import OrderedDict
 from concurrent.futures import Executor, Future
-from dataclasses import replace
 from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
@@ -12,8 +12,7 @@ import pymupdf
 from js import Object
 from pyodide.ffi import to_js
 
-from pdf_patch import inspector, native_edit, ocr, pdfsec, ui, verify
-from pdf_patch.i18n import current_language
+from pdf_patch import inspector, native_edit, ocr, reflow, ui, verify
 from pdf_patch.geometry import page_box
 from observations import observed_pages
 
@@ -35,44 +34,18 @@ class InlineExecutor(Executor):
 class BrowserSession(ui.Session):
     def _reset_edits(self, fields, scanned, image_only, *args, **kwargs):
         super()._reset_edits(fields, scanned, image_only, *args, **kwargs)
-        self.printed_scans = set()
-        with pymupdf.open(self.src) as doc:
-            for pg in doc:
-                if pg.number + 1 in scanned or not pg.get_images():
-                    continue
-                if inspector.classify_region(doc, pg, page_box(pg)).route in (
-                        inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
-                    self.printed_scans.add(pg.number + 1)
-
-    def _info_unlocked(self):
-        info = super()._info_unlocked()
-        partial = getattr(self, "printed_scans", ())
-        if partial:
-            info["scanned_pages"] = sorted(set(info["scanned_pages"]).union(partial))
-        return info
+        self._word_cache = OrderedDict()
 
     def word_targets(self, page):
-        hidden_run = ui._hidden_run
-
-        def visual_word(spans, rect, token, rotation):
-            # Multiline hidden spans can match a repeated word on a remote line.
-            # Limit candidate glyphs before matching so a click cannot clear that line.
-            pad = min(12, (rect * rotation).height * .55)
-            nearby = rect + (-pad, -pad, pad, pad)
-            local = [replace(s, chars=tuple(c for c in s.chars if nearby.intersects(c[2])))
-                     for s in spans if nearby.intersects(s.bbox)]
-            match = hidden_run(local, rect, token, rotation)
-            if match and nearby.contains(match[1]):
-                return (token or match[0], match[1])
-            return (token, None) if token else None
-
-        with patch.object(ui, "_hidden_run", visual_word):
-            targets = super().word_targets(page)
-            if page in self.printed_scans:
-                # Fill detection requires 85% image coverage. A partial scan has
-                # editable ink even when its only text is an off-page header.
-                with pymupdf.open(self.preview) as doc:
-                    targets = ui._word_targets(doc[page - 1], scanned=True, allow_ocr=self.allow_ocr)
+        self._allow_design()
+        self._page_number(page)
+        # Preview paths are immutable. Undoing to the uploaded source can reuse
+        # its observations without another full-page detector/recognizer pass.
+        key = (self.preview, page)
+        if key in self._word_cache:
+            self._word_cache.move_to_end(key)
+            return self._word_cache[key]
+        targets = super().word_targets(page)
         bounds = pymupdf.Rect(0, 0, *self.sizes[page - 1])
         result = []
         for target in targets:
@@ -86,6 +59,10 @@ class BrowserSession(ui.Session):
                 # A null prefill makes the shared click handler read the visible crop.
                 target["text"] = None
             result.append(target)
+        if ocr.available():
+            self._word_cache[key] = result
+            if len(self._word_cache) > 4:
+                self._word_cache.popitem(last=False)
         return result
 
     def correct_text(self, body):
@@ -97,8 +74,14 @@ class BrowserSession(ui.Session):
             op = operations[-1]
             reports = apply(src, dst, operations)
             with pymupdf.open(self.preview) as old, pymupdf.open(dst) as new:
-                native_edit.verify_edit(old[op.page - 1].get_displaylist(), new[op.page - 1],
-                                        pymupdf.Rect(op.rect), op.value)
+                before = old[op.page - 1].get_displaylist()
+                report = reports[-1]
+                if report.get("affected_rect"):
+                    if op.scope == "page":
+                        report = report | {"affected_rect": list(page_box(new[op.page - 1]))}
+                    reflow.verify_reflow(before, new[op.page - 1], report, op.value, refresh_images=True)
+                else:
+                    native_edit.verify_edit(before, new[op.page - 1], pymupdf.Rect(op.rect), op.value)
             return reports
 
         with patch.object(ui.applicant, "apply", checked):
@@ -108,61 +91,8 @@ class BrowserSession(ui.Session):
 session = BrowserSession(defer_ocr=True, ocr_executor=InlineExecutor())
 
 
-_EDIT_ERRORS = {
-    "edit_not_applied": ("편집한 위치에서 새 글자와 화면 변화를 확인할 수 없습니다.",
-                         "The edited region did not show and read back the replacement.",
-                         "단어 하나를 다시 선택하세요.", "Select one word and retry."),
-    "font_unavailable": ("입력한 글자를 표시할 글꼴이 없습니다.", "A replacement glyph is unavailable.",
-                         "다른 글자를 입력하거나 해당 글꼴이 있는 데스크톱에서 편집하세요.",
-                         "Use a different character or edit on a desktop with the required font."),
-    "edit_selection": ("선택 영역에서 편집할 글자를 분리할 수 없습니다.", "The selected text could not be isolated.",
-                       "한 줄에서 단어 하나를 선택하세요.", "Select one word on a single line."),
-    "edit_memory": ("이 페이지를 편집할 메모리가 부족합니다.", "There is insufficient memory to edit this page.",
-                    "데스크톱 버전에서 여세요.", "Open this PDF in the desktop edition."),
-    "edit_stale": ("문서가 변경되었습니다.", "The document has changed.",
-                   "현재 페이지에서 단어를 다시 선택하세요.", "Select the word again on the current page."),
-    "ocr_unavailable": ("선택 영역을 읽지 못했습니다.", "Recognition of the selected region failed.",
-                        "글자를 직접 입력하세요.", "Enter the text manually."),
-    "edit_forbidden": ("문서의 편집 권한을 확인하세요.", "The document restricts this edit.",
-                       "편집 권한이 있는 원본을 여세요.", "Open an editable copy from the issuer."),
-    "edit_failed": ("이 PDF에서 편집을 적용하지 못했습니다.", "The PDF edit failed.",
-                    "단어를 다시 선택하거나 데스크톱 버전에서 여세요.",
-                    "Select the word again or open the PDF in the desktop edition."),
-}
-_EDIT_ROUTES = {"/api/edit-text", "/api/read-region", "/api/words"}
-
-
-def edit_error(code, lang):
-    ko, en, hint_ko, hint_en = _EDIT_ERRORS[code]
-    message, suggestion = (ko, hint_ko) if lang == "ko" else (en, hint_en)
-    return dict(error=message + " " + suggestion, code=code, message_ko=ko, message_en=en,
-                suggestion=suggestion)
-
-
 class Handler(ui.make_handler(session, "worker", 1)):
     """Capture the real handler's status, headers and body at the transport boundary."""
-
-    def _error(self, exc):
-        if isinstance(exc, native_edit.EditNotApplied):
-            key = "edit_not_applied"
-        elif isinstance(exc, MemoryError):
-            key = "edit_memory"
-        elif isinstance(exc, pdfsec.SecurityError):
-            key = "edit_forbidden"
-        elif any(s in str(exc).lower() for s in ("no font glyph", "font lacks", "no korean font", "cannot encode")):
-            key = "font_unavailable"
-        elif isinstance(exc, ValueError):
-            key = "edit_selection"
-        else:
-            key = "edit_failed"
-        self.edit_error_code = key
-        return super()._error(exc)
-
-    def _json(self, obj, code=200):
-        if code >= 400 and urlsplit(self.path).path in _EDIT_ROUTES and "code" not in obj:
-            key = "edit_stale" if code == 409 else getattr(self, "edit_error_code", "edit_failed")
-            obj = edit_error(key, current_language())
-        super()._json(obj, code)
 
     def send_response(self, code, message=None):
         self.status = code
@@ -224,7 +154,7 @@ async def with_ocr(req: Handler) -> None:
         if urlsplit(req.path).path == "/api/read-region":
             req.wfile = io.BytesIO()
             lang = ui.choose_language(req.headers.get("Accept-Language"), default="ko")
-            req._json(edit_error("ocr_unavailable", lang), 503)
+            req._json(ui.edit_error("ocr_unavailable", lang), 503)
             return
         available = False  # Let the verifier report that hidden text needs visual confirmation.
     req.rfile.seek(0)

@@ -10,7 +10,7 @@ import tempfile
 import pymupdf
 from PIL import Image
 
-from . import clone_edit, fill, native_edit, overlay, policy, stamp, verify, pdfsec
+from . import clone_edit, fill, native_edit, overlay, reflow, policy, stamp, verify, pdfsec
 from .fields import Field
 
 
@@ -36,6 +36,13 @@ class TextEdit:
     value: str
     kind: str
     layer_rect: list[float] | None = None
+    scope: str = "fixed"
+    fit: str = "auto"
+    sample_rect: list[float] | None = None
+
+
+class NoRoom(ValueError):
+    """The requested replacement cannot fit within its layout boundaries."""
 
 
 def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) -> list[dict]:
@@ -48,7 +55,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
         staged = Path(tmp) / "applicant.pdf"
         permission = pdfsec.OP_FILL
         for op in ops:
-            if isinstance(op, TextEdit):
+            if isinstance(op, TextEdit) and op.kind != "type_scan":
                 permission = pdfsec.OP_EDIT_PRINTED if op.kind == "edit_printed" else pdfsec.OP_EDIT_TEXT
                 break
         with overlay.open_copy(str(src), str(staged), operation=permission) as doc:
@@ -78,13 +85,29 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                         overlay.write_raster_log(doc, log)
                         log.clear()
                     for op in group:
-                        if op.kind == "edit_text":
-                            result = native_edit.edit_text_document(doc, op.page, op.rect, op.value)
+                        if op.scope in ("paragraph", "page") and op.kind == "edit_text":
+                            result = reflow.edit_blocks_document(doc, op.page, op.rect, op.value,
+                                                                 scope=op.scope, fit=op.fit)
+                        elif op.kind == "edit_text":
+                            result = native_edit.edit_text_document(doc, op.page, op.rect, op.value,
+                                                                    reflow=op.scope == "word")
+                        elif op.kind == "type_scan":
+                            page = doc[op.page - 1]
+                            plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False,
+                                                               blank_sample=op.sample_rect)
+                            if not plan.ok:
+                                raise NoRoom(plan.suggestion)
+                            before = page.get_displaylist()
+                            result = reflow.apply_scan_line_shift(doc, plan)
+                            reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
                         elif op.kind == "edit_printed":
                             result = clone_edit.edit_printed_document(
-                                doc, op.page, op.rect, op.value, ocr=False, layer_rect=op.layer_rect)
+                                doc, op.page, op.rect, op.value, ocr=False, layer_rect=op.layer_rect,
+                                reflow=op.scope == "word")
                         else:
                             raise ValueError("unknown text edit")
+                        if result.get("status") == "no_room":
+                            raise NoRoom(result["suggestion"])
                         reports.append(result)
                 elif kind is Mark:
                     for op in group:

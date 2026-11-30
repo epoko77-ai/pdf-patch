@@ -55,6 +55,9 @@ function post(message) {
 context.importScripts(base + 'worker.js');
 const boot = await post({ op: 'boot', buffers: assets('core'), wheel: manifest.pymupdf });
 if (boot.error) throw Error(boot.error);
+if (process.env.SWEEP_EMPTY_FONT_DIRS === '1') {
+  py.runPython('import os; os.environ["PDF_PATCH_FONT_DIRS"] = ""');
+}
 // The desktop handler localizes unknown exceptions. Observe the original reason
 // without changing dispatch, the returned status, or the response body.
 py.runPython(`
@@ -97,7 +100,6 @@ const ui = vm.createContext({ document, setTimeout, clearTimeout });
 const mod = new vm.SourceTextModule(disk.script(base + 'ui/printed.js'), { context: ui });
 await mod.link(() => { throw Error('Unexpected printed editor dependency'); });
 await mod.evaluate();
-const observations = new Map();
 function recordAction(fn) {
   lastAction = fn();
   actionStarted?.();
@@ -105,6 +107,7 @@ function recordAction(fn) {
 async function click({ page, at }) {
   printed?.close();
   input = applied = selected = null;
+  let readError;
   const handlers = {};
   const [width, height] = info.sizes[page - 1];
   const sheet = { isConnected: true, closest() { return null; },
@@ -115,14 +118,17 @@ async function click({ page, at }) {
     action: recordAction, commitEditor: async () => {}, openField() {}, status() {},
     changed(result) { applied = result; },
     async post(route, body) {
+      const request = { ...body, doc_id: info.doc_id, version: info.version };
       if (route === 'edit-text') {
         selected = body;
-        return api(route, { ...body, doc_id: info.doc_id, version: info.version });
+        return api(route, request);
       }
-      // Each case starts from the identical uploaded document after undo.
-      const key = JSON.stringify([info.doc_id, route, body]);
-      if (!observations.has(key)) observations.set(key, await api(route, body));
-      return observations.get(key);
+      try {
+        return await api(route, request);
+      } catch (error) {
+        if (route === 'read-region') readError = error.response ?? { error: error.message };
+        throw error;
+      }
     },
   });
   printed.bind(sheet, page);
@@ -136,7 +142,7 @@ async function click({ page, at }) {
   if (!input) throw Error('no click target');
   while (input.readOnly) await new Promise(resolve => setTimeout(resolve, 5));
   const x = parseFloat(input.style.left) * width / 100, y = parseFloat(input.style.top) * height / 100;
-  return { text: input.value, rect: [x, y, x + parseFloat(input.style.width) * width / 100,
+  return { text: input.value, read_error: readError, rect: [x, y, x + parseFloat(input.style.width) * width / 100,
     y + parseFloat(input.style.height) * height / 100] };
 }
 async function enter(value) {
@@ -155,9 +161,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     if (route === '$click') response = await click(body);
     else if (route === '$enter') response = await enter(body.value);
     else response = await api(route, body, file);
-    if (route === 'upload') observations.clear();
     if (response.doc_id !== undefined) info = response;
-    process.stdout.write(JSON.stringify({ status: 200, response }) + '\n');
+    process.stdout.write(JSON.stringify({ status: 200, response, release }) + '\n');
   } catch (error) {
     process.stdout.write(JSON.stringify({ status: error.status ?? 500, exception: error.message,
       response: error.response ?? { error: error.message } }) + '\n');

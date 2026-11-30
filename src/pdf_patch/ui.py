@@ -34,13 +34,13 @@ import pymupdf
 from PIL import Image
 
 from . import fill as filler
-from . import batch, inspector, ocr_review
+from . import batch, inspector, native_edit, ocr_review, pdfsec, reflow
 from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
 from .fields import VALID_PURPOSES, Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
 from .geometry import page_box
-from .i18n import LANGUAGES, catalog, choose_language, diagnostic, language, tr
+from .i18n import LANGUAGES, current_language, catalog, choose_language, diagnostic, language, tr
 
 SCALE = 2.0
 THUMB_WIDTH_PX = 180.0
@@ -85,6 +85,28 @@ class PageNotFound(LookupError):
 
 class PayloadTooLargeError(UIError):
     """Raised when an uploaded payload exceeds the configured byte limit."""
+
+
+def edit_error(code: str, lang: str) -> dict:
+    ko, en = (catalog(loc)["ui." + code] for loc in ("ko", "en"))
+    suggestion = catalog(lang)["ui." + code + "Hint"]
+    return dict(code=code, message_ko=ko, message_en=en, suggestion=suggestion,
+                error=(ko if lang == "ko" else en) + " " + suggestion)
+
+
+def _edit_error_code(exc: Exception) -> str:
+    if isinstance(exc, native_edit.EditNotApplied):
+        return "edit_not_applied"
+    if isinstance(exc, MemoryError):
+        return "edit_memory"
+    if isinstance(exc, pdfsec.SecurityError):
+        return "edit_forbidden"
+    if any(s in str(exc).lower() for s in ("no font glyph", "font lacks", "no korean font", "cannot encode")):
+        return "font_unavailable"
+    return "edit_selection" if isinstance(exc, ValueError) else "edit_failed"
+
+
+_EDIT_ROUTES = {"/api/edit-text", "/api/blocks", "/api/words", "/api/read-region", "/api/blank", "/api/hit"}
 
 
 def default_output_path(src: str) -> str:
@@ -346,9 +368,12 @@ def _ink_words(page: pymupdf.Page) -> list[tuple]:
 
 def _hidden_run(spans: list, box: pymupdf.Rect, token: str, rotation: pymupdf.Matrix):
     """Map a visual OCR word back to characters in a possibly unspaced hidden line."""
-    nearby = [s for s in spans if pymupdf.Rect(s.bbox).intersects(box)]
+    pad = min(12., (box * rotation).height * .55)
+    local = box + (-pad, -pad, pad, pad)
+    nearby = [s for s in spans if local.intersects(s.bbox)]
     box = box * rotation
-    chars = [(ch, pymupdf.Rect(r) * rotation) for s in nearby for ch, _, r in s.chars if not ch.isspace()]
+    chars = [(ch, pymupdf.Rect(r) * rotation) for s in nearby for ch, _, r in s.chars
+             if local.intersects(r) and not ch.isspace()]
     if not chars:
         return None
     chars.sort(key=lambda c: c[1].x0)
@@ -364,7 +389,8 @@ def _hidden_run(spans: list, box: pymupdf.Rect, token: str, rotation: pymupdf.Ma
     first, last = run[0][1], run[-1][1]
     left, right = first.x0 + first.width * .45, last.x1 - last.width * .45
     middle = (first.y0 + first.y1) / 2
-    return "".join(c for c, _ in run), list(pymupdf.Rect(left, middle - .25, right, middle + .25) * ~rotation)
+    strip = pymupdf.Rect(left, middle - .25, right, middle + .25) * ~rotation
+    return (token or "".join(c for c, _ in run), list(strip)) if local.contains(strip) else None
 
 
 def _native_words(page: pymupdf.Page):
@@ -423,6 +449,8 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
         match = _hidden_run(hidden, rect, w[4], rotation)
         if match:
             add(rect * rotation, match[0], f"ocr-{w[5]}-{w[6]}", match[1])
+        elif w[4]:
+            add(rect * rotation, w[4], f"ocr-{w[5]}-{w[6]}")
     for w in layer if hidden else _native_words(page):
         rect = pymupdf.Rect(w[:4])
         disp = rect * rotation
@@ -509,6 +537,7 @@ class Session:
         self.rules: dict[str, policy.PolicyField] = {}
         self.groups: dict[str, str] = {}
         self.prefilled: set[str] = set()
+        self.printed_scans: set[int] = set()
         self.edits: dict[str, applicant.TextEdit] = {}
         self.marks: dict[tuple[str, str], dict] = {}
         self.ops: list[tuple[str, str]] = []  # (field ID, entry/seal/signature) in paint order
@@ -640,7 +669,7 @@ class Session:
             "fields": [self._ui_field(f) for f in self.fields],
             "values": dict(self.values),
             "erase": sorted(self.erase),
-            "scanned_pages": self.scanned,
+            "scanned_pages": sorted(self.printed_scans),
             "overrides": self.overrides.copy(),
             "can_undo": bool(self._past),
             "can_redo": bool(self._future),
@@ -696,6 +725,17 @@ class Session:
         self.marks, self.private, self.seal, self.publication = {}, set(), None, None
         self.detected = fields.copy()
         self.fields, self.scanned = fields, scanned
+        self.printed_scans = set(scanned)
+        with pymupdf.open(self.src) as doc:
+            for pg in doc:
+                if pg.number + 1 in self.printed_scans or not pg.get_images():
+                    continue
+                info = inspector.classify_region(doc, pg, page_box(pg))
+                image = info.top_image
+                if info.route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER) or (
+                    image and not image.imagemask and image.page_coverage >= inspector.MIN_SCAN_IMAGE_COVERAGE
+                ):
+                    self.printed_scans.add(pg.number + 1)
         self.values, self.erase, self.overrides = {}, set(), {}
         self._past.clear()
         self._future.clear()
@@ -978,7 +1018,17 @@ class Session:
         self._allow_design()
         self._page_number(page)
         with pymupdf.open(self.preview) as doc:
-            return _word_targets(doc[page - 1], page in self.scanned, self.allow_ocr and page not in self.image_only)
+            return _word_targets(doc[page - 1], page in self.printed_scans, self.allow_ocr and page not in self.image_only)
+
+    def has_ink(self, page: int, rect: list) -> bool:
+        """Check a missed scan hit locally before offering a blank insertion."""
+        import numpy as np
+        box = self._box(page, rect, displayed=True)
+        with pymupdf.open(self.preview) as doc:
+            pg = doc[page-1]
+            crop = pg.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=box, colorspace=pymupdf.csGRAY)
+            pixels = np.frombuffer(crop.samples_mv, np.uint8)
+            return bool(pixels.size and (pixels < max(36., np.percentile(pixels, 90)-28)).sum() >= 3)
 
     def read_region(self, page: int, rect: list) -> list[dict]:
         box = self._box(page, rect, displayed=True)
@@ -987,14 +1037,69 @@ class Session:
         with pymupdf.open(self.preview) as doc:
             return _region_words(doc[page - 1], box)
 
-    def _text_record(self, kind, page, rect, value, layer_rect=None) -> applicant.TextEdit:
+    def block_targets(self, page: int) -> list[dict]:
         self._allow_design()
-        if kind not in ("edit_text", "edit_printed") or not isinstance(value, str) or len(value) > 4096:
+        self._page_number(page)
+        with pymupdf.open(self.preview) as doc:
+            return reflow.paragraph_targets(doc[page - 1])
+
+    def type_blank(self, body: dict) -> dict:
+        """Insert at a paper click. Only a successful write enters the undo stack."""
+        self._allow_design()
+        value = body["value"]
+        if not isinstance(value, str) or not value.strip() or len(value) > 4096 or any(ord(c) < 32 for c in value):
+            raise UIError(tr("err.request"))
+        page = self._page_number(body["page"])
+        w, h = self.sizes[page - 1]
+        pt = pymupdf.Point(_number(body["x"], 0, w), _number(body["y"], 0, h))
+        with pymupdf.open(self.preview) as doc:
+            pg = doc[page - 1]
+            inv = pg.derotation_matrix
+            probe = pymupdf.Rect(pt.x-1, pt.y-1, pt.x+1, pt.y+1) & pg.rect
+            route = inspector.classify_region(doc, pg, probe * inv).route
+            if route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
+                runs = [pymupdf.Rect(r[:4]) for r in _ink_words(pg)]
+                def distance(r):
+                    return max(r.x0-pt.x, pt.x-r.x1, 0)**2 + 4*((r.y0+r.y1)/2-pt.y)**2
+                near = min(runs, key=distance) if runs else pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
+                height = min(72., max(6., near.height))
+                box = pymupdf.Rect(pt.x, pt.y-height/2, pt.x+1, pt.y+height/2) & pg.rect
+                edit = self._text_record("type_scan", page, list(box * inv), value, scope="blank",
+                                         sample_rect=list((near & pg.rect) * inv))
+            else:
+                field = infer_style_at(doc, page - 1, pt * inv, f"p{page}-u{self._free_seq+1:02d}")
+                edit = None
+        with self._edit():
+            if edit:
+                self._append_text(edit)
+            else:
+                self.fields.append(field)
+                self._set_entry(field.id, value, False, None)
+        if not edit:
+            self._free_seq += 1
+        return self._info_unlocked()
+
+    def _append_text(self, edit: applicant.TextEdit):
+        key = "edit-" + secrets.token_hex(8)
+        self.edits[key] = edit
+        self.ops.append((key, edit.kind))
+
+    def _text_record(self, kind, page, rect, value, layer_rect=None, scope="fixed", fit="auto",
+                     sample_rect=None) -> applicant.TextEdit:
+        self._allow_design()
+        multi = scope in ("paragraph", "page")
+        if (kind not in ("edit_text", "edit_printed", "type_scan") or scope not in ("fixed", "word", "paragraph", "page", "blank")
+                or (scope == "blank") != (kind == "type_scan") or (sample_rect is not None) != (scope == "blank")
+                or (multi and kind != "edit_text") or fit not in ("auto", "shrink", "extend")
+                or not isinstance(value, str) or len(value) > (131072 if multi else 4096)
+                or any(ord(c) < 32 and not (multi and c == "\n") for c in value)):
             raise UIError(tr("err.request"))
         box = self._box(page, rect, displayed=False)
         if layer_rect is not None:
             layer_rect = list(self._box(page, layer_rect, displayed=False))
-        return applicant.TextEdit(page, list(box), value, kind, layer_rect)
+        if sample_rect is not None:
+            sample_rect = list(self._box(page, sample_rect, displayed=False))
+        return applicant.TextEdit(page, list(box), value, kind, layer_rect, scope, fit, sample_rect)
 
     def correct_text(self, body: dict) -> dict:
         self._allow_design()
@@ -1008,12 +1113,11 @@ class Session:
         elif route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
             kind = "edit_printed"
         else:
-            raise UIError(tr("ui.selectPrinted"))
-        edit = self._text_record(kind, page, list(rect), body["value"], body.get("layer_rect"))
+            raise UIError(tr("ui.editSelection"))
+        edit = self._text_record(kind, page, list(rect), body["value"], body.get("layer_rect"),
+                                 body.get("scope", "word"), body.get("fit", "auto"))
         with self._edit():
-            key = "edit-" + secrets.token_hex(8)
-            self.edits[key] = edit
-            self.ops.append((key, kind))
+            self._append_text(edit)
         return self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
 
     def _operations(self, page: int | None = None) -> list[applicant.Entry | applicant.Mark | applicant.TextEdit]:
@@ -2042,6 +2146,8 @@ def make_handler(session: Session, token: str, port: int):
             self.wfile.write(body)
 
         def _json(self, obj, code: int = 200) -> None:
+            if code == 409 and urlparse(self.path).path in _EDIT_ROUTES:
+                obj = edit_error("edit_stale", current_language())
             self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
         @staticmethod
@@ -2324,6 +2430,12 @@ def make_handler(session: Session, token: str, port: int):
                     elif u.path == "/api/sample":
                         name = samples.SAMPLES[body["kind"]]
                         result = session.load_upload(files(samples).joinpath(name).read_bytes(), name)
+                    elif u.path == "/api/blocks":
+                        result = {"blocks": session.block_targets(body["page"])}
+                    elif u.path == "/api/hit":
+                        result = {"ink": session.has_ink(body["page"], body["rect"])}
+                    elif u.path == "/api/blank":
+                        result = session.type_blank(body)
                     elif u.path == "/api/words":
                         result = {"words": session.word_targets(body["page"])}
                     elif u.path == "/api/read-region":
@@ -2378,6 +2490,10 @@ def make_handler(session: Session, token: str, port: int):
                     return self._send(200, png, "image/png")
                 return self._json(result)
             except Exception as ex:  # noqa: BLE001
+                if isinstance(ex, applicant.NoRoom):
+                    return self._json({"error": tr("ui.noRoom"), "code": "no_room"}, 400)
+                if u.path in _EDIT_ROUTES:
+                    return self._json(edit_error(_edit_error_code(ex), current_language()), 400)
                 if u.path.startswith("/api/profile/") and isinstance(ex, (RuntimeError, ImportError)):
                     return self._json({"error": tr("ui.keychainUnavailable")}, 400)
                 return self._json({"error": self._error(ex)}, 400)

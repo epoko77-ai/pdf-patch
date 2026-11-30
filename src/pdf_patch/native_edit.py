@@ -1,4 +1,4 @@
-"""Edit a single horizontal run of native text, preserving the previous PDF revision."""
+"""Edit a native text run, preserving the previous PDF revision."""
 
 from __future__ import annotations
 
@@ -34,9 +34,10 @@ def _pdf_name(name: str) -> str:
 
 
 @contextmanager
-def _resource_stack(page: pymupdf.Page):
+def _resource_stack(page: pymupdf.Page, resources=None):
     """Keep borrowed resource pointers alive while MuPDF loads fonts or inline images."""
-    resources = mupdf.pdf_page_resources(pymupdf._as_pdf_page(page.this))
+    if resources is None:
+        resources = mupdf.pdf_page_resources(pymupdf._as_pdf_page(page.this))
     if hasattr(mupdf, "PdfResourceStack"):
         raw = mupdf.pdf_resource_stack()
         raw.resources, raw.next = resources.m_internal, None
@@ -326,7 +327,7 @@ def _show_parts(operands, state, font, selected_gids, markers):
                 yield b"<" + plain.hex().encode() + b">"
 
 
-def _operators(page, data: bytes):
+def _operators(page, data: bytes, scope=None):
     """Tokenize with MuPDF so strings, comments and inline image samples stay opaque."""
     stream = mupdf.fz_open_buffer(pymupdf.JM_BufferFromBytes(data))
     lex = mupdf.PdfLexbuf(mupdf.PDF_LEXBUF_SMALL)
@@ -354,7 +355,7 @@ def _operators(page, data: bytes):
             image_dict = mupdf.pdf_parse_dict(pdf, stream, lex)
             if stream.fz_read_byte() == 13 and stream.fz_peek_byte() == 10:
                 stream.fz_read_byte()
-            with _resource_stack(page) as resources:
+            with _resource_stack(page, scope) as resources:
                 mupdf.pdf_load_inline_image(pdf, resources, image_dict, stream)
             if mupdf.pdf_lex(stream, lex) != mupdf.PDF_TOK_KEYWORD or lex.m_internal.scratch != "EI":
                 raise ValueError("invalid inline image terminator")
@@ -845,13 +846,15 @@ def _paints(spans, char, style, mode):
 
 
 def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
-                        positions, x, squeeze, smaller) -> bytes:
+                        positions, x, squeeze, smaller, rotation) -> bytes:
     factor = smaller * squeeze
     unit = math.hypot(pg.transformation_matrix.a, pg.transformation_matrix.b)
     inv = ~pg.transformation_matrix
     stream = []
     opacities = {}
     last = None
+    run = []
+    baseline = next_x = 0.
     for i, offset, letter in zip(indices, positions, text):
         c, style = picked[i]
         glyph = glyphs[i]
@@ -872,6 +875,10 @@ def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
             mode = 2
         key = (font.name, size, scale, mode, fill["color"], stroke["color"],
                fill["opacity"], stroke["opacity"], line_width, line_join)
+        pos = pymupdf.Point(x + offset * factor, c[2][1] + fit.down * em * smaller) * inv
+        if run and (key != last or pos.y != baseline):
+            stream.append("[" + " ".join(run) + "] TJ")
+            run.clear()
         if key != last:
             if last is not None:
                 stream.append("ET Q")
@@ -884,21 +891,32 @@ def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
             stream.append(f"q {' '.join(paint)} BT {_pdf_name(font.name)} {_number(size)} Tf "
                           f"{mode} Tr {_number(scale)} Tz")
             last = key
-        pos = pymupdf.Point(x + offset * factor, c[2][1] + fit.down * em * smaller) * inv
-        stream.append(f"1 0 0 1 {_number(pos.x)} {_number(pos.y)} Tm <{code}> Tj")
+        matrix = f"1 0 0 1 {_number(pos.x)} {_number(pos.y)} Tm"
+        if rotation == 180:
+            # PDFium sorts individual Tj objects backwards on an upside-down
+            # page. Keep one text object per run and retain its exact tracking.
+            units = size * scale / 100000.
+            if run:
+                run.append(_number((next_x - pos.x) / units))
+            else:
+                stream.append(matrix)
+            run.append(f"<{code}>")
+            baseline, next_x = pos.y, pos.x + font.width(target.code) * units
+        else:
+            stream.append(f"{matrix} <{code}> Tj")
+    if run:
+        stream.append("[" + " ".join(run) + "] TJ")
     if stream:
         stream.append("ET Q")
     return "\n".join(stream).encode("ascii")
 
 
-def _check_removal(pg, before, picked, glyphs):
-    """Verify glyph identity and position, including invisible text and overprints."""
-    removed = set()
-    for (char, span), glyph in zip(picked, glyphs):
-        for paint in _paints(before, char, span, glyph.state.render):
-            removed.add((id(paint), char))
-
-    _check_survivors(pg, before, removed)
+def _selected_paints(spans, picked):
+    """Include identical visible overprints and paired fill/stroke callbacks."""
+    keys = {(paint["font"], paint["type"], char) for char, span in picked
+            for paint in _paints(spans, char, span, 2)}
+    return {(id(span), char) for span in spans for char in span["chars"]
+            if (span["font"], span["type"], char) in keys}
 
 
 def _check_survivors(pg, before, removed):
@@ -922,22 +940,136 @@ def _check_survivors(pg, before, removed):
     raise ValueError("removing the selection would change neighbouring text")
 
 
-def _edit_with_redaction(pg, picked, spans, rect, text, align):
-    """Remove an isolated run from interpreted content, including nested Form instances."""
+@dataclass
+class _Invocation:
+    xref: int
+    source: bytes
+    resources: mupdf.PdfObj
+    start: int
+    end: int
+
+
+def _replace_invocation(pg, calls, edited):
+    """Clone the stream along one Do path, including repeated Do calls on one page."""
     doc = pg.parent
-    char, style = max(picked, key=lambda item: item[1]["size"])
-    direction = pymupdf.Point(style["dir"])
-    start = pymupdf.Point(picked[0][0][2])
-    old = pymupdf.Rect(picked[0][0][3])
+    pdf = pymupdf._as_pdf_document(doc)
+    child_resources = None
+    leaf = None
+    for call in reversed(calls):
+        xref = overlay.new_stream_object(doc, doc.xref_object(call.xref), edited, compress=True)
+        doc.xref_set_key(xref, "DecodeParms", "null")
+        child = mupdf.pdf_new_indirect(pdf, xref, 0)
+        if leaf is None:
+            leaf = xref
+        if child_resources is not None:
+            child.pdf_dict_puts("Resources", child_resources)
+        resources = mupdf.pdf_copy_dict(call.resources)
+        objects = mupdf.pdf_copy_dict(resources.pdf_dict_gets("XObject"))
+        alias = "PatchForm" + uuid4().hex
+        objects.pdf_dict_puts(alias, child)
+        resources.pdf_dict_puts("XObject", objects)
+        edited = call.source[:call.start] + f"/{alias} Do".encode() + call.source[call.end:]
+        child_resources = resources
+    pymupdf._as_pdf_page(pg.this).obj().pdf_dict_puts("Resources", child_resources)
+    return edited, leaf
+
+
+def _form_invocations(pg, rect):
+    """Resolve source codes in the invoked Form's private resources and page coordinates."""
+    if not pg.get_xobjects():
+        return None
+    doc = pg.parent
+    page_res = mupdf.pdf_page_resources(pymupdf._as_pdf_page(pg.this))
+    visits = count()
+
+    def visit(data, scope, matrix, calls):
+        stack = []
+        for op, args, end in _operators(pg, data, scope):
+            if op == "q":
+                stack.append(matrix)
+            elif op == "Q" and stack:
+                matrix = stack.pop()
+            elif op == "cm":
+                matrix = pymupdf.Matrix(*(float(a[1]) for a in args[-6:])) * matrix
+            elif op == "Do":
+                obj = scope.pdf_dict_gets("XObject").pdf_dict_gets(_name(args[-1][1]))
+                if obj.pdf_dict_gets("Subtype").pdf_to_name() != "Form":
+                    continue
+                xref = obj.pdf_to_num()
+                if not xref or any(c.xref == xref for c in calls) or len(calls) >= 32:
+                    continue
+                placement = pymupdf.Matrix(obj.pdf_xobject_matrix()) * matrix
+                bounds = pymupdf.Rect(obj.pdf_xobject_bbox()) * placement
+                if not bounds.intersects(rect):
+                    continue
+                if next(visits) >= 512:
+                    raise ValueError("too many overlapping Form instances for a glyph probe")
+                local = obj.pdf_xobject_resources()
+                if not local.m_internal:
+                    local = scope
+                stream = doc.xref_stream(xref)
+                path = (*calls, _Invocation(xref, data, scope, args[-1][2], end))
+                if local.pdf_dict_gets("Font").m_internal:
+                    yield stream, local, placement, path
+                yield from visit(stream, local, placement, path)
+
+    yield from visit(pg.read_contents(), page_res, pg.transformation_matrix, ())
+
+
+def _remove_from_form(pg, rect, picked):
+    expected = [(s["font"], c[:2], pymupdf.Point(c[2])) for c, s in picked]
+    for stream, scope, placement, path in _form_invocations(pg, rect):
+        # Give the existing marker probe a page with this invocation's resources.
+        # Compare interpreted origins too: a Form's BBox can cover the whole page.
+        with pymupdf.open() as probe:
+            page = probe.new_page(width=pg.rect.width, height=pg.rect.height)
+            resources = mupdf.pdf_graft_object(pymupdf._as_pdf_document(probe), scope)
+            pymupdf._as_pdf_page(page.this).obj().pdf_dict_puts("Resources", resources)
+            prefix = " ".join(map(_number, placement * ~page.transformation_matrix)).encode() + b" cm\n"
+            page.set_contents(overlay.new_stream_object(probe, "<<>>", prefix + stream))
+            try:
+                items, _, _ = _selection(page, rect)
+                if len(items) != len(expected) or any(
+                    (s["font"], c[:2]) != (family, ids) or origin.distance_to(c[2]) > .003
+                    for (c, s), (family, ids, origin) in zip(items, expected)
+                ):
+                    continue
+                edited, glyphs = _remove(page, items)
+            except (RuntimeError, ValueError):
+                continue
+            # The probe's xrefs belong to another document. Retain the original
+            # font objects, including direct dictionaries, for the replacement.
+            fonts_by_name = scope.pdf_dict_gets("Font")
+            found = [(g, fonts_by_name.pdf_dict_gets(g.font.name)) for g in glyphs]
+            data, _ = _replace_invocation(pg, path, edited[len(prefix):])
+            _local_resources(pg)
+            return data, _bind_form_fonts(pg, found)
+    return None
+
+
+def _bind_form_fonts(pg, found):
+    page_res = mupdf.pdf_page_resources(pymupdf._as_pdf_page(pg.this))
+    mapping = page_res.pdf_dict_gets("Font")
+    if not mapping.m_internal:
+        mapping = page_res.pdf_dict_puts_dict("Font", 1)
+    names = {}
+    for glyph, obj in found:
+        if glyph.font.name not in names:
+            alias = "PatchForm" + uuid4().hex
+            mapping.pdf_dict_puts(alias, obj)
+            names[glyph.font.name] = alias
+    bindings = {f[4]: f for f in pg.get_fonts(full=True) if not f[-1]}
+    faces = {name: _Font.load(pg, bindings[alias]) for name, alias in names.items()}
+    return [replace(glyph, font=faces[glyph.font.name]) for glyph, _ in found]
+
+
+def _redact_selection(pg, picked, spans):
+    """Remove the selected invocation while preserving other glyphs and annotations."""
+    doc = pg.parent
     boxes = []
-    removed = set()
-    for c, source in picked:
+    for c, _ in picked:
         box = pymupdf.Rect(c[3])
-        old |= box
         boxes.append(box + (box.width * .42, box.height * .42, -box.width * .42, -box.height * .42))
-        for paint in spans:
-            if paint["font"] == source["font"] and paint["type"] == source["type"] and c in paint["chars"]:
-                removed.add((id(paint), c))
 
     # Redaction instantiates shared Forms per invocation. Detach all annotations so
     # pending user redactions cannot be applied and links remain on the original objects.
@@ -947,9 +1079,14 @@ def _edit_with_redaction(pg, picked, spans, rect, text, align):
         _redact(pg, boxes)
     finally:
         doc.xref_set_key(pg.xref, "Annots", annotations)
-    _check_survivors(pg, spans, removed)
+    _check_survivors(pg, spans, _selected_paints(spans, picked))
     _local_resources(pg)
 
+
+def _write_fallback(pg, picked, old, text, align):
+    char, style = max(picked, key=lambda item: item[1]["size"])
+    direction = pymupdf.Point(style["dir"])
+    start = pymupdf.Point(picked[0][0][2])
     family = fields.fix_mojibake(style["font"])
     size = style["size"]
     chain = fonts.resolve(family, fields.font_class(family)) if text else None
@@ -977,6 +1114,19 @@ def _edit_with_redaction(pg, picked, spans, rect, text, align):
             "align": align, "size": size, "extra_width_pt": 0.}
 
 
+def _strip_run(pg, rect, picked):
+    try:
+        data, glyphs = _remove(pg, picked)
+    except (ValueError, RuntimeError, IndexError):
+        found = _remove_from_form(pg, rect, picked)
+        if found is None:
+            raise
+        data, glyphs = found
+    stream = overlay.new_stream_object(pg.parent, "<<>>", b"q\n" + data + b"\nQ\n", compress=True)
+    pg.set_contents(stream)
+    return stream, glyphs
+
+
 def _edit(doc, number, rect, text, align):
     if not 1 <= number <= len(doc):
         raise ValueError("page number outside document")
@@ -988,22 +1138,32 @@ def _edit(doc, number, rect, text, align):
     old = pymupdf.Rect(picked[0][0][3])
     for char, _ in picked:
         old |= char[3]
+    contents = doc.xref_get_key(pg.xref, "Contents")[1]
+    resources = doc.xref_get_key(pg.xref, "Resources")[1]
     try:
         if picked[0][1]["dir"] != (1., 0.):
             raise ValueError("rotated writing direction")
-        data, glyphs = _remove(pg, picked)
-    except (ValueError, RuntimeError):
-        # The marker path addresses top-level text operators. MuPDF's interpreter
-        # can also isolate nested Forms and composite encodings it cannot index.
-        try:
-            report = _edit_with_redaction(pg, picked, spans, rect, text, align)
-        finally:
-            pg.set_rotation(rotation)
+        removed = _selected_paints(spans, picked)
+        original, glyphs = _strip_run(pg, rect, picked)
+        if len(removed) > len(picked):
+            # A producer can paint the same word repeatedly at exactly the same
+            # origin. Strip every surviving invocation before writing one new run.
+            keys = [(s["font"], s["type"], c) for c, s in picked]
+            for _ in range(min(16, len(removed) - len(picked))):
+                live = {(s["font"], s["type"], c): (c, s) for s in pg.get_texttrace() for c in s["chars"]}
+                remaining = [live[k] for k in keys if k in live]
+                if not remaining:
+                    break
+                original, _ = _strip_run(pg, rect, remaining)
+        _check_survivors(pg, spans, removed)
+    except (ValueError, RuntimeError, IndexError, KeyError):
+        doc.xref_set_key(pg.xref, "Contents", contents)
+        doc.xref_set_key(pg.xref, "Resources", resources)
+        _redact_selection(pg, picked, spans)
+        report = _write_fallback(pg, picked, old, text, align)
+        pg.set_rotation(rotation)
         provenance.write_log(doc, [provenance.log_entry(page=number, rect=rect, mode="edit-native")])
         return report
-    original = overlay.new_stream_object(doc, "<<>>", b"q\n" + data + b"\nQ\n", compress=True)
-    pg.set_contents(original)
-    _check_removal(pg, spans, picked, glyphs)
     _local_resources(pg)
     same_length = len(text) == len(picked)
     primary = Counter(g.font.name for g in glyphs).most_common(1)[0][0]
@@ -1029,7 +1189,7 @@ def _edit(doc, number, rect, text, align):
     positions, x, squeeze, smaller, extra_width = _layout(
         picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto)
     stream = _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
-                                 positions, x, squeeze, smaller)
+                                 positions, x, squeeze, smaller, rotation)
     addition = overlay.new_stream_object(doc, "<<>>", stream)
     doc.xref_set_key(pg.xref, "Contents", f"[{original} 0 R {addition} 0 R]")
     pg.set_rotation(rotation)
@@ -1101,7 +1261,7 @@ def verify_edit(before, page, rect, text, *, allow_identity=False, refresh_image
 
 
 def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
-                       allow_identity: bool = False) -> dict:
+                       allow_identity: bool = False, reflow: bool = False) -> dict:
     """Edit one horizontal run on the current revision and append its provenance."""
     rect = pymupdf.Rect(rect)
     if rect.is_empty or rect.is_infinite or not all(map(math.isfinite, rect)):
@@ -1118,6 +1278,11 @@ def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *,
     if allow_identity:
         picked, _, _ = _selection(pg, rect)
         allow_identity = new_text == "".join(chr(c[0]) for c, _ in picked)
+    if reflow:
+        from . import reflow as _reflow
+        report = _reflow.edit_native_document(doc, page, rect, new_text, align=align)
+        report["changed"] = _reflow.verify_reflow(before, pg, report, new_text, allow_identity=allow_identity)
+        return report
     try:
         report = _edit(doc, page, rect, new_text, align)
     finally:
@@ -1127,7 +1292,7 @@ def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *,
     return report
 
 
-def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str = "auto") -> dict:
+def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str = "auto", reflow: bool = False) -> dict:
     """Replace visible text on one baseline. Page is 1-based, rect is in unrotated points.
 
     If the saved replacement exceeds the available space at the width and size
@@ -1139,7 +1304,9 @@ def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str 
     with tempfile.TemporaryDirectory(dir=Path(dst).parent) as tmp:
         staged = os.path.join(tmp, "edit.pdf")
         with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
-            report = edit_text_document(doc, page, rect, new_text, align=align, allow_identity=True)
+            report = edit_text_document(doc, page, rect, new_text, align=align, allow_identity=True, reflow=reflow)
+            if report.get("status") == "no_room":
+                return report
             overlay.save_incremental(doc)
         os.replace(staged, dst)
     return report

@@ -978,3 +978,135 @@ def test_multiword_replacement_wraps_cleanly_and_document_hooks_work(tmp_path):
         assert res_s["overflow"] is True
         assert res_s["suggestion"]
         np.testing.assert_array_equal(overlay.decode_pixels(doc, pl.xref), before_px)
+
+
+def test_single_bt_block_preserves_reading_order_and_footer_pixels(tmp_path):
+    """Header + 3-line Korean paragraph + Footer inside ONE single BT..ET block keeps reading order and pixels."""
+    fpath = _korean_font_path("sans")
+    header = "SingleBT Header"
+    lines = [
+        "신청인은 본 서류의 지급 조건을 성실히 이행할",
+        "것을 서약하며 관련 증빙을 기한 내에",
+        "제출합니다.",
+    ]
+    footer = "2026년 11월 30일 서명"
+    sub = fonts.subset_font(fpath, "".join([header, footer, *lines, " "]))
+    src = tmp_path / "single_bt.pdf"
+    dst = tmp_path / "single_bt_out.pdf"
+
+    # Build a single BT..ET stream with Td/T* using the embedded subset font's GIDs.
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=520, height=360)
+        pg.insert_font(fontname="KorF", fontbuffer=sub.buffer)
+        font_obj = reflow._Font.load(pg, pg.get_fonts()[0])
+        cmap = font_obj.codes("".join(set("".join([header, footer, *lines, " "]))), [])
+
+        def enc(s: str) -> str:
+            return "<" + b"".join(font_obj.encoded(cmap[ch]) for ch in s).hex() + ">"
+
+        ops = [
+            "BT",
+            "/KorF 13 Tf",
+            "60 300 Td",
+            f"{enc(header)} Tj",
+            "/KorF 11 Tf",
+            "18 TL",
+            "0 -55 Td",
+            f"{enc(lines[0])} Tj",
+            f"{enc(lines[1])} '",
+            f"{enc(lines[2])} '",
+            "/KorF 10 Tf",
+            "0 -60 Td",
+            f"{enc(footer)} Tj",
+            "ET",
+        ]
+        pg.set_contents(overlay.new_stream_object(doc, "<<>>", "\n".join(ops).encode("ascii")))
+        doc.save(src)
+
+    with pymupdf.open(src) as doc:
+        pg = doc[0]
+        rect = pg.search_for("서류의")[0]
+        before_im = _render_rgb(pg, 2)
+
+    new_word = "대한민국행정안전부서류의"
+    rep = reflow.reflow_text(str(src), str(dst), 1, rect, new_word)
+    assert rep["status"] == "ok"
+    assert rep["wrapped_lines"] >= 1
+    assert dst.read_bytes().startswith(src.read_bytes())
+
+    with pymupdf.open(dst) as doc:
+        pb = doc[0]
+        _assert_no_overlap(pb.get_text("words"))
+        plain = pb.get_text("text")
+        assert plain.index(header) < plain.index("신청인은") < plain.index(new_word)
+        assert plain.index(new_word) < plain.index("제출합니다.") < plain.index(footer)
+        # Header (y_disp < 85 -> 170px) and Footer (y_disp > 210 -> 420px) are bit-identical!
+        after_im = _render_rgb(pb, 2)
+        assert not (before_im[:165, :] != after_im[:165, :]).any()
+        assert not (before_im[415:, :] != after_im[415:, :]).any()
+
+
+def test_direct_font_dict_and_verify_reflow_hook(tmp_path):
+    """Direct (xref 0) Type1 font dict reflows cleanly and verify_reflow validates wrapped edits and no_room."""
+    src = tmp_path / "direct_t1.pdf"
+    dst = tmp_path / "direct_t1_out.pdf"
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=300, height=180)
+        doc.xref_set_key(
+            pg.xref,
+            "Resources",
+            "<< /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >> >> >>",
+        )
+        stream = b"BT /F 11 Tf 40 120 Td (Alpha old beta gamma) Tj 0 -16 Td (end.) Tj ET"
+        pg.set_contents(overlay.new_stream_object(doc, "<<>>", stream))
+        doc.save(src)
+
+    with pymupdf.open(src) as doc:
+        pg = doc[0]
+        before = pg.get_displaylist()
+        rect = pg.search_for("old")[0]
+        rep = reflow.edit_native_document(doc, 1, rect, "extended multi word")
+        assert rep["status"] in ("ok", "condensed")
+        assert rep["wrapped_lines"] == 1
+        assert reflow.verify_reflow(before, pg, rep, "extended multi word") is True
+        overlay.save_incremental(doc) if False else doc.save(dst)
+
+    with pymupdf.open(dst) as doc:
+        words = doc[0].get_text("words")
+        _assert_no_overlap(words)
+        texts = [w[4] for w in words]
+        assert texts == ["Alpha", "extended", "multi", "word", "beta", "gamma", "end."]
+
+    # verify_reflow returns False cleanly on no_room report.
+    with pymupdf.open(src) as doc:
+        pg = doc[0]
+        before = pg.get_displaylist()
+        assert reflow.verify_reflow(before, pg, {"status": "no_room"}, "anything") is False
+
+
+def test_coloured_paragraph_preserves_color_and_size(tmp_path):
+    """Reflowed replacement and wrapped words preserve non-black RGB colour and original font size."""
+    fpath = _korean_font_path("sans")
+    lines = ["신청인은 본 서류를 기한 내에 제출할", "것을 서약합니다."]
+    sub = fonts.subset_font(fpath, "".join(lines) + " ")
+    src = tmp_path / "color.pdf"
+    dst = tmp_path / "color_out.pdf"
+    navy = (0.1, 0.25, 0.65)
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=420, height=240)
+        pg.insert_font(fontname="KorF", fontbuffer=sub.buffer)
+        for i, ln in enumerate(lines):
+            pg.insert_text((50, 90 + i * 18), ln, fontname="KorF", fontsize=11.5, color=navy)
+        doc.save(src)
+
+    with pymupdf.open(src) as doc:
+        rect = doc[0].search_for("서류를")[0]
+    rep = reflow.reflow_text(str(src), str(dst), 1, rect, "증빙서류일체를")
+    assert rep["status"] == "ok" and rep["wrapped_lines"] == 1
+
+    with pymupdf.open(dst) as doc:
+        spans = doc[0].get_texttrace()
+        assert spans
+        for sp in spans:
+            assert sp["color"] == pytest.approx(navy, abs=0.01)
+            assert sp["size"] == pytest.approx(11.5, abs=0.1)
