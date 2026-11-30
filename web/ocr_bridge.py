@@ -382,7 +382,10 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         position = 0
         char_items = _char_items_from_spans(quad, char_spans, total_steps, valid_steps)
         split = ocr._split_line_words(quad, text, char_items, img_bgr=img)
-        split = ocr._refine_word_boxes_to_ink(img, quad, split)
+        if ocr._refine_word_boxes_to_ink is ocr._REFINE_WORD_BOXES_IMPL:
+            split = ocr._refine_word_boxes_to_ink(img, quad, split, char_items=char_items)
+        else:
+            split = ocr._refine_word_boxes_to_ink(img, quad, split)
         for j, (x0, y0, x1, y1, token) in enumerate(split):
             display = pymupdf.Rect((x0+left)/scale, (y0+top-pad)/scale,
                                    (x1+left)/scale, (y1+top-pad)/scale) & page.rect

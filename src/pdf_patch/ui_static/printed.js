@@ -44,6 +44,33 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
     return !!draft && !draft.loading && draft.input.value !== draft.original;
   }
 
+  function openBlank(sheet, page, at, rect, size, label, note) {
+    close();
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = "";
+    input.className = "printed-entry";
+    input.placeholder = label;
+    input.setAttribute("aria-label", label);
+    input.setAttribute("aria-describedby", "status");
+    input.maxLength = 4096;
+    position(input, rect, size);
+    const height = (rect[3] - rect[1]) * sheet.getBoundingClientRect().height / size[1];
+    input.style.fontSize = Math.max(10, height * .85) + "px";
+    const current = draft = { page, rect, at, scope: "blank", input, element: input, original: "" };
+    input.onkeydown = e => {
+      if (e.isComposing || e.keyCode === 229 || !["Enter", "Escape"].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Enter") action(() => draft === current && commit(), true);
+      else { close(); status(t("ui.canceled")); }
+    };
+    sheet.append(input);
+    input.focus({ preventScroll: true });
+    status(note);
+    return input;
+  }
+
   async function commit() {
     if (!draft) return;
     if (draft.loading) { close(); return; }
@@ -154,11 +181,11 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
         const ink = scan && (end || (await post("hit", { page,
           rect: clipped([at[0]-2, at[1]-2, at[0]+2, at[1]+2]) })).ink);
         if (!ink) {
-          scope = "blank";
           const nearby = words.reduce((best, w) => !best || distance(w.rect, at) < distance(best.rect, at) ? w : best, null);
           const h = Math.min(36, Math.max(8, nearby ? nearby.rect[3]-nearby.rect[1] : 13));
-          selected = [{ rect: [at[0], Math.max(0, at[1]-h*.65), Math.min(size[0], at[0]+220),
-            Math.min(size[1], at[1]+h*.65)], text: "" }];
+          hover.hidden = true;
+          return openBlank(sheet, page, at, [at[0], Math.max(0, at[1]-h*.65), Math.min(size[0], at[0]+220),
+            Math.min(size[1], at[1]+h*.65)], size, t("ui.blankText"), t("ui.printedKeys"));
         } else {
           const region = clipped(end ? bounds([[...at, ...at], [...end, ...end]]) :
             [at[0]-42, at[1]-10, at[0]+42, at[1]+10]);
@@ -173,8 +200,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       input.className = "printed-entry" + (multi ? " printed-block" : scope === "word" ? " printed-word" : "");
       if (!multi) input.type = "text";
       input.maxLength = multi ? 131072 : 4096;
-      input.setAttribute("aria-label", t(multi ? (scope === "page" ? "ui.allText" : "ui.paragraph") :
-        scope === "blank" ? "ui.blankText" : "ui.printedText"));
+      input.setAttribute("aria-label", t(multi ? (scope === "page" ? "ui.allText" : "ui.paragraph") : "ui.printedText"));
       const element = multi ? document.createElement("div") : input;
       if (multi) {
         element.className = "printed-block-editor";
@@ -182,7 +208,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       }
       position(element, rect, size);
       const fontPx = (multi ? 13 : rect[3] - rect[1]) * sheet.getBoundingClientRect().height / size[1] * .85;
-      input.style.fontSize = Math.max(scope === "blank" ? 10 : 16, fontPx) + "px";
+      input.style.fontSize = Math.max(16, fontPx) + "px";
       const loading = selected.some(w => w.text === null);
       const current = draft = { page, rect, scope, at, fit: "auto", layerRect: layers.length ? bounds(layers) : null,
         input, element, loading, original: original ?? (loading ? "" : selected.map(w => w.text).join(" ")) };
@@ -213,7 +239,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       }
       sizeWord();
       input.oninput = sizeWord;
-      input.placeholder = loading ? t("ui.readingText") : scope === "blank" ? t("ui.blankText") : "";
+      input.placeholder = loading ? t("ui.readingText") : "";
       input.focus({ preventScroll: true });
       input.select();
       status(t(multi ? "ui.blockKeys" : "ui.printedKeys"));
@@ -228,7 +254,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
           else { close(); status(t("ui.canceled")); }
         }
       };
-      if (!multi && scope !== "blank") {
+      if (!multi) {
         input.ondblclick = e => {
           if (dirty()) return;
           e.preventDefault();
@@ -315,5 +341,147 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
     if (page === 1) pageEditors.clear();
     pageEditors.set(page, () => open(null, null, false, null, "page"));
   }
-  return { bind, close, commit, dirty, editPage: page => pageEditors.get(page)?.() };
+  return { bind, close, commit, dirty, openBlank, editPage: page => pageEditors.get(page)?.() };
+}
+
+// Keep feedback at the paper click while an editor waits for words, a hit test,
+// or a previous edit. Only the regional reader can confirm an empty OCR result.
+export function createPageEditor(opts, { createScan, blankRect, styleBlankInput }) {
+  let click = null, opening = null;
+  const base = createPrinted({ ...opts, action: paperAction });
+  const scan = createScan({ ...opts, action: paperAction, post: scanPost, status: scanStatus });
+  const editor = scan.wrap(base);
+
+  function paperAction(work, deferEnter) {
+    const next = click;
+    if (!next?.pending || deferEnter) return opts.action(work, deferEnter);
+    return opts.action(async () => {
+      if (click !== next || !next.sheet.isConnected) return;
+      opening = next;
+      try { await work(); }
+      catch (error) { if (error.name !== "AbortError" || (click === next && next.sheet.isConnected)) throw error; }
+      finally {
+        opening = null;
+        next.pending.remove();
+        next.pending = null;
+      }
+    }, false, true);
+  }
+
+  async function scanPost(route, body) {
+    if (route === "hit" && opening) {
+      const origin = opening;
+      if (origin.pending) origin.pending.hidden = false;
+      const hit = await opts.post(route, body);
+      if (click !== origin || !origin.sheet.isConnected) throw new DOMException("Selection changed", "AbortError");
+      return hit;
+    }
+    if (route !== "read-region") return opts.post(route, body);
+    const origin = opening;
+    const input = origin?.sheet.querySelector(".printed-entry");
+    let result = await opts.post(route, body);
+    const active = () => origin && click === origin && origin.page === body.page && input?.isConnected && !input.value;
+    if (active() && input.readOnly && !origin.drag && !origin.whole && !result.words.length && opts.state().info.allow_ocr !== false) {
+      // A large context crop can hide a short word on a scanned cover.
+      // Retry once around the pointer. A stray border glyph is insufficient.
+      const [x, y] = origin.at, [l, top, r, b] = body.rect;
+      const rect = [Math.max(l, x-60), Math.max(top, y-32), Math.min(r, x+60), Math.min(b, y+32)];
+      if (rect.some((v, i) => v !== body.rect[i])) {
+        const retry = await opts.post(route, { ...body, rect });
+        const words = retry.words.filter(w => w.rect[0] <= x && x <= w.rect[2] && w.rect[1] <= y && y <= w.rect[3] &&
+          (w.text.match(/[\p{L}\p{N}]/gu)?.length || 0) >= 2);
+        result = { ...result, words };
+      }
+    }
+    if (active()) origin.read = input;
+    return result;
+  }
+
+  function scanStatus(message, error) {
+    // The scan reader has selected the word at the point and unlocked this
+    // specific input. Preserve manual edits and surface transport failures.
+    const input = click?.read;
+    const entry = opening?.sheet.querySelector(".printed-entry");
+    if (entry && opening.pending) opening.pending.hidden = true;
+    const korean = opts.lang() === "ko";
+    const label = korean ? "새 글 입력" : "Add text";
+    const note = korean ? "이 위치에서 읽을 글자를 찾지 못했습니다. 새 글을 입력하세요." :
+      "No text found here. Type to add text at this spot.";
+    if (input?.isConnected && !input.readOnly) {
+      click.read = null;
+      if (!error && !input.value && !click.drag) {
+        const { sheet, page, at, size } = click;
+        scan.close();
+        const rect = blankRect(at, [], size);
+        const blank = base.openBlank(sheet, page, at, rect, size, label, note);
+        styleBlankInput(blank, rect, sheet.getBoundingClientRect().height, size[1]);
+        return;
+      }
+    }
+    if (!error && entry?.getAttribute("aria-label") === opts.t("ui.blankText")) {
+      entry.placeholder = label;
+      entry.setAttribute("aria-label", label);
+      entry.setAttribute("aria-describedby", "status");
+      opts.status(note);
+      return;
+    }
+    opts.status(message, error);
+  }
+
+  function bind(sheet, page) {
+    const size = opts.state().info.sizes[page - 1];
+    let down;
+    sheet.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; }, true);
+    sheet.addEventListener("click", e => {
+      if (e.target !== sheet && e.target.tagName !== "IMG" && !e.target.closest(".field-target")) return;
+      click?.pending?.remove();
+      click = null;
+      if (!e.detail || opts.state().mode !== 1 || opts.state().info.issued || document.body.classList.contains("draw-mode")) return;
+      if (!editor.dirty()) editor.close();
+      const b = sheet.getBoundingClientRect();
+      const at = [(e.clientX-b.left)*size[0]/b.width, (e.clientY-b.top)*size[1]/b.height];
+      const pending = document.createElement("div");
+      pending.className = "paper-pending";
+      pending.setAttribute("role", "status");
+      const input = document.createElement("input");
+      input.type = "text";
+      input.readOnly = true;
+      input.tabIndex = -1;
+      input.placeholder = opts.t("ui.readingText");
+      input.setAttribute("aria-label", input.placeholder);
+      const bar = document.createElement("progress");
+      bar.setAttribute("aria-label", input.placeholder);
+      pending.append(input, bar);
+      Object.assign(pending.style, { position: "absolute", display: "grid", zIndex: "4", pointerEvents: "none", width: "min(12em, 100%)" });
+      sheet.append(pending);
+      pending.style.left = Math.max(0, Math.min(e.clientX-b.left, b.width-pending.offsetWidth)) + "px";
+      pending.style.top = Math.max(0, Math.min(e.clientY-b.top-10, b.height-pending.offsetHeight)) + "px";
+      click = { sheet, page, size, at, pending, whole: e.detail >= 2,
+        drag: down && Math.hypot((e.clientX-down[0])*size[0]/b.width, (e.clientY-down[1])*size[1]/b.height) > 2 };
+      if (opts.state().busy) {
+        // Closing the previous editor cancels its pending gesture timer. Deliver
+        // this gesture after the write finishes so it survives that close.
+        e.stopImmediatePropagation();
+        const queued = click, target = e.target, detail = e.detail;
+        queued.waiting = true;
+        opts.action(() => setTimeout(() => {
+          if (click !== queued || !sheet.isConnected) return;
+          const b = sheet.getBoundingClientRect();
+          (target.isConnected ? target : sheet).dispatchEvent(new MouseEvent("click", {
+            detail, bubbles: true, cancelable: true,
+            clientX: b.left + at[0]*b.width/size[0], clientY: b.top + at[1]*b.height/size[1],
+          }));
+        }, 0), false, true);
+      }
+    }, true);
+    editor.bind(sheet, page);
+  }
+  function close() {
+    if (!opening && !(click?.waiting && opts.state().busy)) {
+      click?.pending?.remove();
+      click = null;
+    }
+    editor.close();
+  }
+  return { ...editor, bind, close, scan };
 }

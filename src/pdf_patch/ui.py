@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import webbrowser
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
 from contextlib import ExitStack, contextmanager
@@ -646,6 +646,7 @@ class Session:
         self._ocr_pool = ocr_executor
         self.analysis_progress = analysis_progress
         self._ocr_jobs: dict[int, Future] = {}
+        self._word_target_cache: OrderedDict[tuple, list[dict]] = OrderedDict()
         self.max_upload_bytes = int(max_upload_bytes)
         self.tmpdir = tempfile.mkdtemp(prefix="pdfpatch-")
         self.lock = threading.RLock()
@@ -845,6 +846,7 @@ class Session:
         for job in self._ocr_jobs.values():
             job.cancel()
         self._ocr_jobs.clear()
+        self._word_target_cache.clear()
         self.ocr_pages = []
         self.image_only = set(image_only)
         if self.allow_ocr and image_only:
@@ -1189,11 +1191,56 @@ class Session:
             raise UIError(tr("err.inside"))
         return box
 
+    def _page_word_cache_key(self, doc: pymupdf.Document, page: int) -> tuple:
+        """Content-addressed cache key for per-page word targets (never mutates version)."""
+        pg = doc[page - 1]
+        h = hashlib.blake2b(digest_size=16)
+        h.update(f"{page}:{pg.rotation}:{tuple(round(v, 3) for v in pg.cropbox)}:".encode())
+        for xref in pg.get_contents():
+            if xref > 0:
+                h.update(f"c{xref}:".encode())
+                h.update(doc.xref_stream_raw(xref) or b"")
+        for xobj in pg.get_xobjects():
+            xxref = xobj[0]
+            if xxref > 0:
+                raw_x = doc.xref_stream_raw(xxref) or b""
+                h.update(f"x{xxref}:".encode())
+                h.update(len(raw_x).to_bytes(8, "little", signed=False))
+                h.update(raw_x[:256])
+                h.update(raw_x[-256:])
+        for im in pg.get_images(full=True):
+            ixref = im[0]
+            h.update(f"i{ixref}:{im[1]}:{im[2]}x{im[3]}:{im[8]}:".encode())
+            if ixref > 0:
+                raw = doc.xref_stream_raw(ixref) or b""
+                h.update(len(raw).to_bytes(8, "little", signed=False))
+                h.update(raw[:512])
+                h.update(raw[-512:])
+        allow = self.allow_ocr and page not in self.image_only
+        return (
+            page,
+            h.digest(),
+            page in self.printed_scans,
+            allow,
+            bool(local_ocr.available()) if allow else False,
+            id(local_ocr.page_words),
+        )
+
     def word_targets(self, page: int) -> list[dict]:
         self._allow_design()
         self._page_number(page)
         with pymupdf.open(self.preview) as doc:
-            return _word_targets(doc[page - 1], page in self.printed_scans, self.allow_ocr and page not in self.image_only)
+            key = self._page_word_cache_key(doc, page)
+            cached = self._word_target_cache.get(key)
+            if cached is not None:
+                self._word_target_cache.move_to_end(key)
+                return [dict(item) for item in cached]
+            targets = _word_targets(doc[page - 1], page in self.printed_scans, self.allow_ocr and page not in self.image_only)
+        self._word_target_cache[key] = [dict(item) for item in targets]
+        self._word_target_cache.move_to_end(key)
+        while len(self._word_target_cache) > 16:
+            self._word_target_cache.popitem(last=False)
+        return targets
 
     def has_ink(self, page: int, rect: list) -> bool:
         """Check a missed scan hit locally before offering a blank insertion."""
@@ -2602,7 +2649,11 @@ def make_handler(session: Session, token: str, port: int):
                 if u.path == "/api/ocr":
                     return self._json(session.recognize_labels(body["doc_id"], body["page"]))
                 with session.lock:
-                    if body.get("doc_id", session.doc_id) != session.doc_id or body.get("version", session.version) != session.version:
+                    if body.get("doc_id", session.doc_id) != session.doc_id:
+                        return self._json({"error": tr("err.stale")}, 409)
+                    if body.get("version", session.version) != session.version:
+                        if u.path == "/api/words" and q.get("prefetch") == ["1"]:
+                            return self._json({"words": [], "stale": True})
                         return self._json({"error": tr("err.stale")}, 409)
                     if u.path.startswith("/api/batch/"):
                         return self._batch_action(u.path.rsplit("/", 1)[1], body)

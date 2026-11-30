@@ -117,6 +117,7 @@ export function styleBlankInput(input, rect, sheetHeight, pageHeight) {
 export function needsInkVerification(first, scan, end) {
   if (!scan || !first || first.native || end) return false;
   if (first.text === null) return true;
+  if (first.layer_rect) return false;
   if (first.rect && first.rect.length === 4) {
     const bw = first.rect[2] - first.rect[0];
     const bh = first.rect[3] - first.rect[1];
@@ -283,15 +284,21 @@ export function pickRecognizedWord(found, at, initialRect, { whole = false, end 
   let pickedRect = best.rect;
   // Never let a coarse single-line fallback box blow up a small clicked ink box
   // into the full regional OCR crop (e.g. border strips or isolated engravings),
-  // while still letting a same-height multi-character word expand past a split letter.
+  // while still letting a same-cross-axis multi-character word expand past a split
+  // letter or vertical CJK syllable.
   const iw = initialRect[2] - initialRect[0];
   const ih = initialRect[3] - initialRect[1];
   if (iw > 0 && ih > 0 && iw <= 150 && ih <= 60) {
     const bw = pickedRect[2] - pickedRect[0];
     const bh = pickedRect[3] - pickedRect[1];
-    const heightBlowup = bh > Math.max(ih * 2.0, ih + 14);
-    const singleCharBlowup = best.text.length <= 1 && bw > Math.max(iw * 2.5, iw + 24);
-    if (bw * bh > 3.5 * iw * ih && (heightBlowup || singleCharBlowup)) {
+    const isVerticalMulti = bh > 1.3 * Math.max(1, bw) && best.text.length >= 2;
+    const crossBlowup = isVerticalMulti
+      ? bw > Math.max(iw * 2.0, iw + 14)
+      : bh > Math.max(ih * 2.0, ih + 14);
+    const singleCharBlowup = best.text.length <= 1 && (
+      bw > Math.max(iw * 2.5, iw + 24) || bh > Math.max(ih * 2.5, ih + 24)
+    );
+    if (bw * bh > 3.5 * iw * ih && (crossBlowup || singleCharBlowup)) {
       const clamped = [
         Math.max(pickedRect[0], initialRect[0] - 1),
         Math.max(pickedRect[1], initialRect[1] - 1),
@@ -568,7 +575,29 @@ export function createScan({
         at[0] - MISS_CHECK_RADIUS_PT, at[1] - MISS_CHECK_RADIUS_PT,
         at[0] + MISS_CHECK_RADIUS_PT, at[1] + MISS_CHECK_RADIUS_PT,
       ], size);
-      const ink = scan && (end || (await post("hit", { page, rect: probe })).ink);
+      let ink = scan && (end || (await post("hit", { page, rect: probe })).ink);
+      // Wide-tracked digits/letters (e.g. "16") can split into adjacent ink runs whose
+      // center sits in the narrow inter-character crack between them. Confirm nearby ink
+      // before demoting an intra-word crack to blank paper.
+      if (!ink && scan && !end) {
+        let leftEdge = -Infinity, rightEdge = Infinity, leftH = 0, rightH = 0;
+        for (const w of words || []) {
+          if (!w?.rect || w.rect.length !== 4) continue;
+          const [wx0, wy0, wx1, wy1] = w.rect;
+          const bh = wy1 - wy0;
+          if (bh < 3 || bh > 48 || at[1] < wy0 - 1.5 || at[1] > wy1 + 1.5) continue;
+          if (wx1 <= at[0] && wx1 > leftEdge) { leftEdge = wx1; leftH = bh; }
+          if (wx0 >= at[0] && wx0 < rightEdge) { rightEdge = wx0; rightH = bh; }
+        }
+        const gap = rightEdge - leftEdge;
+        if (Number.isFinite(gap) && gap >= 0 && gap <= Math.max(8, 0.85 * Math.max(leftH, rightH))) {
+          const wideProbe = clipRect([
+            at[0] - INK_CHECK_RADIUS_PT, at[1] - INK_CHECK_RADIUS_PT,
+            at[0] + INK_CHECK_RADIUS_PT, at[1] + INK_CHECK_RADIUS_PT,
+          ], size);
+          ink = (await post("hit", { page, rect: wideProbe })).ink;
+        }
+      }
       if (!ink) {
         resolvedScope = "blank";
         resolvedSelected = [{ rect: blankRect(at, words, size), text: "" }];
@@ -754,23 +783,25 @@ export function createScan({
       if (prefetch) {
         if (request) return request;
         if (prefetchRequest) return prefetchRequest;
-        const route = transport() ? "words?prefetch=1" : "words";
-        const req = post(route, { page }).then(r => {
-          if (expected === revision()) {
+        const req = post("words?prefetch=1", { page }).then(r => {
+          if (expected === revision() && !r?.stale && Array.isArray(r?.words)) {
             words = r.words;
             wordsLoaded = true;
             if (last) highlight(last);
+          } else if (expected === key && prefetchRequest === req) {
+            prefetchRequest = null;
+            if (request === req) request = null;
           }
         }).catch(error => {
           if (expected === key) {
             if (prefetchRequest === req) prefetchRequest = null;
             if (request === req) request = null;
           }
+          // Background prefetch superseded by a user edit or doc switch is benign.
+          if (expected !== revision() || error?.code === "edit_stale") return;
           throw error;
         });
         prefetchRequest = req;
-        // Desktop shares a single session lock; reuse the in-flight request instead of duplicating it.
-        if (!transport()) request = req;
         return req;
       }
       if (!request) {
@@ -794,17 +825,30 @@ export function createScan({
       return [(e.clientX - b.left) * size[0] / b.width, (e.clientY - b.top) * size[1] / b.height];
     }
 
+    function wordTier(w) {
+      const line = String(w?.line || "");
+      if (line.startsWith("text-")) return 0;
+      if (w?.text !== null && w?.text !== undefined) return 1;
+      return 2;
+    }
+
     function hit(p) {
       let best = null;
+      let bestTier = Infinity;
       let bestArea = Infinity;
       let bestDist = Infinity;
       for (const w of words) {
         const [x, y, r, b] = w.rect;
         if (p[0] < x || p[0] > r || p[1] < y || p[1] > b) continue;
+        const tier = wordTier(w);
         const area = Math.max(0, r - x) * Math.max(0, b - y);
         const dist = Math.hypot((x + r) / 2 - p[0], (y + b) / 2 - p[1]);
-        if (area < bestArea - 1 || (Math.abs(area - bestArea) <= 1 && dist < bestDist)) {
+        if (
+          tier < bestTier ||
+          (tier === bestTier && (area < bestArea - 1 || (Math.abs(area - bestArea) <= 1 && dist < bestDist)))
+        ) {
           best = w;
+          bestTier = tier;
           bestArea = area;
           bestDist = dist;
         }
@@ -897,7 +941,7 @@ export function createScan({
       if (!enabled()) return;
       const first = at && hit(at);
       const scan = state().info.scanned_pages.includes(page) &&
-        (!first || !!first.layer_rect || (first.text === null && !first.native));
+        (!first || !!first.layer_rect || String(first.line || "").startsWith("ocr-") || (first.text === null && !first.native));
       const lastWord = end && hit(end);
       if (!scan && first && end && (lastWord ? lastWord.line !== first.line :
           end[1] < first.rect[1] || end[1] > first.rect[3])) scope = "paragraph";
@@ -1081,7 +1125,12 @@ export function createScan({
       last = point(e);
       if (start && e.buttons && Math.hypot(last[0] - start[0], last[1] - start[1]) > 2) dragging = true;
       if (key !== revision() || !wordsLoaded) {
-        targets({ prefetch: true }).then(() => { if (last) highlight(last); }).catch(e => status(e.message, true));
+        const rev = revision();
+        targets({ prefetch: true })
+          .then(() => { if (last && rev === revision()) highlight(last); })
+          .catch(err => {
+            if (rev === revision() && err?.code !== "edit_stale") status(err.message, true);
+          });
       } else highlight(last);
     });
     sheet.addEventListener("pointerleave", () => { last = null; hover.hidden = true; });

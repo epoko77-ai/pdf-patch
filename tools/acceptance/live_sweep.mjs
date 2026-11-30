@@ -21,6 +21,7 @@ const probe = String.raw`
 import json, math, sys
 from pathlib import Path
 from statistics import median
+import cv2
 import numpy as np
 import pymupdf as pdf
 from pdf_patch import fields, inspector, ocr, reflow, ui
@@ -56,19 +57,70 @@ def blank_site(pg, image, words, classify):
     occupied = [pdf.Rect(w[:4]) * pg.rotation_matrix for w in words]
     occupied += [pdf.Rect(f.rect) * pg.rotation_matrix
                  for f in fields.detect_fields(pg.parent, pg.number, signatures=True)]
-    patches = []
+    patches, toned, dark = [], [], []
     for y in np.linspace(12, pg.rect.height-12, 31):
         for x in np.linspace(5, pg.rect.width-70, 21):
             box = pdf.Rect(x-1, y-11, x+68, y+11)
             if box not in pg.rect or any(box.intersects(r) for r in occupied):
                 continue
             roi = image[box.irect.y0:box.irect.y1, box.irect.x0:box.irect.x1]
-            if roi.size and roi.mean() > 135 and np.percentile(roi, 1) > np.percentile(roi, 90)-32:
-                patches.append((float(roi.mean()-roi.std()), x, y, box))
-    for _, x, y, box in sorted(patches, key=lambda item: -item[0]):
-        route = classify(pdf.Rect(x-2, y-2, x+2, y+2))
-        if route.startswith("scan_"):
-            return site(pg, box, route, "blank paper", "", pdf.Point(x, y))
+            if roi.size:
+                mean, std = roi.mean(), roi.std()
+                p1, p90 = np.percentile(roi, [1, 90])
+                candidate = (float(mean-std), x, y, box)
+                if mean > 135 and p90-p1 < 32:
+                    patches.append(candidate)
+                elif mean > 0 and std < 10 and p90-p1 < 24:
+                    (toned if mean > 55 else dark).append(candidate)
+    for group, source in ((patches, "blank paper"), (toned, "toned blank paper"), (dark, "dark blank paper")):
+        for _, x, y, box in sorted(group, key=lambda item: -item[0]):
+            route = classify(pdf.Rect(x-2, y-2, x+2, y+2))
+            if route.startswith("scan_"):
+                return site(pg, box, route, source, "", pdf.Point(x, y))
+
+def crop_words(pg, at):
+    crop = pdf.Rect(at.x-100, at.y-65, at.x+100, at.y+65) & pg.rect
+    return ui._region_words(pg, crop)
+
+def layer_click(pg, word, layer, image):
+    # Overlapping hidden OCR boxes can put the center of one word on another.
+    # Keep the source word and its bounds. Click ink exclusive to that word.
+    box = pdf.Rect(word[:4]) * pg.rotation_matrix
+    at = center(box)
+    others = [pdf.Rect(w[:4]) * pg.rotation_matrix for w in layer if w is not word]
+    if not any(at in other for other in others):
+        return at
+    bounds = (box & pg.rect).irect
+    patch = image[bounds.y0:bounds.y1, bounds.x0:bounds.x1]
+    yy, xx = np.nonzero(patch < np.percentile(patch, 90) - 24)
+    x, y = xx + bounds.x0 + .5, yy + bounds.y0 + .5
+    safe = (x >= box.x0+1) & (x <= box.x1-1) & (y >= box.y0+1) & (y <= box.y1-1)
+    for other in others:
+        if box.intersects(other):
+            safe &= ~((x >= other.x0-1) & (x <= other.x1+1) & (y >= other.y0-1) & (y <= other.y1+1))
+    if safe.any():
+        x, y = x[safe], y[safe]
+        i = np.argmin((x-at.x)**2 + (y-at.y)**2)
+        return pdf.Point(x[i], y[i])
+    return at
+
+def regional_word(pg, runs):
+    # Both the rendered ink runs and _region_words use DISPLAY coordinates.
+    # A word elsewhere in the crop does not establish text at this click.
+    def word_sized(run):
+        box = pdf.Rect(run[:4])
+        return 4 <= box.height <= 36 and 8 <= box.width <= 150
+    for run in sorted(runs, key=lambda run: (not word_sized(run), run[1], run[0])):
+        r = pdf.Rect(run[:4])
+        at = center(r)
+        for word in crop_words(pg, at):
+            box = pdf.Rect(word["rect"])
+            w = (*(box * pg.derotation_matrix), word["text"], *run[5:])
+            # Single-line OCR can label the entire crop as a letter or rule.
+            # Require comparable ink geometry before using it as a source word.
+            if (at in box and usable(w, pg) and any(c.isalnum() for c in w[4])
+                    and box.height <= max(18, 2.5*r.height) and box.width <= max(24, 3*r.width)):
+                return w, at
 
 def blocks_for(pg, words, valid):
     # paragraph_targets joins producers that emit a new PDF block per baseline.
@@ -124,13 +176,16 @@ def page_plan(pg):
                                          spans=spans, plc=plc, bboxlog=log).route
     route = classify(pg.rect)
     scan = route.startswith("scan_") or is_scanned(pg)
+    image = paper(pg) if scan else None
     layer = pg.get_text("words")
     actions, notes = {}, []
     source = "offline OCR" if scan and not layer else "PDF words"
     words = layer
+    ocr_completed = False
     if scan and not layer:
         try:
             words = ocr.page_words(pg)
+            ocr_completed = ocr.available()
         except (OSError, RuntimeError, ValueError) as exc:
             notes.append("offline OCR: " + str(exc))
     valid = [w for w in words if usable(w, pg)]
@@ -142,16 +197,39 @@ def page_plan(pg):
         valid = [w for w in valid if any(center(r) in pdf.Rect(w[:4]) for r in mapped)]
         isolated = [w for w in valid if not any(p in pdf.Rect(w[:4]) for p in unidentified)]
         valid = isolated or valid
-    if scan and not valid:
-        # Page OCR can miss a cover or faint type. Click a real ink run so the
-        # UI's crop OCR gets a chance, and derive the mutation from its prefill.
-        ink = [(*list(pdf.Rect(w[:4]) * pg.derotation_matrix), "", *w[5:]) for w in ui._ink_words(pg)
-               if 4 <= pdf.Rect(w[:4]).height <= 36 and 8 <= pdf.Rect(w[:4]).width <= 150]
-        if ink:
-            valid, source = ink, "regional OCR in UI"
+    scan_textless = False
+    regional_at = None
+    if scan and not valid and (ocr_completed or layer and ocr.available()):
+        runs = ui._ink_words(pg)
+        regional = regional_word(pg, runs)
+        if regional:
+            word, regional_at = regional
+            valid, source = [word], "regional OCR in UI"
+        else:
+            # Missing recognition alone is ambiguous. Require no candidate ink
+            # or a quiet interior with only edge/binding noise.
+            interior = pg.rect + (pg.rect.width*.05, pg.rect.height*.05,
+                                  -pg.rect.width*.05, -pg.rect.height*.05)
+            crop = interior.irect
+            middle = image[crop.y0:crop.y1, crop.x0:crop.x1]
+            uniform = middle.size and np.ptp(cv2.medianBlur(middle, 5)) <= 36
+            edge_noise = uniform and not any(center(pdf.Rect(w[:4])) in interior and
+                        min(pdf.Rect(w[:4]).width, pdf.Rect(w[:4]).height) >= 4 for w in runs)
+            scan_textless = ocr_completed and not layer and not spans and (not runs or bool(edge_noise))
+            notes.append(f"No word at {len(runs)} regional ink candidates")
     valid.sort(key=lambda w: (not any(c.isalnum() for c in w[4]), not w[4].isalnum(),
                               min(pdf.Rect(w[:4]).width, pdf.Rect(w[:4]).height) < 2,
                               abs(len(w[4])-5), w[1], w[0]))
+    if valid and source == "offline OCR":
+        # Page OCR can turn stacked, rotated serial numbers into horizontal
+        # Latin words. Prefer a corroborated source token when that happens.
+        first = pdf.Rect(valid[0][:4]) * pg.rotation_matrix
+        if first.height > 1.5 * first.width and valid[0][4].isascii():
+            for i, w in enumerate(valid[:12]):
+                at = center(pdf.Rect(w[:4]) * pg.rotation_matrix)
+                if any(at in pdf.Rect(r["rect"]) and r["text"] == w[4] for r in crop_words(pg, at)):
+                    valid.insert(0, valid.pop(i))
+                    break
     blocks = []
     if route == inspector.NATIVE_TEXT:
         try:
@@ -181,7 +259,8 @@ def page_plan(pg):
         w = valid[0]
         r = pdf.Rect(w[:4]) * pg.rotation_matrix
         word_route = classify(r)
-        actions["single"] = site(pg, r, word_route, source, w[4])
+        at = layer_click(pg, w, layer, image) if scan and source == "PDF words" else regional_at
+        actions["single"] = site(pg, r, word_route, source, w[4], at)
         # A native word may reflow in its original paragraph. A longer scan
         # word may occupy the following word-width on the same baseline.
         if word_route == inspector.NATIVE_TEXT:
@@ -191,18 +270,27 @@ def page_plan(pg):
             outer = pdf.Rect(r)
         if word_route == inspector.NATIVE_TEXT:
             outer |= pdf.Rect(r.x0, r.y0, min(pg.rect.x1, r.x1+r.width), r.y1)
-        actions["long"] = site(pg, r, word_route, source, w[4], allowed=outer & pg.rect)
+        actions["long"] = site(pg, r, word_route, source, w[4], at, outer & pg.rect)
+    no_blank = False
     if scan:
         try:
-            blank = blank_site(pg, paper(pg), words, classify)
+            blank = blank_site(pg, image, words, classify)
             if blank:
                 actions["blank"] = blank
+            elif scan_textless and image.shape[0] >= 22 and image.shape[1] >= 69:
+                # A grid miss alone cannot certify N/A. Check for full black
+                # or strong texture in every possible writing window.
+                means = cv2.boxFilter(image, cv2.CV_32F, (69, 22), anchor=(0, 0))
+                squares = cv2.sqrBoxFilter(image, cv2.CV_32F, (69, 22), anchor=(0, 0))
+                variance = (squares - means**2)[:image.shape[0]-21, :image.shape[1]-68]
+                no_blank = not image.any() or bool(variance.min() > 64**2)
         except Exception as exc:
             notes.append("blank planner: " + str(exc))
     if not valid:
         notes.append("no usable " + source + " on page " + str(pg.number+1))
-    return dict(page=pg.number+1, route=route, scan=scan, actions=actions, notes=notes,
-                no_text=not layer and not spans and not scan and all(op in ("fill-path", "stroke-path") for op, _ in log)
+    return dict(page=pg.number+1, route=route, scan=scan, actions=actions, notes=notes, no_blank=no_blank,
+                no_text=(scan_textless or (not layer and not spans and not scan
+                         and all(op in ("fill-path", "stroke-path") for op, _ in log)))
                         and not list(pg.annots() or ()) and not list(pg.widgets() or ()))
 
 def plan(src):
@@ -231,15 +319,21 @@ def plan(src):
         if candidates:
             if variant == "paragraph":
                 candidates.sort(key=lambda target: target["source_rows"] == 1)
+            elif variant in ("single", "long"):
+                candidates.sort(key=lambda target: target["source"] == "regional OCR in UI")
+            elif variant == "blank":
+                shades = ["blank paper", "toned blank paper", "dark blank paper"]
+                candidates.sort(key=lambda target: shades.index(target["source"]))
             target = candidates[0]
             value = None if target["source"] == "regional OCR in UI" else replacement(target["old"], variant)
             actions.append(dict(action=variant, value=value, **target))
         else:
             applicable = next((p for p in pages if variant == "blank" and p["scan"] or
                                variant == "paragraph" and p["route"] == inspector.NATIVE_TEXT), pages[0])
-            if all(p.get("no_text") for p in pages):
+            if all(p.get("no_text") and (variant != "blank" or not p["scan"] or p["no_blank"]) for p in pages):
                 actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
-                                    notApplicable="Source pages contain no text or scan and at most vector paths"))
+                                    notApplicable=("No blank writing site on the textless source pages" if variant == "blank"
+                                                   else "No editable text on the first two source pages")))
                 continue
             actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
                                 unavailable="No " + variant + " target on the first two pages"))
@@ -457,7 +551,11 @@ function screen({ stage, number, filename }) {
     .some(k => dict[k] && dict[k].split(/\{\w+\}/u).every(part => message.includes(part))));
   const unrelated = locales.some(dict => dict['ui.ocrFailed'] && message.includes(dict['ui.ocrFailed']));
   const meter = el('load-progress');
+  const inline = img?.parentNode.querySelector('.printed-ocr-progress');
+  const bar = inline?.querySelector('progress');
   return { ready, message: unrelated ? '' : message, recognized, undo: !el('undo')?.disabled,
+    responseMs: performance.getEntriesByName('sweep-click-response')[0]?.duration,
+    inlineProgress: shown(inline) ? [bar?.value, bar?.max, inline.textContent.trim()].join('/') : '',
     progress: shown(meter) ? [meter.value, meter.max, el('load-caption')?.dataset.i18n].join('/') : '',
     editorKind: input?.tagName, value: input?.value, label: input?.getAttribute('aria-label'),
     field: shown(el('entry')), checkDisabled: shown(check) && check.disabled,
@@ -486,12 +584,19 @@ async function responsive(page, work) {
 // The clock runs in Node so a frozen Chromium main thread cannot stop it. Only
 // measured loader progress can extend the upload wait on large real documents.
 async function waitUI(page, stage, target, filename, download, previousMessage = '') {
-  let lastProgress, until = performance.now() + stall;
+  const start = performance.now();
+  let lastProgress, until = start + stall;
+  let firstResponse = stage === 'prefill' ? start + 1000 : Infinity;
   while (true) {
-    const remaining = until - performance.now();
-    const timeout = 'no UI response/progress for 15 s (' + stage + ')';
+    const remaining = Math.min(firstResponse, until) - performance.now();
+    const timeout = firstResponse < until ? 'no visible editor or progress within 1 s of click' :
+      'no UI response/progress for 15 s (' + stage + ')';
     if (remaining <= 0) throw Error(timeout);
     const result = await bounded(page.evaluate(screen, { stage, number: target.page, filename }), remaining, timeout);
+    if (stage === 'prefill' && result.responseMs !== undefined) {
+      assert.ok(result.responseMs <= 1000, 'first visible response took ' + Math.round(result.responseMs) + ' ms');
+      firstResponse = Infinity;
+    }
     if (download?.file) return { file: download.file };
     if (result.message !== previousMessage) previousMessage = '';
     if (result.message && result.message !== previousMessage &&
@@ -501,11 +606,11 @@ async function waitUI(page, stage, target, filename, download, previousMessage =
       throw Error(result.message);
     }
     if (stage === 'prefill' && (result.field || result.wrongPage)) throw Error('click opened another editor');
-    const awaitingOCR = stage === 'prefill' && target.source === 'regional OCR in UI' && !result.value;
     const awaitingBlock = stage === 'prefill' && target.action === 'paragraph' && result.editorKind !== 'TEXTAREA';
-    if (result.ready && !awaitingOCR && !awaitingBlock && !(stage === 'download' && download?.confirmed)) return result;
-    if (stage === 'open' && result.progress && result.progress !== lastProgress) {
-      lastProgress = result.progress;
+    if (result.ready && firstResponse === Infinity && !awaitingBlock && !(stage === 'download' && download?.confirmed)) return result;
+    const progress = stage === 'open' ? result.progress : stage === 'prefill' ? (result.inlineProgress || result.progress) : '';
+    if (progress && progress !== lastProgress) {
+      lastProgress = progress;
       until = performance.now() + stall;
     }
     await delay(80);
@@ -529,7 +634,10 @@ async function trial(page, url, src, target, dest, row) {
   const [x, y] = target.at.map((pt, i) => pt * [b.width, b.height][i] / target.size[i]);
   if (target.route.startsWith('scan_') && target.action !== 'blank') {
     await sheet.hover({ position: { x, y } });
-    const hit = await sheet.locator('.word-hover').evaluate((el, size) => {
+    const hover = sheet.locator('.word-hover');
+    try { await hover.waitFor({ state: 'visible', timeout: 4000 }); }
+    catch (error) { if (error.name !== 'TimeoutError') throw error; }
+    const hit = await hover.evaluate((el, size) => {
       if (el.hidden) return null;
       const h = el.getBoundingClientRect(), p = el.parentNode.getBoundingClientRect();
       return [(h.left-p.left)*size[0]/p.width, (h.top-p.top)*size[1]/p.height,
@@ -540,12 +648,30 @@ async function trial(page, url, src, target, dest, row) {
         Math.max(0, Math.min(r,hit[2])-Math.max(l,hit[0])) * Math.max(0, Math.min(bt,hit[3])-Math.max(t,hit[1]))
           >= .5 * Math.max((r-l)*(bt-t), (hit[2]-hit[0])*(hit[3]-hit[1]))) row.hover = target.hover = hit;
   }
+  // Observe the paint following the actual paper gesture, including any time
+  // spent in the click handler before Playwright's click promise returns.
+  await sheet.evaluate(el => window.addEventListener('click', function observe(e) {
+    if (!e.isTrusted || !el.contains(e.target)) return;
+    window.removeEventListener('click', observe, true);
+    const start = e.timeStamp;
+    function painted() {
+      const visible = Array.from(el.querySelectorAll('.printed-entry, .paper-pending, #entry')).some(node => {
+        const b = node.getBoundingClientRect();
+        return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+          b.width > 0 && b.height > 0 && b.right > 0 && b.left < innerWidth && b.bottom > 0 && b.top < innerHeight;
+      });
+      if (visible) performance.measure('sweep-click-response', { start, end: performance.now() });
+      else if (performance.now()-start < 1000) requestAnimationFrame(painted);
+    }
+    requestAnimationFrame(painted);
+  }, true));
   await sheet.click({ position: { x, y }, clickCount: target.action === 'paragraph' ? 3 : 1 });
   const seen = await waitUI(page, 'prefill', target, filename);
+  row.responseMs = Math.round(seen.responseMs);
   const input = sheet.locator('.printed-entry');
   row.prefill = seen.value;
   assert.equal(seen.editorKind, target.action === 'paragraph' ? 'TEXTAREA' : 'INPUT', 'wrong editor scope');
-  const blank = /빈 곳에 입력|^Type here$/i.test(seen.label || '');
+  const blank = ['빈 곳에 입력', '새 글 입력', 'Type here', 'Add text'].includes(seen.label);
   assert.equal(blank, target.action === 'blank', 'blank/printed hit-test mismatch');
   if (blank) {
     // Blank inputs are sized to the neighbouring print. Measure the offered

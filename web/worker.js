@@ -115,17 +115,33 @@ let running = false;
 let activeRequest;
 let activeIsBackground = false;
 let docEpoch = 0;
+let editEpoch = 0;
 self.report_pdf_progress = (done, total) => {
   self.postMessage({ id: activeRequest, analysis: { done, total } });
 };
 self.ocr_should_preempt = () => activeIsBackground && highQueue.length > 0;
 
-function isBackgroundRequest(data) {
+function isWordsPrefetch(data) {
   if (data.op !== 'request' || typeof data.path !== 'string') return false;
   const [route, query = ''] = data.path.split('?');
+  return route === '/api/words' && /(?:^|&)prefetch=1(?:&|$)/.test(query);
+}
+
+function isBackgroundRequest(data) {
+  if (data.op !== 'request' || typeof data.path !== 'string') return false;
+  const route = data.path.split('?')[0];
   if (route === '/api/ocr' || route.startsWith('/api/thumb/')) return true;
-  if (route === '/api/words' && /(?:^|&)prefetch=1(?:&|$)/.test(query)) return true;
-  return false;
+  return isWordsPrefetch(data);
+}
+
+function isMutatingRequest(data) {
+  if (data.op !== 'request' || data.method !== 'POST' || typeof data.path !== 'string') return false;
+  const route = data.path.split('?')[0];
+  return [
+    '/api/edit-text', '/api/blank', '/api/value', '/api/style', '/api/stamp',
+    '/api/free', '/api/resize', '/api/delete', '/api/undo', '/api/redo',
+    '/api/recipe', '/api/profile/apply', '/api/resume',
+  ].includes(route);
 }
 
 function isDocumentSwitch(data) {
@@ -139,9 +155,23 @@ function replyStale(stale) {
   self.postMessage({ id: stale.id, status: 409, headers: { 'Content-Type': 'application/json' }, bytes }, [bytes]);
 }
 
+function replyStalePrefetch(stale) {
+  const bytes = new TextEncoder().encode(JSON.stringify({ words: [], stale: true })).buffer;
+  self.postMessage({ id: stale.id, status: 200, headers: { 'Content-Type': 'application/json' }, bytes }, [bytes]);
+}
+
 function dropStaleBackground() {
   while (lowQueue.length) {
     replyStale(lowQueue.shift());
+  }
+}
+
+function dropStalePrefetch() {
+  for (let i = lowQueue.length - 1; i >= 0; i--) {
+    if (isWordsPrefetch(lowQueue[i])) {
+      const [stale] = lowQueue.splice(i, 1);
+      replyStalePrefetch(stale);
+    }
   }
 }
 
@@ -153,17 +183,24 @@ async function pumpQueue() {
       const fromHigh = highQueue.length > 0;
       const data = fromHigh ? highQueue.shift() : lowQueue.shift();
       const startEpoch = docEpoch;
+      const startEditEpoch = editEpoch;
       activeRequest = data.id;
       activeIsBackground = !fromHigh;
       try {
         const result = await handle(data);
+        if (fromHigh && isMutatingRequest(data) && result.status >= 200 && result.status < 300) {
+          editEpoch++;
+          dropStalePrefetch();
+        }
         self.postMessage({ id: data.id, ...result }, result.bytes ? [result.bytes] : []);
       } catch (e) {
         if (!fromHigh && /OCRPreempted/i.test(String(e?.message ?? e))) {
           // An interactive request arrived during background page OCR: pause this
-          // background job immediately (or drop it if a new document was opened).
+          // background job immediately (or drop it if a new document or edit superseded it).
           if (startEpoch !== docEpoch) {
             replyStale(data);
+          } else if (isWordsPrefetch(data) && startEditEpoch !== editEpoch) {
+            replyStalePrefetch(data);
           } else {
             lowQueue.unshift(data);
           }
@@ -214,6 +251,7 @@ self.onmessage = ({ data }) => {
   }
   if (isDocumentSwitch(data)) {
     docEpoch++;
+    editEpoch = 0;
     dropStaleBackground();
   }
   if (isBackgroundRequest(data)) lowQueue.push(data);

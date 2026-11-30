@@ -133,10 +133,10 @@ def test_sample_language_download_and_receipt(tmp_path):
 
 
 def test_browser_release_updates():
-    """Exercise the browser shell and worker messages without a server."""
+    """Exercise the browser shell, paper editor, and worker messages without a server."""
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is required for the service-worker lifecycle test")
     tests = Path(__file__).resolve().parent
     subprocess.run([node, "--experimental-vm-modules", "--test", str(tests.parent / "tools/acceptance/updates.test.mjs"),
-                    str(tests / "scan_transport.test.mjs")], check=True, timeout=30)
+                    str(tests / "scan_transport.test.mjs"), str(tests / "page_click.test.mjs")], check=True, timeout=30)

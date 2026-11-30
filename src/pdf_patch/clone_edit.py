@@ -3068,6 +3068,7 @@ def _clusters_are_only_speckles(page: pymupdf.Page, plan: Any) -> bool:
 def edit_printed_document(
     doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
     ocr: bool = True, font_class: str | None = None, layer_rect=None, reflow: bool = False,
+    enforce_room: bool | None = None,
 ) -> dict[str, Any]:
     """Edit the scan pixels and synchronize the selected hidden run in the current document."""
     r = pymupdf.Rect(rect)
@@ -3170,6 +3171,7 @@ def edit_printed_document(
             report = _edit_printed_doc(
                 doc, page, r, new_text, align=align, use_ocr=ocr,
                 font_class=font_class, layer_rect=layer_rect,
+                enforce_room=bool(enforce_room),
                 allow_blank_wrap=True,
             )
     finally:

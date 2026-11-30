@@ -1,7 +1,7 @@
 const { createBatch } = await import("./batch.js");
-const { createPrinted } = await import("./printed.js");
+const { createPageEditor } = await import("./printed.js");
 const { createReview } = await import("./review.js");
-const { createScan } = await import("./scan.js");
+const scanModule = await import("./scan.js");
 const token = new URLSearchParams(location.search).get("t") || "";
 const encToken = encodeURIComponent(token);
 const JSON_HEADERS = { "X-Token": token, "Content-Type": "application/json" };
@@ -89,6 +89,7 @@ let draftRevision = 0,
   previewRendering = false;
 let busy = false;
 let pendingEnter = null;
+let pendingPaperClick = null;
 let selection = null;
 let currentPage = 1;
 let pageObserver = null;
@@ -98,7 +99,7 @@ let dragDepth = 0;
 const $ = (id) => document.getElementById(id);
 
 const printedOpts = {
-  state: () => ({ info, mode }), post, t, action, commitEditor, status: setStatus,
+  state: () => ({ info, mode, busy }), post, t, action, commitEditor, status: setStatus,
   openField: button => {
     const field = info.fields.find(f => f.id === button.closest(".f").dataset.id);
     if (field && !locked(field)) openEditor(field, button);
@@ -109,8 +110,8 @@ const printedOpts = {
     refreshImages(page);
   },
 };
-const scan = createScan({ ...printedOpts, lang: () => lang, transport: () => window.pdfPatchTransport });
-const printed = scan.wrap(createPrinted(printedOpts));
+const printed = createPageEditor({ ...printedOpts, lang: () => lang, transport: () => window.pdfPatchTransport }, scanModule);
+const scan = printed.scan;
 
 function setStatus(text, isError = false) {
   const el = $("status");
@@ -575,12 +576,13 @@ function post(path, body = {}) {
   return api("/api/" + path, { ...body, doc_id: info?.doc_id, version: info?.version });
 }
 
-async function action(work, deferEnter = false) {
+async function action(work, deferEnter = false, deferClick = false) {
   if (busy || uploading) {
     if (deferEnter) {
       setStatus(t("ui.waitingEdit"));
       if (busy && !uploading) pendingEnter = work;
     }
+    if (deferClick && busy && !uploading) pendingPaperClick = work;
     return;
   }
   busy = true;
@@ -590,9 +592,10 @@ async function action(work, deferEnter = false) {
     setStatus(t("ui.error", { message: e.message }), true);
   } finally {
     busy = false;
-    const next = pendingEnter;
-    pendingEnter = null;
+    const next = pendingEnter, click = pendingPaperClick;
+    pendingEnter = pendingPaperClick = null;
     if (next) await action(next);
+    if (click) await action(click);
   }
 }
 
