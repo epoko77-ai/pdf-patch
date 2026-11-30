@@ -35,7 +35,14 @@ async function boot({ buffers, wheel, id }) {
   py.FS.mkdir('/app');
   py.unpackArchive(new Uint8Array(buffers['python.zip']), 'zip', { extractDir: '/app' });
   assets.clear();
-  let engine;
+  let engine, ocrSubscribed = false, ocrWanted = false, ocrActiveCalls = 0;
+  function emitOcrProgress(info) {
+    if (!ocrSubscribed && ocrActiveCalls === 0) return;
+    self.postMessage({ ocr: 'progress', progress: info });
+  }
+  self.report_ocr_progress = (stage, done = 0, total = 0) => {
+    emitOcrProgress({ stage: String(stage || 'reading'), done: Number(done) || 0, total: Number(total) || 0 });
+  };
   async function startOCR() {
     const { port1, port2 } = new MessageChannel();
     const ready = new Promise((resolve, reject) => {
@@ -44,21 +51,48 @@ async function boot({ buffers, wheel, id }) {
     self.postMessage({ ocr: 'assets', port: port2 }, [port2]);
     let models;
     try { models = await ready; } finally { port1.close(); }
+    if (!ocrWanted && ocrActiveCalls === 0) {
+      throw Object.assign(Error('OCR preload canceled'), { canceled: true });
+    }
     const ort = await import(assetURL('runtime/ort.wasm.min.mjs'));
     const { createOCR } = await import(assetURL('ocr.mjs'));
     const result = await createOCR(ort, runtime, ...['runtime/ort-wasm-simd-threaded.wasm',
       'models/PP-OCRv6_det_small.onnx', 'models/korean_PP-OCRv5_rec_mobile.onnx']
-      .map(name => new Uint8Array(models[name])));
+      .map(name => new Uint8Array(models[name])), emitOcrProgress);
+    if (!ocrWanted && ocrActiveCalls === 0) {
+      await result.dispose?.();
+      throw Object.assign(Error('OCR preload canceled'), { canceled: true });
+    }
     self.postMessage({ ocr: 'ready' });
     return result;
   }
-  self.run_ocr_model = async (name, array, withScores = false) => {
+  function ensureOCR() {
     if (!engine) engine = startOCR().catch(e => {
       engine = undefined;
-      self.postMessage({ ocr: 'error' });
+      if (!e?.canceled) self.postMessage({ ocr: 'error' });
       throw e;
     });
-    return (await engine).run(name, array, withScores);
+    return engine;
+  }
+  self._preloadOCR = () => {
+    ocrSubscribed = true;
+    ocrWanted = true;
+    return ensureOCR().then(() => ({ ready: true }), e => {
+      if (e?.canceled) return { canceled: true };
+      throw e;
+    });
+  };
+  self._cancelOCRPreload = () => {
+    ocrWanted = false;
+  };
+  self.run_ocr_model = async (name, array, withScores = false, withSpans = false) => {
+    ocrSubscribed = true;
+    ocrActiveCalls++;
+    try {
+      return await (await ensureOCR()).run(name, array, withScores, withSpans);
+    } finally {
+      ocrActiveCalls--;
+    }
   };
   dispatch = py.runPython("import sys; sys.path.insert(0, '/app'); import editor; editor.request");
   sealNetwork();
@@ -75,32 +109,112 @@ async function handle(message) {
   return { status, headers, bytes: body.buffer };
 }
 
-let queue = Promise.resolve();
+const highQueue = [];
+const lowQueue = [];
+let running = false;
 let activeRequest;
+let activeIsBackground = false;
+let docEpoch = 0;
 self.report_pdf_progress = (done, total) => {
   self.postMessage({ id: activeRequest, analysis: { done, total } });
 };
-self.onmessage = ({ data }) => {
-  queue = queue.then(async () => {
-    activeRequest = data.id;
-    try {
-      const result = await handle(data);
-      self.postMessage({ id: data.id, ...result }, result.bytes ? [result.bytes] : []);
-    } catch (e) {
-      if (data.op === 'request' && ['/api/edit-text', '/api/words', '/api/read-region'].includes(data.path.split('?')[0])) {
-        // Native/WASM failures can escape Python's handler entirely. Preserve the
-        // HTTP contract so the open input can display the failure in its language.
-        const memory = /out of memory|allocation|memory access/i.test(String(e.message ?? e));
-        const message_ko = memory ? '페이지를 처리할 메모리가 부족합니다.' : '편집 요청을 처리하지 못했습니다.';
-        const message_en = memory ? 'Insufficient memory to process the page.' : 'The edit request failed.';
-        const korean = !String(data.headers?.['accept-language'] ?? data.headers?.['Accept-Language'] ?? 'ko').startsWith('en');
-        const suggestion = korean ? 'PDF를 다시 열거나 데스크톱 버전을 사용하세요.' : 'Reopen the PDF or use the desktop edition.';
-        const bytes = new TextEncoder().encode(JSON.stringify({ code: memory ? 'edit_memory' : 'edit_failed',
-          message_ko, message_en, suggestion, error: (korean ? message_ko : message_en) + ' ' + suggestion })).buffer;
-        self.postMessage({ id: data.id, status: 500, headers: { 'Content-Type': 'application/json' }, bytes }, [bytes]);
-      } else {
-        self.postMessage({ id: data.id, error: String(e.message ?? e) });
+self.ocr_should_preempt = () => activeIsBackground && highQueue.length > 0;
+
+function isBackgroundRequest(data) {
+  if (data.op !== 'request' || typeof data.path !== 'string') return false;
+  const route = data.path.split('?')[0];
+  return route === '/api/ocr' || route.startsWith('/api/thumb/');
+}
+
+function isDocumentSwitch(data) {
+  if (data.op !== 'request' || typeof data.path !== 'string') return false;
+  const route = data.path.split('?')[0];
+  return route === '/api/upload' || route === '/api/sample';
+}
+
+function replyStale(stale) {
+  const bytes = new TextEncoder().encode(JSON.stringify({ error: 'Document changed', code: 'edit_stale' })).buffer;
+  self.postMessage({ id: stale.id, status: 409, headers: { 'Content-Type': 'application/json' }, bytes }, [bytes]);
+}
+
+function dropStaleBackground() {
+  while (lowQueue.length) {
+    replyStale(lowQueue.shift());
+  }
+}
+
+async function pumpQueue() {
+  if (running) return;
+  running = true;
+  try {
+    while (highQueue.length || lowQueue.length) {
+      const fromHigh = highQueue.length > 0;
+      const data = fromHigh ? highQueue.shift() : lowQueue.shift();
+      const startEpoch = docEpoch;
+      activeRequest = data.id;
+      activeIsBackground = !fromHigh;
+      try {
+        const result = await handle(data);
+        self.postMessage({ id: data.id, ...result }, result.bytes ? [result.bytes] : []);
+      } catch (e) {
+        if (!fromHigh && /OCRPreempted/i.test(String(e?.message ?? e))) {
+          // An interactive request arrived during background page OCR: pause this
+          // background job immediately (or drop it if a new document was opened).
+          if (startEpoch !== docEpoch) {
+            replyStale(data);
+          } else {
+            lowQueue.unshift(data);
+          }
+          continue;
+        }
+        if (data.op === 'request' && ['/api/edit-text', '/api/words', '/api/read-region'].includes(data.path.split('?')[0])) {
+          // Native/WASM failures can escape Python's handler entirely. Preserve the
+          // HTTP contract so the open input can display the failure in its language.
+          const memory = /out of memory|allocation|memory access/i.test(String(e.message ?? e));
+          const message_ko = memory ? '페이지를 처리할 메모리가 부족합니다.' : '편집 요청을 처리하지 못했습니다.';
+          const message_en = memory ? 'Insufficient memory to process the page.' : 'The edit request failed.';
+          const korean = !String(data.headers?.['accept-language'] ?? data.headers?.['Accept-Language'] ?? 'ko').startsWith('en');
+          const suggestion = korean ? 'PDF를 다시 열거나 데스크톱 버전을 사용하세요.' : 'Reopen the PDF or use the desktop edition.';
+          const bytes = new TextEncoder().encode(JSON.stringify({ code: memory ? 'edit_memory' : 'edit_failed',
+            message_ko, message_en, suggestion, error: (korean ? message_ko : message_en) + ' ' + suggestion })).buffer;
+          self.postMessage({ id: data.id, status: 500, headers: { 'Content-Type': 'application/json' }, bytes }, [bytes]);
+        } else {
+          self.postMessage({ id: data.id, error: String(e.message ?? e) });
+        }
+      } finally {
+        activeIsBackground = false;
       }
     }
-  });
+  } finally {
+    activeIsBackground = false;
+    running = false;
+  }
+}
+
+self.onmessage = ({ data }) => {
+  // Background OCR preload and cancellation run outside the serialized Python queue
+  // so interactive clicks, previews, and downloads are never blocked.
+  if (data.op === 'ocr-preload') {
+    if (!self._preloadOCR) {
+      self.postMessage({ id: data.id, error: 'Worker not started' });
+      return;
+    }
+    self._preloadOCR().then(
+      res => self.postMessage({ id: data.id, ...res }),
+      e => self.postMessage({ id: data.id, error: String(e.message ?? e) }),
+    );
+    return;
+  }
+  if (data.op === 'ocr-cancel') {
+    self._cancelOCRPreload?.();
+    if (data.id !== undefined) self.postMessage({ id: data.id, canceled: true });
+    return;
+  }
+  if (isDocumentSwitch(data)) {
+    docEpoch++;
+    dropStaleBackground();
+  }
+  if (isBackgroundRequest(data)) lowQueue.push(data);
+  else highQueue.push(data);
+  pumpQueue();
 };

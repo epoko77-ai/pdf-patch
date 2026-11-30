@@ -1,4 +1,4 @@
-# 모든 PDF, 필요한 칸만 채우고 고친다.
+# 어떤 PDF든, 쉽게 고친다.
 
 [English](README.en.md) · [사용자 가이드](docs/USER-GUIDE.md)
 

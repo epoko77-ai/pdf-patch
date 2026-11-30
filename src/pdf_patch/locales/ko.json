@@ -363,7 +363,7 @@
   "ui.resize": "선택한 칸 위치·크기 수정",
   "ui.samePage": "이 칸과 같은 페이지 번호를 선택하세요.",
   "ui.sealPreview": "추출된 도장 미리보기",
-  "ui.hero": "모든 PDF,\n필요한 칸만 채우고 고친다.",
+  "ui.hero": "어떤 PDF든, 쉽게 고친다.",
   "ui.subtitle": "한글 문서와 행정 서식을 아는 PDF 도구.",
   "ui.sample": "샘플로 해보기",
   "ui.scanSample": "스캔 샘플 열기",
@@ -874,5 +874,6 @@
   "ui.coach": "글자를 누르면 고치고, 빈칸을 누르면 채웁니다",
   "ui.gotIt": "알겠어요",
   "ui.dropPdf": "또는 PDF를 여기에 놓으세요",
-  "ui.saveShort": "저장"
+  "ui.saveShort": "저장",
+  "ui.heroSub": "글자를 누르면 고치고, 빈칸을 누르면 채웁니다. 스캔본도 됩니다."
 }

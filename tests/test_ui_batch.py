@@ -289,6 +289,7 @@ function call(message) {
   return new Promise((resolve, reject) => {
     ctx.postMessage = data => {
       assert.equal(data.id, id);
+      if (data.startup || data.analysis) return;
       if (data.error) reject(Error(data.error)); else resolve(data);
     };
     ctx.onmessage({ data: { id, ...message } });

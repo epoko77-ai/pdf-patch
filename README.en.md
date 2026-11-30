@@ -1,4 +1,4 @@
-# Any PDF. Fill and fix only what matters.
+# Any PDF, fixed easily.
 
 [한국어](README.md) · [English user guide](docs/USER-GUIDE.en.md)
 

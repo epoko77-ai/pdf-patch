@@ -1,0 +1,917 @@
+// Scan/image-only PDF inline editor, hit-testing, regional OCR bounding,
+// live progress display, and background cancellable OCR preloading.
+// Zero external imports so it works standalone in both desktop and browser builds.
+
+const DEFAULT_LINE_HEIGHT = 13;
+const MIN_LINE_HEIGHT = 8;
+const MAX_LINE_HEIGHT = 28;
+const BLANK_WIDTH_PT = 220;
+const INK_CHECK_RADIUS_PT = 6;
+const MISS_CHECK_RADIUS_PT = 2;
+const MIN_READ_HALF_W = 100;
+const MIN_READ_HALF_H = 65;
+const SLAB_READ_HALF_H = 55;
+const MAX_SINGLE_READ_W = 200;
+const MAX_SINGLE_READ_H = 130;
+const MAX_MULTI_READ_W = 420;
+const MAX_MULTI_READ_H = 180;
+const FALLBACK_SAFE_HALF_W = 18;
+const FALLBACK_SAFE_HALF_H = 10;
+const STALL_TIMEOUT_MS = 8000;
+const MAX_OCR_WAIT_MS = 60000;
+
+export function bounds(rects) {
+  return [
+    Math.min(...rects.map(r => r[0])),
+    Math.min(...rects.map(r => r[1])),
+    Math.max(...rects.map(r => r[2])),
+    Math.max(...rects.map(r => r[3])),
+  ];
+}
+
+export function rectDistance([x0, y0, x1, y1], [px, py]) {
+  return Math.hypot(Math.max(x0 - px, px - x1, 0), Math.max(y0 - py, py - y1, 0));
+}
+
+export function clipRect([x0, y0, x1, y1], [w, h]) {
+  const cx0 = Math.max(0, Math.min(w, x0));
+  const cy0 = Math.max(0, Math.min(h, y0));
+  const cx1 = Math.max(0, Math.min(w, x1));
+  const cy1 = Math.max(0, Math.min(h, y1));
+  return [Math.min(cx0, cx1), Math.min(cy0, cy1), Math.max(cx0, cx1), Math.max(cy0, cy1)];
+}
+
+/**
+ * Size and position a blank-space inline editor from the clicked point and the
+ * nearest horizontal printed line's height, keeping vertical centering symmetric
+ * even near the top/bottom margins of a page.
+ */
+export function blankRect(at, words, size) {
+  const [pageW, pageH] = size;
+  const horizontal = [];
+  const plausible = [];
+  for (const w of words || []) {
+    if (!w?.rect || w.rect.length !== 4) continue;
+    const bw = w.rect[2] - w.rect[0];
+    const bh = w.rect[3] - w.rect[1];
+    if (bh >= 6 && bh <= 32) {
+      plausible.push(bh);
+      if (bw >= bh * 0.45) horizontal.push(w);
+    }
+  }
+  let lineH = DEFAULT_LINE_HEIGHT;
+  if (horizontal.length) {
+    let best = horizontal[0];
+    let bestD = rectDistance(best.rect, at);
+    for (let i = 1; i < horizontal.length; i++) {
+      const d = rectDistance(horizontal[i].rect, at);
+      if (d < bestD - 1e-6 || (Math.abs(d - bestD) <= 1e-6 &&
+          Math.abs((horizontal[i].rect[1] + horizontal[i].rect[3]) / 2 - at[1]) <
+          Math.abs((best.rect[1] + best.rect[3]) / 2 - at[1]))) {
+        best = horizontal[i];
+        bestD = d;
+      }
+    }
+    lineH = best.rect[3] - best.rect[1];
+  } else if (plausible.length) {
+    plausible.sort((a, b) => a - b);
+    lineH = plausible[Math.floor(plausible.length / 2)];
+  }
+  const h = Math.min(MAX_LINE_HEIGHT, Math.max(MIN_LINE_HEIGHT, lineH));
+  const availHalf = Math.max(0, Math.min(at[1], pageH - at[1]));
+  const halfH = Math.min(h * 0.65, availHalf);
+  let y0 = at[1] - halfH;
+  let y1 = at[1] + halfH;
+  if (y1 - y0 < MIN_LINE_HEIGHT) {
+    const clampedH = Math.min(MIN_LINE_HEIGHT, pageH);
+    y0 = Math.max(0, Math.min(pageH - clampedH, at[1] - clampedH / 2));
+    y1 = Math.min(pageH, y0 + clampedH);
+  }
+  const x0 = Math.max(0, Math.min(Math.max(0, pageW - 1), at[0]));
+  const x1 = Math.min(pageW, x0 + BLANK_WIDTH_PT);
+  return [x0, y0, Math.max(x0 + 1, x1), y1];
+}
+
+/**
+ * Override app.css's generic input minimum height/padding on blank editors so
+ * the rendered DOM box matches blankRect() without downward drift.
+ */
+export function styleBlankInput(input, rect, sheetHeight, pageHeight) {
+  const fontPx = (rect[3] - rect[1]) * sheetHeight / Math.max(1, pageHeight) * 0.85;
+  Object.assign(input.style, {
+    minHeight: "0",
+    minWidth: "0",
+    padding: "0 2px",
+    margin: "0",
+    boxSizing: "border-box",
+    lineHeight: "1",
+    fontSize: Math.max(10, fontPx) + "px",
+  });
+}
+
+/**
+ * Un-OCR'd ink bounding runs from _ink_words (or oversized stylized display OCR
+ * boxes) can span empty paper along a rule or margin. Verify local ink around
+ * the click point before treating the click as printed text.
+ */
+export function needsInkVerification(first, scan, end) {
+  if (!scan || !first || first.native || end) return false;
+  if (first.text === null) return true;
+  if (first.rect && first.rect.length === 4) {
+    const bw = first.rect[2] - first.rect[0];
+    const bh = first.rect[3] - first.rect[1];
+    if (bh > 36 || bw > 180) return true;
+  }
+  return false;
+}
+
+/**
+ * Compute a bounded regional OCR crop around `at`. Guarantees minimum local
+ * context for tiny single-glyph fragments (e.g. 'i' inside 'going') and
+ * vertical/multi-column merged slabs while capping the crop dimensions so warm
+ * regional OCR stays fast (< 2 s) and localized.
+ */
+export function cappedReadRect(at, rect, contextRects, size, { whole = false, end = null } = {}) {
+  const all = [rect, ...(contextRects || [])].filter(r => r && r.length === 4);
+  const union = bounds(all.length ? all : [[at[0] - 10, at[1] - 10, at[0] + 10, at[1] + 10]]);
+  if (whole || end) {
+    let x0 = union[0] - 6, y0 = union[1] - 4, x1 = union[2] + 6, y1 = union[3] + 4;
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    if (x1 - x0 > MAX_MULTI_READ_W) {
+      x0 = cx - MAX_MULTI_READ_W / 2;
+      x1 = cx + MAX_MULTI_READ_W / 2;
+    }
+    if (y1 - y0 > MAX_MULTI_READ_H) {
+      y0 = cy - MAX_MULTI_READ_H / 2;
+      y1 = cy + MAX_MULTI_READ_H / 2;
+    }
+    return clipRect([x0, y0, x1, y1], size);
+  }
+  const rw = rect[2] - rect[0];
+  const rh = rect[3] - rect[1];
+  const isMergedSlab = (rw > 160 && rh > 24) || rh > 2.2 * Math.max(1, rw);
+  const minHalfH = isMergedSlab ? SLAB_READ_HALF_H : MIN_READ_HALF_H;
+  const maxHalfW = MAX_SINGLE_READ_W / 2;
+  const maxHalfH = MAX_SINGLE_READ_H / 2;
+
+  // Keep single-word crops centered around `at` with enough horizontal and
+  // vertical context for both boxed stamps and tall vertical CJK columns,
+  // without letting wide neighbor runs drag the crop off-center.
+  const baseRect = (rw <= MAX_SINGLE_READ_W && rh <= MAX_SINGLE_READ_H) ? rect : [at[0], at[1], at[0], at[1]];
+  let x0 = Math.min(baseRect[0], at[0] - MIN_READ_HALF_W);
+  let x1 = Math.max(baseRect[2], at[0] + MIN_READ_HALF_W);
+  if (x1 - x0 > MAX_SINGLE_READ_W) {
+    x0 = Math.max(x0, at[0] - maxHalfW);
+    x1 = Math.min(x1, at[0] + maxHalfW);
+    if (x1 - x0 > MAX_SINGLE_READ_W) {
+      x0 = at[0] - maxHalfW;
+      x1 = at[0] + maxHalfW;
+    }
+  }
+
+  let y0 = Math.min(baseRect[1], at[1] - minHalfH);
+  let y1 = Math.max(baseRect[3], at[1] + minHalfH);
+  if (y1 - y0 > MAX_SINGLE_READ_H) {
+    y0 = Math.max(y0, at[1] - maxHalfH);
+    y1 = Math.min(y1, at[1] + maxHalfH);
+    if (y1 - y0 > MAX_SINGLE_READ_H) {
+      y0 = at[1] - maxHalfH;
+      y1 = at[1] + maxHalfH;
+    }
+  }
+  return clipRect([x0, y0, x1, y1], size);
+}
+
+/**
+ * Pick recognized word(s) matching the click target without snapping to a
+ * distant word or keeping an oversized merged ink slab.
+ */
+export function pickRecognizedWord(found, at, initialRect, { whole = false, end = null, size = null } = {}) {
+  const valid = (found || []).filter(w => w?.rect && w.rect.length === 4 && typeof w.text === "string" && w.text.length);
+  const clip = r => (size ? clipRect(r, size) : r);
+  const shrinkFallback = () => {
+    const iw = initialRect[2] - initialRect[0];
+    const ih = initialRect[3] - initialRect[1];
+    if (iw <= 150 && ih <= 60) return clip(initialRect);
+    const local = [
+      Math.max(initialRect[0], at[0] - FALLBACK_SAFE_HALF_W),
+      Math.max(initialRect[1], at[1] - FALLBACK_SAFE_HALF_H),
+      Math.min(initialRect[2], at[0] + FALLBACK_SAFE_HALF_W),
+      Math.min(initialRect[3], at[1] + FALLBACK_SAFE_HALF_H),
+    ];
+    if (local[2] - local[0] < 4 || local[3] - local[1] < 4) {
+      return clip([at[0] - FALLBACK_SAFE_HALF_W, at[1] - FALLBACK_SAFE_HALF_H,
+                   at[0] + FALLBACK_SAFE_HALF_W, at[1] + FALLBACK_SAFE_HALF_H]);
+    }
+    return clip(local);
+  };
+
+  if (whole || end) {
+    if (!valid.length) return { text: "", rect: shrinkFallback(), matched: false };
+    return {
+      text: valid.map(w => w.text).join(" "),
+      rect: clip(bounds(valid.map(w => w.rect))),
+      matched: true,
+    };
+  }
+
+  const candidates = [];
+  for (const w of valid) {
+    const [x0, y0, x1, y1] = w.rect;
+    const bw = Math.max(0, x1 - x0);
+    const bh = Math.max(0, y1 - y0);
+    const d = rectDistance(w.rect, at);
+    const tol = Math.max(4, 0.35 * Math.min(bw, bh));
+    if (d <= tol) {
+      candidates.push({ w, d, area: bw * bh, centerD: Math.hypot((x0 + x1) / 2 - at[0], (y0 + y1) / 2 - at[1]) });
+    }
+  }
+  if (!candidates.length) {
+    const iw = initialRect[2] - initialRect[0];
+    const ih = initialRect[3] - initialRect[1];
+    if (iw <= 150 && ih <= 60) {
+      for (const w of valid) {
+        const [x0, y0, x1, y1] = w.rect;
+        const bw = Math.max(0, x1 - x0);
+        const bh = Math.max(0, y1 - y0);
+        const cx = (x0 + x1) / 2;
+        const cy = (y0 + y1) / 2;
+        if (cx < initialRect[0] - 2 || cx > initialRect[2] + 2 || cy < initialRect[1] - 2 || cy > initialRect[3] + 2) {
+          continue;
+        }
+        const dx = Math.max(x0 - at[0], at[0] - x1, 0);
+        const dy = Math.max(y0 - at[1], at[1] - y1, 0);
+        if (dy <= Math.max(4, 0.25 * bh) && dx <= Math.max(12, 0.75 * bh)) {
+          candidates.push({ w, d: Math.hypot(dx, dy), area: bw * bh, centerD: Math.hypot(cx - at[0], cy - at[1]) });
+        }
+      }
+    }
+  }
+  if (!candidates.length) {
+    return { text: "", rect: shrinkFallback(), matched: false };
+  }
+  candidates.sort((a, b) => {
+    const aContains = a.d === 0 ? 0 : 1;
+    const bContains = b.d === 0 ? 0 : 1;
+    if (aContains !== bContains) return aContains - bContains;
+    if (aContains === 0) {
+      if (Math.abs(a.area - b.area) > 1) return a.area - b.area;
+      return a.centerD - b.centerD;
+    }
+    if (Math.abs(a.d - b.d) > 1e-4) return a.d - b.d;
+    return a.centerD - b.centerD;
+  });
+  const best = candidates[0].w;
+  let pickedRect = best.rect;
+  // Never let a coarse single-line fallback box blow up a small clicked ink box
+  // into the full regional OCR crop (e.g. border strips or isolated engravings).
+  const iw = initialRect[2] - initialRect[0];
+  const ih = initialRect[3] - initialRect[1];
+  if (iw > 0 && ih > 0 && iw <= 150 && ih <= 60) {
+    const bw = pickedRect[2] - pickedRect[0];
+    const bh = pickedRect[3] - pickedRect[1];
+    if (bw * bh > 3.5 * iw * ih && (bw > iw + 24 || bh > ih + 16)) {
+      const clamped = [
+        Math.max(pickedRect[0], initialRect[0] - 1),
+        Math.max(pickedRect[1], initialRect[1] - 1),
+        Math.min(pickedRect[2], initialRect[2] + 1),
+        Math.min(pickedRect[3], initialRect[3] + 1),
+      ];
+      if (clamped[2] - clamped[0] >= 4 && clamped[3] - clamped[1] >= 4) {
+        pickedRect = clamped;
+      }
+    }
+  }
+  return { text: best.text, rect: clip(pickedRect), matched: true };
+}
+
+/**
+ * Format OCR model download/initialization progress for the inline editor
+ * placeholder and status line (e.g. "글자 읽는 중… 23/35 MB").
+ */
+export function formatOcrProgress(progress, lang = "ko", fallback = "") {
+  const isEn = String(lang || "ko").toLowerCase().startsWith("en");
+  const base = (fallback || (isEn ? "Reading text…" : "글자 읽는 중…")).trim();
+  if (!progress || typeof progress !== "object") return base;
+  const stage = progress.stage || "download";
+  if (stage === "download" && progress.total > 0) {
+    const totalMbRaw = progress.total / 1e6;
+    const doneMbRaw = Math.max(0, Math.min(progress.total, progress.done || 0)) / 1e6;
+    const decimals = totalMbRaw >= 5 ? 0 : 1;
+    const totalStr = totalMbRaw.toFixed(decimals);
+    const doneStr = Math.min(Number(totalStr), Number(doneMbRaw.toFixed(decimals))).toFixed(decimals);
+    return `${base} ${doneStr}/${totalStr} MB`;
+  }
+  if (stage === "init") {
+    const suffix = isEn ? "preparing model" : "모델 준비 중";
+    if (progress.total > 0 && progress.done > 0) {
+      return `${base} ${suffix} (${Math.min(progress.done, progress.total)}/${progress.total})`;
+    }
+    return `${base} ${suffix}`;
+  }
+  if (stage === "detect" || stage === "recognize" || stage === "reading") {
+    if (progress.total > 0 && progress.done > 0) {
+      return `${base} (${Math.min(progress.done, progress.total)}/${progress.total})`;
+    }
+    return base;
+  }
+  return base;
+}
+
+/**
+ * Extract live OCR download/init progress from the browser shell's #load-meter
+ * DOM as a zero-coupling fallback even when web/app.mjs does not emit custom
+ * progress events.
+ */
+export function readDomOcrProgress(doc) {
+  if (!doc?.getElementById) return null;
+  const meter = doc.getElementById("load-meter");
+  if (!meter || meter.hidden) return null;
+  const caption = doc.getElementById("load-caption");
+  const text = caption?.textContent || "";
+  if (!text) return null;
+  if (/글자 인식 시작|Starting text recognition/i.test(text)) {
+    return { stage: "init" };
+  }
+  if (/글자 인식 모델|Loading text recognition/i.test(text)) {
+    const bar = doc.getElementById("load-progress");
+    const max = Number(bar?.max || 0);
+    const hasVal = typeof bar?.hasAttribute === "function" ? bar.hasAttribute("value") : bar?.value !== undefined;
+    if (max > 0 && hasVal) {
+      return { stage: "download", done: Number(bar.value || 0), total: max };
+    }
+    const m = text.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*MB/i);
+    if (m) {
+      return { stage: "download", done: Number(m[1]) * 1e6, total: Number(m[2]) * 1e6 };
+    }
+    return { stage: "download", done: 0, total: 0 };
+  }
+  return null;
+}
+
+export function createScan({
+  state,
+  post,
+  t,
+  action,
+  commitEditor,
+  openField,
+  changed,
+  status,
+  lang = () => "ko",
+  transport = () => (typeof window !== "undefined" ? window.pdfPatchTransport : null),
+  stallTimeoutMs = STALL_TIMEOUT_MS,
+  maxWaitMs = MAX_OCR_WAIT_MS,
+}) {
+  let draft = null;
+  let pendingClick = null;
+  let latestProgress = null;
+  let preloadDoc = null;
+  const progressListeners = new Set();
+  const pageEditors = new Map();
+
+  function getTransport() {
+    return typeof transport === "function" ? transport() : transport;
+  }
+
+  function getLang() {
+    return typeof lang === "function" ? lang() : lang;
+  }
+
+  function notifyProgress(info) {
+    latestProgress = info && info.stage === "ready" ? null : info;
+    for (const fn of progressListeners) {
+      try { fn(info); } catch {}
+    }
+  }
+
+  function onProgressEvent(e) {
+    if (e?.detail) notifyProgress(e.detail);
+  }
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("pdf-patch-ocr-progress", onProgressEvent);
+  }
+
+  function cancelPreload() {
+    preloadDoc = null;
+    try {
+      getTransport()?.cancelOcrPreload?.();
+    } catch {}
+  }
+
+  /**
+   * Start loading OCR assets in the background as soon as a scanned/image-only
+   * PDF is opened. Automatically cancels any previous document's preload.
+   */
+  function onDocumentOpen(info) {
+    const needsOcr = !!(
+      info?.loaded &&
+      info.allow_ocr !== false &&
+      ((info.scanned_pages && info.scanned_pages.length) || (info.ocr_pages && info.ocr_pages.length))
+    );
+    if (!needsOcr) {
+      cancelPreload();
+      return false;
+    }
+    if (preloadDoc === info.doc_id) return true;
+    preloadDoc = info.doc_id;
+    const tr = getTransport();
+    if (tr?.preloadOcr) {
+      Promise.resolve(tr.preloadOcr()).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  function clearActions() {
+    const el = typeof document !== "undefined" ? document.getElementById?.("edit-actions") : null;
+    if (el) { el.replaceChildren(); el.hidden = true; }
+  }
+
+  function recovery(choices) {
+    clearActions();
+    const el = typeof document !== "undefined" ? document.getElementById?.("edit-actions") : null;
+    if (!el) return;
+    for (const [label, fn] of choices) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = t(label);
+      button.setAttribute("aria-describedby", "status");
+      button.onclick = () => action(fn);
+      el.append(button);
+    }
+    el.hidden = false;
+  }
+
+  function position(el, [x, y, right, bottom], [width, height]) {
+    Object.assign(el.style, {
+      left: 100 * x / width + "%",
+      top: 100 * y / height + "%",
+      width: 100 * (right - x) / width + "%",
+      height: 100 * (bottom - y) / height + "%",
+    });
+  }
+
+  function close() {
+    clearTimeout(pendingClick);
+    clearActions();
+    draft?.cleanup?.();
+    draft?.element?.remove();
+    draft = null;
+  }
+
+  function dirty() {
+    return !!draft && !draft.loading && draft.input.value !== draft.original;
+  }
+
+  async function commit() {
+    if (!draft) return;
+    if (draft.loading) { close(); return; }
+    if (dirty()) {
+      const { page, rect, input, layerRect, scope, at, fit } = draft;
+      const waiting = setTimeout(() => {
+        if (draft?.input === input) status(t("ui.waitingEdit"));
+      }, 4500);
+      try {
+        let result;
+        if (scope === "blank") {
+          // Inset vertical/right edges slightly inside the displayed blank box so
+          // CSS subpixel rounding cannot spill rendered ink outside editorRect.
+          const padY = Math.min(0.75, Math.max(0, (rect[3] - rect[1] - 6) * 0.25));
+          const padR = Math.min(0.75, Math.max(0, (rect[2] - rect[0] - 8) * 0.1));
+          const safeRect = [
+            rect[0],
+            Math.min(at[1] - 1, rect[1] + padY),
+            Math.max(at[0] + 4, rect[2] - padR),
+            Math.max(at[1] + 1, rect[3] - padY),
+          ];
+          try {
+            result = await post("blank", { page, x: at[0], y: at[1], rect: safeRect, value: input.value });
+          } catch (blankErr) {
+            if (blankErr?.code === "no_room") {
+              // Single-line blank writer refused; fall back to wrapping inside the blank rect.
+              result = await post("edit-text", { page, rect: safeRect, value: input.value, scope: "fixed" });
+            } else {
+              throw blankErr;
+            }
+          }
+        } else {
+          result = await post("edit-text", { page, rect, value: input.value, layer_rect: layerRect, scope, fit });
+        }
+        close();
+        changed(result, page);
+        status(t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
+      } catch (error) {
+        const options = [[error.code === "no_room" ? "ui.editShorter" : "ui.chooseWord", () => {
+          if (error.code === "no_room") { input.focus(); input.select(); clearActions(); }
+          else close();
+        }]];
+        if (error.code === "no_room" && ["paragraph", "page"].includes(scope)) {
+          for (const mode of ["shrink", "extend"])
+            options.push(["ui." + mode, () => { draft.fit = mode; return commit(); }]);
+          options.push(["ui.cancel", close]);
+        }
+        recovery(options);
+        throw error;
+      } finally {
+        clearTimeout(waiting);
+      }
+    } else close();
+  }
+
+  /**
+   * Determine the clicked target on a scanned page:
+   * - Verifies local ink on un-OCR'd ink-* hits to eliminate false printed hits on blank paper.
+   * - Sizes blank clicks via blankRect(at, words, size).
+   */
+  async function resolveTarget({ page, at, end, whole, words, size, scan, first, selected, scope }) {
+    let resolvedScope = scope;
+    let resolvedSelected = selected;
+    let missed = !resolvedSelected.length;
+
+    if (!missed && needsInkVerification(first, scan, end)) {
+      const probe = clipRect([
+        at[0] - INK_CHECK_RADIUS_PT, at[1] - INK_CHECK_RADIUS_PT,
+        at[0] + INK_CHECK_RADIUS_PT, at[1] + INK_CHECK_RADIUS_PT,
+      ], size);
+      const { ink } = await post("hit", { page, rect: probe });
+      if (!ink) {
+        resolvedScope = "blank";
+        resolvedSelected = [{ rect: blankRect(at, words, size), text: "" }];
+        return { scope: resolvedScope, selected: resolvedSelected, missed: false };
+      }
+    }
+
+    if (missed) {
+      const probe = clipRect([
+        at[0] - MISS_CHECK_RADIUS_PT, at[1] - MISS_CHECK_RADIUS_PT,
+        at[0] + MISS_CHECK_RADIUS_PT, at[1] + MISS_CHECK_RADIUS_PT,
+      ], size);
+      const ink = scan && (end || (await post("hit", { page, rect: probe })).ink);
+      if (!ink) {
+        resolvedScope = "blank";
+        resolvedSelected = [{ rect: blankRect(at, words, size), text: "" }];
+      } else {
+        const region = clipRect(
+          end ? bounds([[...at, ...at], [...end, ...end]]) : [at[0] - 42, at[1] - 10, at[0] + 42, at[1] + 10],
+          size,
+        );
+        if (region[2] - region[0] < 1 || region[3] - region[1] < 1) {
+          throw new Error(t("ui.editSelection"));
+        }
+        resolvedSelected = [{ rect: region, text: null }];
+      }
+    }
+    return { scope: resolvedScope, selected: resolvedSelected, missed };
+  }
+
+  /**
+   * Run bounded regional OCR while streaming live download/init progress into
+   * the inline editor and resetting the stall timer whenever bytes advance.
+   */
+  function readRegion({ page, at, rect, contextRects, size, whole, end, input, current, isCurrent, onPosition, onSized }) {
+    const readRect = cappedReadRect(at, rect, contextRects, size, { whole, end });
+    const baseLabel = t("ui.readingText");
+    let readError = "";
+    let stallTimer = null;
+    let maxTimer = null;
+    let observer = null;
+    let done = false;
+
+    const renderProgress = info => {
+      if (done || !isCurrent() || !current.loading) return;
+      const msg = formatOcrProgress(info, getLang(), baseLabel);
+      input.placeholder = msg;
+      status(msg);
+      resetStall();
+    };
+
+    const failRead = () => {
+      if (done || !isCurrent() || !current.loading) return;
+      current.loading = input.readOnly = false;
+      input.placeholder = t("ui.typePrinted");
+      status(t("ui.ocr_unavailable") || t("ui.retryRead"), true);
+    };
+
+    const resetStall = () => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(failRead, stallTimeoutMs);
+    };
+
+    const cleanup = () => {
+      done = true;
+      clearTimeout(stallTimer);
+      clearTimeout(maxTimer);
+      progressListeners.delete(renderProgress);
+      observer?.disconnect();
+      observer = null;
+    };
+    current.cleanup = cleanup;
+
+    progressListeners.add(renderProgress);
+    const initialProgress = latestProgress || (typeof document !== "undefined" ? readDomOcrProgress(document) : null);
+    renderProgress(initialProgress);
+    maxTimer = setTimeout(failRead, maxWaitMs);
+
+    if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+      const meter = document.getElementById?.("load-meter");
+      if (meter) {
+        observer = new MutationObserver(() => {
+          const domInfo = readDomOcrProgress(document);
+          if (domInfo) renderProgress(domInfo);
+        });
+        observer.observe(meter, { attributes: true, childList: true, subtree: true, characterData: true });
+      }
+    }
+
+    return post("read-region", { page, rect: readRect }).then(({ words: found }) => {
+      if (!isCurrent() || input.value !== current.original) return;
+      const picked = pickRecognizedWord(found, at, rect, { whole, end, size });
+      current.rect = picked.rect;
+      onPosition?.(current.rect);
+      current.original = input.value = picked.text;
+      onSized?.();
+    }).catch(error => {
+      readError = error.message || t("ui.retryRead");
+    }).finally(() => {
+      cleanup();
+      if (!isCurrent()) return;
+      current.loading = input.readOnly = false;
+      input.placeholder = current.original ? "" : t("ui.typePrinted");
+      status(
+        readError || t(current.original ? "ui.printedKeys" : "ui.typePrinted"),
+        !!readError,
+      );
+      if (typeof document !== "undefined" && document.activeElement === input) input.select();
+    });
+  }
+
+  function bindPage(sheet, page) {
+    const size = state().info.sizes[page - 1];
+    const hover = document.createElement("div");
+    hover.className = "word-hover";
+    hover.hidden = true;
+    sheet.append(hover);
+    let key, request, words = [], start, last, dragging = false;
+    const enabled = () => state().mode === 1 && !state().info.issued &&
+      !document.body.classList.contains("draw-mode") && sheet.isConnected;
+    const revision = () => state().info.doc_id + "/" + state().info.version;
+
+    function targets() {
+      if (key !== revision() || !request) {
+        key = revision();
+        const expected = key;
+        words = [];
+        request = post("words", { page }).then(r => {
+          if (expected === revision()) words = r.words;
+        }).catch(error => {
+          if (expected === key) request = null;
+          throw error;
+        });
+      }
+      return request;
+    }
+
+    function point(e) {
+      const b = sheet.getBoundingClientRect();
+      return [(e.clientX - b.left) * size[0] / b.width, (e.clientY - b.top) * size[1] / b.height];
+    }
+
+    function hit(p) {
+      return words.find(({ rect: [x, y, r, b] }) => p[0] >= x && p[0] <= r && p[1] >= y && p[1] <= b);
+    }
+
+    function range(first, end, whole) {
+      if (!first) return [];
+      if (!whole && !end) return [first];
+      const lo = Math.min(first.rect[0], end?.[0] ?? Infinity);
+      const hi = Math.max(first.rect[2], end?.[0] ?? -Infinity);
+      return words.filter(w => w.line === first.line && (whole || (w.rect[2] >= lo && w.rect[0] <= hi)));
+    }
+
+    function highlight(p) {
+      const selected = dragging ? range(hit(start), p, false) : range(hit(p));
+      hover.hidden = !selected.length || !enabled();
+      if (!hover.hidden) position(hover, bounds(selected.map(w => w.rect)), size);
+    }
+
+    function interactive(el) {
+      return el === sheet || el.tagName === "IMG" || !!el.closest(".field-target");
+    }
+
+    async function open(at, end, whole, field, scope = "word") {
+      await commitEditor();
+      if (!enabled()) return;
+      if (scope !== "page") await targets();
+      if (!enabled()) return;
+      const first = at && hit(at);
+      const scan = state().info.scanned_pages.includes(page) &&
+        (!first || !!first.layer_rect || (first.text === null && !first.native));
+      const lastWord = end && hit(end);
+      if (!scan && first && end && (lastWord ? lastWord.line !== first.line :
+          end[1] < first.rect[1] || end[1] > first.rect[3])) scope = "paragraph";
+      if (scope === "paragraph" && scan) scope = "word";
+      const multi = scope === "paragraph" || scope === "page";
+      let selected = range(first, end, whole);
+      let original;
+      if (multi) {
+        const { blocks } = await post("blocks", { page });
+        if (!enabled()) return;
+        selected = scope === "page" ? blocks : blocks.filter(b => rectDistance(b.rect, at) === 0).slice(0, 1);
+        if (!selected.length) throw new Error(t("ui.noBlocks"));
+        original = selected.map(b => b.text).join("\n\n");
+      }
+      if (!selected.length && field) { openField(field); return; }
+
+      let missed = !selected.length;
+      if (!multi) {
+        const resolved = await resolveTarget({ page, at, end, whole, words, size, scan, first, selected, scope });
+        if (!enabled()) return;
+        scope = resolved.scope;
+        selected = resolved.selected;
+        missed = resolved.missed;
+        if (scope === "blank" && field) { openField(field); return; }
+      }
+
+      const rect = bounds(selected.map(w => w.rect));
+      const layers = selected.map(w => w.layer_rect).filter(Boolean);
+      const input = document.createElement(multi ? "textarea" : "input");
+      input.className = "printed-entry" + (multi ? " printed-block" : scope === "word" ? " printed-word" : "");
+      if (!multi) input.type = "text";
+      input.maxLength = multi ? 131072 : 4096;
+      input.setAttribute("aria-label", t(multi ? (scope === "page" ? "ui.allText" : "ui.paragraph") :
+        scope === "blank" ? "ui.blankText" : "ui.printedText"));
+      const element = multi ? document.createElement("div") : input;
+      if (multi) {
+        element.className = "printed-block-editor";
+        element.append(input);
+      }
+      position(element, rect, size);
+      const sheetHeight = sheet.getBoundingClientRect().height;
+      if (scope === "blank") {
+        styleBlankInput(input, rect, sheetHeight, size[1]);
+      } else {
+        const fontPx = (multi ? 13 : rect[3] - rect[1]) * sheetHeight / size[1] * 0.85;
+        input.style.fontSize = Math.max(16, fontPx) + "px";
+      }
+      const loading = selected.some(w => w.text === null);
+      const current = draft = {
+        page, rect, scope, at, fit: "auto",
+        layerRect: layers.length ? bounds(layers) : null,
+        input, element, loading,
+        original: original ?? (loading ? "" : selected.map(w => w.text).join(" ")),
+      };
+      const apply = () => action(() => draft === current && enabled() && commit(), true);
+      if (multi) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "primary";
+        button.textContent = t("ui.apply");
+        button.onclick = apply;
+        element.append(button);
+      }
+      sheet.append(element);
+      hover.hidden = true;
+      input.readOnly = loading;
+      input.value = current.original;
+
+      function sizeWord() {
+        if (scope !== "word") return;
+        const width = sheet.getBoundingClientRect().width;
+        const scale = width / size[0];
+        input.style.width = "1px";
+        const desired = Math.min(width, Math.max(200, (input.scrollWidth || 0) + 8,
+          (current.rect[2] - current.rect[0]) * scale));
+        input.style.width = 100 * desired / width + "%";
+        input.style.left = 100 * Math.min(current.rect[0] * scale, width - desired) / width + "%";
+      }
+      sizeWord();
+      input.oninput = sizeWord;
+      input.placeholder = loading ? t("ui.readingText") : scope === "blank" ? t("ui.blankText") : "";
+      input.focus({ preventScroll: true });
+      input.select();
+      status(t(multi ? "ui.blockKeys" : "ui.printedKeys"));
+      input.onkeydown = e => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter" || e.key === "Escape") {
+          e.stopPropagation();
+          if (e.key === "Enter" && multi && !e.ctrlKey && !e.metaKey) return;
+          e.preventDefault();
+          if (e.key === "Enter" && current.loading) { status(input.placeholder || t("ui.readingText")); return; }
+          if (e.key === "Enter") apply();
+          else { close(); status(t("ui.canceled")); }
+        }
+      };
+      if (!multi && scope !== "blank") {
+        input.ondblclick = e => {
+          if (dirty()) return;
+          e.preventDefault();
+          close();
+          action(() => open(at, null, true, null));
+        };
+        const opened = Date.now();
+        input.onclick = e => {
+          if ((e.detail < 3 && !(whole && Date.now() - opened < 450)) || scan || dirty()) return;
+          close();
+          action(() => open(at, null, true, null, "paragraph"));
+        };
+      }
+      if (!loading) return;
+
+      const context = !missed && !whole && !end ? words.filter(w =>
+        w.line === selected[0].line && w.text === null &&
+        Math.max(rect[0] - w.rect[2], w.rect[0] - rect[2]) < rect[3] - rect[1]
+      ) : [];
+      readRegion({
+        page, at, rect, contextRects: context.map(w => w.rect), size, whole, end,
+        input, current,
+        isCurrent: () => draft === current,
+        onPosition: r => position(input, r, size),
+        onSized: sizeWord,
+      });
+    }
+
+    sheet.addEventListener("pointermove", e => {
+      if (!enabled() || !interactive(e.target)) { hover.hidden = true; return; }
+      last = point(e);
+      if (start && e.buttons && Math.hypot(last[0] - start[0], last[1] - start[1]) > 2) dragging = true;
+      if (key !== revision() || !request) {
+        targets().then(() => { if (last) highlight(last); }).catch(e => status(e.message, true));
+      } else highlight(last);
+    });
+    sheet.addEventListener("pointerleave", () => { last = null; hover.hidden = true; });
+    sheet.addEventListener("pointerdown", e => {
+      if (!enabled() || e.button !== 0 || !interactive(e.target)) return;
+      start = point(e);
+      dragging = false;
+      targets().catch(() => {});
+    });
+    sheet.addEventListener("pointercancel", () => { start = null; dragging = false; });
+    sheet.addEventListener("click", e => {
+      if (!enabled() || !e.detail || !interactive(e.target)) return;
+      const at = start || point(e), end = dragging ? point(e) : null, whole = e.detail >= 2;
+      const field = e.target.closest(".field-target");
+      start = null;
+      dragging = false;
+      if (field && (field.closest(".filled") || (key === revision() && words.length && !hit(at)))) return;
+      e.stopPropagation();
+      clearTimeout(pendingClick);
+      const scope = e.detail >= 3 ? "paragraph" : "word";
+      pendingClick = setTimeout(() => action(() => open(at, end, whole, field, scope)), whole || end ? 0 : 275);
+    }, true);
+    if (page === 1) pageEditors.clear();
+    pageEditors.set(page, () => open(null, null, false, null, "page"));
+  }
+
+  /**
+   * Wrap createPrinted(...) so scanned pages use scan.js automatically while
+   * non-scanned native pages continue delegating untouched to printed.js.
+   */
+  function wrap(basePrinted) {
+    return {
+      bind(sheet, page) {
+        if (page === 1) pageEditors.clear();
+        if (state().info?.scanned_pages?.includes(page)) bindPage(sheet, page);
+        else basePrinted.bind(sheet, page);
+      },
+      close() {
+        close();
+        basePrinted.close();
+      },
+      async commit() {
+        if (draft) await commit();
+        else await basePrinted.commit();
+      },
+      dirty() {
+        return dirty() || basePrinted.dirty();
+      },
+      editPage(page) {
+        if (pageEditors.has(page)) return pageEditors.get(page)();
+        return basePrinted.editPage(page);
+      },
+    };
+  }
+
+  function dispose() {
+    close();
+    cancelPreload();
+    progressListeners.clear();
+    if (typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("pdf-patch-ocr-progress", onProgressEvent);
+    }
+  }
+
+  return {
+    onDocumentOpen,
+    cancelPreload,
+    resolveTarget,
+    readRegion,
+    bindPage,
+    wrap,
+    close,
+    commit,
+    dirty,
+    dispose,
+    notifyProgress,
+  };
+}

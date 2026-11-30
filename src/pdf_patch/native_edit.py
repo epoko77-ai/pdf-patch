@@ -8,11 +8,12 @@ import os
 import re
 import tempfile
 from collections import Counter, defaultdict, deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from itertools import count
 from pathlib import Path
 from statistics import median
+from threading import Lock
 from uuid import uuid4
 
 import numpy as np
@@ -247,7 +248,9 @@ class _Glyph:
         spacing = self.state.spacing
         if self.data == b" ":
             spacing += self.state.word_spacing
-        amount = self.font.width(self.code) + 1000 * spacing / self.state.size
+        # MuPDF first converts each glyph width to em in single precision.
+        em = np.float32(self.font.width(self.code)) * np.float32(.001)
+        amount = float(em) * 1000 + 1000 * spacing / self.state.size
         return _number(-amount).encode()
 
 
@@ -1091,6 +1094,7 @@ def _write_fallback(pg, picked, old, text, align):
     size = style["size"]
     chain = fonts.resolve(family, fields.font_class(family)) if text else None
     if text:
+        stripped = _InkProof(pg)
         runs = [(run, fonts.subset_font(run.path, run.text)) for run in chain.runs(text)]
         advances = [face.text_length(run.text, fontsize=size * run.scale) for run, face in runs]
         width = abs(direction.x) * old.width + abs(direction.y) * old.height
@@ -1109,6 +1113,7 @@ def _write_fallback(pg, picked, old, text, align):
         color = style["color"]
         writer.write_text(pg, color=(color,) if isinstance(color, (float, int)) else color,
                           opacity=style["opacity"], morph=(pivot, transform))
+        stripped.verify(pg, [(text, pg.rect)])
     return {"page": pg.number + 1, "strategy": "installed", "font": Path(chain.primary).name if chain else "",
             "font_exact": bool(chain and chain.exact), "removed": len(picked), "overflow": False,
             "align": align, "size": size, "extra_width_pt": 0.}
@@ -1190,8 +1195,18 @@ def _edit(doc, number, rect, text, align):
         picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto)
     stream = _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
                                  positions, x, squeeze, smaller, rotation)
+    stripped = _InkProof(pg) if text.strip() else None
     addition = overlay.new_stream_object(doc, "<<>>", stream)
     doc.xref_set_key(pg.xref, "Contents", f"[{original} 0 R {addition} 0 R]")
+    if stripped is not None:
+        try:
+            stripped.verify(pg, [(text, pg.rect)])
+        except EditNotApplied:
+            pg.set_contents(original)
+            report = _write_fallback(pg, picked, old, text, align)
+            pg.set_rotation(rotation)
+            provenance.write_log(doc, [provenance.log_entry(page=number, rect=rect, mode="edit-native")])
+            return report
     pg.set_rotation(rotation)
     provenance.write_log(doc, [provenance.log_entry(page=number, rect=rect, mode="edit-native")])
     added = [target for (name, _), target in chosen.items() if target.font.name != name]
@@ -1206,6 +1221,111 @@ def _edit(doc, number, rect, text, align):
 
 class EditNotApplied(ValueError):
     """The candidate revision failed local render or text readback."""
+
+
+_pdfium_lock = Lock()
+
+
+def _page_bytes(page: pymupdf.Page) -> bytes:
+    with pymupdf.open() as single:
+        single.insert_pdf(page.parent, from_page=page.number, to_page=page.number, links=False)
+        return single.tobytes()
+
+
+def _pdfium_crop(data: bytes, width: float, scale: float, clip: pymupdf.Rect) -> tuple[np.ndarray, pymupdf.IRect]:
+    import pypdfium2
+
+    # PDFium is process-global and not thread safe. Convert its unscaled
+    # canvas units to MuPDF page points (including /UserUnit).
+    with _pdfium_lock, closing(pypdfium2.PdfDocument(data)) as doc, closing(doc[0]) as page:
+        zoom = scale * width / page.get_width()
+        w, h = math.ceil(page.get_width()*zoom), math.ceil(page.get_height()*zoom)
+        box = (clip * pymupdf.Matrix(scale, scale)).irect & pymupdf.IRect(0, 0, w, h)
+        if box.is_empty:
+            raise EditNotApplied("replacement is outside the PDFium page")
+        # render() rounds each crop margin up to a device pixel.
+        crop = tuple(max(0., n - .25) / zoom for n in (box.x0, h-box.y1, w-box.x1, box.y0))
+        with closing(page.render(scale=zoom, crop=crop, draw_annots=True)) as bitmap:
+            return bitmap.to_numpy().copy(), box
+
+
+class _InkProof:
+    """Compare new glyphs to the stripped page so erasure cannot supply their ink."""
+
+    def __init__(self, page: pymupdf.Page):
+        self.paper = page.get_displaylist()
+        self.original = Counter((s["font"], s["type"], c) for s in page.get_texttrace() for c in s["chars"])
+        try:
+            import pypdfium2
+        except ImportError:  # The WebAssembly edition ships MuPDF.
+            self.pdf = None
+        else:
+            self.pdf = _page_bytes(page)
+
+    def _added_glyphs(self, page: pymupdf.Page) -> list[tuple[str, pymupdf.Rect]]:
+        remaining = self.original.copy()
+        type3 = {name for f in page.get_fonts(full=True) if f[2] == "Type3"
+                 for name in (f[3], f[4], f"Type3 ({f[0]} 0 R)")}
+        # Tr 2 produces one fill callback and one stroke callback at the
+        # very same position. Match the added logical glyphs in stream order.
+        glyphs, fills = [], Counter()
+        for span in page.get_texttrace():
+            for char in span["chars"]:
+                key = span["font"], span["type"], char
+                if remaining[key]:
+                    remaining[key] -= 1
+                    continue
+                letter = chr(char[0])
+                if letter.isspace():
+                    continue
+                if span["opacity"] <= 0 or (span["type"] == 3 and span["font"] not in type3):
+                    continue
+                if char[1] == 0 and span["font"] not in type3:
+                    raise EditNotApplied("replacement maps to the .notdef glyph")
+                pair = span["font"], char
+                if span["type"] == 0:
+                    fills[pair] += 1
+                elif span["type"] == 1 and fills[pair]:
+                    fills[pair] -= 1
+                    continue
+                glyphs.append((letter, pymupdf.Rect(char[3])))
+        return glyphs
+
+    def verify(self, page: pymupdf.Page, words: list[tuple[str, pymupdf.Rect]]) -> None:
+        glyphs = self._added_glyphs(page)
+        expected = [(ch, box) for word, box in words for ch in word if not ch.isspace()]
+        if len(expected) != len(glyphs) or any(ch != new or not box.intersects(rect)
+                for (ch, box), (new, rect) in zip(expected, glyphs)):
+            raise EditNotApplied("replacement glyphs differ from the planned text or position")
+        if not glyphs:
+            return
+        clip = pymupdf.Rect(glyphs[0][1])
+        for _, box in glyphs[1:]:
+            clip |= box
+        clip &= page.rect
+        if clip.is_empty:
+            raise EditNotApplied("replacement is outside the page")
+        scale = min(300/72, 4096/max(clip.width, clip.height))
+        matrix = pymupdf.Matrix(scale, scale)
+
+        def check(a, b, extent, renderer):
+            changed = np.any(a != b, axis=2)
+            for letter, box in glyphs:
+                r = (box * matrix).irect & extent
+                if r.is_empty or not changed[r.y0-extent.y0:r.y1-extent.y0, r.x0-extent.x0:r.x1-extent.x0].any():
+                    raise EditNotApplied(f"replacement glyph U+{ord(letter):04X} has no ink in {renderer}")
+
+        params = dict(matrix=matrix, clip=clip, colorspace=pymupdf.csRGB, alpha=False)
+        paper, painted = self.paper.get_pixmap(**params), page.get_pixmap(**params)
+        if paper.irect != painted.irect:
+            raise EditNotApplied("replacement render dimensions changed")
+        def rgb(pix):
+            return np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+        check(rgb(paper), rgb(painted), pymupdf.IRect(painted.irect), "MuPDF")
+        if self.pdf is not None:
+            a, extent = _pdfium_crop(self.pdf, page.rect.width, scale, clip)
+            b, _ = _pdfium_crop(_page_bytes(page), page.rect.width, scale, clip)
+            check(a, b, extent, "PDFium")
 
 
 def _readback_box(page, rect, text):
@@ -1280,7 +1400,7 @@ def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *,
         allow_identity = new_text == "".join(chr(c[0]) for c, _ in picked)
     if reflow:
         from . import reflow as _reflow
-        report = _reflow.edit_native_document(doc, page, rect, new_text, align=align)
+        report = _reflow.edit_native_document(doc, page, rect, new_text, align=align, within_block=True)
         report["changed"] = _reflow.verify_reflow(before, pg, report, new_text, allow_identity=allow_identity)
         return report
     try:

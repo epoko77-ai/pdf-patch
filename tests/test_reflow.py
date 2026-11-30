@@ -737,7 +737,9 @@ def test_scan_cell_condense_and_no_room_no_wrapping(tmp_path):
         assert p_no.status == "no_room"
         assert not p_no.ok
         assert p_no.overflow_pt > 0.0
-        assert p_no.suggestion and "85%" in p_no.suggestion
+        assert p_no.scale_x == .8 and p_no.font_scale == .9 and "80%" in p_no.suggestion
+        stricter = reflow.plan_scan_line_shift(pg, rect, huge, font_class="sans", min_scale_x=.85)
+        assert stricter.overflow_pt > p_no.overflow_pt and "85%" in stricter.suggestion
         with pytest.raises(ValueError, match="no_room"):
             reflow.apply_scan_line_shift(doc, p_no)
 

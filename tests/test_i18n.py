@@ -180,7 +180,10 @@ def test_request_language(query, accept, lang):
 
 def test_background_labels_are_shared_and_document_scoped(forms_dir, monkeypatch):
     monkeypatch.setattr(ui.local_ocr, "available", lambda: True)
-    session = ui.Session(str(forms_dir / "form02-scan-jpeg300.pdf"))
+    warmup = []
+    monkeypatch.setattr(ui.local_ocr, "preload_async", lambda: warmup.append("preload"))
+    monkeypatch.setattr(ui.local_ocr, "cancel_preload", lambda: warmup.append("cancel"))
+    session = ui.Session(str(forms_dir / "form02-scan-jpeg300.pdf"), defer_ocr=True)
     calls = []
 
     class Pool:
@@ -197,18 +200,21 @@ def test_background_labels_are_shared_and_document_scoped(forms_dir, monkeypatch
     try:
         before = session.info()
         assert before["ocr_pages"] == [1]
+        assert warmup == ["preload"]
         result = session.recognize_labels(before["doc_id"], 1)
         assert result["labels"] and result == session.recognize_labels(before["doc_id"], 1)
         assert len(calls) == 1 and session.info() == before
         after = session.load_upload((forms_dir / "form04-scan-jpeg300-ocr.pdf").read_bytes())
         assert after["ocr_pages"] == []
+        assert warmup == ["preload", "cancel"]
         with pytest.raises(ui.UIError):
             session.recognize_labels(before["doc_id"], 1)
     finally:
         session.close()
 
-    with_ocr_off = ui.Session(str(forms_dir / "form02-scan-jpeg300.pdf"), allow_ocr=False)
+    with_ocr_off = ui.Session(str(forms_dir / "form02-scan-jpeg300.pdf"), allow_ocr=False, defer_ocr=True)
     try:
         assert not with_ocr_off.info()["ocr_pages"]
+        assert warmup == ["preload", "cancel"]
     finally:
         with_ocr_off.close()

@@ -1,6 +1,7 @@
 const { createBatch } = await import("./batch.js");
 const { createPrinted } = await import("./printed.js");
 const { createReview } = await import("./review.js");
+const { createScan } = await import("./scan.js");
 const token = new URLSearchParams(location.search).get("t") || "";
 const encToken = encodeURIComponent(token);
 const JSON_HEADERS = { "X-Token": token, "Content-Type": "application/json" };
@@ -96,7 +97,7 @@ let dragDepth = 0;
 
 const $ = (id) => document.getElementById(id);
 
-const printed = createPrinted({
+const printedOpts = {
   state: () => ({ info, mode }), post, t, action, commitEditor, status: setStatus,
   openField: button => {
     const field = info.fields.find(f => f.id === button.closest(".f").dataset.id);
@@ -107,7 +108,9 @@ const printed = createPrinted({
     listFields();
     refreshImages(page);
   },
-});
+};
+const scan = createScan({ ...printedOpts, lang: () => lang, transport: () => window.pdfPatchTransport });
+const printed = scan.wrap(createPrinted(printedOpts));
 
 function setStatus(text, isError = false) {
   const el = $("status");
@@ -388,6 +391,7 @@ function setupObserver() {
 function renderDocument() {
   previewObserver?.disconnect();
   closeEditor();
+  syncScanPreload();
   document.body.append($("editor"));
   stopDrawing();
   recognition = { doc: info.doc_id, seen: new Set(), labels: {}, running: false };
@@ -488,6 +492,7 @@ function renderDocument() {
   translatePages();
   setStatus("");
   showCoach();
+  $("workspace").scrollTop = 0;
   window.scrollTo(0, 0);
   recognizePages();
 }
@@ -508,6 +513,11 @@ function translatePages() {
   updateThumbBadges();
 }
 
+function syncScanPreload() {
+  if ($("auto-ocr").checked) scan.onDocumentOpen(info);
+  else scan.cancelPreload();
+}
+
 function recognizePages() {
   const job = recognition;
   if (mode === 4 || !job || !$("auto-ocr").checked || !info?.ocr_pages?.length) return;
@@ -520,7 +530,7 @@ async function readLabels(job) {
   try {
     for (const page of info.ocr_pages) {
       if (mode === 4 || recognition !== job || !$("auto-ocr").checked) break;
-      if (job.seen.has(page)) continue;
+      if (job.seen.has(page) || !info.fields.some(f => f.page === page && !f.label)) continue;
       job.seen.add(page);
       $("ocr-progress").hidden = false;
       try {
@@ -1249,6 +1259,7 @@ function translate() {
 function changeLanguage(value) {
   const x = window.scrollX,
     y = window.scrollY,
+    workspace = $("workspace").scrollTop,
     sidebar = $("tools").scrollTop,
     dialog = $("dialog").scrollTop;
   lang = value;
@@ -1257,6 +1268,7 @@ function changeLanguage(value) {
   document.dispatchEvent(new Event("pdf-patch-language"));
   const restore = () => {
     window.scrollTo(x, y);
+    $("workspace").scrollTop = workspace;
     $("tools").scrollTop = sidebar;
     $("dialog").scrollTop = dialog;
   };
@@ -1312,6 +1324,7 @@ if (launchUrl.searchParams.get("ocr") === "1") {
 $("auto-ocr").onchange = (e) => {
   remember("pdf-patch.auto-ocr", e.target.checked ? "on" : "off");
   if (!info?.loaded) return;
+  syncScanPreload();
   refreshFieldNames();
   $("ocr-progress").hidden = !e.target.checked || !recognition.running;
   recognizePages();
@@ -1605,6 +1618,7 @@ async function goMode(next) {
   }
   showCoach();
   setStatus("");
+  $("workspace").scrollTop = 0;
   window.scrollTo(0, 0);
   (mode >= 2 ? $("back-editor") : advanced.querySelector("summary")).focus({ preventScroll: true });
 }

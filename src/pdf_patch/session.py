@@ -47,6 +47,11 @@ class TextEdit:
 class NoRoom(ValueError):
     """The requested replacement cannot fit within its layout boundaries."""
 
+    def __init__(self, reason: str, *, extra_width_pt: float = 0., extra_height_pt: float = 0.):
+        super().__init__(reason)
+        self.extra_width_pt = extra_width_pt
+        self.extra_height_pt = extra_height_pt
+
 
 _JPX_PAINT = b"/PdfPatchOriginal Do\n/PdfPatchPixels Do\n"
 
@@ -203,18 +208,29 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                             plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False,
                                                                blank_sample=op.sample_rect, blank_bounds=op.blank_bounds)
                             if not plan.ok:
-                                raise NoRoom(plan.suggestion)
+                                raise NoRoom(plan.suggestion, extra_width_pt=plan.overflow_pt)
                             before = page.get_displaylist()
                             result = reflow.apply_scan_line_shift(doc, plan)
                             reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
                         elif op.kind == "edit_printed":
-                            result = clone_edit.edit_printed_document(
-                                doc, op.page, op.rect, op.value, ocr=False, layer_rect=op.layer_rect,
-                                reflow=op.scope == "word")
+                            page = doc[op.page-1]
+                            box = pymupdf.Rect(op.rect) * page.rotation_matrix
+                            if op.scope == "word" and op.layer_rect is not None and box.width >= box.height:
+                                # This selection identifies a substring of an OCR show.
+                                # Preserve its reading order along with the neighbouring ink.
+                                before = page.get_displaylist()
+                                result = reflow.edit_scan_document(doc, op.page, op.rect, op.value, use_ocr=False,
+                                                                   layer_rect=op.layer_rect, min_scale_x=.8)
+                                reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
+                            else:
+                                result = clone_edit.edit_printed_document(
+                                    doc, op.page, op.rect, op.value, ocr=False, layer_rect=op.layer_rect,
+                                    reflow=op.scope == "word")
                         else:
                             raise ValueError("unknown text edit")
                         if result.get("status") == "no_room":
-                            raise NoRoom(result["suggestion"])
+                            raise NoRoom(result["suggestion"], extra_width_pt=result.get("extra_width_pt", 0.),
+                                         extra_height_pt=result.get("extra_height_pt", 0.))
                         reports.append(result)
                         _record_jpx_write(doc, jpx)
                 elif kind is Mark:

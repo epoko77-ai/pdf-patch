@@ -75,6 +75,8 @@ def test_block_has_no_room_above_a_rule(client):
         issue = client("edit-text", {"page": 1, "rect": block["rect"], "value": "Line\n" * 20,
                                      "scope": "paragraph", "fit": fit}, status=400)
         assert issue["code"] == "no_room" and issue["error"]
+        assert 0 < issue["extra_height_pt"] < 300 and issue["extra_width_pt"] == 0
+        assert f'{issue["extra_height_pt"]:.2f} pt' in issue["error"]
         assert client("info")["version"] == state["version"] and not client("info")["can_undo"]
 
 
@@ -194,7 +196,7 @@ assert.deepEqual(writes.at(-1)[1].rect,words[0].rect);
 
 
 @pytest.mark.parametrize("choice,lines", [("shrink", 4), ("extend", 5)])
-def test_explicit_fit_choice_after_rejection(client, choice, lines):
+def test_automatic_fit_and_explicit_fit_choice(client, choice, lines):
     with pdf.open() as doc:
         pg = doc.new_page(width=140, height=110)
         pg.insert_text((15, 44), "Seed", fontsize=12)
@@ -204,7 +206,13 @@ def test_explicit_fit_choice_after_rejection(client, choice, lines):
     client("upload", src)
     block = client("blocks", {"page": 1})["blocks"][0]
     body = {"page": 1, "rect": block["rect"], "value": "\n".join(["One"] * lines), "scope": "paragraph"}
-    assert client("edit-text", body, status=400)["code"] == "no_room"
+    assert client("edit-text", body)["can_undo"]
+    with pdf.open(stream=client("download")) as automatic:
+        page = automatic[0]
+        assert page.get_text().split() == ["One"] * lines
+        assert all(span["size"] >= 12 * .90 - .01 for span in page.get_texttrace())
+        assert max(w[3] for w in page.get_text("words")) <= (86 if choice == "shrink" else 110)
+    client("undo", {})
     assert client("edit-text", body | {"fit": choice})["can_undo"]
     with pdf.open(stream=client("download")) as doc:
         spans = doc[0].get_texttrace()

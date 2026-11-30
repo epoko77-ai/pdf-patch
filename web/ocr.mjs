@@ -38,13 +38,15 @@ function alphabet(bytes) {
   throw Error('Missing Korean model dictionary');
 }
 
-function decode(output, dictionary, withScores) {
+export function decode(output, dictionary, withScores, withSpans = false) {
   const [batch, steps, classes] = output.dims;
   if (classes !== dictionary.length) throw Error('CTC dictionary size mismatch');
   const lines = [];
   for (let i = 0; i < batch; i++) {
     let previous = -1, line = '', score = 0, count = 0;
     const scores = [];
+    const spans = [];
+    let spanStart = -1, spanScore = 0;
     for (let step = 0; step < steps; step++) {
       const start = (i * steps + step) * classes;
       let best = 0;
@@ -52,20 +54,33 @@ function decode(output, dictionary, withScores) {
         if (output.data[start + j] > output.data[start + best]) best = j;
       }
       if (best && best !== previous) {
+        if (withSpans && previous > 0 && spanStart >= 0) {
+          spans.push([dictionary[previous], spanScore, spanStart, step]);
+        }
         line += dictionary[best];
-        score += output.data[start + best];
-        if (withScores) for (const char of dictionary[best]) scores.push(output.data[start + best]);
+        const prob = output.data[start + best];
+        score += prob;
+        if (withScores) for (const char of dictionary[best]) scores.push(prob);
+        spanStart = step;
+        spanScore = prob;
         count++;
+      } else if (!best && withSpans && previous > 0 && spanStart >= 0) {
+        spans.push([dictionary[previous], spanScore, spanStart, step]);
+        spanStart = -1;
       }
       previous = best;
     }
+    if (withSpans && previous > 0 && spanStart >= 0) {
+      spans.push([dictionary[previous], spanScore, spanStart, steps]);
+    }
     const accepted = count && score / count >= 0.5 ? line : '';
-    lines.push(withScores ? [accepted, accepted ? scores : []] : accepted);
+    if (withSpans) lines.push([accepted, accepted ? scores : [], accepted ? spans : [], steps]);
+    else lines.push(withScores ? [accepted, accepted ? scores : []] : accepted);
   }
   return lines;
 }
 
-export async function createOCR(ort, base, wasm, detector, recognizer) {
+export async function createOCR(ort, base, wasm, detector, recognizer, onProgress = null) {
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.proxy = false;
   ort.env.wasm.wasmPaths = { mjs: new URL('ort-wasm-simd-threaded.mjs', base).href };
@@ -73,14 +88,18 @@ export async function createOCR(ort, base, wasm, detector, recognizer) {
   const dictionary = alphabet(recognizer);
   const sessions = {};
   const initMs = {};
-  for (const [name, bytes] of Object.entries({ detector, recognizer })) {
+  const entries = Object.entries({ detector, recognizer });
+  for (let idx = 0; idx < entries.length; idx++) {
+    const [name, bytes] = entries[idx];
+    onProgress?.({ stage: 'init', model: name, done: idx, total: entries.length });
     const start = performance.now();
     sessions[name] = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
     initMs[name] = performance.now() - start;
   }
+  onProgress?.({ stage: 'ready', done: entries.length, total: entries.length });
   return {
     initMs, classes: dictionary.length,
-    async run(name, array, withScores = false) {
+    async run(name, array, withScores = false, withSpans = false) {
       const view = array.getBuffer('f32');
       let input;
       try {
@@ -89,16 +108,26 @@ export async function createOCR(ort, base, wasm, detector, recognizer) {
         view.release();
       }
       const session = sessions[name];
+      if (!session) throw Error('OCR session unavailable: ' + name);
       try {
         const result = await session.run({ [session.inputNames[0]]: input });
         const output = result[session.outputNames[0]];
         try {
-          return name === 'detector' ? output.data.slice() : JSON.stringify(decode(output, dictionary, withScores));
+          return name === 'detector'
+            ? output.data.slice()
+            : JSON.stringify(decode(output, dictionary, withScores, withSpans));
         } finally {
           output.dispose();
         }
       } finally {
         input.dispose();
+      }
+    },
+    async dispose() {
+      for (const name of Object.keys(sessions)) {
+        const s = sessions[name];
+        delete sessions[name];
+        await s?.release?.();
       }
     },
   };

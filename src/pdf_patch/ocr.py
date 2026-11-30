@@ -24,10 +24,13 @@ from typing import Any, TextIO
 import numpy as np
 import pymupdf
 
-from .geometry import page_box, rect_from_displayed
+from .geometry import page_box, rect_from_displayed, rect_to_displayed
 
 CACHE_MAX_ENTRIES = 64
 _MAX_RENDER_SIDE = 2400
+REGION_MAX_SIDE_PX = 768
+REGION_MAX_SIDE_PT = 220.0
+ENGINE_IDLE_SECONDS = 180.0
 OPEN_BRACKETS = "[［"
 CLOSE_BRACKETS = "]］"
 
@@ -45,6 +48,8 @@ _LOCK = threading.Lock()
 _INFERENCE_LOCK = threading.Lock()
 _ENGINE: Any = None
 _ENGINE_KEY: tuple[str, ...] | None = None
+_IDLE_TIMER: threading.Timer | None = None
+_PRELOAD_CANCEL: threading.Event | None = None
 _CACHE: OrderedDict[tuple, list[tuple]] = OrderedDict()
 _WARNED: set[str] = set()
 
@@ -57,12 +62,101 @@ def clear_cache(*, reset_warnings: bool = False) -> None:
             _WARNED.clear()
 
 
+def _cancel_idle_timer_unlocked() -> None:
+    global _IDLE_TIMER
+    if _IDLE_TIMER is not None:
+        _IDLE_TIMER.cancel()
+        _IDLE_TIMER = None
+
+
+def _schedule_idle_release() -> None:
+    """Release idle ONNX sessions after a quiet period while keeping active sessions warm."""
+    global _IDLE_TIMER
+    timeout = ENGINE_IDLE_SECONDS
+    with _LOCK:
+        _cancel_idle_timer_unlocked()
+        if timeout <= 0 or _ENGINE is None:
+            return
+        timer = threading.Timer(timeout, _idle_close)
+        timer.daemon = True
+        _IDLE_TIMER = timer
+        timer.start()
+
+
+def _idle_close() -> None:
+    if _INFERENCE_LOCK.acquire(blocking=False):
+        try:
+            close_engine()
+        finally:
+            _INFERENCE_LOCK.release()
+    else:
+        _schedule_idle_release()
+
+
+def cancel_preload() -> None:
+    """Cancel any in-flight background OCR model warmup."""
+    global _PRELOAD_CANCEL
+    with _LOCK:
+        if _PRELOAD_CANCEL is not None:
+            _PRELOAD_CANCEL.set()
+            _PRELOAD_CANCEL = None
+
+
 def close_engine() -> None:
     """Release the cached ONNX sessions. In-flight calls retain their own reference."""
     global _ENGINE, _ENGINE_KEY
+    cancel_preload()
     with _LOCK:
+        _cancel_idle_timer_unlocked()
         _ENGINE = None
         _ENGINE_KEY = None
+
+
+def warm_engine(model_dir: Path | str | None = None, *, cancel: threading.Event | None = None) -> bool:
+    """Eagerly load and cache the local ONNX detection + recognition sessions."""
+    if cancel is not None and cancel.is_set():
+        return False
+    with _INFERENCE_LOCK:
+        if cancel is not None and cancel.is_set():
+            return False
+        engine = _get_engine(model_dir)
+        if engine is None:
+            return False
+        for loader_name in ("_load_det_model", "_load_rec_model"):
+            if cancel is not None and cancel.is_set():
+                return False
+            loader = getattr(engine, loader_name, None)
+            if callable(loader):
+                loader()
+        if cancel is not None and cancel.is_set():
+            return False
+        _schedule_idle_release()
+        return True
+
+
+def preload_async(model_dir: Path | str | None = None) -> threading.Event:
+    """Start loading OCR ONNX sessions on a daemon thread; return a cancel Event."""
+    global _PRELOAD_CANCEL
+    cancel = threading.Event()
+    if not available(model_dir):
+        return cancel
+    with _LOCK:
+        if _PRELOAD_CANCEL is not None:
+            _PRELOAD_CANCEL.set()
+        if _ENGINE is not None and getattr(_ENGINE, "text_det", None) is not None and getattr(_ENGINE, "text_rec", None) is not None:
+            _PRELOAD_CANCEL = None
+            return cancel
+        _PRELOAD_CANCEL = cancel
+
+    def _run() -> None:
+        try:
+            warm_engine(model_dir, cancel=cancel)
+        except Exception:  # noqa: BLE001
+            pass
+
+    thread = threading.Thread(target=_run, name="pdf-patch-ocr-preload", daemon=True)
+    thread.start()
+    return cancel
 
 
 def _warn_once(key: str, message: str) -> None:
@@ -480,20 +574,256 @@ def _split_line_words(
     return tokens
 
 
-# ------------------------------------------------------------------ public API
+# ------------------------------------------------------------------ ink refinement & public API
+def _refine_word_boxes_to_ink(
+    img_bgr: np.ndarray,
+    line_quad: Any,
+    tokens: list[tuple[float, float, float, float, str]],
+) -> list[tuple[float, float, float, float, str]]:
+    """Snap CTC/proportional word boxes to actual glyph ink components inside the line."""
+    if not tokens or img_bgr is None or not img_bgr.size:
+        return tokens
+    import cv2
+
+    img_h, img_w = img_bgr.shape[:2]
+    lx0, ly0, lx1, ly1 = _quad_bbox(line_quad)
+    lw, lh = max(1.0, lx1 - lx0), max(1.0, ly1 - ly0)
+    horizontal = lw >= 0.85 * lh
+    vertical = not horizontal and lh >= 1.5 * lw
+    if not horizontal and not vertical:
+        return tokens
+
+    if horizontal:
+        pad_x = max(4, int(round(0.45 * lh)))
+        pad_y = max(2, int(round(0.15 * lh)))
+        sx0 = max(0, int(np.floor(min(t[0] for t in tokens))) - pad_x)
+        sx1 = min(img_w, int(np.ceil(max(t[2] for t in tokens))) + pad_x)
+        sy0 = max(0, int(np.floor(min(ly0, min(t[1] for t in tokens)))) - pad_y)
+        sy1 = min(img_h, int(np.ceil(max(ly1, max(t[3] for t in tokens)))) + pad_y)
+    else:
+        pad_x = max(2, int(round(0.15 * lw)))
+        pad_y = max(4, int(round(0.45 * lw)))
+        sx0 = max(0, int(np.floor(min(lx0, min(t[0] for t in tokens)))) - pad_x)
+        sx1 = min(img_w, int(np.ceil(max(lx1, max(t[2] for t in tokens)))) + pad_x)
+        sy0 = max(0, int(np.floor(min(t[1] for t in tokens))) - pad_y)
+        sy1 = min(img_h, int(np.ceil(max(t[3] for t in tokens))) + pad_y)
+
+    if sx1 - sx0 < 3 or sy1 - sy0 < 3:
+        return tokens
+
+    strip = img_bgr[sy0:sy1, sx0:sx1]
+    gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY) if strip.ndim == 3 else strip
+    paper = float(np.percentile(gray, 90))
+    if paper < 100.0:
+        return tokens
+    dark_ref = float(np.percentile(gray, 5))
+    if paper - dark_ref < 24.0:
+        return tokens
+    thresh = min(215.0, paper - max(24.0, 0.30 * (paper - dark_ref)))
+    ink = gray < thresh
+    if not ink.any():
+        return tokens
+
+    sh, sw = ink.shape
+    # Suppress full-span horizontal/vertical rules (measured over the actual text span,
+    # not including white strip padding) so underlines never glue adjacent words together.
+    if horizontal and sw >= 24:
+        tx0 = max(0, int(np.floor(lx0)) - sx0)
+        tx1 = min(sw, int(np.ceil(lx1)) - sx0)
+        span_w = tx1 - tx0
+        rule_rows = (
+            (ink[:, tx0:tx1].mean(axis=1) >= 0.78)
+            if span_w >= 20
+            else (ink.mean(axis=1) >= 0.85)
+        )
+        if rule_rows.any():
+            ink = ink.copy()
+            ink[rule_rows, :] = False
+    elif vertical and sh >= 24:
+        ty0 = max(0, int(np.floor(ly0)) - sy0)
+        ty1 = min(sh, int(np.ceil(ly1)) - sy0)
+        span_h = ty1 - ty0
+        rule_cols = (
+            (ink[ty0:ty1, :].mean(axis=0) >= 0.78)
+            if span_h >= 20
+            else (ink.mean(axis=0) >= 0.85)
+        )
+        if rule_cols.any():
+            ink = ink.copy()
+            ink[:, rule_cols] = False
+
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    if n_cc <= 1:
+        return tokens
+
+    thick_ref = lh if horizontal else lw
+    comps: list[tuple[float, float, float, float]] = []
+    for k in range(1, n_cc):
+        area = int(stats[k, cv2.CC_STAT_AREA])
+        cw = int(stats[k, cv2.CC_STAT_WIDTH])
+        ch = int(stats[k, cv2.CC_STAT_HEIGHT])
+        if area < 2 and max(cw, ch) < 2:
+            continue
+        if horizontal and ch >= sh - 1 and cw <= max(3, int(round(0.14 * thick_ref))):
+            continue
+        if vertical and cw >= sw - 1 and ch <= max(3, int(round(0.14 * thick_ref))):
+            continue
+        # Reject partial underlines / box rules that can bridge across adjacent glyphs.
+        if horizontal and cw >= 2.2 * thick_ref and ch <= max(3, int(round(0.18 * thick_ref))):
+            continue
+        if vertical and ch >= 2.2 * thick_ref and cw <= max(3, int(round(0.18 * thick_ref))):
+            continue
+        cl = float(sx0 + stats[k, cv2.CC_STAT_LEFT])
+        ct = float(sy0 + stats[k, cv2.CC_STAT_TOP])
+        # Reject adjacent-line/barcode bleed touching the outer cross-axis edge of the strip.
+        if horizontal and (ct <= sy0 + 0.5 or ct + ch >= sy1 - 0.5) and ch < 0.75 * lh:
+            continue
+        if vertical and (cl <= sx0 + 0.5 or cl + cw >= sx1 - 0.5) and cw < 0.75 * lw:
+            continue
+        comps.append((cl, ct, cl + cw, ct + ch))
+    if not comps:
+        return tokens
+
+    assigned: list[list[tuple[float, float, float, float]]] = [[] for _ in tokens]
+    max_reach = 0.35 * thick_ref
+    max_extend = 0.45 * thick_ref
+    n_tok = len(tokens)
+    for comp in comps:
+        cx0, cy0, cx1, cy1 = comp
+        a0, a1 = (cx0, cx1) if horizontal else (cy0, cy1)
+        b0, b1 = (cy0, cy1) if horizontal else (cx0, cx1)
+        alen = max(1.0, a1 - a0)
+        ac = 0.5 * (a0 + a1)
+        bc = 0.5 * (b0 + b1)
+        best_i = -1
+        best_key: tuple[float, float] = (-1.0, float("inf"))
+        for i, (wx0, wy0, wx1, wy1, _) in enumerate(tokens):
+            t0, t1 = (wx0, wx1) if horizontal else (wy0, wy1)
+            u0, u1 = (wy0, wy1) if horizontal else (wx0, wx1)
+            # Never let a merged multi-glyph / rule component pull the box far past its OCR edge.
+            if a0 < t0 - max_extend or a1 > t1 + max_extend:
+                continue
+            # Keep cross-axis center inside the word band so adjacent-line ink never attaches.
+            if not (u0 - 0.15 * thick_ref <= bc <= u1 + 0.15 * thick_ref):
+                continue
+            # Keep components inside midpoint guards against neighboring words.
+            if i > 0:
+                p1 = tokens[i - 1][2] if horizontal else tokens[i - 1][3]
+                lo_guard = 0.5 * (p1 + t0) if p1 <= t0 else t0 - 0.15 * thick_ref
+            else:
+                lo_guard = t0 - max_reach
+            if i + 1 < n_tok:
+                n0 = tokens[i + 1][0] if horizontal else tokens[i + 1][1]
+                hi_guard = 0.5 * (t1 + n0) if n0 >= t1 else t1 + 0.15 * thick_ref
+            else:
+                hi_guard = t1 + max_reach
+            ov = max(0.0, min(a1, t1) - max(a0, t0))
+            frac = ov / alen
+            dist = max(t0 - ac, ac - t1, 0.0)
+            # Attach close broken edge strokes (e.g. a split trailing letter leg) inside the midpoint guard.
+            near_edge = (
+                dist <= 0.25 * thick_ref
+                and alen <= 0.45 * thick_ref
+                and (b1 - b0) >= 0.25 * thick_ref
+            )
+            if (frac >= 0.25 or near_edge) and lo_guard <= ac <= hi_guard:
+                key = (frac if frac >= 0.25 else 0.1, -dist)
+                if key > best_key:
+                    best_key = key
+                    best_i = i
+        if best_i >= 0:
+            assigned[best_i].append(comp)
+
+    refined: list[tuple[float, float, float, float, str]] = []
+    for i, (wx0, wy0, wx1, wy1, tok) in enumerate(tokens):
+        grp = assigned[i]
+        if not grp:
+            refined.append((wx0, wy0, wx1, wy1, tok))
+            continue
+        # Drop isolated vertical outlier specks above/below the core glyph band.
+        if horizontal and len(grp) >= 3:
+            ys_c = [0.5 * (c[1] + c[3]) for c in grp]
+            hs = [c[3] - c[1] for c in grp]
+            med_y = float(np.median(ys_c))
+            med_h = float(np.median(hs))
+            core = [c for c in grp if abs(0.5 * (c[1] + c[3]) - med_y) <= max(0.85 * med_h, 0.38 * lh)]
+            if len(core) >= 2:
+                grp = core
+        ux0 = min(c[0] for c in grp)
+        uy0 = min(c[1] for c in grp)
+        ux1 = max(c[2] for c in grp)
+        uy1 = max(c[3] for c in grp)
+        if horizontal:
+            orig_w = max(1.0, wx1 - wx0)
+            orig_h = max(1.0, wy1 - wy0)
+            new_w = ux1 - ux0
+            new_h = uy1 - uy0
+            # Guard against degenerate merges or collapsed punctuation.
+            if (min(ux1, wx1) <= max(ux0, wx0)) or not (0.45 * orig_w <= new_w <= max(orig_w * 1.65, orig_w + 1.1 * lh)):
+                refined.append((wx0, wy0, wx1, wy1, tok))
+                continue
+            rx0 = max(0.0, ux0)
+            rx1 = min(float(img_w), ux1)
+            # Snap vertically to actual glyph ink instead of keeping bloated detector padding.
+            if new_h >= max(4.0, 0.28 * orig_h):
+                ry0 = max(0.0, uy0)
+                ry1 = min(float(img_h), uy1)
+            else:
+                ry0 = min(wy0, max(ly0 - 2.0, uy0 - 1.0))
+                ry1 = max(wy1, min(ly1 + 2.0, uy1 + 1.0))
+            refined.append((rx0, ry0, rx1, ry1, tok))
+        else:
+            orig_h = max(1.0, wy1 - wy0)
+            orig_w = max(1.0, wx1 - wx0)
+            new_h = uy1 - uy0
+            new_w = ux1 - ux0
+            if (min(uy1, wy1) <= max(uy0, wy0)) or not (0.45 * orig_h <= new_h <= max(orig_h * 1.65, orig_h + 1.1 * lw)):
+                refined.append((wx0, wy0, wx1, wy1, tok))
+                continue
+            if new_w >= max(4.0, 0.28 * orig_w):
+                rx0 = max(0.0, ux0)
+                rx1 = min(float(img_w), ux1)
+            else:
+                rx0 = min(wx0, max(lx0 - 2.0, ux0 - 1.0))
+                rx1 = max(wx1, min(lx1 + 2.0, ux1 + 1.0))
+            ry0 = max(0.0, uy0)
+            ry1 = min(float(img_h), uy1)
+            refined.append((rx0, ry0, rx1, ry1, tok))
+
+    # Prevent adjacent refined boxes from overlapping.
+    for i in range(len(refined) - 1):
+        a, b = refined[i], refined[i + 1]
+        if horizontal and a[2] > b[0]:
+            mid = 0.5 * (a[2] + b[0])
+            refined[i] = (a[0], a[1], max(a[0] + 1.0, mid), a[3], a[4])
+            refined[i + 1] = (min(b[2] - 1.0, mid), b[1], b[2], b[3], b[4])
+        elif vertical and a[3] > b[1]:
+            mid = 0.5 * (a[3] + b[1])
+            refined[i] = (a[0], a[1], a[2], max(a[1] + 1.0, mid), a[4])
+            refined[i + 1] = (b[0], min(b[3] - 1.0, mid), b[2], b[3], b[4])
+
+    return refined
+
+
 def _cache_key(page: pymupdf.Page, dpi: int) -> tuple | None:
     doc = getattr(page, "parent", None)
-    name = getattr(doc, "name", "") if doc is not None else ""
-    if not name or doc.is_dirty:
-        return None
-    path = os.path.abspath(name)
-    try:
-        st = os.stat(path)
-    except OSError:
+    if doc is None or doc.is_dirty:
         return None
     cb = tuple(round(v, 3) for v in page.cropbox)
-    return (path, st.st_mtime_ns, st.st_size, int(page.number), int(page.rotation), cb, int(dpi),
-            os.environ.get("PDF_PATCH_OCR_MODELS"))
+    env_models = os.environ.get("PDF_PATCH_OCR_MODELS")
+    name = getattr(doc, "name", "") or ""
+    if name:
+        path = os.path.abspath(name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (path, st.st_mtime_ns, st.st_size, int(page.number), int(page.rotation), cb, int(dpi), env_models)
+    stream = getattr(doc, "stream", None)
+    if isinstance(stream, (bytes, bytearray, memoryview)) and 0 < len(stream) <= 16_000_000:
+        digest = hashlib.blake2b(stream, digest_size=16).digest()
+        return ("stream", digest, len(stream), int(page.number), int(page.rotation), cb, int(dpi), env_models)
+    return None
 
 
 def _page_image(page: pymupdf.Page, scale: float) -> tuple[np.ndarray, int, int]:
@@ -515,20 +845,216 @@ def _page_image(page: pymupdf.Page, scale: float) -> tuple[np.ndarray, int, int]
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), left, top
 
 
+def _central_ink_bbox(ink: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Return a tight `(x0, y0, x1, y1)` around the ink word cluster nearest the crop center."""
+    import cv2
+
+    h, w = ink.shape[:2]
+    if h < 3 or w < 3 or not ink.any():
+        return None
+    n_cc, _, stats, centroids = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    if n_cc <= 1:
+        return None
+    cx_mid, cy_mid = 0.5 * w, 0.5 * h
+    comps: list[tuple[int, int, int, int, float, float]] = []
+    for k in range(1, n_cc):
+        area = int(stats[k, cv2.CC_STAT_AREA])
+        cl = int(stats[k, cv2.CC_STAT_LEFT])
+        ct = int(stats[k, cv2.CC_STAT_TOP])
+        cw = int(stats[k, cv2.CC_STAT_WIDTH])
+        ch = int(stats[k, cv2.CC_STAT_HEIGHT])
+        if area < 4 or max(cw, ch) < 2:
+            continue
+        # Reject full-crop dark frame borders and boundary-spanning border strips.
+        if cw >= int(0.95 * w) and ch >= int(0.95 * h):
+            continue
+        if (cw >= int(0.90 * w) and (ct <= 1 or ct + ch >= h - 1)) or (
+            ch >= int(0.90 * h) and (cl <= 1 or cl + cw >= w - 1)
+        ):
+            continue
+        comps.append((cl, ct, cl + cw, ct + ch, float(centroids[k][0]), float(centroids[k][1])))
+    if not comps:
+        return None
+
+    def _dist_to_center(c: tuple[int, int, int, int, float, float]) -> float:
+        dx = max(c[0] - cx_mid, cx_mid - c[2], 0.0)
+        dy = max(c[1] - cy_mid, cy_mid - c[3], 0.0)
+        return float(np.hypot(dx, dy))
+
+    seed = min(comps, key=_dist_to_center)
+    if _dist_to_center(seed) > max(14.0, 0.32 * max(w, h)):
+        return None
+    sx0, sy0, sx1, sy1 = seed[0], seed[1], seed[2], seed[3]
+    # Expand horizontally along the same text band to include sibling glyphs of the same word.
+    changed = True
+    while changed:
+        changed = False
+        sh = max(6, sy1 - sy0)
+        max_gap = max(8, int(round(0.65 * sh)))
+        for c in comps:
+            cx0, cy0, cx1, cy1, _, _ = c
+            if sx0 <= cx0 and cy0 >= sy0 and cx1 <= sx1 and cy1 <= sy1:
+                continue
+            ov_y = min(sy1, cy1) - max(sy0, cy0)
+            if ov_y < max(1, int(round(0.25 * min(sh, cy1 - cy0)))):
+                continue
+            gap_x = max(cx0 - sx1, sx0 - cx1, 0)
+            if gap_x <= max_gap:
+                nx0, ny0, nx1, ny1 = min(sx0, cx0), min(sy0, cy0), max(sx1, cx1), max(sy1, cy1)
+                if (nx1 - nx0) > int(0.92 * w) and (ny1 - ny0) > int(0.85 * h):
+                    continue
+                sx0, sy0, sx1, sy1 = nx0, ny0, nx1, ny1
+                changed = True
+    if sx1 - sx0 < 2 or sy1 - sy0 < 3:
+        return None
+    return max(0, sx0 - 2), max(0, sy0 - 2), min(w, sx1 + 2), min(h, sy1 + 2)
+
+
+def _single_line_fallback(engine: Any, img_bgr: np.ndarray) -> tuple[list[Any], list[str], list[Any]] | None:
+    """Recover an isolated word missed by DBNet in a small crop with clear ink-on-paper contrast."""
+    import cv2
+
+    if img_bgr is None or not img_bgr.size:
+        return None
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+    paper = float(np.percentile(gray, 90))
+    if paper < 110.0:
+        # Solid dark background / cover (e.g. black book binding): never invent text.
+        return None
+    ink = gray < min(210.0, paper - 28.0)
+    if ink.mean() > 0.75:
+        return None
+    bbox = _central_ink_bbox(ink)
+    if bbox is None:
+        return None
+    x0, y0, x1, y1 = bbox
+    sub = img_bgr[y0:y1, x0:x1]
+    if sub.shape[0] >= int(1.5 * sub.shape[1]):
+        sub_rec = np.ascontiguousarray(np.rot90(sub))
+    else:
+        sub_rec = np.ascontiguousarray(sub)
+    prev_det = getattr(engine, "use_det", None)
+    prev_cls = getattr(engine, "use_cls", None)
+    prev_rec = getattr(engine, "use_rec", None)
+    try:
+        rec = engine(sub_rec, use_det=False, use_cls=False, use_rec=True)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        # RapidOCR mutates engine.use_det/use_cls/use_rec in place on per-call overrides!
+        if prev_det is not None:
+            engine.use_det = prev_det
+        if prev_cls is not None:
+            engine.use_cls = prev_cls
+        if prev_rec is not None:
+            engine.use_rec = prev_rec
+    txts = getattr(rec, "txts", None)
+    scores = getattr(rec, "scores", None)
+    if not txts or not str(txts[0] or "").strip():
+        return None
+    if scores and float(scores[0]) < 0.55:
+        return None
+    quad = [[float(x0), float(y0)], [float(x1), float(y0)], [float(x1), float(y1)], [float(x0), float(y1)]]
+    return [quad], [str(txts[0])], [None]
+
+
+def _ensure_det_enabled(engine: Any) -> None:
+    """Guard against RapidOCR leaving ``use_det=False`` after a recognizer-only call."""
+    if hasattr(engine, "use_det"):
+        engine.use_det = True
+    if hasattr(engine, "use_cls"):
+        engine.use_cls = False
+    if hasattr(engine, "use_rec"):
+        engine.use_rec = True
+
+
+def _recognize_array(
+    img: np.ndarray,
+    *,
+    allow_single_line: bool = False,
+) -> tuple[Any, list[Any] | None, list[str] | None, list[Any] | None]:
+    """Run the cached ONNX engine under `_INFERENCE_LOCK` while keeping sessions warm."""
+    with _INFERENCE_LOCK:
+        engine = _get_engine()
+        if engine is None or not img.size:
+            return None, None, None, None
+        try:
+            _ensure_det_enabled(engine)
+            res = engine(img)
+            txts = getattr(res, "txts", None) if res is not None else None
+            boxes = getattr(res, "boxes", None) if res is not None else None
+            word_results = getattr(res, "word_results", None) or ()
+            if (not txts or boxes is None or len(boxes) == 0) and allow_single_line:
+                fb = _single_line_fallback(engine, img)
+                if fb is not None:
+                    return res, fb[0], fb[1], fb[2]
+            return res, boxes, txts, word_results
+        finally:
+            _schedule_idle_release()
+
+
 def _recognize_page(page: pymupdf.Page, scale: float) -> tuple[Any, int, int]:
-    # RapidOCR mutates its detector/recognizer during inference. Queue concurrent
-    # UI requests so only one set of page-sized tensors is live at a time.
+    # Kept for internal/test callers; keeps ONNX sessions cached between calls.
     with _INFERENCE_LOCK:
         engine = _get_engine()
         if engine is None:
             return None, 0, 0
         try:
+            _ensure_det_enabled(engine)
             img, left, top = _page_image(page, scale)
             return (engine(img) if img.size else None), left, top
         finally:
-            # Some ONNX allocations depend on the shape of each Korean text line.
-            # Keep the small word cache between requests and release the sessions.
-            close_engine()
+            _schedule_idle_release()
+
+
+def _extract_words_from_detections(
+    page: pymupdf.Page,
+    img_bgr: np.ndarray,
+    boxes: Any,
+    txts: Any,
+    word_results: Any,
+    *,
+    scale: float,
+    offset_x_px: float,
+    offset_y_px: float,
+    clip_disp: pymupdf.Rect | None = None,
+) -> list[tuple]:
+    if not txts or boxes is None or len(boxes) == 0:
+        return []
+    lines = []
+    for idx, (quad, txt) in enumerate(zip(boxes, txts)):
+        if not txt or not str(txt).strip():
+            continue
+        char_items = word_results[idx] if idx < len(word_results) else None
+        lx0, ly0, lx1, ly1 = _quad_bbox(quad)
+        cy = (ly0 + ly1) / 2.0 + offset_y_px
+        lines.append((cy, lx0, quad, str(txt), char_items))
+
+    # Deterministic displayed reading order (top-to-bottom rows, left-to-right).
+    lines.sort(key=lambda item: (round(item[0] / max(6.0, 0.08 * scale * 72)), item[1]))
+
+    disp_box = clip_disp if clip_disp is not None else pymupdf.Rect(0, 0, page.rect.width, page.rect.height)
+    pbox = page_box(page)
+    words: list[tuple] = []
+    for line_no, (_, _, quad, txt, char_items) in enumerate(lines):
+        split = _split_line_words(quad, txt, char_items)
+        split = _refine_word_boxes_to_ink(img_bgr, quad, split)
+        word_no = 0
+        for px0, py0, px1, py1, tok in split:
+            disp = pymupdf.Rect(
+                (px0 + offset_x_px) / scale,
+                (py0 + offset_y_px) / scale,
+                (px1 + offset_x_px) / scale,
+                (py1 + offset_y_px) / scale,
+            ) & disp_box
+            if disp.is_empty:
+                continue
+            unrot = rect_from_displayed(page, disp) & pbox
+            if unrot.is_empty:
+                continue
+            words.append((float(unrot.x0), float(unrot.y0), float(unrot.x1), float(unrot.y1), tok, line_no, 0, word_no))
+            word_no += 1
+    return words
 
 
 def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
@@ -546,44 +1072,52 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
                 _CACHE.move_to_end(key)
                 return list(cached)
 
-    scale = min(float(dpi) / 72, _MAX_RENDER_SIDE / max(page.rect.width, page.rect.height, 1))
-    res, left, top = _recognize_page(page, scale)
-    if res is None:
-        return []
-    txts = getattr(res, "txts", None)
-    boxes = getattr(res, "boxes", None)
-    word_results = getattr(res, "word_results", None) or ()
-    if not txts or boxes is None or len(boxes) == 0:
+    max_dim_pt = max(page.rect.width, page.rect.height, 1.0)
+    is_small_crop = page.rect.width <= 460.0 and page.rect.height <= 220.0
+    max_side = REGION_MAX_SIDE_PX if is_small_crop else _MAX_RENDER_SIDE
+    scale = min(float(dpi) / 72.0, max_side / max_dim_pt)
+    img, left, top = _page_image(page, scale)
+    _, boxes, txts, word_results = _recognize_array(img, allow_single_line=is_small_crop)
+    if boxes is None or txts is None:
         words: list[tuple] = []
     else:
-        lines = []
-        for idx, (quad, txt) in enumerate(zip(boxes, txts)):
-            if not txt or not str(txt).strip():
-                continue
-            char_items = word_results[idx] if idx < len(word_results) else None
-            lx0, ly0, lx1, ly1 = _quad_bbox(quad)
-            cy = (ly0 + ly1) / 2.0 + top
-            lines.append((cy, lx0, quad, str(txt), char_items))
+        words = _extract_words_from_detections(
+            page, img, boxes, txts, word_results,
+            scale=scale, offset_x_px=float(left), offset_y_px=float(top),
+        )
 
-        # Deterministic displayed reading order (top-to-bottom rows, left-to-right).
-        lines.sort(key=lambda item: (round(item[0] / max(6.0, 0.08 * scale * 72)), item[1]))
+    # Spaced vertical CJK columns can miss DBNet at high crop zoom (3x) yet detect cleanly at
+    # full-page scale (~1.8x). When a small crop has no word near its center on light paper,
+    # run one fast lower-scale pass and merge any newly detected central words.
+    if is_small_crop and max_dim_pt >= 60.0 and img.size:
+        import cv2
 
-        disp_box = pymupdf.Rect(0, 0, page.rect.width, page.rect.height)
-        pbox = page_box(page)
-        words = []
-        for line_no, (_, _, quad, txt, char_items) in enumerate(lines):
-            split = _split_line_words(quad, txt, char_items)
-            word_no = 0
-            for px0, py0, px1, py1, tok in split:
-                disp = pymupdf.Rect((px0 + left) / scale, (py0 + top) / scale,
-                                    (px1 + left) / scale, (py1 + top) / scale) & disp_box
-                if disp.is_empty:
-                    continue
-                unrot = rect_from_displayed(page, disp) & pbox
-                if unrot.is_empty:
-                    continue
-                words.append((float(unrot.x0), float(unrot.y0), float(unrot.x1), float(unrot.y1), tok, line_no, 0, word_no))
-                word_no += 1
+        cx_pt, cy_pt = 0.5 * page.rect.width, 0.5 * page.rect.height
+        has_center = any(
+            (dl.x0 - 2.0 <= cx_pt <= dl.x1 + 2.0 and dl.y0 - 2.0 <= cy_pt <= dl.y1 + 2.0)
+            for dl in (rect_to_displayed(page, pymupdf.Rect(w[:4])) for w in words)
+        )
+        if not has_center:
+            gray_chk = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+            if float(np.percentile(gray_chk, 90)) >= 110.0:
+                low_scale = min(scale * 0.60, 370.0 / max_dim_pt)
+                if low_scale < scale - 0.15 and low_scale >= 1.0:
+                    img_lo, left_lo, top_lo = _page_image(page, low_scale)
+                    _, boxes_lo, txts_lo, wr_lo = _recognize_array(img_lo, allow_single_line=False)
+                    if boxes_lo is not None and txts_lo is not None:
+                        words_lo = _extract_words_from_detections(
+                            page, img_lo, boxes_lo, txts_lo, wr_lo,
+                            scale=low_scale, offset_x_px=float(left_lo), offset_y_px=float(top_lo),
+                        )
+                        existing = [pymupdf.Rect(w[:4]) for w in words]
+                        next_line = max((w[5] for w in words), default=-1) + 1
+                        for wl in words_lo:
+                            rl = pymupdf.Rect(wl[:4])
+                            if any(abs(rl & er) > 0.35 * max(abs(rl), 1e-6) for er in existing):
+                                continue
+                            words.append((*wl[:5], next_line, 0, 0))
+                            existing.append(rl)
+                            next_line += 1
 
     if key is not None:
         with _LOCK:
@@ -593,3 +1127,50 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
                 _CACHE.popitem(last=False)
 
     return words
+
+
+def region_words(
+    page: pymupdf.Page,
+    rect: Any,
+    *,
+    dpi: int = 200,
+    displayed: bool = False,
+    max_px: int = REGION_MAX_SIDE_PX,
+) -> list[tuple]:
+    """Run local offline OCR on only the requested region at a capped pixel size.
+
+    Accepts ``rect`` in UNROTATED page space (or displayed space when ``displayed=True``)
+    and returns words in PyMuPDF ``get_text("words")`` format in UNROTATED page space.
+    """
+    import cv2
+
+    r = pymupdf.Rect(rect)
+    disp = (r if displayed else rect_to_displayed(page, r)) & page.rect
+    if disp.is_empty:
+        return []
+
+    # Cap pixel dimensions so warm regional prefill stays fast even on large selections.
+    scale = min(float(dpi) / 72.0, float(max_px) / max(disp.width, disp.height, 1.0))
+    scale = max(scale, 1.0)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=disp, colorspace=pymupdf.csRGB, alpha=False)
+    if pix.width <= 0 or pix.height <= 0:
+        return []
+    rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+    # Pad with the local paper tone (never solid black) so DBNet sees clean margins.
+    border_samples = np.concatenate([bgr[0], bgr[-1], bgr[:, 0], bgr[:, -1]], axis=0)
+    bg = tuple(int(v) for v in np.percentile(border_samples, 85, axis=0))
+    pad = max(16, int(round(12.0 * scale)))
+    padded = cv2.copyMakeBorder(bgr, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=bg)
+
+    _, boxes, txts, word_results = _recognize_array(padded, allow_single_line=True)
+    if boxes is None or txts is None:
+        return []
+    return _extract_words_from_detections(
+        page, padded, boxes, txts, word_results,
+        scale=scale,
+        offset_x_px=disp.x0 * scale - pad,
+        offset_y_px=disp.y0 * scale - pad,
+        clip_disp=disp,
+    )

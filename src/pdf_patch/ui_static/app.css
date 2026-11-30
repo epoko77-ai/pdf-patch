@@ -51,6 +51,11 @@ header, #editor-actions, .actions, .tool-actions, .dialog-head, .page-nav {
 .toolbar { position: sticky; top: 0; z-index: 8; gap: .65rem; padding: .4rem clamp(.7rem,2vw,2rem);
   background: var(--paper); border-bottom: 1px solid var(--well) }
 .toolbar button, .toolbar summary { font-size: .91rem }
+/* Give the paper its own scrollport so the first line on a tall sheet
+   stays reachable below the toolbar after scrolling to a page. */
+body:has(> #workspace:not([hidden])) { display: flex; flex-direction: column; height: 100dvh }
+body > .toolbar, body > #feedback { flex: none }
+#workspace:not([hidden]) { min-height: 0; overflow: auto; flex: 1 }
 .toolbar > .brand { font-weight: 800; letter-spacing: -.06em; font-size: 1.3rem; white-space: nowrap }
 .toolbar #doc-name { flex: 1 1 6rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: .9rem; color: var(--muted) }
@@ -282,3 +287,6 @@ body:has(#drop-overlay:not([hidden])) .review-bar { outline: 3px dashed var(--fo
 #feedback:has(#status.error) { position: fixed; bottom: .8rem; left: 50%; transform: translateX(-50%);
   z-index: 12; width: max-content; max-width: 94vw; padding: .4em; border: 1px solid var(--edge);
   border-radius: .45rem; background: var(--well); }
+
+.start-hero { font-size: clamp(1.9rem, 4vw, 2.8rem); line-height: 1.15; margin: 0 0 .4rem; text-align: center; word-break: keep-all; text-wrap: balance }
+.start-sub { color: var(--muted); margin: 0 0 1.2rem; text-align: center; word-break: keep-all }

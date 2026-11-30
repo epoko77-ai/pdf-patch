@@ -363,7 +363,7 @@
   "ui.resize": "Resize or move selected field",
   "ui.samePage": "Select the page containing this field.",
   "ui.sealPreview": "Extracted seal preview",
-  "ui.hero": "Any PDF.\nFill and fix only what matters.",
+  "ui.hero": "Any PDF, fixed easily.",
   "ui.subtitle": "A PDF tool for Korean documents and public forms.",
   "ui.sample": "Try a sample",
   "ui.scanSample": "Try a scanned sample",
@@ -874,5 +874,6 @@
   "ui.coach": "Click printed text to edit it, or a blank field to fill it in.",
   "ui.gotIt": "Got it",
   "ui.dropPdf": "or drop a PDF here",
-  "ui.saveShort": "Save"
+  "ui.saveShort": "Save",
+  "ui.heroSub": "Click text to change it, click a blank to fill it. Scans too."
 }

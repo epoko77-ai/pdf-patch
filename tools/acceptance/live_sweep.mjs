@@ -1,0 +1,759 @@
+// Run with Node 22+ from a checkout with pdf_patch installed in .venv.
+// Each case opens the pristine file in a real picker. Only the offline oracle parses PDFs.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { choose, here, python, reason, root } from './browser.mjs';
+
+const live = 'https://epoko77-ai.github.io/pdf-patch/';
+const stall = 15000;
+const viewport = { width: 1280, height: 800 };
+
+// Keep the real-document geometry in the same isolated interpreter as the existing
+// fixture oracles. Neither the downloaded PDF nor an application log sets the bounds.
+const probe = String.raw`
+import json, math, sys
+from pathlib import Path
+from statistics import median
+import numpy as np
+import pymupdf as pdf
+from pdf_patch import fields, inspector, ocr, reflow, ui
+from pdf_patch.fill import is_scanned
+from pdf_patch.geometry import page_box, placements
+sys.path.insert(0, sys.argv[1])
+from layout_oracle import paragraph_rows
+from pdf_oracle import allowed_box, pixels, raster
+from sweep_oracle import replacement
+
+def center(r):
+    return (r.tl + r.br) / 2
+
+def clean(s):
+    return " ".join(s.split())
+
+def usable(w, pg):
+    r = pdf.Rect(w[:4]) * pg.rotation_matrix
+    return (r in pg.rect and min(r.width, r.height) > 0 and w[4].strip()
+            and w[4].isprintable() and "�" not in w[4])
+
+def site(pg, box, route, source, old, at=None, allowed=None):
+    return dict(page=pg.number+1, size=list(pg.rect.br), route=route, source=source,
+                rect=list(box), allowed=list(allowed or box), at=list(at or center(box)), old=old)
+
+def paper(pg):
+    pix = pg.get_pixmap(colorspace=pdf.csGRAY)
+    return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+
+def blank_site(pg, image, words, classify):
+    # Examine the actual paper where the typed phrase would land, including the
+    # click. A white sheet margin outside the scan is not a scan insertion site.
+    occupied = [pdf.Rect(w[:4]) * pg.rotation_matrix for w in words]
+    occupied += [pdf.Rect(f.rect) * pg.rotation_matrix
+                 for f in fields.detect_fields(pg.parent, pg.number, signatures=True)]
+    patches = []
+    for y in np.linspace(12, pg.rect.height-12, 31):
+        for x in np.linspace(5, pg.rect.width-70, 21):
+            box = pdf.Rect(x-1, y-11, x+68, y+11)
+            if box not in pg.rect or any(box.intersects(r) for r in occupied):
+                continue
+            roi = image[box.irect.y0:box.irect.y1, box.irect.x0:box.irect.x1]
+            if roi.size and roi.mean() > 135 and np.percentile(roi, 1) > np.percentile(roi, 90)-32:
+                patches.append((float(roi.mean()-roi.std()), x, y, box))
+    for _, x, y, box in sorted(patches, key=lambda item: -item[0]):
+        route = classify(pdf.Rect(x-2, y-2, x+2, y+2))
+        if route.startswith("scan_"):
+            return site(pg, box, route, "blank paper", "", pdf.Point(x, y))
+
+def blocks_for(pg, words, valid):
+    # paragraph_targets joins producers that emit a new PDF block per baseline.
+    # Source word positions separately establish whether it really spans lines.
+    blocks = reflow.paragraph_targets(pg)
+    options = []
+    for b in blocks:
+        box = pdf.Rect(b["rect"]) & pg.rect
+        members = [w for w in words if center(pdf.Rect(w[:4]) * pg.rotation_matrix) in box]
+        if not members:
+            continue
+        heights = [pdf.Rect(w[:4]).height for w in members]
+        rows = paragraph_rows(members, max(1, median(heights)*.4))
+        if len(rows) < 2 or len(b["text"].split()) < 2 or not clean(b["text"]).isprintable() or "�" in b["text"]:
+            continue
+        first = next((w for w in rows[0] if w in valid), None)
+        if first:
+            options.append((abs(len(b["text"])-72), box, b["text"], first, len(rows)))
+    if not options:
+        # Still exercise the gesture when the product's own block grouper
+        # misses a genuine multi-baseline source block.
+        for b in pg.get_text("blocks"):
+            members = [w for w in words if w[5] == b[5] and w in valid]
+            rows = reading_rows(members)
+            if len(rows) >= 2 and len(b[4].split()) >= 2 and clean(b[4]).isprintable() and "�" not in b[4]:
+                options.append((abs(len(b[4])-72), pdf.Rect(b[:4]) * pg.rotation_matrix,
+                                clean(b[4]), rows[0][0], len(rows)))
+    return blocks, sorted(options, key=lambda i: i[0])
+
+def paragraph_space(pg, box, rows):
+    # Reserve at most the additional 50% of baselines, and only until the
+    # first pre-existing ink (including table rules) in the same column.
+    unrot = box * pg.derotation_matrix
+    extension = unrot.height / max(1, rows-.5) * math.ceil(rows/2)
+    region = pdf.Rect(unrot.x0, unrot.y1, unrot.x1, unrot.y1+extension) & page_box(pg)
+    if region.is_empty:
+        return box
+    # get_pixmap renders in displayed space, including /Rotate.
+    image = np.rot90(paper(pg), pg.rotation//90)
+    r = region.irect
+    strip = image[math.ceil(region.y0):r.y1, r.x0:r.x1]
+    occupied = np.flatnonzero(np.any(strip < 225, axis=1))
+    if occupied.size:
+        region.y1 = min(region.y1, math.ceil(region.y0)+int(occupied[0]))
+    return box | (region * pg.rotation_matrix)
+
+def page_plan(pg):
+    log = pg.get_bboxlog()
+    spans = inspector.text_spans(pg, log)
+    plc = placements(pg)
+    def classify(display):
+        return inspector.classify_region(pg.parent, pg, display * pg.derotation_matrix,
+                                         spans=spans, plc=plc, bboxlog=log).route
+    route = classify(pg.rect)
+    scan = route.startswith("scan_") or is_scanned(pg)
+    layer = pg.get_text("words")
+    actions, notes = {}, []
+    source = "offline OCR" if scan and not layer else "PDF words"
+    words = layer
+    if scan and not layer:
+        try:
+            words = ocr.page_words(pg)
+        except (OSError, RuntimeError, ValueError) as exc:
+            notes.append("offline OCR: " + str(exc))
+    valid = [w for w in words if usable(w, pg)]
+    if layer and any(not s.font for s in spans):
+        # MuPDF can decode a few incidental ASCII bytes from a CID resource
+        # with no descendant font. Select a word backed by a real font.
+        mapped = [pdf.Rect(r) for s in spans if s.font for c, _, r in s.chars if c.isprintable() and c.strip()]
+        unidentified = [center(pdf.Rect(r)) for s in spans if not s.font for c, _, r in s.chars]
+        valid = [w for w in valid if any(center(r) in pdf.Rect(w[:4]) for r in mapped)]
+        isolated = [w for w in valid if not any(p in pdf.Rect(w[:4]) for p in unidentified)]
+        valid = isolated or valid
+    if scan and not valid:
+        # Page OCR can miss a cover or faint type. Click a real ink run so the
+        # UI's crop OCR gets a chance, and derive the mutation from its prefill.
+        ink = [(*list(pdf.Rect(w[:4]) * pg.derotation_matrix), "", *w[5:]) for w in ui._ink_words(pg)
+               if 4 <= pdf.Rect(w[:4]).height <= 36 and 8 <= pdf.Rect(w[:4]).width <= 150]
+        if ink:
+            valid, source = ink, "regional OCR in UI"
+    valid.sort(key=lambda w: (not any(c.isalnum() for c in w[4]), not w[4].isalnum(),
+                              min(pdf.Rect(w[:4]).width, pdf.Rect(w[:4]).height) < 2,
+                              abs(len(w[4])-5), w[1], w[0]))
+    blocks = []
+    if route == inspector.NATIVE_TEXT:
+        try:
+            blocks, paragraphs = blocks_for(pg, layer, valid)
+            if paragraphs:
+                _, box, old, first, rows = paragraphs[0]
+                at = center(pdf.Rect(first[:4]) * pg.rotation_matrix)
+                actions["paragraph"] = site(pg, box, route, "multi-line block", old, at,
+                                            paragraph_space(pg, box, rows))
+                actions["paragraph"]["source_rows"] = rows
+        except Exception as exc:
+            notes.append("paragraph planner: " + str(exc))
+    if route == inspector.NATIVE_TEXT and "paragraph" not in actions:
+        # A single-line paragraph (e.g. a document identification header)
+        # supports the same triple-click gesture. Prefer multiline across pages.
+        for block in sorted(blocks, key=lambda b: -len(b["text"].split())):
+            box = pdf.Rect(block["rect"])
+            first = next((w for w in valid if center(pdf.Rect(w[:4]) * pg.rotation_matrix) in box), None)
+            if first and block["text"].strip() and clean(block["text"]).isprintable() and "�" not in block["text"]:
+                at = center(pdf.Rect(first[:4]) * pg.rotation_matrix)
+                actions["paragraph"] = site(pg, box, route, "single-line block", block["text"], at,
+                                            paragraph_space(pg, box, 1))
+                actions["paragraph"]["source_rows"] = 1
+                break
+    if valid:
+        # Prefer an ordinary word over a footer or a single punctuation glyph.
+        w = valid[0]
+        r = pdf.Rect(w[:4]) * pg.rotation_matrix
+        word_route = classify(r)
+        actions["single"] = site(pg, r, word_route, source, w[4])
+        # A native word may reflow in its original paragraph. A longer scan
+        # word may occupy the following word-width on the same baseline.
+        if word_route == inspector.NATIVE_TEXT:
+            containers = [pdf.Rect(b["rect"]) for b in blocks if center(r) in pdf.Rect(b["rect"])]
+            outer = min(containers, key=abs) | r if containers else r
+        else:
+            outer = pdf.Rect(r)
+        if word_route == inspector.NATIVE_TEXT:
+            outer |= pdf.Rect(r.x0, r.y0, min(pg.rect.x1, r.x1+r.width), r.y1)
+        actions["long"] = site(pg, r, word_route, source, w[4], allowed=outer & pg.rect)
+    if scan:
+        try:
+            blank = blank_site(pg, paper(pg), words, classify)
+            if blank:
+                actions["blank"] = blank
+        except Exception as exc:
+            notes.append("blank planner: " + str(exc))
+    if not valid:
+        notes.append("no usable " + source + " on page " + str(pg.number+1))
+    return dict(page=pg.number+1, route=route, scan=scan, actions=actions, notes=notes,
+                no_text=not layer and not spans and not scan and all(op in ("fill-path", "stroke-path") for op, _ in log)
+                        and not list(pg.annots() or ()) and not list(pg.widgets() or ()))
+
+def plan(src):
+    with pdf.open(src) as doc:
+        pages = []
+        for i in range(min(2, len(doc))):
+            if doc.needs_pass:
+                pages.append(dict(page=i+1, route="encrypted", scan=False, actions={}, notes=["password required"]))
+                break
+            try:
+                pages.append(page_plan(doc[i]))
+            except Exception as exc:
+                pages.append(dict(page=i+1, route="unknown", scan=False, actions={}, notes=[str(exc)]))
+    if not pages:
+        raise ValueError("PDF has no pages")
+    variants = ["single", "long"]
+    if any(p["route"] == inspector.NATIVE_TEXT for p in pages):
+        variants.append("paragraph")
+    if any(p["scan"] for p in pages):
+        variants.append("blank")
+    actions = []
+    for variant in variants:
+        # Spread the two word probes across the first two pages when possible.
+        order = pages[::-1] if variant == "long" else pages
+        candidates = [p["actions"][variant] for p in order if variant in p["actions"]]
+        if candidates:
+            if variant == "paragraph":
+                candidates.sort(key=lambda target: target["source_rows"] == 1)
+            target = candidates[0]
+            value = None if target["source"] == "regional OCR in UI" else replacement(target["old"], variant)
+            actions.append(dict(action=variant, value=value, **target))
+        else:
+            applicable = next((p for p in pages if variant == "blank" and p["scan"] or
+                               variant == "paragraph" and p["route"] == inspector.NATIVE_TEXT), pages[0])
+            if all(p.get("no_text") for p in pages):
+                actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
+                                    notApplicable="Source pages contain no text or scan and at most vector paths"))
+                continue
+            actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
+                                unavailable="No " + variant + " target on the first two pages"))
+    return dict(pages=[{k:v for k,v in p.items() if k != "actions"} for p in pages], actions=actions)
+
+def local_words(pg, area):
+    return [w for w in pg.get_text("words") if center(pdf.Rect(w[:4])) in area]
+
+def reading_rows(words):
+    tolerance = max(1, .35 * median(w[3]-w[1] for w in words)) if words else 1
+    return paragraph_rows(words, tolerance)
+
+def occurrences(words, value, anchor):
+    """Whole words in physical order, starting on the intended word or blank."""
+    wanted = value.split()
+    ordered = [w for row in reading_rows(words) for w in row]
+    return [ordered[i:i+len(wanted)] for i, w in enumerate(ordered) if pdf.Rect(w[:4]).intersects(anchor)
+            and [s[4] for s in ordered[i:i+len(wanted)]] == wanted]
+
+def readable_ink(pg, image, group, native):
+    spans = inspector.text_spans(pg) if native else []
+    for w in group:
+        box = pdf.Rect(w[:4])
+        roi = image[pixels(box * pg.rotation_matrix, image.shape)]
+        if not roi.size or np.max(np.ptp(roi.reshape(-1, 3), axis=0)) < 16:
+            return False
+        if native:
+            painted = "".join(c for s in spans if s.visibility == "visible" for c, _, rect in s.chars
+                              if not c.isspace() and center(pdf.Rect(rect)) in box)
+            if painted != w[4]:
+                return False
+    return True
+
+def exterior_text(pg, allowed=None):
+    # A deleted hidden OCR neighbour is invisible to a raster comparison.
+    return sorted((ch, round(x, 1), round(y, 1)) for span in pg.get_texttrace()
+                  for ch, _, (x, y), rect in span["chars"] if not (0 <= ch <= 0x10ffff and chr(ch).isspace())
+                  and (allowed is None or center(pdf.Rect(rect)) not in allowed))
+
+def verify(src, dest, target):
+    errors = []
+    with pdf.open(src) as a, pdf.open(dest) as b:
+        prefix = Path(dest).read_bytes().startswith(Path(src).read_bytes())
+        revisions = b.version_count-a.version_count
+        stats = dict(prefix=prefix, added_revisions=revisions, pages_checked=0, outside_px=0, inside_px=0)
+        if not prefix or revisions != 1:
+            errors.append("original prefix or single incremental revision missing")
+        if len(a) != len(b):
+            errors.append("page count changed")
+        for i in range(min(len(a), len(b))):
+            old, new = a[i], b[i]
+            stats["pages_checked"] += 1
+            if old.rect != new.rect or old.rotation != new.rotation or old.cropbox != new.cropbox:
+                errors.append(f"page {i+1} geometry changed")
+                continue
+            before, after = raster(old), raster(new)
+            changed = np.any(before != after, axis=2)
+            allowed = None
+            if i+1 == target["page"]:
+                box, outer = pdf.Rect(target["rect"]), pdf.Rect(target["allowed"])
+                unrot = outer * old.derotation_matrix
+                anchor = box * old.derotation_matrix
+                scan = target["route"].startswith("scan_")
+                if scan and target["action"] in ("single", "long"):
+                    # Compute the source line's bounded suffix shift before
+                    # consulting the output. Some codecs have no reflow route.
+                    try:
+                        selected = pdf.Rect(target.get("hover", box)) * old.derotation_matrix
+                        shift = reflow.plan_scan_line_shift(old, selected, target["value"], use_ocr=False)
+                        if shift.ok:
+                            unrot |= pdf.Rect(shift.affected_rect_unrot)
+                    except (ValueError, RuntimeError, NotImplementedError) as exc:
+                        stats["scan_plan_note"] = str(exc)
+                allowed = allowed_box(old, unrot, placements(old) if scan else [])
+                stats["allowed_display_pt"] = list(allowed * old.rotation_matrix)
+                roi = pixels(box, changed.shape)
+                # A perceptible change in the selected area, plus bit-exact exterior.
+                contrast = np.abs(before[roi].astype(np.int16) - after[roi])
+                stats["inside_px"] = int(np.any(contrast > 16, axis=2).sum())
+                if stats["inside_px"] < 4:
+                    errors.append("no visible edit at the target")
+                changed[pixels(allowed * old.rotation_matrix, changed.shape)] = False
+                source_words, saved_words = (local_words(pg, unrot) for pg in (old, new))
+                rows = reading_rows(saved_words)
+                physical = [w for row in rows for w in row]
+                value = target["value"]
+                if target["action"] == "paragraph":
+                    # Check both stream order and physical word order. A hidden
+                    # search layer over a garbled or overlapping paragraph fails.
+                    for label, words in [("extraction", saved_words), ("layout", physical)]:
+                        if clean(" ".join(w[4] for w in words)) != clean(value):
+                            errors.append(f"paragraph {label} differs from the full replacement")
+                    for row in rows:
+                        if any(l[2]-r[0] > .1*min(l[2]-l[0], r[2]-r[0]) for l,r in zip(row,row[1:])):
+                            errors.append("paragraph words overlap")
+                            break
+                        for w in row:
+                            glyphs = after[pixels(pdf.Rect(w[:4]) * old.rotation_matrix, changed.shape)]
+                            if not glyphs.size or np.max(np.ptp(glyphs.reshape(-1,3), axis=0)) < 16:
+                                errors.append("paragraph word has no visible ink")
+                                break
+                    visible = "".join(c for s in inspector.text_spans(new) if s.visibility == "visible"
+                                      for c, _, r in s.chars if center(pdf.Rect(r)) in unrot)
+                    if "".join(visible.split()) != "".join(value.split()):
+                        errors.append("visible paragraph glyph sequence differs from replacement")
+                else:
+                    # Anchor the new phrase to the clicked word/typing area. An
+                    # already-present match elsewhere in the paragraph cannot pass.
+                    if target["action"] == "blank":
+                        x, y = target["at"]
+                        anchor = pdf.Rect(x-2, y-8, x+7, y+8) * old.derotation_matrix
+                    def matches(pg, words):
+                        runs = occurrences(words, value, anchor)
+                        if runs:
+                            return runs
+                        # Hancom also encodes inter-word spaces by positioning.
+                        positioned = [w for w in ui._native_words(pg) if center(pdf.Rect(w[:4])) in unrot]
+                        return occurrences(positioned, value, anchor)
+                    found = matches(new, saved_words)
+                    if not found or matches(old, source_words):
+                        errors.append("replacement not newly readable at the click")
+                    elif not any(readable_ink(new, after, group, target["route"] == inspector.NATIVE_TEXT)
+                                 for group in found):
+                        errors.append("searchable replacement has no matching visible ink")
+                    if target["old"] and any(w[4] == target["old"] and
+                            center(pdf.Rect(w[:4])) in anchor for w in saved_words):
+                        errors.append("old word still present at the click")
+            count = int(changed.sum())
+            if count:
+                errors.append(f"page {i+1}: {count} changed pixels outside permitted area")
+            if exterior_text(old, allowed) != exterior_text(new, allowed):
+                errors.append(f"page {i+1}: text changed outside permitted area")
+            stats["outside_px"] += count
+    return dict(**stats, errors=errors)
+
+pdf.TOOLS.mupdf_display_errors(False)
+request = json.load(sys.stdin)
+print(json.dumps((plan if sys.argv[2] == "plan" else verify)(**request), ensure_ascii=True))
+`;
+
+export function pdfProbe(op, request) {
+  const proc = spawnSync(python, ['-BIc', probe, here, op], {
+    cwd: root, input: JSON.stringify(request), encoding: 'utf8', timeout: 300000, maxBuffer: 8 << 20,
+  });
+  if (proc.error) throw proc.error;
+  if (proc.status !== 0) throw Error((proc.stderr || proc.stdout || 'PDF probe ' + proc.signal).trim());
+  return JSON.parse(proc.stdout);
+}
+
+function bounded(promise, ms, message) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Error(message)), ms);
+  })]).finally(() => clearTimeout(timer));
+}
+
+async function desktopServer() {
+  const child = spawn(python, ['-BIu', '-m', 'pdf_patch.cli', 'ui', '--no-browser'], { cwd: root });
+  let stdout = '', stderr = '';
+  const closed = once(child, 'close');
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-1000); });
+  const ready = new Promise(resolve => child.stdout.on('data', chunk => {
+    stdout = (stdout + chunk).slice(-4096);
+    const url = stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+(?=\r?\n)/);
+    if (url) resolve(url[0]);
+  }));
+  const stop = async () => {
+    if (child.pid && child.exitCode === null && !child.signalCode) {
+      child.kill('SIGINT'); // Let the CLI close its temporary editing session.
+      try { await bounded(closed, 3000, 'desktop teardown timed out'); }
+      catch { child.kill('SIGKILL'); await closed; }
+    }
+  };
+  try {
+    const url = await bounded(Promise.race([ready, closed.then(() => {
+      throw Error('desktop server exited: ' + stderr);
+    })]), stall, 'desktop startup timed out');
+    return { url, stop };
+  } catch (error) { await stop(); throw error; }
+}
+
+// A read-only snapshot of the visible UI; the worker/transport is never intercepted.
+function screen({ stage, number, filename }) {
+  const el = id => document.getElementById(id);
+  const shown = node => node?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+    node.getBoundingClientRect().height > 0;
+  const inView = node => {
+    if (!shown(node)) return false;
+    const b = node.getBoundingClientRect();
+    return b.right > 0 && b.left < innerWidth && b.bottom > 0 && b.top < innerHeight;
+  };
+  const img = document.querySelector('.page[data-p="' + number + '"] > img');
+  const input = img?.parentNode.querySelector('.printed-entry');
+  const check = el('check-download');
+  const ready = {
+    open: el('doc-name')?.textContent === filename && shown(el('workspace')) && !el('switch-pdf')?.disabled,
+    image: shown(img) && img.complete && img.naturalWidth > 0,
+    prefill: shown(input) && !input.readOnly,
+    apply: !shown(input),
+    download: shown(check),
+  }[stage];
+  const status = el('status');
+  const notice = [el('dialog-status'), el('start-error'), status?.classList.contains('error') && status]
+    .find(n => n && inView(n) && n.textContent.trim());
+  const message = notice?.innerText.trim() || '';
+  // Only a specific, current refusal by the product qualifies. A generic error,
+  // an OCR label warning in the background or a progress message proves nothing.
+  const reasonKeys = ['ui.editSelection','ui.noRoom','ui.noBlocks','ui.edit_not_applied','ui.font_unavailable',
+    'ui.edit_selection','ui.edit_memory','ui.edit_stale','ui.edit_forbidden','ui.ocr_unavailable',
+    'err.password','err.pdf','err.empty','err.large','err.largeBody','err.incomplete','err.magic',
+    'err.noPages','err.sec_needs_pass'];
+  const locales = message ? Object.values(JSON.parse(el('catalogs')?.textContent || '{}')) : [];
+  const recognized = locales.some(dict => [...reasonKeys, ...Object.keys(dict).filter(k => k.startsWith('err.sec_'))]
+    .some(k => dict[k] && dict[k].split(/\{\w+\}/u).every(part => message.includes(part))));
+  const unrelated = locales.some(dict => dict['ui.ocrFailed'] && message.includes(dict['ui.ocrFailed']));
+  const meter = el('load-progress');
+  return { ready, message: unrelated ? '' : message, recognized, undo: !el('undo')?.disabled,
+    progress: shown(meter) ? [meter.value, meter.max, el('load-caption')?.dataset.i18n].join('/') : '',
+    editorKind: input?.tagName, value: input?.value, label: input?.getAttribute('aria-label'),
+    field: shown(el('entry')), checkDisabled: shown(check) && check.disabled,
+    wrongPage: !!document.querySelector('.printed-entry') && !input };
+}
+
+class Refusal extends Error {}
+
+// Playwright's keyboard and evaluation calls can wait on a wedged renderer.
+// Probe its event loop from Node even between the explicit UI state waits.
+async function responsive(page, work) {
+  let interval, pending = false, last = performance.now();
+  const watchdog = new Promise((_, reject) => {
+    interval = setInterval(() => {
+      if (performance.now() - last >= stall) reject(Error('Chromium UI frozen for 15 s'));
+      if (pending) return;
+      pending = true;
+      page.evaluate(() => document.readyState).then(() => { last = performance.now(); })
+        .catch(() => {}).finally(() => { pending = false; });
+    }, 200);
+  });
+  try { return await Promise.race([work(), watchdog]); }
+  finally { clearInterval(interval); }
+}
+
+// The clock runs in Node so a frozen Chromium main thread cannot stop it. Only
+// measured loader progress can extend the upload wait on large real documents.
+async function waitUI(page, stage, target, filename, download, previousMessage = '') {
+  let lastProgress, until = performance.now() + stall;
+  while (true) {
+    const remaining = until - performance.now();
+    const timeout = 'no UI response/progress for 15 s (' + stage + ')';
+    if (remaining <= 0) throw Error(timeout);
+    const result = await bounded(page.evaluate(screen, { stage, number: target.page, filename }), remaining, timeout);
+    if (download?.file) return { file: download.file };
+    if (result.message !== previousMessage) previousMessage = '';
+    if (result.message && result.message !== previousMessage &&
+        !(stage === 'prefill' && result.ready && target.source === 'offline OCR')) {
+      if (result.recognized && !(stage === 'apply' && result.undo))
+        throw new Refusal(result.message);
+      throw Error(result.message);
+    }
+    if (stage === 'prefill' && (result.field || result.wrongPage)) throw Error('click opened another editor');
+    const awaitingOCR = stage === 'prefill' && target.source === 'regional OCR in UI' && !result.value;
+    const awaitingBlock = stage === 'prefill' && target.action === 'paragraph' && result.editorKind !== 'TEXTAREA';
+    if (result.ready && !awaitingOCR && !awaitingBlock && !(stage === 'download' && download?.confirmed)) return result;
+    if (stage === 'open' && result.progress && result.progress !== lastProgress) {
+      lastProgress = result.progress;
+      until = performance.now() + stall;
+    }
+    await delay(80);
+  }
+}
+
+async function trial(page, url, src, target, dest, row) {
+  const filename = path.basename(src);
+  row.stage = 'open';
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: stall });
+  await choose(page, '#open-pdf', src);
+  await waitUI(page, 'open', target, filename);
+  if (target.unavailable) { row.stage = 'target selection'; throw Error(target.unavailable); }
+  const coach = page.locator('#dismiss-coach');
+  if (await coach.isVisible()) await coach.click();
+  const sheet = page.locator('.page[data-p="' + target.page + '"]');
+  await sheet.scrollIntoViewIfNeeded();
+  await waitUI(page, 'image', target, filename);
+  row.stage = 'prefill';
+  const b = await sheet.boundingBox();
+  const [x, y] = target.at.map((pt, i) => pt * [b.width, b.height][i] / target.size[i]);
+  if (target.route.startsWith('scan_') && target.action !== 'blank') {
+    await sheet.hover({ position: { x, y } });
+    const hit = await sheet.locator('.word-hover').evaluate((el, size) => {
+      if (el.hidden) return null;
+      const h = el.getBoundingClientRect(), p = el.parentNode.getBoundingClientRect();
+      return [(h.left-p.left)*size[0]/p.width, (h.top-p.top)*size[1]/p.height,
+        (h.right-p.left)*size[0]/p.width, (h.bottom-p.top)*size[1]/p.height];
+    }, target.size);
+    const [l,t,r,bt] = target.rect;
+    if (hit && hit[0] <= target.at[0] && hit[2] >= target.at[0] && hit[1] <= target.at[1] && hit[3] >= target.at[1] &&
+        Math.max(0, Math.min(r,hit[2])-Math.max(l,hit[0])) * Math.max(0, Math.min(bt,hit[3])-Math.max(t,hit[1]))
+          >= .5 * Math.max((r-l)*(bt-t), (hit[2]-hit[0])*(hit[3]-hit[1]))) row.hover = target.hover = hit;
+  }
+  await sheet.click({ position: { x, y }, clickCount: target.action === 'paragraph' ? 3 : 1 });
+  const seen = await waitUI(page, 'prefill', target, filename);
+  const input = sheet.locator('.printed-entry');
+  row.prefill = seen.value;
+  assert.equal(seen.editorKind, target.action === 'paragraph' ? 'TEXTAREA' : 'INPUT', 'wrong editor scope');
+  const blank = /빈 곳에 입력|^Type here$/i.test(seen.label || '');
+  assert.equal(blank, target.action === 'blank', 'blank/printed hit-test mismatch');
+  if (blank) {
+    // Blank inputs are sized to the neighbouring print. Measure the offered
+    // writing area before typing while the source document is still pristine.
+    const rect = await input.evaluate((e, [w, h]) => {
+      const p = e.closest('.page').getBoundingClientRect(), b = e.getBoundingClientRect();
+      return [(b.left-p.left)*w/p.width, (b.top-p.top)*h/p.height,
+        (b.right-p.left)*w/p.width, (b.bottom-p.top)*h/p.height];
+    }, target.size);
+    assert.ok(Math.abs(rect[0]-target.at[0]) <= 2 && Math.abs((rect[1]+rect[3])/2-target.at[1]) <= 3 &&
+      rect[2]-rect[0] <= 223 && rect[3]-rect[1] <= 50, 'blank editor misplaced or oversized');
+    row.editorRect = target.allowed = rect;
+  }
+  const normalize = s => s.replace(/\s+/gu, ' ').trim();
+  // Regional and full-page OCR can disagree. When the source OCR recognized
+  // the word, type its planned correction even if the UI requests manual input.
+  if (target.source === 'regional OCR in UI') {
+    assert.ok(seen.value.trim() && !/\s/u.test(seen.value), 'regional OCR did not read a word');
+    const chars = Array.from(seen.value);
+    const korean = /[가-힣]/u.test(seen.value);
+    chars[0] = korean ? (chars[0] === '가' ? '나' : '가') : (chars[0] === 'X' ? 'Y' : 'X');
+    target.old = seen.value;
+    row.value = target.value = chars.join('') + (target.action === 'long' ? seen.value : '');
+  } else if (target.source !== 'offline OCR') {
+    assert.equal(normalize(seen.value), normalize(target.old), 'prefill differs from source target');
+  }
+  assert.ok(await input.evaluate(e => e === document.activeElement), 'paper click did not focus the editor');
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.insertText(target.value);
+  assert.equal(await input.inputValue(), target.value, 'typed text did not reach editor');
+  row.stage = 'apply';
+  const previous = await page.evaluate(screen, { stage: 'apply', number: target.page, filename });
+  await page.keyboard.press(target.action === 'paragraph' ? 'Meta+Enter' : 'Enter');
+  await waitUI(page, 'apply', target, filename, null, previous.message);
+  row.stage = 'download';
+  const download = {};
+  page.once('download', file => { download.file = file; });
+  await page.locator('#download').click();
+  const first = await waitUI(page, 'download', target, filename, download);
+  if (!first.file) {
+    assert.ok(!first.checkDisabled, 'download unavailable in pre-submission dialog');
+    download.confirmed = true;
+    await page.locator('#check-download').click();
+    await waitUI(page, 'download', target, filename, download);
+  }
+  await bounded(download.file.saveAs(dest), stall, 'PDF download stalled for 15 s');
+  await download.file.delete();
+}
+
+function countRows(rows) {
+  const counts = { PASS: 0, EXPLAINED: 0, FAIL: 0, 'N/A': 0 };
+  for (const row of rows) counts[row.status]++;
+  return counts;
+}
+
+async function writeReport(directory, report) {
+  report.totals = countRows(report.results);
+  report.byRoute = {};
+  for (const row of report.results) {
+    const routes = report.byRoute[row.edition] ??= {};
+    const counts = routes[row.route] ??= countRows([]);
+    counts[row.status]++;
+  }
+  const escape = value => String(value).replaceAll('|', '\\|').replace(/\s+/gu, ' ').trim();
+  const lines = ['# Live PDF sweep', '', report.results.length + ' completed actions across ' +
+    report.documents.length + ' selected documents. ' +
+    Object.entries(report.totals).map(([s, n]) => s + ' ' + n).join(' · '), '',
+    '| Edition | Source route | PASS | EXPLAINED | FAIL | N/A |', '|---|---|---:|---:|---:|---:|'];
+  for (const [ed, routes] of Object.entries(report.byRoute)) {
+    for (const [route, n] of Object.entries(routes))
+      lines.push('| ' + [ed, route, n.PASS, n.EXPLAINED, n.FAIL, n['N/A']].join(' | ') + ' |');
+  }
+  lines.push('', '| Edition | Document | Page | Route | Action | Outcome | Reason |', '|---|---|---:|---|---|---|---|');
+  for (const r of report.results) {
+    const status = r.video ? '[' + r.status + '](' + r.video + ')' : r.status;
+    lines.push('| ' + [r.edition, r.document, r.page, r.route, r.action, status, r.reason].map(escape).join(' | ') + ' |');
+  }
+  for (const [file, contents] of [['report.json', JSON.stringify(report, null, 2)], ['summary.md', lines.join('\n')]]) {
+    const dest = path.join(directory, file);
+    await fs.writeFile(dest + '.tmp', contents + '\n');
+    await fs.rename(dest + '.tmp', dest);
+  }
+}
+
+const help = `node tools/acceptance/live_sweep.mjs [--web URL] [--desktop] [--limit N] [--docs 'glob'] [--dry-run]
+Default: Chromium headless at ${live}
+--desktop alone runs pdf-patch ui. Supply --web URL --desktop for both editions.
+--docs matches a filename in the default corpus or a path glob relative to the checkout.
+--limit caps the sorted document list. --dry-run prints target plans without starting Chromium.
+Results: out/live-sweep/<timestamp>/{report.json,summary.md} and up to three failure WebMs.`;
+
+async function selectFiles(pattern, limit) {
+  const patterns = pattern && /[\\/]/.test(pattern) ? [pattern] : ['corpus/raw/*/*', 'out/realtest/*'];
+  const files = new Set();
+  for (const glob of patterns) {
+    for await (const name of fs.glob(glob, { cwd: root })) {
+      if (/\.pdf$/i.test(name) && (patterns.length === 1 || !pattern || path.matchesGlob(path.basename(name), pattern))) {
+        const full = path.resolve(root, name);
+        if ((await fs.stat(full)).isFile()) files.add(path.relative(root, full));
+      }
+    }
+  }
+  assert.ok(files.size, 'No matching PDFs');
+  return [...files].sort().slice(0, limit);
+}
+
+async function main() {
+  const { values } = parseArgs({ options: { web: { type: 'string' }, desktop: { type: 'boolean' },
+    limit: { type: 'string' }, docs: { type: 'string' }, 'dry-run': { type: 'boolean' },
+    help: { type: 'boolean', short: 'h' } } });
+  if (values.help) { console.log(help); return; }
+  const limit = values.limit === undefined ? Infinity : Number(values.limit);
+  assert.ok(values.limit === undefined || Number.isSafeInteger(limit) && limit > 0, '--limit must be a positive integer');
+  const url = values.web ?? live;
+  assert.ok(['http:', 'https:'].includes(new URL(url).protocol), '--web requires an HTTP(S) URL');
+  const editions = values.desktop ? (values.web ? ['web', 'desktop'] : ['desktop']) : ['web'];
+  const documents = await selectFiles(values.docs, limit);
+  const report = { started: new Date().toISOString(), web: editions.includes('web') ? url : null,
+    editions, documents, plans: {}, results: [] };
+  const directory = path.join(root, 'out/live-sweep', report.started.replace(/:/g, '-'));
+  const scratch = path.join(directory, 'working');
+  let browser, context, setupError, failures = 0;
+  if (!values['dry-run']) {
+    await fs.mkdir(scratch, { recursive: true });
+    try {
+      const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+      browser = await chromium.launch({ headless: true });
+      context = await browser.newContext({ viewport, locale: 'ko-KR', acceptDownloads: true,
+        recordVideo: { dir: scratch, size: viewport } });
+      context.setDefaultTimeout(stall);
+      report.browser = browser.version();
+    } catch (error) { setupError = reason(error); }
+  }
+  try {
+    for (const doc of documents) {
+      const src = path.join(root, doc);
+      let plan;
+      try { plan = pdfProbe('plan', { src }); }
+      catch (e) {
+        plan = { pages: [], actions: ['single', 'long'].map(action => ({
+          action, page: 1, route: 'unknown', unavailable: 'source planner: ' + reason(e),
+        })) };
+      }
+      if (values['dry-run']) { console.log(JSON.stringify({ document: doc, ...plan })); continue; }
+      report.plans[doc] = plan;
+      for (const edition of editions) {
+        for (const planned of plan.actions) {
+          const target = { ...planned };
+          const row = { edition, document: doc, page: target.page, route: target.route, action: target.action,
+            stage: 'startup', status: 'FAIL', reason: '', video: null };
+          if (target.notApplicable) {
+            report.results.push({ ...row, stage: 'target selection', status: 'N/A', reason: target.notApplicable });
+            await writeReport(directory, report);
+            continue;
+          }
+          const start = performance.now();
+          const dest = path.join(scratch, 'download.pdf');
+          let page, video, server;
+          try {
+            if (setupError) throw Error(setupError);
+            if (edition === 'desktop') server = await desktopServer();
+            page = await context.newPage();
+            page.on('pageerror', error => { row.pageError = reason(error); });
+            video = page.video();
+            await responsive(page, () => trial(page, server?.url ?? url, src, target, dest, row));
+            row.stage = 'PDF oracle';
+            await page.close();
+            row.pdf = pdfProbe('verify', { src, dest, target });
+            if (row.pdf.errors.length) throw Error(row.pdf.errors.join('; '));
+            row.status = 'PASS';
+            row.reason = 'Readable replacement, localized pixels, original prefix and one appended revision';
+          } catch (error) {
+            row.status = error instanceof Refusal ? 'EXPLAINED' : 'FAIL';
+            row.reason = row.stage + ' — ' + reason(error);
+          } finally {
+            try {
+              if (page && !page.isClosed()) await page.close();
+              if (video && row.status === 'FAIL' && failures < 3) {
+                const filename = 'failure-' + (failures + 1) + '.webm';
+                await video.saveAs(path.join(directory, filename));
+                assert.ok((await fs.stat(path.join(directory, filename))).size, 'empty recording');
+                row.video = filename;
+              }
+              await video?.delete();
+            } catch (error) { row.reason += ' · recording: ' + reason(error); row.status = 'FAIL'; }
+            await server?.stop();
+            await fs.rm(dest, { force: true });
+          }
+          if (row.status === 'FAIL') failures++;
+          row.ms = Math.round(performance.now() - start);
+          report.results.push(row);
+          await writeReport(directory, report);
+          console.log(edition, doc, 'p' + target.page, target.action, row.status);
+        }
+      }
+    }
+  } finally {
+    await context?.close();
+    await browser?.close();
+    if (!values['dry-run']) await fs.rm(scratch, { recursive: true, force: true });
+  }
+  if (!values['dry-run']) {
+    report.finished = new Date().toISOString();
+    await writeReport(directory, report);
+    console.log(path.join(directory, 'summary.md'));
+    process.exitCode = failures || report.totals.EXPLAINED ? 1 : 0;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  await main();
+}

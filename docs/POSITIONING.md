@@ -3,7 +3,13 @@
 Axis: **only the parts that matter change — the original stays, and every change is recorded.**
 Avoid "undetectable"/"티 안 나게" wording (reads as a forgery tool). Avoid "all PDFs" without the caveat below.
 
-## One-liners (decided 2026-11-29: lead with "모든 PDF")
+## One-liners (2026-11-30, owner: "어떤 PDF건 쉽게 고쳐지는 거, 그걸로 쉽게 가자")
+
+- KO headline: **어떤 PDF든, 쉽게 고친다.** Sub: 글자를 누르면 고치고, 빈칸을 누르면 채웁니다. 스캔본도 됩니다.
+- EN headline: *Any PDF, fixed easily.*
+- Position: aim for the best PDF editor ("PDF 편집기 끝판왕"), simplicity first.
+
+### Previous (2026-11-29)
 
 - KO headline: **모든 PDF, 필요한 칸만 채우고 고친다.**
 - KO sub (Korea-first): **한글 문서와 행정 서식을 아는 PDF 도구.** 스캔본·OCR본·한글 변환본 — 종류는 알아서 판별합니다.

@@ -347,6 +347,21 @@ def test_browser_edit_and_demo(engine):
 
             page.route(origin + "/**", serve)
             page.goto(origin + "/?t=" + TOKEN)
+            with pymupdf.open() as tall:
+                sheet = tall.new_page(width=300, height=800)
+                sheet.insert_text((35, 14), "Header", fontsize=9)
+                center = pymupdf.Rect(sheet.get_text("words")[0][:4])
+                point = (center.tl + center.br)/2
+                tall.new_page(width=300, height=800)
+                page.set_input_files("#file-input", {"name": "tall.pdf", "mimeType": "application/pdf",
+                                                      "buffer": tall.tobytes()})
+            page.locator("#dismiss-coach").click()
+            sheet = page.locator('.page[data-p="1"]')
+            sheet.scroll_into_view_if_needed()
+            bounds = sheet.bounding_box()
+            sheet.click(position={"x": point.x*bounds["width"]/300, "y": point.y*bounds["height"]/800})
+            assert page.locator(".printed-entry").input_value() == "Header"
+            page.keyboard.press("Escape")
             page.set_input_files("#file-input", {"name": "paragraph.pdf", "mimeType": "application/pdf", "buffer": source})
             paper = page.locator('.page[data-p="1"] > img')
             paper.wait_for()

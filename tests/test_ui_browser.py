@@ -69,17 +69,18 @@ def test_sample_language_download_and_receipt(tmp_path):
                 assert hint in page.locator("#entry-prompt").inner_text()
                 page.fill("#entry", value)
                 if index == 3:
-                    page.evaluate("window.scrollTo(0, 300)")
-                    y = page.evaluate("window.scrollY")
+                    workspace = page.locator("#workspace")
+                    workspace.evaluate("el => el.scrollTop = 300")
+                    y = workspace.evaluate("el => el.scrollTop")
                     assert y > 0
                     for lang, arrow in (("en", "ArrowDown"), ("ko", "ArrowUp"), ("en", "ArrowDown")):
                         page.click("#advanced > summary")
                         page.click("#language")
-                        y = page.evaluate("window.scrollY")
+                        y = workspace.evaluate("el => el.scrollTop")
                         page.keyboard.press(arrow)
                         page.keyboard.press("Enter")
                         page.wait_for_function("(l) => document.documentElement.lang === l", arg=lang)
-                        assert page.evaluate("window.scrollY") == y
+                        assert workspace.evaluate("el => el.scrollTop") == y
                         assert page.locator("#entry").is_visible() and page.input_value("#entry") == value
                         assert page.input_value("#field-list") == field
                         pw.expect(page.locator("#entry")).to_be_focused()
@@ -132,9 +133,10 @@ def test_sample_language_download_and_receipt(tmp_path):
 
 
 def test_browser_release_updates():
-    """Exercise the installed worker and page across two releases without a server."""
+    """Exercise the browser shell and worker messages without a server."""
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is required for the service-worker lifecycle test")
-    script = Path(__file__).resolve().parents[1] / "tools/acceptance/updates.test.mjs"
-    subprocess.run([node, "--experimental-vm-modules", "--test", str(script)], check=True, timeout=30)
+    tests = Path(__file__).resolve().parent
+    subprocess.run([node, "--experimental-vm-modules", "--test", str(tests.parent / "tools/acceptance/updates.test.mjs"),
+                    str(tests / "scan_transport.test.mjs")], check=True, timeout=30)

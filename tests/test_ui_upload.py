@@ -110,6 +110,10 @@ def test_empty_session_start_page_and_no_cdn():
         # No external CDN references
         assert "https://" not in html and "http://" not in html
 
+        code, hdrs, scan = _dispatch(handler, "GET", "/ui/scan.js")
+        assert code == 200 and hdrs["content-type"].startswith("text/javascript")
+        assert scan == (Path(ui.HTML).parent / "ui_static/scan.js").read_bytes()
+
         code, _, info_raw = _dispatch(handler, "GET", "/api/info", headers={"X-Token": TOKEN})
         assert code == 200
         info = json.loads(info_raw)

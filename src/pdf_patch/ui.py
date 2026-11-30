@@ -20,8 +20,9 @@ import sys
 import tempfile
 import threading
 import webbrowser
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
-from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -388,13 +389,31 @@ def _hidden_run(spans: list, box: pymupdf.Rect, token: str, rotation: pymupdf.Ma
              if local.intersects(r) and not ch.isspace()]
     if not chars:
         return None
-    chars.sort(key=lambda c: c[1].x0)
-    text = "".join(c for c, _ in chars)
-    matches = [chars[m.start():m.end()] for m in re.finditer(re.escape(token), text)] if token else []
+    # Assemble each baseline independently. On tight leading an OCR box can
+    # include the descenders of one line and the capitals of the next.
+    rows = []
+    for item in sorted(chars, key=lambda c: c[1].y0+c[1].y1):
+        r = item[1]
+        if rows:
+            ref = rows[-1][0][1]
+            if abs((r.y0+r.y1-ref.y0-ref.y1)/2) <= .32*min(r.height, ref.height):
+                rows[-1].append(item)
+                continue
+        rows.append([item])
+    matches = []
+    for row in rows:
+        row.sort(key=lambda c: c[1].x0)
+        if token:
+            text = "".join(c for c, _ in row)
+            matches.extend(row[m.start():m.end()] for m in re.finditer(re.escape(token), text))
+    def distance(group):
+        first, last = group[0][1], group[-1][1]
+        return abs(first.x0-box.x0) + abs(last.x1-box.x1) + abs(first.y0+first.y1-box.y0-box.y1)
     if matches:
-        run = min(matches, key=lambda group: abs(group[0][1].x0 - box.x0) + abs(group[-1][1].x1 - box.x1))
+        run = min(matches, key=distance)
     else:
-        run = [(c, r) for c, r in chars if (r.tl + r.br) / 2 in box]
+        candidates = [[(c, r) for c, r in row if (r.tl+r.br)/2 in box] for row in rows]
+        run = min((g for g in candidates if g), key=distance, default=[])
     if not run:
         return None
     # A narrow interior strip avoids consuming the adjacent hidden characters.
@@ -405,7 +424,7 @@ def _hidden_run(spans: list, box: pymupdf.Rect, token: str, rotation: pymupdf.Ma
     return (token or "".join(c for c, _ in run), list(strip)) if local.contains(strip) else None
 
 
-def _native_words(page: pymupdf.Page):
+def _positioned_words(page: pymupdf.Page) -> Iterator[tuple]:
     """Split on explicit spaces and on Hancom's positioned, unencoded spaces."""
     flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
     for block in page.get_text("rawdict", flags=flags)["blocks"]:
@@ -427,10 +446,30 @@ def _native_words(page: pymupdf.Page):
                 yield (*box, "".join(chars), block["number"], n, 0)
 
 
+def _native_words(page: pymupdf.Page, layer: list[tuple] | None = None) -> Iterator[tuple]:
+    """Keep PDF words intact unless the page corroborates a position-only break."""
+    layer = page.get_text("words") if layer is None else layer
+    vocabulary = Counter(w[4] for w in layer)
+    by_line = defaultdict(list)
+    for part in _positioned_words(page):
+        by_line[part[5:7]].append(part)
+    for word in layer:
+        text = word[4]
+        if vocabulary[text] == 1:
+            box = pymupdf.Rect(word[:4])
+            parts = [p for p in by_line[word[5:7]] if box.contains(pymupdf.Rect(p[:4]))]
+            if (len(parts) > 1 and "".join(p[4] for p in parts) == text
+                    and (len(parts) > 2 or any(vocabulary[p[4]] for p in parts))):
+                yield from parts
+                continue
+        yield word
+
+
 def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[dict]:
     rotation = page.rotation_matrix
     layer = page.get_text("words")
-    hidden = [s for s in inspector.text_spans(page) if s.visibility != "visible"] if scanned else []
+    spans = inspector.text_spans(page) if scanned else []
+    hidden = [s for s in spans if s.visibility != "visible"]
     ink = _ink_words(page) if scanned else []
     centers = [pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) for w in ink]
     def needs_word_boxes(word):
@@ -460,7 +499,12 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
         item = {"rect": list(rect), "text": value, "line": line, "layer_rect": layer_rect}
         if value and (not value.isprintable() or "\ufffd" in value):
             item["text"] = None
-            item["native"] = inspector.classify_region(page.parent, page, rect * page.derotation_matrix).route == inspector.NATIVE_TEXT
+            # Routing an unreadable glyph only needs its paint visibility. A
+            # full page parse per broken word stalls the browser on CID PDFs.
+            source_box = rect * page.derotation_matrix
+            item["native"] = not scanned or any(
+                s.visibility == "visible" and source_box.intersects(s.bbox)
+                and any(source_box.intersects(r) for _, _, r in s.chars) for s in spans)
         targets.append(item)
 
     for w in observed:
@@ -470,13 +514,20 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
             add(rect * rotation, match[0], f"ocr-{w[5]}-{w[6]}", match[1])
         elif w[4]:
             add(rect * rotation, w[4], f"ocr-{w[5]}-{w[6]}")
-    for w in layer if hidden else _native_words(page):
+    optical = targets
+    targets = []
+    for w in layer if hidden else _native_words(page, layer):
         rect = pymupdf.Rect(w[:4])
         disp = rect * rotation
-        if observed and any(disp.intersects(t["rect"]) for t in targets if t["layer_rect"]):
+        # Prefer optical subdivisions of an unspaced PDF line. When OCR
+        # instead joins multiple source words, keep each clickable PDF word.
+        if observed and any(t["text"] and t["text"] in w[4] and t["layer_rect"]
+                            and (pymupdf.Rect(t["rect"]).tl + pymupdf.Rect(t["rect"]).br)/2 in disp
+                            for t in optical):
             continue
         match = _hidden_run(hidden, rect, w[4], rotation) if hidden else None
         add(disp, w[4], f"text-{w[5]}-{w[6]}", match[1] if match else None)
+    targets.extend(optical)
     if scanned:
         # Image-only pages may already have hidden words from earlier edits.
         # Keep the rest of the page interactive as well.
@@ -588,6 +639,8 @@ class Session:
         self.ocr = bool(ocr)
         self.allow_ocr = allow_ocr
         self._eager_ocr = allow_ocr and ocr and not defer_ocr
+        # Desktop UIs use the default executor. The browser supplies its own and warms models in JS.
+        self._preload_ocr = allow_ocr and defer_ocr and ocr_executor is None
         self.ocr_pages: list[int] = []
         self.image_only: set[int] = set()
         self._ocr_pool = ocr_executor
@@ -646,6 +699,8 @@ class Session:
         """Delete the per-session temporary directory."""
         with self.lock:
             self._clear_batch()
+            if self._preload_ocr and self.ocr_pages:
+                local_ocr.cancel_preload()
             self.ocr_pages = []
             if self._ocr_pool:
                 self._ocr_pool.shutdown(wait=True, cancel_futures=True)
@@ -796,8 +851,12 @@ class Session:
             try:
                 if local_ocr.available():
                     self.ocr_pages = image_only
+                    if self._preload_ocr:
+                        local_ocr.preload_async()
             except (ImportError, OSError, RuntimeError):
                 pass  # A missing native OCR library must still allow ordinary editing.
+        if self._preload_ocr and not self.ocr_pages:
+            local_ocr.cancel_preload()
         self.policy, self.groups = embedded, groups
         self.rules = self._match_rules(fields, embedded, self.sizes, self.rotations) if rules is None else rules
         present = {f["name"] for f in audit["fields"] if f["filled"]} if audit else set()
@@ -2333,7 +2392,8 @@ def make_handler(session: Session, token: str, port: int):
                     html = fh.read().replace("/* CATALOGS */ {}", payload)
                     return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             assets = {"/ui/app.js": "text/javascript", "/ui/app.css": "text/css", "/ui/review.js": "text/javascript",
-                      "/ui/batch.js": "text/javascript", "/ui/printed.js": "text/javascript"}
+                      "/ui/batch.js": "text/javascript", "/ui/printed.js": "text/javascript",
+                      "/ui/scan.js": "text/javascript"}
             if u.path in assets:
                 path = Path(HTML).parent / "ui_static" / u.path.rsplit("/", 1)[1]
                 return self._send(200, path.read_bytes(), assets[u.path] + "; charset=utf-8")
@@ -2622,7 +2682,13 @@ def make_handler(session: Session, token: str, port: int):
                 return self._json(result)
             except Exception as ex:  # noqa: BLE001
                 if isinstance(ex, applicant.NoRoom):
-                    return self._json({"error": tr("ui.noRoom"), "code": "no_room"}, 400)
+                    message = tr("ui.noRoom")
+                    distance = max(ex.extra_width_pt, ex.extra_height_pt)
+                    if distance > 0:
+                        axis = "↔" if ex.extra_width_pt > 0 else "↕"
+                        message += f" ({axis} {distance:.2f} pt)"
+                    return self._json({"error": message, "code": "no_room", "extra_width_pt": ex.extra_width_pt,
+                                       "extra_height_pt": ex.extra_height_pt}, 400)
                 if u.path in _EDIT_ROUTES:
                     return self._json(edit_error(_edit_error_code(ex), current_language()), 400)
                 if u.path.startswith("/api/profile/") and isinstance(ex, (RuntimeError, ImportError)):

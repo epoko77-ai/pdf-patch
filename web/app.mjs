@@ -11,6 +11,11 @@ const pending = new Map();
 let worker, sequence = 0, failed, booting, saving;
 let lastProgress, loader, loadingAssets;
 let secondsPerPage = 1, watchdog;
+function ocrProgress(detail) {
+  if (typeof CustomEvent === 'function') {
+    document.dispatchEvent(new CustomEvent('pdf-patch-ocr-progress', { detail }));
+  }
+}
 function loading(key, done = 0, total = 0, seconds = 0) {
   lastProgress = [key, done, total, seconds];
   meter.hidden = false;
@@ -23,6 +28,8 @@ function loading(key, done = 0, total = 0, seconds = 0) {
     if (seconds > 0) text += ' · ' + words()['web.eta'].replace('{s}', seconds);
   } else progress.removeAttribute('value');
   caption.textContent = text;
+  if (key === 'web.ocr') ocrProgress({ stage: 'download', done, total });
+  if (key === 'web.startingOcr') ocrProgress({ stage: 'init' });
 }
 function offlineStatus(key) {
   const state = el('offline-state');
@@ -189,7 +196,13 @@ async function boot() {
       finally { data.port.close(); }
       return;
     }
-    if (data.ocr) { meter.hidden = true; offlineButton.disabled = false; return; }
+    if (data.ocr === 'progress') { ocrProgress(data.progress); return; }
+    if (data.ocr || data.canceled) {
+      ocrProgress({ stage: data.ocr || 'canceled' });
+      if (['web.ocr', 'web.startingOcr'].includes(lastProgress?.[0])) meter.hidden = true;
+      offlineButton.disabled = false;
+      if (data.ocr) return;
+    }
     const job = pending.get(data.id);
     if (!job) return;
     if (data.startup) {
@@ -265,5 +278,7 @@ document.addEventListener('pdf-patch-language', () => {
   if (lastProgress && !meter.hidden && !failed) loading(...lastProgress);
 });
 window.pdfPatchTransport = Object.freeze({ request, setImage, activate: window.activatePdfPatchShell,
+  preloadOcr: () => ready().then(() => call({ op: 'ocr-preload' })),
+  cancelOcrPreload: () => { if (worker && !failed) worker.postMessage({ op: 'ocr-cancel' }); },
   initialInfo: { loaded: false, fields: [], doc_id: 0, version: 0, max_upload_bytes: 100 * 1024 * 1024 } });
 await import('./ui/app.js');
