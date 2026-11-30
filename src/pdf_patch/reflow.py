@@ -363,10 +363,8 @@ class _Show:
     end: int
     parts: list[bytes | _Glyph]
     prefix: bytes
-    bt_index: int
     state_after: _State
     tlm_after: pymupdf.Matrix
-    next_resets_tm: bool = False
 
     def tagged(self, tag: str) -> bytes:
         chunks = [self.prefix]
@@ -389,17 +387,6 @@ class _Show:
             else:
                 chunks.append(part)
         return self.prefix + b" [" + b" ".join(chunks) + b"] TJ"
-
-
-@dataclass
-class _BtBlock:
-    index: int
-    bt_start: int
-    et_end: int
-    ctm: pymupdf.Matrix | None
-    fill_alpha: float
-    stroke_alpha: float
-    all_show_ends: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -484,8 +471,8 @@ def _shows(
     selected_gids: set[tuple[str, int]],
     owner_xref: int | None = None,
     include_hidden: bool = False,
-) -> tuple[list[_Show], dict[int, _BtBlock]]:
-    """Index source character codes matching ``selected_gids`` and track ``BT..ET`` blocks."""
+) -> list[_Show]:
+    """Index source character codes matching ``selected_gids`` and their text line matrices."""
     state, stack, shows = _State(), [], []
     markers = count()
     if owner_xref is not None:
@@ -496,61 +483,24 @@ def _shows(
     else:
         res_dict = mupdf.pdf_page_resources(pymupdf._as_pdf_page(page.this))
 
-    bt_counter = 0
-    cur_bt: _BtBlock | None = None
-    bt_blocks: dict[int, _BtBlock] = {}
     tlm = pymupdf.Identity
-    pending_shows: list[_Show] = []
-
-    def settle_pending(resets_tm: bool) -> None:
-        if pending_shows:
-            for ps in pending_shows:
-                ps.next_resets_tm = resets_tm
-            pending_shows.clear()
-
     for op, args, end in _operators(page, data, owner_xref=owner_xref):
         if op == "q":
-            settle_pending(False)
             stack.append(replace(state))
         elif op == "Q" and stack:
-            settle_pending(False)
             state = stack.pop()
-        elif op == "BT":
-            settle_pending(True)
-            bt_counter += 1
-            cur_bt = _BtBlock(
-                index=bt_counter,
-                bt_start=end - 2,
-                et_end=end,
-                ctm=state.ctm,
-                fill_alpha=state.fill_alpha,
-                stroke_alpha=state.stroke_alpha,
-            )
-            tlm = pymupdf.Identity
-        elif op == "ET":
-            settle_pending(True)
-            if cur_bt is not None:
-                cur_bt.et_end = end
-                cur_bt.ctm = state.ctm
-                cur_bt.fill_alpha = state.fill_alpha
-                cur_bt.stroke_alpha = state.stroke_alpha
-                bt_blocks[cur_bt.index] = cur_bt
-                cur_bt = None
+        elif op in ("BT", "ET"):
             tlm = pymupdf.Identity
         elif op == "Tm" and len(args) >= 6:
-            settle_pending(True)
             tlm = pymupdf.Matrix(*(float(a[1]) for a in args[-6:]))
         elif op == "Td" and len(args) >= 2:
-            settle_pending(True)
             tx, ty = float(args[-2][1]), float(args[-1][1])
             tlm = pymupdf.Matrix(1, 0, 0, 1, tx, ty) * tlm
         elif op == "TD" and len(args) >= 2:
-            settle_pending(True)
             tx, ty = float(args[-2][1]), float(args[-1][1])
             state.leading = -ty
             tlm = pymupdf.Matrix(1, 0, 0, 1, tx, ty) * tlm
         elif op == "T*":
-            settle_pending(True)
             tlm = pymupdf.Matrix(1, 0, 0, 1, 0, -state.leading) * tlm
         elif op == "TL" and args:
             state.leading = float(args[-1][1])
@@ -579,10 +529,8 @@ def _shows(
                 if value.m_internal:
                     setattr(state, attr, value.pdf_to_real())
         elif op == "cm" and len(args) >= 6:
-            settle_pending(False)
             state.ctm = pymupdf.Matrix(*(float(a[1]) for a in args[-6:])) * (state.ctm or pymupdf.Identity)
         elif op in ("TJ", "Tj", "'", '"') and args:
-            settle_pending(op in ("'", '"'))
             prefix = b""
             operands = args
             if op == '"':
@@ -593,8 +541,6 @@ def _shows(
             elif op == "'":
                 tlm = pymupdf.Matrix(1, 0, 0, 1, 0, -state.leading) * tlm
                 prefix = b"T* "
-            if cur_bt is not None:
-                cur_bt.all_show_ends.append(end)
             font = resources.get(state.font)
             visible = (
                 (state.render in (0, 2) and state.fill_alpha > 0)
@@ -608,14 +554,11 @@ def _shows(
                         end=end,
                         parts=parts,
                         prefix=prefix,
-                        bt_index=cur_bt.index if cur_bt is not None else 0,
                         state_after=replace(state),
                         tlm_after=pymupdf.Matrix(tlm),
                     )
                     shows.append(show)
-                    pending_shows.append(show)
-    settle_pending(True)
-    return shows, bt_blocks
+    return shows
 
 
 def _splice_edits(data: bytes, edits: list[tuple[int, int, bytes]]) -> bytes:
@@ -2737,7 +2680,7 @@ def _remove_native_glyphs(
     page: pymupdf.Page,
     picked: list[tuple[tuple, dict]],
     *, include_hidden: bool = False,
-) -> tuple[bytes, list[_Glyph], list[_Show], dict[int, _BtBlock], set[int], tuple | None]:
+) -> tuple[bytes, list[_Glyph], list[_Show], set[int], tuple | None]:
     """Remove ``picked`` glyphs from page content stream (or Form XObject), keeping all else intact."""
     doc = page.parent
     families = {s["font"] for _, s in picked}
@@ -2786,7 +2729,7 @@ def _remove_native_glyphs(
 
     tag = "PdfPatch" + uuid4().hex
     data = page.read_contents()
-    shows, bt_blocks = _shows(page, data, page_res, selected, include_hidden=include_hidden) if page_res else ([], {})
+    shows = _shows(page, data, page_res, selected, include_hidden=include_hidden) if page_res else []
     invocation = None
     removed: set[int] = set()
     glyphs: list[_Glyph] = []
@@ -2816,7 +2759,7 @@ def _remove_native_glyphs(
             fx = path[-1].xref
             if fx not in form_refs:
                 continue
-            fshows, fbt = _shows(page, fdata, form_refs[fx], selected, owner_xref=fx, include_hidden=include_hidden)
+            fshows = _shows(page, fdata, form_refs[fx], selected, owner_xref=fx, include_hidden=include_hidden)
             if not fshows:
                 continue
             with pymupdf.open() as probe:
@@ -2834,8 +2777,8 @@ def _remove_native_glyphs(
                 cand = [p for show in fshows for p in show.parts if isinstance(p, _Glyph) and p.marker in rem]
                 if Counter((g.font.family, g.font.desc.pdf_font_cid_to_gid(g.font.cid(g.code)))
                            for g in cand) == expected:
-                    data, shows, bt_blocks, removed, glyphs = fdata, fshows, fbt, rem, cand
-                    invocation = (path, resources, placement * ~pdf_to_page_matrix(page))
+                    data, shows, removed, glyphs = fdata, fshows, rem, cand
+                    invocation = (path, resources, placement * ~page.transformation_matrix)
                     break
             if invocation:
                 break
@@ -2846,7 +2789,7 @@ def _remove_native_glyphs(
     for g in glyphs:
         by_glyph[g.font.family, g.font.desc.pdf_font_cid_to_gid(g.font.cid(g.code))].append(g)
     ordered = [by_glyph[s["font"], c[1]].popleft() for c, s in picked]
-    return data, ordered, shows, bt_blocks, removed, invocation
+    return data, ordered, shows, removed, invocation
 
 
 def _fit_vertical_ink(letters: list[_Letter], baseline: float, em: float,
@@ -2951,7 +2894,7 @@ def _build_native_replacement_stream(
                 paint.append(_pdf_name(op_name) + " gs")
             stream.append(
                 f"q {' '.join(paint)} BT {_pdf_name(font.name)} {_number(size)} Tf "
-                f"{eff_mode} Tr {_number(tz)} Tz"
+                f"0 Tc 0 Tw 0 Ts {eff_mode} Tr {_number(tz)} Tz"
             )
             last_key = key
         p_read = pymupdf.Point(ox_read, base_read + fit.down * em)
@@ -3121,38 +3064,53 @@ class _Insertion:
         return _splice_edits(data, [*edits, (self.at, self.at, addition)])
 
 
-def _replacement_slot(shows, blocks, removed) -> _Insertion:
-    """Choose a source-order insertion point that preserves subsequent text positioning."""
+def _split_replacement(page, shows, removed, glyphs, picked, placement=pymupdf.Identity, *, keep=False):
+    """Split the first changed show at the glyph, preserving both PDF text matrices."""
     changed = [s for s in shows if any(isinstance(p, _Glyph) and p.marker in removed for p in s.parts)]
-    first = blocks[changed[0].bt_index]
     head = changed[0]
-    if (head.end == first.all_show_ends[0] and not head.prefix
-            and isinstance(head.parts[0], _Glyph) and head.parts[0].marker in removed
-            and any((p.marker not in removed if isinstance(p, _Glyph) else p.startswith(b"<"))
-                    for p in head.parts[1:])):
-        # The first show also paints the untouched suffix. Inserting after
-        # ET would put that suffix before its edited word in extraction order.
-        state = head.state_after
-        return _Insertion(head.start, state.ctm or pymupdf.Identity, head.tlm_after,
-                          state.fill_alpha != 1. or state.stroke_alpha != 1.)
-    last = max((s for s in changed if s.bt_index == first.index), key=lambda s: s.end)
-    if first.all_show_ends[-1] == last.end:
-        return _Insertion(first.et_end, first.ctm or pymupdf.Identity, None,
-                          first.fill_alpha != 1. or first.stroke_alpha != 1.)
-    if last.next_resets_tm:
-        state = last.state_after
-        return _Insertion(last.end, state.ctm or pymupdf.Identity, last.tlm_after,
-                          state.fill_alpha != 1. or state.stroke_alpha != 1.)
-    raise ValueError("cannot isolate the text position in the source stream")
+    cut = next(i for i, p in enumerate(head.parts) if isinstance(p, _Glyph) and p.marker in removed)
+    glyph = head.parts[cut]
+    char = next(c for (c, _), g in zip(picked, glyphs) if g is glyph)
+    state = head.state_after
+    matrix = state.ctm or pymupdf.Identity
+    # Tm restores the line origin (needed by Td, T* and quote operators).
+    # A numeric-only TJ restores the cursor, including earlier shows/kerning.
+    # The traced glyph origin includes text rise, which does not change its x
+    # coordinate once transformed back into the line's own coordinate system.
+    transform = head.tlm_after * matrix * placement * page.transformation_matrix
+    if not state.hscale or abs(transform.a * transform.d - transform.b * transform.c) < 1e-8:
+        raise ValueError("cannot restore a singular text matrix")
+    x = (pymupdf.Point(char[2]) * ~transform).x
+    advance = -1000 * x / (state.size * state.hscale / 100)
+    prefix = replace(head, parts=head.parts[:cut]).edited(set())
+    slot = _Insertion(head.start, matrix, head.tlm_after,
+                      state.fill_alpha != 1. or state.stroke_alpha != 1., prefix,
+                      b"[" + _number(advance).encode() + b"] TJ\n")
+    tail = replace(head, prefix=b"", parts=head.parts[cut:])
+    edits = [(s.start, s.end, s.edited(set() if keep else removed)) for s in (tail, *changed[1:])]
+    return slot, edits
+
+
+def _logical_chars(spans):
+    """Count a fill/stroke show once even if redaction splits it into new spans."""
+    fills = set()
+    for span in spans:
+        key = span["font"], span["chars"]
+        if span["type"] == 0:
+            fills.add((span["seqno"], key))
+        elif span["type"] == 1 and (span["seqno"] - 1, key) in fills:
+            fills.remove((span["seqno"] - 1, key))
+            continue
+        yield from ((c, span) for c in span["chars"] if not chr(c[0]).isspace())
 
 
 def _prefix_length(spans, picked):
     keys = {(s["seqno"], c) for c, s in picked}
     preceding = 0
-    for c, s in ((c, s) for s in spans for c in s["chars"]):
+    for c, s in _logical_chars(spans):
         if (s["seqno"], c) in keys:
             break
-        preceding += not chr(c[0]).isspace()
+        preceding += 1
     return preceding
 
 
@@ -3181,7 +3139,7 @@ def _redacted_slot(page, data, preceding):
             mid = (lo + hi) // 2
             pos, _ = slots[mid]
             probe.update_stream(ref, data[:pos] + b"\n")
-            length = sum(not chr(c[0]).isspace() for s in pg.get_texttrace() for c in s["chars"])
+            length = sum(1 for _ in _logical_chars(pg.get_texttrace()))
             if length < preceding:
                 lo = mid + 1
             else:
@@ -3190,9 +3148,42 @@ def _redacted_slot(page, data, preceding):
             raise ValueError("cannot preserve source text order")
         pos, matrix = slots[lo]
         probe.update_stream(ref, data[:pos] + b"\n")
-        if preceding != sum(not chr(c[0]).isspace() for s in pg.get_texttrace() for c in s["chars"]):
+        if preceding != sum(1 for _ in _logical_chars(pg.get_texttrace())):
             raise ValueError("cannot isolate a text-object boundary")
     return _Insertion(pos, matrix, None, False)
+
+
+def _redacted_writer(page, preceding):
+    """Locate the replacement among surviving glyphs after a redaction normalizes a stream."""
+    from . import native_edit
+
+    doc = page.parent
+    data = page.read_contents()
+    try:
+        slot = _redacted_slot(page, data, preceding)
+    except ValueError:
+        # The prefix and suffix can survive in a single TJ inside a Form.
+        # Split immediately before the next character and replay that character.
+        chars = list(_logical_chars(page.get_texttrace()))
+        if preceding >= len(chars):
+            raise
+        picked = [chars[preceding]]
+        source, glyphs, shows, marked, form = _remove_native_glyphs(page, picked, include_hidden=True)
+        matrix = form[2] if form else pymupdf.Identity
+        slot, edits = _split_replacement(page, shows, marked, glyphs, picked, matrix, keep=True)
+        marker = ("\n%PdfPatch" + uuid4().hex + "\n").encode()
+        data = slot.splice(source, edits, marker, matrix)
+        leaf = scope = None
+        if form:
+            path, scope, _ = form
+            data, leaf = native_edit._replace_invocation(page, path, data)
+        page.set_contents(overlay.new_stream_object(doc, "<<>>", data, compress=True))
+        return native_edit._replacement_writer(page, marker, leaf, scope)
+
+    def insert(content):
+        page.set_contents(overlay.new_stream_object(doc, "<<>>", slot.splice(data, [], content), compress=True))
+
+    return insert
 
 
 def _verify_replacement_ink(page, stripped, plan):
@@ -3209,8 +3200,7 @@ def _fallback_plan(page, plan, picked, spans, word_indices):
     preceding = _prefix_length(spans, picked)
     native_edit._redact_selection(page, picked, spans)
     stripped = native_edit._InkProof(page)
-    data = page.read_contents()
-    slot = _redacted_slot(page, data, preceding)
+    insert = _redacted_writer(page, preceding)
     styles = {id(w): picked[index[0]][1] for i, w in enumerate(plan.removed_words)
               if (index := word_indices.get(i))}
     runs, needed = [], defaultdict(set)
@@ -3242,8 +3232,7 @@ def _fallback_plan(page, plan, picked, spans, word_indices):
         writer.write_text(page, color=(color,) if isinstance(color, (float, int)) else color,
                           opacity=span["opacity"], morph=(pivot, pymupdf.Matrix(scale, 1)*pymupdf.Matrix(angle)))
         addition.append(doc.xref_stream(page.get_contents()[-1]))
-    stream = slot.splice(data, [], b"\n".join(addition))
-    page.set_contents(overlay.new_stream_object(doc, "<<>>", stream, compress=True))
+    insert(b"\n".join(addition))
     _verify_replacement_ink(page, stripped, plan)
     provenance.write_log(doc, [provenance.log_entry(page=plan.page_number, rect=plan.affected_rect,
                                                     mode=NATIVE_MODE_NAME)])
@@ -3274,8 +3263,9 @@ def apply_plan(
         resources = doc.xref_get_key(pg.xref, "Resources")[1]
         picked, spans, word_picked_indices = _collect_picked_for_removal(pg, plan)
         try:
-            data, ordered_glyphs, shows, bt_blocks, removed, invocation = _remove_native_glyphs(pg, picked)
-            slot = _replacement_slot(shows, bt_blocks, removed)
+            data, ordered_glyphs, shows, removed, invocation = _remove_native_glyphs(pg, picked)
+            placement = invocation[2] if invocation else pymupdf.Identity
+            slot, show_edits = _split_replacement(pg, shows, removed, ordered_glyphs, picked, placement)
         except (ValueError, KeyError, RuntimeError, IndexError):
             if fallback_layout is not None:
                 # Fill-and-clip text can expose two extraction runs for one
@@ -3285,13 +3275,7 @@ def apply_plan(
             return _fallback_plan(pg, plan, picked, spans, word_picked_indices)
         form_xref = None
 
-        # Build edited stream with ONLY removed glyphs replaced by negative TJ skips.
-        show_edits = [
-            (s.start, s.end, s.edited(removed))
-            for s in shows
-            if any(isinstance(g, _Glyph) and g.marker in removed for g in s.parts)
-        ]
-        stripped_data = _splice_edits(data, show_edits)
+        stripped_data = slot.splice(data, show_edits, b"", placement)
 
         # Verify removal integrity on untouched glyphs BEFORE inserting replacement text.
         if invocation is None:
@@ -5441,7 +5425,7 @@ def _replace_hidden_run(page, regions, insertions):
     try:
         page.set_rotation(0)
         try:
-            data, glyphs, shows, _, removed, invocation = _remove_native_glyphs(page, picked, include_hidden=True)
+            data, glyphs, shows, removed, invocation = _remove_native_glyphs(page, picked, include_hidden=True)
             changed = [s for s in shows if any(isinstance(p, _Glyph) and p.marker in removed for p in s.parts)]
             head = changed[0]
             cut = next(i for i, p in enumerate(head.parts) if isinstance(p, _Glyph) and p.marker in removed)

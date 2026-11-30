@@ -248,6 +248,24 @@ export function pickRecognizedWord(found, at, initialRect, { whole = false, end 
     }
   }
   if (!candidates.length) {
+    // Vertical column same-column fallback: when clicking inside a vertical column
+    // whose recognized word sits just above/below the click point along the same column.
+    for (const w of valid) {
+      const [x0, y0, x1, y1] = w.rect;
+      const bw = Math.max(0, x1 - x0);
+      const bh = Math.max(0, y1 - y0);
+      if (bh <= 1.3 * Math.max(1, bw)) continue;
+      const dx = Math.max(x0 - at[0], at[0] - x1, 0);
+      const dy = Math.max(y0 - at[1], at[1] - y1, 0);
+      if (dx <= Math.max(3, 0.35 * bw) && dy <= Math.max(18, 1.25 * bh)) {
+        candidates.push({
+          w, d: Math.hypot(dx, dy), area: bw * bh,
+          centerD: Math.hypot((x0 + x1) / 2 - at[0], (y0 + y1) / 2 - at[1]),
+        });
+      }
+    }
+  }
+  if (!candidates.length) {
     return { text: "", rect: shrinkFallback(), matched: false };
   }
   candidates.sort((a, b) => {
@@ -264,13 +282,16 @@ export function pickRecognizedWord(found, at, initialRect, { whole = false, end 
   const best = candidates[0].w;
   let pickedRect = best.rect;
   // Never let a coarse single-line fallback box blow up a small clicked ink box
-  // into the full regional OCR crop (e.g. border strips or isolated engravings).
+  // into the full regional OCR crop (e.g. border strips or isolated engravings),
+  // while still letting a same-height multi-character word expand past a split letter.
   const iw = initialRect[2] - initialRect[0];
   const ih = initialRect[3] - initialRect[1];
   if (iw > 0 && ih > 0 && iw <= 150 && ih <= 60) {
     const bw = pickedRect[2] - pickedRect[0];
     const bh = pickedRect[3] - pickedRect[1];
-    if (bw * bh > 3.5 * iw * ih && (bw > iw + 24 || bh > ih + 16)) {
+    const heightBlowup = bh > Math.max(ih * 2.0, ih + 14);
+    const singleCharBlowup = best.text.length <= 1 && bw > Math.max(iw * 2.5, iw + 24);
+    if (bw * bh > 3.5 * iw * ih && (heightBlowup || singleCharBlowup)) {
       const clamped = [
         Math.max(pickedRect[0], initialRect[0] - 1),
         Math.max(pickedRect[1], initialRect[1] - 1),
@@ -566,10 +587,70 @@ export function createScan({
   }
 
   /**
+   * Build a visible inline OCR progress indicator (`<progress>` + live text)
+   * attached inside the inline word editor so both desktop and web show clear
+   * progress within < 1 s of clicking any scanned region.
+   */
+  function createInlineProgress(initialLabel) {
+    if (typeof document === "undefined" || !document.createElement) return null;
+    const box = document.createElement("div");
+    box.className = "printed-ocr-progress";
+    box.setAttribute("role", "status");
+    box.setAttribute("aria-live", "polite");
+    Object.assign(box.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "6px",
+      padding: "2px 6px",
+      fontSize: "12px",
+      lineHeight: "1.3",
+      color: "#126a87",
+      background: "#eef7fa",
+      border: "1px solid #126a87",
+      borderTop: "0",
+      borderRadius: "0 0 2px 2px",
+      whiteSpace: "nowrap",
+      boxSizing: "border-box",
+    });
+    const bar = document.createElement("progress");
+    bar.className = "printed-ocr-progress-bar";
+    Object.assign(bar.style, {
+      width: "56px",
+      height: "8px",
+      flex: "none",
+      accentColor: "#126a87",
+    });
+    const label = document.createElement("span");
+    label.className = "printed-ocr-progress-text";
+    label.textContent = initialLabel || "";
+    box.append(bar, label);
+    return {
+      el: box,
+      bar,
+      label,
+      update(msg, info) {
+        label.textContent = msg;
+        if (info && info.total > 0 && (info.stage === "download" || info.stage === "recognize" || info.stage === "init")) {
+          bar.max = info.total;
+          bar.value = Math.max(0, Math.min(info.total, info.done || 0));
+        } else {
+          bar.removeAttribute?.("value");
+        }
+      },
+      remove() {
+        box.remove();
+      },
+    };
+  }
+
+  /**
    * Run bounded regional OCR while streaming live download/init progress into
    * the inline editor and resetting the stall timer whenever bytes advance.
    */
-  function readRegion({ page, at, rect, contextRects, size, whole, end, input, current, isCurrent, onPosition, onSized }) {
+  function readRegion({
+    page, at, rect, contextRects, size, whole, end, input, current, isCurrent,
+    onPosition, onSized, progressUi = null,
+  }) {
     const readRect = cappedReadRect(at, rect, contextRects, size, { whole, end });
     const baseLabel = t("ui.readingText");
     let readError = "";
@@ -582,6 +663,7 @@ export function createScan({
       if (done || !isCurrent() || !current.loading) return;
       const msg = formatOcrProgress(info, getLang(), baseLabel);
       input.placeholder = msg;
+      progressUi?.update(msg, info);
       status(msg);
       resetStall();
     };
@@ -589,6 +671,7 @@ export function createScan({
     const failRead = () => {
       if (done || !isCurrent() || !current.loading) return;
       current.loading = input.readOnly = false;
+      progressUi?.remove();
       input.placeholder = t("ui.typePrinted");
       status(t("ui.ocr_unavailable") || t("ui.retryRead"), true);
     };
@@ -635,6 +718,7 @@ export function createScan({
       readError = error.message || t("ui.retryRead");
     }).finally(() => {
       cleanup();
+      progressUi?.remove();
       if (!isCurrent()) return;
       current.loading = input.readOnly = false;
       input.placeholder = current.original ? "" : t("ui.typePrinted");
@@ -652,22 +736,55 @@ export function createScan({
     hover.className = "word-hover";
     hover.hidden = true;
     sheet.append(hover);
-    let key, request, words = [], start, last, dragging = false;
+    let key, request, prefetchRequest, wordsLoaded = false, words = [], start, last, dragging = false;
     const enabled = () => state().mode === 1 && !state().info.issued &&
       !document.body.classList.contains("draw-mode") && sheet.isConnected;
     const revision = () => state().info.doc_id + "/" + state().info.version;
 
-    function targets() {
-      if (key !== revision() || !request) {
+    function targets({ prefetch = false } = {}) {
+      if (key !== revision()) {
         key = revision();
-        const expected = key;
         words = [];
-        request = post("words", { page }).then(r => {
-          if (expected === revision()) words = r.words;
+        wordsLoaded = false;
+        request = null;
+        prefetchRequest = null;
+      }
+      if (wordsLoaded) return Promise.resolve();
+      const expected = key;
+      if (prefetch) {
+        if (request) return request;
+        if (prefetchRequest) return prefetchRequest;
+        const route = transport() ? "words?prefetch=1" : "words";
+        const req = post(route, { page }).then(r => {
+          if (expected === revision()) {
+            words = r.words;
+            wordsLoaded = true;
+            if (last) highlight(last);
+          }
         }).catch(error => {
-          if (expected === key) request = null;
+          if (expected === key) {
+            if (prefetchRequest === req) prefetchRequest = null;
+            if (request === req) request = null;
+          }
           throw error;
         });
+        prefetchRequest = req;
+        // Desktop shares a single session lock; reuse the in-flight request instead of duplicating it.
+        if (!transport()) request = req;
+        return req;
+      }
+      if (!request) {
+        const req = post("words", { page }).then(r => {
+          if (expected === revision()) {
+            words = r.words;
+            wordsLoaded = true;
+            if (last) highlight(last);
+          }
+        }).catch(error => {
+          if (expected === key && request === req) request = null;
+          throw error;
+        });
+        request = req;
       }
       return request;
     }
@@ -678,7 +795,21 @@ export function createScan({
     }
 
     function hit(p) {
-      return words.find(({ rect: [x, y, r, b] }) => p[0] >= x && p[0] <= r && p[1] >= y && p[1] <= b);
+      let best = null;
+      let bestArea = Infinity;
+      let bestDist = Infinity;
+      for (const w of words) {
+        const [x, y, r, b] = w.rect;
+        if (p[0] < x || p[0] > r || p[1] < y || p[1] > b) continue;
+        const area = Math.max(0, r - x) * Math.max(0, b - y);
+        const dist = Math.hypot((x + r) / 2 - p[0], (y + b) / 2 - p[1]);
+        if (area < bestArea - 1 || (Math.abs(area - bestArea) <= 1 && dist < bestDist)) {
+          best = w;
+          bestArea = area;
+          bestDist = dist;
+        }
+      }
+      return best;
     }
 
     function range(first, end, whole) {
@@ -702,7 +833,67 @@ export function createScan({
     async function open(at, end, whole, field, scope = "word") {
       await commitEditor();
       if (!enabled()) return;
-      if (scope !== "page") await targets();
+      if (scope !== "page" && (key !== revision() || !wordsLoaded)) {
+        // Show an immediate loading inline editor with a visible progress node
+        // before awaiting /api/words so cold scans never leave the UI silent.
+        const initRect = at
+          ? clipRect([at[0] - 42, at[1] - 10, at[0] + 42, at[1] + 10], size)
+          : clipRect([10, 10, 120, 30], size);
+        const prelimEl = document.createElement("div");
+        prelimEl.className = "printed-inline-editor";
+        Object.assign(prelimEl.style, {
+          position: "absolute",
+          zIndex: "5",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "stretch",
+        });
+        const prelimInput = document.createElement("input");
+        prelimInput.type = "text";
+        prelimInput.className = "printed-entry printed-word";
+        prelimInput.readOnly = true;
+        prelimInput.setAttribute("aria-label", t("ui.printedText"));
+        Object.assign(prelimInput.style, { position: "static", width: "100%", fontSize: "16px", boxSizing: "border-box" });
+        const baseMsg = formatOcrProgress(latestProgress, getLang(), t("ui.readingText"));
+        prelimInput.placeholder = baseMsg;
+        const prelimProgress = createInlineProgress(baseMsg);
+        prelimProgress?.update(baseMsg, latestProgress);
+        prelimEl.append(prelimInput);
+        if (prelimProgress) prelimEl.append(prelimProgress.el);
+        position(prelimEl, initRect, size);
+        const prelim = draft = {
+          page, rect: initRect, scope: "word", at, fit: "auto",
+          layerRect: null, input: prelimInput, element: prelimEl, loading: true, original: "",
+        };
+        const onPrelimProgress = info => {
+          if (draft !== prelim) return;
+          const msg = formatOcrProgress(info, getLang(), t("ui.readingText"));
+          prelimInput.placeholder = msg;
+          prelimProgress?.update(msg, info);
+          status(msg);
+        };
+        progressListeners.add(onPrelimProgress);
+        prelim.cleanup = () => progressListeners.delete(onPrelimProgress);
+        sheet.append(prelimEl);
+        hover.hidden = true;
+        status(baseMsg);
+        prelimInput.onkeydown = e => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            e.preventDefault();
+            close();
+            status(t("ui.canceled"));
+          }
+        };
+        try {
+          await targets();
+        } catch (err) {
+          if (draft === prelim) close();
+          throw err;
+        }
+        if (draft !== prelim) return;
+        close();
+      }
       if (!enabled()) return;
       const first = at && hit(at);
       const scan = state().info.scanned_pages.includes(page) &&
@@ -735,16 +926,38 @@ export function createScan({
 
       const rect = bounds(selected.map(w => w.rect));
       const layers = selected.map(w => w.layer_rect).filter(Boolean);
+      const loading = selected.some(w => w.text === null);
       const input = document.createElement(multi ? "textarea" : "input");
       input.className = "printed-entry" + (multi ? " printed-block" : scope === "word" ? " printed-word" : "");
       if (!multi) input.type = "text";
       input.maxLength = multi ? 131072 : 4096;
       input.setAttribute("aria-label", t(multi ? (scope === "page" ? "ui.allText" : "ui.paragraph") :
         scope === "blank" ? "ui.blankText" : "ui.printedText"));
-      const element = multi ? document.createElement("div") : input;
+      const wrapWord = !multi && scope === "word";
+      const element = (multi || wrapWord) ? document.createElement("div") : input;
+      let progressUi = null;
       if (multi) {
         element.className = "printed-block-editor";
         element.append(input);
+      } else if (wrapWord) {
+        element.className = "printed-inline-editor";
+        Object.assign(element.style, {
+          position: "absolute",
+          zIndex: "5",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "stretch",
+        });
+        Object.assign(input.style, {
+          position: "static",
+          width: "100%",
+          boxSizing: "border-box",
+        });
+        element.append(input);
+        if (loading) {
+          progressUi = createInlineProgress(t("ui.readingText"));
+          if (progressUi) element.append(progressUi.el);
+        }
       }
       position(element, rect, size);
       const sheetHeight = sheet.getBoundingClientRect().height;
@@ -754,7 +967,6 @@ export function createScan({
         const fontPx = (multi ? 13 : rect[3] - rect[1]) * sheetHeight / size[1] * 0.85;
         input.style.fontSize = Math.max(16, fontPx) + "px";
       }
-      const loading = selected.some(w => w.text === null);
       const current = draft = {
         page, rect, scope, at, fit: "auto",
         layerRect: layers.length ? bounds(layers) : null,
@@ -779,11 +991,21 @@ export function createScan({
         if (scope !== "word") return;
         const width = sheet.getBoundingClientRect().width;
         const scale = width / size[0];
-        input.style.width = "1px";
-        const desired = Math.min(width, Math.max(200, (input.scrollWidth || 0) + 8,
-          (current.rect[2] - current.rect[0]) * scale));
-        input.style.width = 100 * desired / width + "%";
-        input.style.left = 100 * Math.min(current.rect[0] * scale, width - desired) / width + "%";
+        const targetEl = wrapWord ? element : input;
+        if (wrapWord) {
+          input.style.width = "1px";
+          const desired = Math.min(width, Math.max(200, (input.scrollWidth || 0) + 8,
+            (current.rect[2] - current.rect[0]) * scale));
+          input.style.width = "100%";
+          targetEl.style.width = 100 * desired / width + "%";
+          targetEl.style.left = 100 * Math.min(current.rect[0] * scale, width - desired) / width + "%";
+        } else {
+          input.style.width = "1px";
+          const desired = Math.min(width, Math.max(200, (input.scrollWidth || 0) + 8,
+            (current.rect[2] - current.rect[0]) * scale));
+          input.style.width = 100 * desired / width + "%";
+          input.style.left = 100 * Math.min(current.rect[0] * scale, width - desired) / width + "%";
+        }
       }
       sizeWord();
       input.oninput = sizeWord;
@@ -826,17 +1048,40 @@ export function createScan({
         page, at, rect, contextRects: context.map(w => w.rect), size, whole, end,
         input, current,
         isCurrent: () => draft === current,
-        onPosition: r => position(input, r, size),
+        onPosition: r => position(element, r, size),
         onSized: sizeWord,
+        progressUi,
       });
+    }
+
+    // Prefetch word targets for the first two scanned pages in the background once
+    // their preview image is ready so pointer hover renders .word-hover immediately
+    // without competing with initial page rendering or interactive clicks.
+    if (page <= 2 && typeof sheet.querySelector === "function") {
+      const img = sheet.querySelector("img");
+      if (img) {
+        const startPrefetch = () => {
+          if (!enabled() || wordsLoaded) return;
+          targets({ prefetch: true }).catch(() => {});
+        };
+        if (img.complete && img.naturalWidth > 0) {
+          startPrefetch();
+        } else if (page === 1 && transport()) {
+          // On web, GET /api/page/1 is already queued in highQueue; enqueueing
+          // /api/words?prefetch=1 into lowQueue starts it right after page 1 paints.
+          startPrefetch();
+        } else if (typeof img.addEventListener === "function") {
+          img.addEventListener("load", startPrefetch, { once: true });
+        }
+      }
     }
 
     sheet.addEventListener("pointermove", e => {
       if (!enabled() || !interactive(e.target)) { hover.hidden = true; return; }
       last = point(e);
       if (start && e.buttons && Math.hypot(last[0] - start[0], last[1] - start[1]) > 2) dragging = true;
-      if (key !== revision() || !request) {
-        targets().then(() => { if (last) highlight(last); }).catch(e => status(e.message, true));
+      if (key !== revision() || !wordsLoaded) {
+        targets({ prefetch: true }).then(() => { if (last) highlight(last); }).catch(e => status(e.message, true));
       } else highlight(last);
     });
     sheet.addEventListener("pointerleave", () => { last = null; hover.hidden = true; });

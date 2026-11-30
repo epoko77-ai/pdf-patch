@@ -122,8 +122,10 @@ self.ocr_should_preempt = () => activeIsBackground && highQueue.length > 0;
 
 function isBackgroundRequest(data) {
   if (data.op !== 'request' || typeof data.path !== 'string') return false;
-  const route = data.path.split('?')[0];
-  return route === '/api/ocr' || route.startsWith('/api/thumb/');
+  const [route, query = ''] = data.path.split('?');
+  if (route === '/api/ocr' || route.startsWith('/api/thumb/')) return true;
+  if (route === '/api/words' && /(?:^|&)prefetch=1(?:&|$)/.test(query)) return true;
+  return false;
 }
 
 function isDocumentSwitch(data) {

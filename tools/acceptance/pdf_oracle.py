@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterator
+from contextlib import closing
+import ctypes
 import inspect
 import io
 import json
@@ -221,6 +224,152 @@ def visible_fonts(page: pdf.Page, box: pdf.Rect) -> set[str]:
             r = pdf.Rect(rect)
             if not ch.isspace() and box.contains((r.tl + r.br) / 2):
                 result.add(re.sub(r"^[A-Z]{6}\+", "", span.font))
+    return result
+
+
+def replacement_in_order(before: pdf.Page, after: pdf.Page, old: str, new: str) -> bool:
+    """Check the complete page in extraction order, allowing whitespace from wrapping."""
+    original, saved, old, new = ("".join(text.split()) for text in (before.get_text(), after.get_text(), old, new))
+    start = original.find(old)
+    while old and start >= 0:
+        if original[:start] + new + original[start + len(old):] == saved:
+            return True
+        start = original.find(old, start + 1)
+    return False
+
+
+def _type3_charprocs(page: pdf.Page) -> dict:
+    """Resolve explicit Type 3 character codes that name real glyph procedures."""
+    valid = {}
+    doc = pdf._as_pdf_document(page.parent)
+    for xref, _, kind, family, name, _, owner in page.get_fonts(full=True):
+        if kind != "Type3":
+            continue
+        if xref:
+            obj = pdf.mupdf.pdf_new_indirect(doc, xref, 0)
+        else:
+            resources = (pdf.mupdf.pdf_new_indirect(doc, owner, 0).pdf_dict_gets("Resources") if owner
+                         else pdf.mupdf.pdf_page_resources(pdf._as_pdf_page(page.this)))
+            obj = resources.pdf_dict_gets("Font").pdf_dict_gets(name)
+        diff = obj.pdf_dict_gets("Encoding").pdf_dict_gets("Differences")
+        procedures = obj.pdf_dict_gets("CharProcs")
+        codes = set()
+        code = 0
+        for i in range(diff.pdf_array_len()):
+            item = diff.pdf_array_get(i)
+            if item.pdf_is_int():
+                code = item.pdf_to_int()
+            elif item.pdf_is_name():
+                if item.pdf_to_name() != ".notdef" and procedures.pdf_dict_get(item).pdf_is_stream():
+                    codes.add(code)
+                code += 1
+        for key in (family, name, f"Type3 ({xref} 0 R)"):
+            valid[key] = codes if key not in valid else valid[key] & codes
+    return valid
+
+
+def _logical_glyphs(page, box):
+    glyphs, fills, paired = [], {}, set()
+    for index, (span, visibility) in enumerate(zip(page.get_texttrace(), text_spans(page))):
+        if visibility.visibility != "visible":
+            continue
+        seq, font, chars = span["seqno"], span["font"], span["chars"]
+        if span["type"] == 0:
+            fills[seq, font, chars] = index
+        elif span["type"] == 1 and (seq - 1, font, chars) in fills:
+            # Confirm the paired run's actual Tr in PDFium before accepting it.
+            paired.add(fills.pop((seq - 1, font, chars)))
+            continue
+        for u, gid, _, bounds in chars:
+            r = pdf.Rect(bounds)
+            if not chr(u).isspace() and (r.tl + r.br) / 2 in box:
+                glyphs.append((chr(u), gid, r, font, index))
+    return glyphs, paired
+
+
+def native_glyph_ink(page: pdf.Page, box: pdf.Rect, expected: str) -> dict:
+    """Require each logical glyph to contribute visible pixels in the saved composition."""
+    import pypdfium2 as pdfium
+
+    glyphs, paired = _logical_glyphs(page, box)
+    result = {"glyphs": len(glyphs), "fill_stroke_glyphs": sum(g[-1] in paired for g in glyphs), "ink_px": []}
+    if "".join(ch for ch, *_ in glyphs) != "".join(expected.split()) or not glyphs:
+        return dict(result, error="visible glyph sequence differs")
+    type3 = _type3_charprocs(page)
+    for _, gid, _, font, _ in glyphs:
+        # In Type 3 text the trace carries a character code, which can start
+        # at zero. In ordinary fonts glyph index zero denotes .notdef.
+        mapped = gid in type3[font] if font in type3 else gid > 0
+        if not mapped:
+            return dict(result, error="replacement contains .notdef or an unmapped glyph")
+    with pdf.open() as single:
+        single.insert_pdf(page.parent, from_page=page.number, to_page=page.number, links=False)
+        data = single.tobytes()
+    with closing(pdfium.PdfDocument(data)) as doc, closing(doc[0]) as pg, closing(pg.get_textpage()) as tp:
+        left, bottom, right, top = pg.get_bbox()
+        unit = (page.rect * page.derotation_matrix).width / (right - left)
+        matrix = pdf.Matrix(unit, 0, 0, -unit, -left * unit, top * unit)
+        by_letter, by_object = defaultdict(list), defaultdict(list)
+        for i in range(tp.count_chars()):
+            obj = pdfium.raw.FPDFText_GetTextObject(tp, i)
+            if not obj:  # PDFium's inferred spaces and line breaks have no show.
+                continue
+            addr = ctypes.cast(obj, ctypes.c_void_p).value
+            bounds = pdf.Rect(tp.get_charbox(i)) * matrix
+            by_object[addr].append((i, bounds))
+            ch = chr(pdfium.raw.FPDFText_GetUnicode(tp, i))
+            by_letter[ch].append((i, obj, addr, bounds))
+
+        used, selected = set(), defaultdict(list)
+        for ch, _, r, _, index in glyphs:
+            candidates = [v for v in by_letter[ch] if v[0] not in used and r.intersects(v[3])]
+            if not candidates:
+                return dict(result, error=f"no PDFium glyph for {ch}")
+            i, obj, addr, bounds = max(candidates, key=lambda v: abs(r & v[3]) / abs(r | v[3]))
+            if index in paired and pdfium.raw.FPDFTextObj_GetTextRenderMode(obj) not in (2, 6):
+                return dict(result, error="fill and stroke came from separate text shows")
+            used.add(i)
+            selected[addr].append((i, obj, r, bounds))
+
+        scale = 300 / 72
+        zoom = scale * page.rect.width / pg.get_width()
+        w, h = math.ceil(pg.get_width() * zoom), math.ceil(pg.get_height() * zoom)
+        display = page.rotation_matrix * pdf.Matrix(scale, scale)
+        clip = (box * display).irect & pdf.IRect(0, 0, w, h)
+        if clip.is_empty:
+            return dict(result, error="replacement is outside the page")
+        crop = tuple(max(0., v - .25) / zoom for v in (clip.x0, h - clip.y1, w - clip.x1, clip.y0))
+
+        def render():
+            with closing(pg.render(scale=zoom, crop=crop, draw_annots=True)) as bm:
+                return bm.to_numpy().astype(np.int16)
+
+        painted = render()
+        for addr, chars in selected.items():
+            obj = chars[0][1]
+            mode = pdfium.raw.FPDFTextObj_GetTextRenderMode(obj)
+            if mode not in (0, 1, 2, 4, 5, 6) or not pdfium.raw.FPDFPageObj_SetIsActive(obj, False):
+                return dict(result, error="PDFium text object has no paint")
+            try:
+                changed = (np.abs(painted - render()) > 16).any(axis=2)
+            finally:
+                pdfium.raw.FPDFPageObj_SetIsActive(obj, True)
+            for i, _, r, bounds in chars:
+                # For a multi-character Tj/TJ, exclude every sibling's ink box
+                # (and its antialiasing fringe) before crediting any changed pixel.
+                extent = ((r & bounds) * display).irect & clip
+                mask = changed[extent.y0-clip.y0:extent.y1-clip.y0,
+                               extent.x0-clip.x0:extent.x1-clip.x0].copy()
+                for j, sibling in by_object[addr]:
+                    if j != i and not sibling.is_empty:
+                        overlap = ((sibling * display).irect + (-1, -1, 1, 1)) & extent
+                        if not overlap.is_empty:
+                            mask[overlap.y0-extent.y0:overlap.y1-extent.y0,
+                                 overlap.x0-extent.x0:overlap.x1-extent.x0] = False
+                count = int(mask.sum()) if not extent.is_empty else 0
+                result["ink_px"].append(count)
+                if not count:
+                    return dict(result, error="glyph knockout produced no visible pixels")
     return result
 
 

@@ -240,26 +240,30 @@ def test_width_policy_at_next_printed_character(tmp_path, room, scale, size_fact
     with pdf.open(dst) as doc:
         spans = doc[0].get_texttrace()
         assert next(c[2][0] for s in spans for c in s["chars"] if c[0] == ord("N")) == pytest.approx(next_x)
-        end = spans[-1]["chars"][-1][3][2]
+        assert "".join(chr(c[0]) for s in spans for c in s["chars"]).strip() == "ABCD N"
+        end = next(c[3][2] for s in spans for c in s["chars"] if c[0] == ord("D"))
         assert end == pytest.approx(x + 28.8 * scale / 100 * size_factor, abs=.001)
         assert report["extra_width_pt"] == pytest.approx(max(0, end + .25 * em - next_x), abs=.001)
         assert report["overflow"] == (room == 18)
 
 
 def test_hancom_inline_date_uses_whitespace_on_both_sides(tmp_path):
-    src = ROOT / "corpus/raw/kr-form-22/kr-form-22.pdf"
-    if not src.is_file():
-        pytest.skip("kr-form-22 missing from local corpus")
-    dst = tmp_path / "date.pdf"
-    report = edit_text(str(src), str(dst), 1, (451, 55, 463, 70), "11.")
+    src, dst = tmp_path / "inline-date.pdf", tmp_path / "date.pdf"
+    with pdf.open() as doc:
+        pg = doc.new_page()
+        # Leave 21 pt for the new date between the two quarter-em margins.
+        for x, value in ((40, "L"), (54, "1."), (74.2, "R")):
+            pg.insert_text((x, 60), value, fontname="cour", fontsize=12)
+        box = _word(pg, "1.")
+        doc.save(src)
+    report = edit_text(str(src), str(dst), 1, box, "11.")
     assert report["size"] == pytest.approx(12, abs=.02)
     assert 95 < report["scale"] < 100 and not report["overflow"]
     with pdf.open(dst) as doc:
-        chars = [c for s in doc[0].get_texttrace() for c in s["chars"] if 55 < c[3][1] < 58]
-        new = chars[-3:]
-        assert "".join(chr(c[0]) for c in new) == "11."
-        prev = max(c[3][2] for c in chars[:-3] if not chr(c[0]).isspace() and c[3][2] < new[0][3][0])
-        following = min(c[3][0] for c in chars[:-3] if not chr(c[0]).isspace() and c[3][0] > new[-1][3][2])
+        chars = [c for s in doc[0].get_texttrace() for c in s["chars"]]
+        assert "".join(chr(c[0]) for c in chars) == "L11.R"
+        new = chars[1:4]
+        prev, following = chars[0][3][2], chars[4][3][0]
         for gap in (new[0][3][0] - prev, following - new[-1][3][2]):
             assert gap == pytest.approx(.25 * report["size"], abs=.01)
 
@@ -314,11 +318,16 @@ def test_type3_charproc_paint_is_removed(type3_title, tmp_path):
     assert dst.read_bytes().startswith(src.read_bytes())
     with pdf.open(dst) as doc:
         pg = doc[0]
-        new = pg.get_texttrace()[-1]
+        assert pg.get_text().strip() == "서임장"
+        new = pg.get_texttrace()[0]
         assert new["font"] == "T4" and [c[0] for c in new["chars"]] == [ord("서")]
         assert np.any(_render(pg, 3) != erased)
-        pg.set_contents(pg.get_contents()[0])
-        np.testing.assert_array_equal(_render(pg, 3), erased)
+        # Knock out the new CharProc alone and compare with the independently
+        # erased source, including both untouched suffix glyphs.
+        proc = int(doc.xref_get_key(pg.get_fonts()[0][0], "CharProcs/g5")[1].split()[0])
+        doc.update_stream(proc, b"128 0 -8 -32 136 144 d1")
+        with pdf.open(stream=doc.tobytes()) as muted:
+            np.testing.assert_array_equal(_render(muted[0], 3), erased)
 
 
 def test_anonymous_bold_title_reuses_two_glyphs_and_weights_the_missing_one(type3_title, tmp_path, monkeypatch):
@@ -468,8 +477,8 @@ def test_partial_run_preserves_opacity_and_shared_page(tmp_path):
     with pdf.open(dst) as doc:
         np.testing.assert_array_equal(_render(doc[0], 2), all_original)
         chars = [c for s in doc[1].get_texttrace() for c in s["chars"]]
-        assert "".join(chr(c[0]) for c in sorted(chars, key=lambda c: c[2][0])) == "AB2026CD"
-        addition = doc[1].get_texttrace()[-1]
+        assert "".join(chr(c[0]) for c in chars) == "AB2026CD"
+        addition = next(s for s in doc[1].get_texttrace() if s["chars"][0][0] == ord("6"))
         assert addition["opacity"] == pytest.approx(original["opacity"])
         assert addition["color"] == pytest.approx(original["color"])
         assert addition["chars"][0][2] == pytest.approx(original["chars"][5][2], abs=.001)

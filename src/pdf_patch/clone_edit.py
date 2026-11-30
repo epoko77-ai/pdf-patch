@@ -36,6 +36,7 @@ from .geometry import (
     Placement,
     PixelRect,
     displayed_to_pixel_matrix,
+    page_box,
     pixel_center_matrix,
     pixel_to_pixel_matrix,
     placements,
@@ -1575,6 +1576,151 @@ def _wrap_blank_lines(
     return lines
 
 
+def _is_jpx_filter(doc: pymupdf.Document, xref: int) -> bool:
+    ft, fv = doc.xref_get_key(xref, "Filter")
+    return ft in ("name", "array") and "JPXDecode" in fv
+
+
+def _is_already_staged_jpx(page: pymupdf.Page, xref: int) -> bool:
+    return any(img[0] == xref and img[7] == "PdfPatchPixels" for img in page.get_images(full=True))
+
+
+def _isolate_jpx_reencode(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    xref: int,
+    pix_arr: np.ndarray,
+    dirty_images: dict[int, tuple[np.ndarray, bool]],
+) -> tuple[int, str] | None:
+    """Keep an unstaged JPX codestream untouched outside changed pixels via a masked Form XObject.
+
+    Prevents cross-decoder (e.g. WASM vs native OpenJPEG) exterior pixel drift when
+    re-encoding MRC JPX backgrounds/foregrounds or standalone JPX images not staged
+    by ``session._stage_jpx``. Returns ``(logged_xref, encoding)`` on success, or
+    ``None`` to fall back to standard ``overlay.reencode_for_page``.
+    """
+    if not _is_jpx_filter(doc, xref) or _is_already_staged_jpx(page, xref):
+        return None
+    if doc.xref_get_key(xref, "ImageMask")[1] == "true":
+        return None
+    if doc.xref_get_key(xref, "SMaskInData")[1] not in ("null", "0"):
+        return None
+
+    mask_key: str | None = None
+    mask_xref: int | None = None
+    for mk in ("SMask", "Mask"):
+        mt, mv = doc.xref_get_key(xref, mk)
+        if mt == "xref":
+            mask_key = mk
+            mask_xref = int(mv.split()[0])
+            break
+        if mt != "null":
+            return None  # Colour-key / array mask: fall back to ordinary re-encode.
+
+    # Unmasked JPX (e.g. MRC background or standalone JPX scan).
+    if mask_key is None:
+        patch_xref = overlay.clone_stream_object(doc, xref)
+        enc = overlay.reencode_in_place(doc, xref, pix_arr, target_xref=patch_xref)
+        regions = overlay.changed_region(patch_xref, doc=doc)
+        if not regions:
+            return xref, enc
+        h, w = pix_arr.shape[:2]
+        mask = np.zeros((h, w), np.uint8)
+        for r in regions:
+            mask[r.y0:r.y1, r.x0:r.x1] = 255
+        alpha = overlay.new_stream_object(
+            doc,
+            f"<< /Type/XObject /Subtype/Image /Width {w} /Height {h}"
+            " /ColorSpace/DeviceGray /BitsPerComponent 1 >>",
+            np.packbits(mask, axis=1).tobytes(),
+            compress=True,
+        )
+        doc.xref_set_key(patch_xref, "SMask", f"{alpha} 0 R")
+        form = overlay.new_stream_object(
+            doc,
+            "<< /Type/XObject /Subtype/Form /BBox[0 0 1 1] "
+            f"/Resources<< /XObject<< /PdfPatchOriginal {xref} 0 R /PdfPatchPixels {patch_xref} 0 R >> >> >>",
+            b"/PdfPatchOriginal Do\n/PdfPatchPixels Do\n",
+        )
+        if not overlay.repoint_page_image(doc, page, xref, form):
+            return None
+        return patch_xref, enc
+
+    # Masked JPX (e.g. MRC foreground with /Mask or /SMask): preserve original JPX
+    # bytes untouched and overlay the re-encoded patch clipped to its changed region.
+    assert mask_xref is not None
+    patch_xref = overlay.clone_stream_object(doc, xref)
+    enc = overlay.reencode_in_place(doc, xref, pix_arr, target_xref=patch_xref)
+    regions = overlay.changed_region(patch_xref, doc=doc)
+    if not regions:
+        return xref, enc
+
+    m_pixels = dirty_images[mask_xref][0] if mask_xref in dirty_images else overlay.decode_pixels(doc, mask_xref)
+    mh, mw = m_pixels.shape[:2]
+    ph, pw = pix_arr.shape[:2]
+    is_stencil = mask_key == "Mask" and doc.xref_get_key(mask_xref, "ImageMask")[1] == "true"
+    transparent_val = 255 if is_stencil else 0
+    m_patch = np.full_like(m_pixels, transparent_val)
+    region_mask = np.zeros((mh, mw), dtype=bool)
+    for r in regions:
+        mx0 = max(0, int(math.floor(r.x0 * mw / max(pw, 1))) - 1)
+        my0 = max(0, int(math.floor(r.y0 * mh / max(ph, 1))) - 1)
+        mx1 = min(mw, int(math.ceil(r.x1 * mw / max(pw, 1))) + 1)
+        my1 = min(mh, int(math.ceil(r.y1 * mh / max(ph, 1))) + 1)
+        if mx1 > mx0 and my1 > my0:
+            region_mask[my0:my1, mx0:mx1] = True
+            m_patch[my0:my1, mx0:mx1] = m_pixels[my0:my1, mx0:mx1]
+    m_patch_xref = overlay.clone_stream_object(doc, mask_xref)
+    overlay.reencode_in_place(doc, mask_xref, m_patch, target_xref=m_patch_xref)
+    doc.xref_set_key(patch_xref, mask_key, f"{m_patch_xref} 0 R")
+
+    orig_ref = xref
+    # If SMask has semi-transparent pixels inside the changed region, zero them on a
+    # cloned original reference (raw JPX bytes untouched) so alpha does not blend twice.
+    if not is_stencil and bool(((m_pixels[..., 0] > 0) & (m_pixels[..., 0] < 255) & region_mask).any()):
+        orig_ref = overlay.clone_stream_object(doc, xref)
+        m_orig = m_pixels.copy()
+        m_orig[region_mask] = 0
+        m_orig_xref = overlay.clone_stream_object(doc, mask_xref)
+        overlay.reencode_in_place(doc, mask_xref, m_orig, target_xref=m_orig_xref)
+        doc.xref_set_key(orig_ref, mask_key, f"{m_orig_xref} 0 R")
+    elif mask_xref in dirty_images and any(u != page.number for u in overlay.image_users(doc, xref)):
+        orig_ref = overlay.clone_stream_object(doc, xref)
+
+    form = overlay.new_stream_object(
+        doc,
+        "<< /Type/XObject /Subtype/Form /BBox[0 0 1 1] "
+        f"/Resources<< /XObject<< /PdfPatchOriginal {orig_ref} 0 R /PdfPatchPixels {patch_xref} 0 R >> >> >>",
+        b"/PdfPatchOriginal Do\n/PdfPatchPixels Do\n",
+    )
+    if not overlay.repoint_page_image(doc, page, xref, form):
+        return None
+    return patch_xref, enc
+
+
+def _reencode_dirty_images(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    dirty_images: dict[int, tuple[np.ndarray, bool]],
+    imgs: list[Placement],
+    target_p: Placement,
+    log: dict[str, Any],
+) -> str:
+    """Re-encode all modified scan images on ``page``, isolating unstaged JPX streams."""
+    encoding_used = ""
+    for xref, (pix_arr, _mask_flag) in sorted(dirty_images.items(), key=lambda kv: kv[1][1]):
+        isolated = _isolate_jpx_reencode(doc, page, xref, pix_arr, dirty_images)
+        if isolated is not None:
+            dest, enc = isolated
+        else:
+            dest, enc = overlay.reencode_for_page(doc, page, xref, pix_arr)
+        pl = target_p if xref == target_p.xref else next(p for p in imgs if p.xref == xref)
+        overlay.log_image_changes(doc, dest, pl, [log])
+        if xref == target_p.xref:
+            encoding_used = enc
+    return encoding_used
+
+
 def _type_blank_in_region(
     doc: pymupdf.Document,
     page: pymupdf.Page,
@@ -1891,13 +2037,7 @@ def _type_blank_in_region(
 
     log = provenance.log_entry(page=page_number, rect=rect, mode=MODE_NAME)
     log["selections"] = [rect]
-    encoding_used = ""
-    for xref, (pix_arr, _) in sorted(dirty_images.items(), key=lambda kv: kv[1][1]):
-        dest, enc = overlay.reencode_for_page(doc, page, xref, pix_arr)
-        pl = target_p if xref == target_p.xref else next(p for p in imgs if p.xref == xref)
-        overlay.log_image_changes(doc, dest, pl, [log])
-        if xref == target_p.xref:
-            encoding_used = enc
+    encoding_used = _reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log)
 
     for ln_text, ln_rect in placed_lines:
         if ln_text.strip():
@@ -2815,16 +2955,11 @@ def _edit_printed_doc(
                 np.copyto(fg_sub, np.array(color, np.uint8), where=True if quad is None else quad[..., None])
                 dirty_images[parent_xref] = (fg_full, False)
 
-    # 6. Re-encode modified page image(s) in place (cloning per page if shared).
+    # 6. Re-encode modified page image(s) in place (cloning per page if shared;
+    #    isolating unstaged JPX streams so untouched exterior pixels never drift).
     log = provenance.log_entry(page=page_number, rect=eff_rect, mode=MODE_NAME)
     log["selections"] = [eff_rect]
-    encoding_used = ""
-    for xref, (pix_arr, mask_flag) in sorted(dirty_images.items(), key=lambda kv: kv[1][1]):
-        dest, enc = overlay.reencode_for_page(doc, page, xref, pix_arr)
-        pl = target_p if xref == target_p.xref else next(p for p in imgs if p.xref == xref)
-        overlay.log_image_changes(doc, dest, pl, [log])
-        if xref == target_p.xref:
-            encoding_used = enc
+    encoding_used = _reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log)
 
     # 7. Sync searchable hidden text layer in stream reading order using standard fonts only.
     clean_text = new_text.strip()
@@ -2984,6 +3119,28 @@ def edit_printed_document(
                 pg, r, new_text, doc=doc, layer_rect=layer_rect,
                 font_class=font_class, use_ocr=ocr,
             )
+            # Guard against reflow._measure_scan_target_ink mistaking a full-height
+            # narrow leading glyph (e.g. 'S' in a tight OCR box) for a vertical rule
+            # when ch_h >= rh - 1, which shifts ink_x0 right and inflates shift_px / affected_rect.
+            if (
+                plan.ok
+                and (plan.ink_x0_px - plan.edit_box_px[0]) > max(6.0, 0.45 * plan.cap_h_px)
+            ):
+                r_pad = (r + (0.0, -0.30, 0.0, 0.30)) & page_box(pg)
+                if not r_pad.is_empty:
+                    plan_pad = _reflow.plan_scan_line_shift(
+                        pg, r_pad, new_text, doc=doc, layer_rect=layer_rect,
+                        font_class=font_class, use_ocr=ocr,
+                    )
+                    if (
+                        plan_pad.ok
+                        and plan_pad.ink_x0_px < plan.ink_x0_px - 3.0
+                        and (
+                            plan_pad.shift_px < plan.shift_px - 2.0
+                            or plan_pad.affected_rect_unrot[2] < plan.affected_rect_unrot[2] - 0.5
+                        )
+                    ):
+                        plan = plan_pad
             speckle_only = bool(plan.clusters) and _clusters_are_only_speckles(pg, plan)
             edit_w_px = max(1.0, float(plan.edit_box_px[2] - plan.edit_box_px[0]))
             minor_growth = plan.shift_px <= max(4.0, 0.22 * edit_w_px)

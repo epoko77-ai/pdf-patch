@@ -210,7 +210,8 @@ def test_wrapped_export_uses_scoped_font_and_preserves_link(editor, style):
         assert len(pg.search_for(new)) == 1 and not pg.search_for(old)
         assert pg.get_links() == original[0].get_links()
         assert pg.get_pixmap().samples != original[0].get_pixmap().samples
-        assert pg.get_texttrace()[-1]["font"] == original[0].get_texttrace()[0]["font"]
+        assert pg.get_text().split() == original[0].get_text().replace(old, new, 1).split()
+        assert pg.get_texttrace()[0]["font"] == original[0].get_texttrace()[0]["font"]
 
 
 def test_unindexable_form_falls_back_at_original_baseline(tmp_path):
@@ -223,7 +224,11 @@ def test_unindexable_form_falls_back_at_original_baseline(tmp_path):
     report = native_edit.edit_text(src, dst, 1, rect, "Edit")
     assert report["strategy"] == "installed"
     with pdf.open(dst) as doc:
-        span = doc[0].get_texttrace()[-1]
+        # MuPDF extracts the original clipping pass a second time. The
+        # replacement precedes every surviving word, including that pass.
+        with pdf.open(src) as source:
+            assert doc[0].get_text().split() == ["Edit", *source[0].get_text().replace("Word", "").split()]
+        span = next(s for s in doc[0].get_texttrace() if s["chars"][0][0] == ord("E"))
         assert span["color"] == pytest.approx(style["color"])
         assert span["chars"][0][2] == pytest.approx(style["chars"][0][2], abs=.02)
         assert doc[0].search_for("Edit") and not doc[0].search_for("Word")
@@ -291,11 +296,15 @@ def test_native_sideways_word_keeps_direction(tmp_path):
         pg = doc.new_page(width=200, height=200)
         pg.insert_text((85, 140), "Before", rotate=90)
         rect = pg.search_for("Before")[0]
-        doc.save(src)
+        doc.fullcopy_page(0)
+        doc.save(src, garbage=4)
     native_edit.edit_text(src, dst, 1, rect, "After")
     with pdf.open(dst) as doc:
         assert doc[0].search_for("After")[0].intersects(rect)
         assert doc[0].get_texttrace()[-1]["dir"] == pytest.approx((0, -1))
+        with pdf.open(src) as original:
+            assert doc[1].get_fonts() == original[1].get_fonts()
+            assert doc[1].get_text() == original[1].get_text()
 
 
 @pytest.mark.parametrize("wrong", ["hidden_only", "visible_only", "elsewhere", "stale_save"])

@@ -486,12 +486,14 @@ def _split_line_words(
     line_quad: Any,
     text: str,
     char_items: Any = None,
+    *,
+    img_bgr: np.ndarray | None = None,
 ) -> list[tuple[float, float, float, float, str]]:
     """Split one OCR line into `(x0, y0, x1, y1, word)` in displayed pixel coordinates.
 
     Uses RapidOCR's per-character boxes when aligned with `text` (splitting on spaces,
-    large horizontal gaps, and empty bracket checkbox pairs `[]`), falling back to
-    proportional box splitting otherwise.
+    large horizontal/vertical gaps, and empty bracket checkbox pairs `[]`), falling back
+    to proportional box splitting otherwise.
     """
     text = text.strip()
     if not text:
@@ -516,8 +518,62 @@ def _split_line_words(
     cur_chars: list[str] = []
     cur_box: list[float] | None = None
     prev_box: tuple[float, float, float, float] | None = None
+    lw = max(1.0, lx1 - lx0)
     gap_thresh = 0.75 * lh
-    horizontal = (lx1 - lx0) >= 0.67 * lh or len(nonspace) <= 1
+    v_gap_thresh = 0.30 * lw
+    horizontal = lw >= 0.67 * lh or len(nonspace) <= 1
+
+    # On vertical lines, precompute the central column's vertical ink profile so a
+    # CTC-skipped syllable (where ink physically fills the gap) never creates a false split.
+    v_row_has_ink: np.ndarray | None = None
+    v_strip_y0 = 0
+    if not horizontal and img_bgr is not None and img_bgr.size:
+        import cv2
+        ih_i, iw_i = img_bgr.shape[:2]
+        vx0 = max(0, int(np.floor(lx0 + 0.15 * lw)))
+        vx1 = min(iw_i, int(np.ceil(lx1 - 0.15 * lw)))
+        vy0 = max(0, int(np.floor(ly0)))
+        vy1 = min(ih_i, int(np.ceil(ly1)))
+        if vx1 - vx0 >= 3 and vy1 - vy0 >= 8:
+            strip_v = img_bgr[vy0:vy1, vx0:vx1]
+            gray_v = cv2.cvtColor(strip_v, cv2.COLOR_BGR2GRAY) if strip_v.ndim == 3 else strip_v
+            paper_v = float(np.percentile(gray_v, 90))
+            dark_v = float(np.percentile(gray_v, 5))
+            if paper_v >= 100.0 and paper_v - dark_v >= 24.0:
+                thr_v = min(215.0, paper_v - max(24.0, 0.30 * (paper_v - dark_v)))
+                ink_v = gray_v < thr_v
+                min_px = max(1, int(0.06 * (vx1 - vx0)))
+                v_row_has_ink = ink_v.sum(axis=1) > min_px
+                v_strip_y0 = vy0
+
+    def _vertical_gap_is_blank(y_top: float, y_bot: float) -> bool:
+        if v_row_has_ink is None:
+            return True
+        r0 = max(0, int(np.floor(y_top)) - v_strip_y0)
+        r1 = min(len(v_row_has_ink), int(np.ceil(y_bot)) - v_strip_y0)
+        if r1 <= r0:
+            return False
+        best = cur = 0
+        for has in v_row_has_ink[r0:r1]:
+            if not has:
+                cur += 1
+                if cur > best:
+                    best = cur
+            else:
+                cur = 0
+        return best >= max(6, int(round(0.28 * lw)))
+
+    # Detect unspaced inter-word gaps in horizontal ASCII runs (e.g. "BASIS&",
+    # "Woolf,Virginia(Stephen)") when the recognizer omits a space.
+    ascii_split_at: set[int] = set()
+    if horizontal and len(nonspace) >= 2:
+        for k in range(1, len(nonspace)):
+            if (
+                ord(nonspace[k - 1]) < 128
+                and ord(nonspace[k]) < 128
+                and (aligned_boxes[k][0] - aligned_boxes[k - 1][2]) >= 0.34 * lh
+            ):
+                ascii_split_at.add(k)
 
     def flush() -> None:
         nonlocal cur_chars, cur_box
@@ -554,7 +610,19 @@ def _split_line_words(
                 i = j
                 continue
 
-        wide_gap = horizontal and prev_box is not None and (cbox[0] - prev_box[2]) >= gap_thresh
+        wide_gap = (
+            (
+                horizontal
+                and prev_box is not None
+                and ((cbox[0] - prev_box[2]) >= gap_thresh or ns_idx in ascii_split_at)
+            )
+            or (
+                not horizontal
+                and prev_box is not None
+                and (cbox[1] - prev_box[3]) >= v_gap_thresh
+                and _vertical_gap_is_blank(prev_box[3], cbox[1])
+            )
+        )
         if had_space or wide_gap:
             flush()
         cur_chars.append(ch)
@@ -605,8 +673,8 @@ def _refine_word_boxes_to_ink(
         pad_y = max(4, int(round(0.45 * lw)))
         sx0 = max(0, int(np.floor(min(lx0, min(t[0] for t in tokens)))) - pad_x)
         sx1 = min(img_w, int(np.ceil(max(lx1, max(t[2] for t in tokens)))) + pad_x)
-        sy0 = max(0, int(np.floor(min(t[1] for t in tokens))) - pad_y)
-        sy1 = min(img_h, int(np.ceil(max(t[3] for t in tokens))) + pad_y)
+        sy0 = max(0, int(np.floor(min(ly0, min(t[1] for t in tokens)))) - pad_y)
+        sy1 = min(img_h, int(np.ceil(max(ly1, max(t[3] for t in tokens)))) + pad_y)
 
     if sx1 - sx0 < 3 or sy1 - sy0 < 3:
         return tokens
@@ -657,7 +725,7 @@ def _refine_word_boxes_to_ink(
         return tokens
 
     thick_ref = lh if horizontal else lw
-    comps: list[tuple[float, float, float, float]] = []
+    comps: list[tuple[float, float, float, float, int]] = []
     for k in range(1, n_cc):
         area = int(stats[k, cv2.CC_STAT_AREA])
         cw = int(stats[k, cv2.CC_STAT_WIDTH])
@@ -680,16 +748,16 @@ def _refine_word_boxes_to_ink(
             continue
         if vertical and (cl <= sx0 + 0.5 or cl + cw >= sx1 - 0.5) and cw < 0.75 * lw:
             continue
-        comps.append((cl, ct, cl + cw, ct + ch))
+        comps.append((cl, ct, cl + cw, ct + ch, area))
     if not comps:
         return tokens
 
-    assigned: list[list[tuple[float, float, float, float]]] = [[] for _ in tokens]
+    assigned: list[list[tuple[float, float, float, float, int]]] = [[] for _ in tokens]
     max_reach = 0.35 * thick_ref
     max_extend = 0.45 * thick_ref
     n_tok = len(tokens)
     for comp in comps:
-        cx0, cy0, cx1, cy1 = comp
+        cx0, cy0, cx1, cy1, _carea = comp
         a0, a1 = (cx0, cx1) if horizontal else (cy0, cy1)
         b0, b1 = (cy0, cy1) if horizontal else (cx0, cx1)
         alen = max(1.0, a1 - a0)
@@ -700,9 +768,6 @@ def _refine_word_boxes_to_ink(
         for i, (wx0, wy0, wx1, wy1, _) in enumerate(tokens):
             t0, t1 = (wx0, wx1) if horizontal else (wy0, wy1)
             u0, u1 = (wy0, wy1) if horizontal else (wx0, wx1)
-            # Never let a merged multi-glyph / rule component pull the box far past its OCR edge.
-            if a0 < t0 - max_extend or a1 > t1 + max_extend:
-                continue
             # Keep cross-axis center inside the word band so adjacent-line ink never attaches.
             if not (u0 - 0.15 * thick_ref <= bc <= u1 + 0.15 * thick_ref):
                 continue
@@ -720,19 +785,44 @@ def _refine_word_boxes_to_ink(
             ov = max(0.0, min(a1, t1) - max(a0, t0))
             frac = ov / alen
             dist = max(t0 - ac, ac - t1, 0.0)
-            # Attach close broken edge strokes (e.g. a split trailing letter leg) inside the midpoint guard.
+            edge_gap = max(t0 - a1, a0 - t1, 0.0)
+            # Attach close broken edge strokes (e.g. a split trailing letter leg) or a
+            # dropped contiguous vertical CJK/Hangul syllable inside the midpoint guard.
             near_edge = (
                 dist <= 0.25 * thick_ref
                 and alen <= 0.45 * thick_ref
                 and (b1 - b0) >= 0.25 * thick_ref
             )
-            if (frac >= 0.25 or near_edge) and lo_guard <= ac <= hi_guard:
-                key = (frac if frac >= 0.25 else 0.1, -dist)
+            near_vert_syllable = (
+                vertical
+                and edge_gap <= 0.16 * thick_ref
+                and alen <= 0.65 * thick_ref
+                and (b1 - b0) >= 0.30 * thick_ref
+                and a0 >= t0 - 0.70 * thick_ref
+                and a1 <= t1 + 0.70 * thick_ref
+                and a0 >= lo_guard - 1.0
+                and a1 <= hi_guard + 1.0
+            )
+            # Never let a merged multi-glyph / rule component pull the box far past its OCR edge.
+            if not near_vert_syllable and (a0 < t0 - max_extend or a1 > t1 + max_extend):
+                continue
+            if (frac >= 0.25 or near_edge or near_vert_syllable) and lo_guard <= ac <= hi_guard:
+                key = (frac if frac >= 0.25 else (0.12 if near_edge else 0.08), -dist)
                 if key > best_key:
                     best_key = key
                     best_i = i
         if best_i >= 0:
             assigned[best_i].append(comp)
+
+    def _weighted_median(vals: list[float], weights: list[float]) -> float:
+        pairs = sorted(zip(vals, weights), key=lambda p: p[0])
+        half = 0.5 * sum(weights)
+        acc = 0.0
+        for v, w in pairs:
+            acc += w
+            if acc >= half:
+                return v
+        return pairs[-1][0]
 
     refined: list[tuple[float, float, float, float, str]] = []
     for i, (wx0, wy0, wx1, wy1, tok) in enumerate(tokens):
@@ -740,15 +830,96 @@ def _refine_word_boxes_to_ink(
         if not grp:
             refined.append((wx0, wy0, wx1, wy1, tok))
             continue
-        # Drop isolated vertical outlier specks above/below the core glyph band.
-        if horizontal and len(grp) >= 3:
-            ys_c = [0.5 * (c[1] + c[3]) for c in grp]
-            hs = [c[3] - c[1] for c in grp]
-            med_y = float(np.median(ys_c))
-            med_h = float(np.median(hs))
-            core = [c for c in grp if abs(0.5 * (c[1] + c[3]) - med_y) <= max(0.85 * med_h, 0.38 * lh)]
-            if len(core) >= 2:
-                grp = core
+        # Drop isolated dust specks, broken dotted borders, and adjacent-line/column bleed
+        # using substantial components so tiny fragments can never outvote real glyphs.
+        max_area = max(c[4] for c in grp)
+        max_span = max((c[3] - c[1]) if horizontal else (c[2] - c[0]) for c in grp)
+
+        def _is_flat_rule_crumb(c: tuple[float, float, float, float, int]) -> bool:
+            cw_c, ch_c = max(1.0, c[2] - c[0]), max(1.0, c[3] - c[1])
+            if horizontal:
+                return ch_c < 0.28 * max_span and cw_c >= 3.5 * ch_c
+            return cw_c < 0.28 * max_span and ch_c >= 3.5 * cw_c
+
+        major = [
+            c for c in grp
+            if not _is_flat_rule_crumb(c)
+            and (c[4] >= 0.15 * max_area or ((c[3] - c[1]) if horizontal else (c[2] - c[0])) >= 0.45 * max_span)
+        ]
+        if major:
+            if len(major) >= 3:
+                centers_u = [0.5 * ((c[1] + c[3]) if horizontal else (c[0] + c[2])) for c in major]
+                spans_u = [(c[3] - c[1]) if horizontal else (c[2] - c[0]) for c in major]
+                weights = [float(c[4]) for c in major]
+                med_u = _weighted_median(centers_u, weights)
+                med_t = _weighted_median(spans_u, weights)
+                tol_u = max(0.85 * med_t, 0.38 * thick_ref)
+                core_major = [
+                    c for c, cu in zip(major, centers_u)
+                    if abs(cu - med_u) <= tol_u
+                ]
+                if core_major:
+                    major = core_major
+            core_u0 = min((c[1] if horizontal else c[0]) for c in major)
+            core_u1 = max((c[3] if horizontal else c[2]) for c in major)
+            major_set = set(id(c) for c in major)
+            filtered: list[tuple[float, float, float, float, int]] = []
+            for c in grp:
+                if id(c) in major_set:
+                    filtered.append(c)
+                    continue
+                cu0, cu1 = (c[1], c[3]) if horizontal else (c[0], c[2])
+                # Keep non-dust inner strokes lying inside the core glyph band.
+                if cu0 >= core_u0 - 1.0 and cu1 <= core_u1 + 1.0 and c[4] >= 3:
+                    filtered.append(c)
+                    continue
+                # Preserve compact horizontal diacritics/dots ('i', 'j') directly over a stem.
+                if horizontal and c[4] >= 4:
+                    cw_c, ch_c = c[2] - c[0], c[3] - c[1]
+                    if (
+                        cw_c <= 0.35 * thick_ref
+                        and ch_c <= 0.35 * thick_ref
+                        and cw_c < 2.5 * max(1.0, ch_c)
+                        and core_u0 - 0.38 * max_span <= c[1] <= core_u0 + 1.0
+                        and any(min(c[2], m[2]) - max(c[0], m[0]) > 0.0 for m in major)
+                    ):
+                        filtered.append(c)
+            if filtered:
+                grp = filtered
+        # On vertical lines, absorb any unbroken chain of same-column syllables inside the
+        # detector quad [ly0, ly1] that CTC dropped at the token's leading/trailing edge,
+        # without ever crossing a real vertical word space (> 0.28 * lw_ink) or neighbor guard.
+        if vertical and grp:
+            ux0_v = min(c[0] for c in grp)
+            uy0_v = min(c[1] for c in grp)
+            ux1_v = max(c[2] for c in grp)
+            uy1_v = max(c[3] for c in grp)
+            lw_ink_v = max(6.0, ux1_v - ux0_v)
+            max_syl_gap = max(4.0, 0.28 * lw_ink_v)
+            lo_lim = max(ly0 - 2.0, tokens[i - 1][3] + 1.0) if i > 0 else (ly0 - 2.0)
+            hi_lim = min(ly1 + 2.0, tokens[i + 1][1] - 1.0) if i + 1 < n_tok else (ly1 + 2.0)
+            in_grp = {id(c) for c in grp}
+            cands = [
+                c for c in comps
+                if id(c) not in in_grp
+                and c[1] >= lo_lim and c[3] <= hi_lim
+                and (c[3] - c[1]) <= 1.35 * lw_ink_v
+                and (c[2] - c[0]) <= 1.35 * lw_ink_v
+                and (ux0_v - 0.15 * lw_ink_v <= 0.5 * (c[0] + c[2]) <= ux1_v + 0.15 * lw_ink_v)
+            ]
+            grew = True
+            while grew and cands:
+                grew = False
+                rem = []
+                for c in cands:
+                    if max(uy0_v - c[3], c[1] - uy1_v, 0.0) <= max_syl_gap:
+                        grp.append(c)
+                        uy0_v = min(uy0_v, c[1])
+                        uy1_v = max(uy1_v, c[3])
+                        grew = True
+                    else:
+                        rem.append(c)
+                cands = rem
         ux0 = min(c[0] for c in grp)
         uy0 = min(c[1] for c in grp)
         ux1 = max(c[2] for c in grp)
@@ -771,7 +942,44 @@ def _refine_word_boxes_to_ink(
             else:
                 ry0 = min(wy0, max(ly0 - 2.0, uy0 - 1.0))
                 ry1 = max(wy1, min(ly1 + 2.0, uy1 + 1.0))
-            refined.append((rx0, ry0, rx1, ry1, tok))
+            # Ink-confirmed inter-word split for unspaced horizontal ASCII tokens
+            # (e.g. "EXLIBRIS" when detector height padding hid the space from CTC boxes).
+            split_done = False
+            if len(tok) >= 4 and tok.isascii() and major and len(major) >= len(tok):
+                # Merge horizontally overlapping glyph CCs (e.g. 'i'/'j' dot + stem) into x-runs.
+                x_runs: list[list[float]] = []
+                for c in sorted(major, key=lambda item: item[0]):
+                    if x_runs and c[0] <= x_runs[-1][2] + 0.5:
+                        x_runs[-1][1] = min(x_runs[-1][1], c[1])
+                        x_runs[-1][2] = max(x_runs[-1][2], c[2])
+                        x_runs[-1][3] = max(x_runs[-1][3], c[3])
+                    else:
+                        x_runs.append([c[0], c[1], c[2], c[3]])
+                if len(x_runs) == len(tok):
+                    med_gh = float(np.median([r[3] - r[1] for r in x_runs]))
+                    ink_gaps = [x_runs[idx_r][0] - x_runs[idx_r - 1][2] for idx_r in range(1, len(x_runs))]
+                    if med_gh >= 6.0 and ink_gaps:
+                        cuts: list[int] = []
+                        for idx_g, gap_v in enumerate(ink_gaps):
+                            others = [og for j_o, og in enumerate(ink_gaps) if j_o != idx_g and og < 0.36 * med_gh]
+                            if len(others) < 2:
+                                continue
+                            med_other = float(np.median(others))
+                            if gap_v >= max(6.0, 0.36 * med_gh) and gap_v >= 2.2 * max(med_other, 1.0):
+                                cuts.append(idx_g + 1)
+                        if cuts:
+                            starts = [0] + cuts
+                            ends = cuts + [len(tok)]
+                            for s_i, e_i in zip(starts, ends):
+                                sub_runs = x_runs[s_i:e_i]
+                                sx_l = max(0.0, min(r[0] for r in sub_runs))
+                                sx_r = min(float(img_w), max(r[2] for r in sub_runs))
+                                sy_t = max(0.0, min(r[1] for r in sub_runs))
+                                sy_b = min(float(img_h), max(r[3] for r in sub_runs))
+                                refined.append((sx_l, sy_t, sx_r, sy_b, tok[s_i:e_i]))
+                            split_done = True
+            if not split_done:
+                refined.append((rx0, ry0, rx1, ry1, tok))
         else:
             orig_h = max(1.0, wy1 - wy0)
             orig_w = max(1.0, wx1 - wx0)
@@ -788,7 +996,61 @@ def _refine_word_boxes_to_ink(
                 rx1 = max(wx1, min(lx1 + 2.0, ux1 + 1.0))
             ry0 = max(0.0, uy0)
             ry1 = min(float(img_h), uy1)
-            refined.append((rx0, ry0, rx1, ry1, tok))
+            # Ink-confirmed vertical split: if a vertical token spans a genuine blank-paper
+            # word gap (e.g. recognizer hallucinated a separator dot across empty paper),
+            # split it into separate vertical words along the actual ink runs.
+            v_split_done = False
+            if len(tok) >= 3 and len(grp) >= 3:
+                y_runs: list[list[float]] = []
+                for c in sorted(grp, key=lambda item: item[1]):
+                    if y_runs and c[1] <= y_runs[-1][3] + 2.0:
+                        y_runs[-1][0] = min(y_runs[-1][0], c[0])
+                        y_runs[-1][2] = max(y_runs[-1][2], c[2])
+                        y_runs[-1][3] = max(y_runs[-1][3], c[3])
+                    else:
+                        y_runs.append([c[0], c[1], c[2], c[3]])
+                lw_ink = max(6.0, ux1 - ux0)
+                if len(y_runs) >= 2:
+                    y_gaps = [y_runs[idx_r][1] - y_runs[idx_r - 1][3] for idx_r in range(1, len(y_runs))]
+                    v_cuts: list[int] = []
+                    for idx_g, gap_v in enumerate(y_gaps):
+                        others = [og for j_o, og in enumerate(y_gaps) if j_o != idx_g and og < 0.48 * lw_ink]
+                        med_other = float(np.median(others)) if others else 2.0
+                        if gap_v >= max(10.0, 0.48 * lw_ink) and gap_v >= 2.2 * max(med_other, 2.0):
+                            v_cuts.append(idx_g + 1)
+                    if v_cuts:
+                        starts = [0] + v_cuts
+                        ends = v_cuts + [len(y_runs)]
+                        chunks = [y_runs[s_i:e_i] for s_i, e_i in zip(starts, ends)]
+                        heights_c = [max(1.0, max(r[3] for r in ch) - min(r[1] for r in ch)) for ch in chunks]
+                        tot_h = sum(heights_c)
+                        clean_tok = tok.strip("·•・. ")
+                        n_ch = len(clean_tok)
+                        if n_ch >= len(chunks):
+                            # Allocate characters proportionally to each vertical chunk's ink height.
+                            raw_counts = [max(1, int(round(n_ch * (h_c / tot_h)))) for h_c in heights_c]
+                            while sum(raw_counts) > n_ch:
+                                idx_max = max(range(len(raw_counts)), key=lambda k: raw_counts[k])
+                                if raw_counts[idx_max] <= 1:
+                                    break
+                                raw_counts[idx_max] -= 1
+                            while sum(raw_counts) < n_ch:
+                                idx_max = max(range(len(heights_c)), key=lambda k: heights_c[k] / raw_counts[k])
+                                raw_counts[idx_max] += 1
+                            pos_c = 0
+                            for ch_runs, cnt in zip(chunks, raw_counts):
+                                sub_tok = clean_tok[pos_c:pos_c + cnt].strip("·•・")
+                                pos_c += cnt
+                                if not sub_tok:
+                                    continue
+                                sx_l = max(0.0, min(r[0] for r in ch_runs))
+                                sx_r = min(float(img_w), max(r[2] for r in ch_runs))
+                                sy_t = max(0.0, min(r[1] for r in ch_runs))
+                                sy_b = min(float(img_h), max(r[3] for r in ch_runs))
+                                refined.append((sx_l, sy_t, sx_r, sy_b, sub_tok))
+                            v_split_done = True
+            if not v_split_done:
+                refined.append((rx0, ry0, rx1, ry1, tok))
 
     # Prevent adjacent refined boxes from overlapping.
     for i in range(len(refined) - 1):
@@ -1037,7 +1299,7 @@ def _extract_words_from_detections(
     pbox = page_box(page)
     words: list[tuple] = []
     for line_no, (_, _, quad, txt, char_items) in enumerate(lines):
-        split = _split_line_words(quad, txt, char_items)
+        split = _split_line_words(quad, txt, char_items, img_bgr=img_bgr)
         split = _refine_word_boxes_to_ink(img_bgr, quad, split)
         word_no = 0
         for px0, py0, px1, py1, tok in split:

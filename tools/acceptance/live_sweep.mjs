@@ -28,7 +28,7 @@ from pdf_patch.fill import is_scanned
 from pdf_patch.geometry import page_box, placements
 sys.path.insert(0, sys.argv[1])
 from layout_oracle import paragraph_rows
-from pdf_oracle import allowed_box, pixels, raster
+from pdf_oracle import allowed_box, native_glyph_ink, pixels, raster, replacement_in_order
 from sweep_oracle import replacement
 
 def center(r):
@@ -259,17 +259,16 @@ def occurrences(words, value, anchor):
     return [ordered[i:i+len(wanted)] for i, w in enumerate(ordered) if pdf.Rect(w[:4]).intersects(anchor)
             and [s[4] for s in ordered[i:i+len(wanted)]] == wanted]
 
-def readable_ink(pg, image, group, native):
-    spans = inspector.text_spans(pg) if native else []
+def readable_ink(pg, image, group, native, stats):
     for w in group:
         box = pdf.Rect(w[:4])
         roi = image[pixels(box * pg.rotation_matrix, image.shape)]
         if not roi.size or np.max(np.ptp(roi.reshape(-1, 3), axis=0)) < 16:
             return False
         if native:
-            painted = "".join(c for s in spans if s.visibility == "visible" for c, _, rect in s.chars
-                              if not c.isspace() and center(pdf.Rect(rect)) in box)
-            if painted != w[4]:
+            proof = native_glyph_ink(pg, box, w[4])
+            stats.setdefault("native_ink", []).append(proof)
+            if "error" in proof:
                 return False
     return True
 
@@ -326,6 +325,8 @@ def verify(src, dest, target):
                 rows = reading_rows(saved_words)
                 physical = [w for row in rows for w in row]
                 value = target["value"]
+                if target["route"] == inspector.NATIVE_TEXT and not replacement_in_order(old, new, target["old"], value):
+                    errors.append("full page extraction order differs after native replacement")
                 if target["action"] == "paragraph":
                     # Check both stream order and physical word order. A hidden
                     # search layer over a garbled or overlapping paragraph fails.
@@ -341,10 +342,10 @@ def verify(src, dest, target):
                             if not glyphs.size or np.max(np.ptp(glyphs.reshape(-1,3), axis=0)) < 16:
                                 errors.append("paragraph word has no visible ink")
                                 break
-                    visible = "".join(c for s in inspector.text_spans(new) if s.visibility == "visible"
-                                      for c, _, r in s.chars if center(pdf.Rect(r)) in unrot)
-                    if "".join(visible.split()) != "".join(value.split()):
-                        errors.append("visible paragraph glyph sequence differs from replacement")
+                    proof = native_glyph_ink(new, unrot, value)
+                    stats["native_ink"] = [proof]
+                    if "error" in proof:
+                        errors.append("visible paragraph: " + proof["error"])
                 else:
                     # Anchor the new phrase to the clicked word/typing area. An
                     # already-present match elsewhere in the paragraph cannot pass.
@@ -361,7 +362,7 @@ def verify(src, dest, target):
                     found = matches(new, saved_words)
                     if not found or matches(old, source_words):
                         errors.append("replacement not newly readable at the click")
-                    elif not any(readable_ink(new, after, group, target["route"] == inspector.NATIVE_TEXT)
+                    elif not any(readable_ink(new, after, group, target["route"] == inspector.NATIVE_TEXT, stats)
                                  for group in found):
                         errors.append("searchable replacement has no matching visible ink")
                     if target["old"] and any(w[4] == target["old"] and
