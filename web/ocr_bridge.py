@@ -114,11 +114,11 @@ def _crop(img, q):
 
 
 def _paper_border_color(img):
-    """Estimate local paper tone along image borders so padding never creates black bars."""
+    """Estimate local background tone along image borders (polarity-agnostic)."""
     if img is None or not img.size:
         return (255, 255, 255)
     samples = np.concatenate([img[0], img[-1], img[:, 0], img[:, -1]], axis=0)
-    vals = np.percentile(samples, 85, axis=0)
+    vals = np.median(samples, axis=0)
     if np.ndim(vals) == 0:
         v = int(vals)
         return (v, v, v)
@@ -290,8 +290,8 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
             max_dim_pt = max(page.rect.width, page.rect.height, 1.0)
             low_scale = min(scale * 0.60, float(_REGION_LOW_DET_LIMIT) / max_dim_pt)
             if not has_center and low_scale >= 0.9 and low_scale < scale * 0.85:
-                gray_chk = cv2.cvtColor(img[pad:height-pad if pad else height], cv2.COLOR_BGR2GRAY)
-                if gray_chk.size and float(np.percentile(gray_chk, 90)) >= 110.0:
+                sub_chk = img[pad:height-pad if pad else height]
+                if sub_chk.size and ocr._fallback_ink_mask(sub_chk) is not None:
                     img_lo, left_lo, top_lo = ocr._page_image(page, low_scale)
                     h_lo, w_lo = img_lo.shape[:2]
                     pad_lo = 0
@@ -338,21 +338,20 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
             # detector threshold but still form a valid single-line recognizer input.
             # Guard against solid dark backgrounds (e.g. black book covers), strip synthetic
             # white crop padding around toned covers, and localize to the central ink cluster.
-            gray = cv2.cvtColor(img[pad:height-pad if pad else height], cv2.COLOR_BGR2GRAY)
+            sub_img = img[pad:height-pad if pad else height]
+            gray = cv2.cvtColor(sub_img, cv2.COLOR_BGR2GRAY) if sub_img.size else sub_img
             ix0, iy0, ix1, iy1 = ocr._strip_white_pad_bounds(gray) if gray.size else (0, 0, 0, 0)
-            interior = gray[iy0:iy1, ix0:ix1] if gray.size else gray
-            paper = float(np.percentile(interior, 90)) if interior.size else 0.0
-            if paper >= 110.0:
-                dark = interior < min(210.0, paper - 24.0)
-                if float(dark.mean()) < 0.75:
-                    bbox = ocr._central_ink_bbox(dark)
-                    if bbox is not None:
-                        bx0, by0, bx1, by1 = bbox
-                        ih, iw = interior.shape[:2]
-                        if not ((bx1 - bx0) >= int(0.85 * iw) and (by1 - by0) >= int(0.85 * ih)):
-                            x0, x1 = max(0, bx0 + ix0), min(width - 1, bx1 + ix0)
-                            y0, y1 = max(0, by0 + iy0 + pad), min(height - 1, by1 + iy0 + pad)
-                            boxes = [np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])]
+            interior = sub_img[iy0:iy1, ix0:ix1] if sub_img.size else sub_img
+            ink_fb = ocr._fallback_ink_mask(interior) if interior.size else None
+            if ink_fb is not None:
+                bbox = ocr._central_ink_bbox(ink_fb)
+                if bbox is not None:
+                    bx0, by0, bx1, by1 = bbox
+                    ih, iw = interior.shape[:2]
+                    if not ((bx1 - bx0) >= int(0.85 * iw) and (by1 - by0) >= int(0.85 * ih)):
+                        x0, x1 = max(0, bx0 + ix0), min(width - 1, bx1 + ix0)
+                        y0, y1 = max(0, by0 + iy0 + pad), min(height - 1, by1 + iy0 + pad)
+                        boxes = [np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])]
         crops = [_crop(img, q) for q in boxes]
         order = sorted(range(len(boxes)), key=lambda i: crops[i].shape[1] / crops[i].shape[0])
         texts = [("", [], None, 0, 0)] * len(boxes)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -181,6 +182,104 @@ def _normalized_legacy_texttrace(page: pymupdf.Page):
             if not _TEXTTRACE_TARGETS and _TEXTTRACE_ORIG is not None:
                 pymupdf.Page.get_texttrace = _TEXTTRACE_ORIG
                 _TEXTTRACE_ORIG = None
+
+
+@dataclass(frozen=True)
+class _SlantedWord:
+    text: str
+    centers: tuple[pymupdf.Point, ...]
+    layer: pymupdf.Rect
+    first: pymupdf.Rect
+
+    def matches_print(self, rect: pymupdf.Rect, rotation: pymupdf.Matrix) -> bool:
+        display = rect * rotation
+        advance = abs(self.centers[-1] - self.centers[0])
+        pad = min(2., .15 * display.height)
+        return (self.centers[0] * rotation in display + (0, -pad, 0, pad)
+                and display.width >= .8 * advance and display.width > display.height)
+
+
+def _centers_box(points: tuple[pymupdf.Point, ...]) -> pymupdf.Rect:
+    xs, ys = zip(*points)
+    return pymupdf.Rect(min(xs)-.1, min(ys)-.1, max(xs)+.1, max(ys)+.1)
+
+
+def slanted_hidden_words(spans: list[inspector.Span], rotation: pymupdf.Matrix) -> Iterator[_SlantedWord]:
+    """Whole tokens whose hidden baseline runs diagonally across horizontal print."""
+    hidden = [span for span in spans if span.visibility != "visible"]
+    for span in hidden:
+        if len(span.chars) < 2:
+            continue
+        delta = (pymupdf.Point(span.chars[-1][1]) * rotation
+                 - pymupdf.Point(span.chars[0][1]) * rotation)
+        if min(abs(delta.x), abs(delta.y)) < .15 * abs(delta) or abs(delta) < 1:
+            continue
+        for space, group in groupby(span.chars, key=lambda c: c[0].isspace()):
+            if space:
+                continue
+            chars = list(group)
+            if len(chars) < 2:
+                continue
+            boxes = [pymupdf.Rect(c[2]) for c in chars]
+            centers = tuple((r.tl + r.br) / 2 for r in boxes)
+            layer = _centers_box(centers)
+            # The writer selects by centre. Exclude neighbouring words from
+            # other lines and spans, including those in the same text object.
+            nearby = (pymupdf.Rect(c[2]) for s in hidden if layer.intersects(s.bbox) for c in s.chars)
+            if sum((r.tl + r.br) / 2 in layer for r in nearby) == len(chars):
+                yield _SlantedWord("".join(c[0] for c in chars), centers, layer, boxes[0])
+
+
+def _align_hidden_word(page: pymupdf.Page, rect: pymupdf.Rect, layer_rect):
+    """Put a displaced source word on its printed baseline before raster editing."""
+    if layer_rect is None:
+        return None
+    band = pymupdf.Rect(layer_rect)
+    if band.height <= 1 or band.width <= 1:
+        return layer_rect
+    for word in slanted_hidden_words(inspector.text_spans(page), page.rotation_matrix):
+        if band != word.layer or not word.matches_print(rect, page.rotation_matrix):
+            continue
+        # Select the entire original show together. Redacting one tilted glyph
+        # at a time can also remove its overlapping neighbour on older MuPDF.
+        centers = {(pt.x, pt.y) for pt in word.centers}
+        picked = []
+        for span in page.get_texttrace():
+            for char in span["chars"]:
+                box = pymupdf.Rect(char[3])
+                if tuple((box.tl + box.br) / 2) in centers:
+                    picked.append((char, span))
+        if "".join(chr(c[0]) for c, _ in picked) != word.text:
+            raise ValueError("hidden glyphs do not isolate the printed word")
+        data, glyphs, shows, removed, invocation = reflow._remove_native_glyphs(page, picked, include_hidden=True)
+        if invocation:
+            reflow._replace_hidden_run(page, [band], [(word.text, rect)])
+        else:
+            slot, edits = reflow._split_replacement(page, shows, removed, glyphs, picked)
+            if slot.matrix != pymupdf.Identity:
+                # Keep the surviving glyph in its source CTM. Wrapping it in
+                # a rounded inverse can put a second edit on a non-identity CTM.
+                tail = [pymupdf.Rect(pt.x-.05, pt.y-.51, pt.x+.05, pt.y+.51)
+                        for pt in word.centers[1:]]
+                reflow._replace_hidden_run(page, tail, [])
+                return list(_centers_box(word.centers[:1]))
+            reflow._local_resources(page)
+            overlay.insert_hidden_text(page, rect, word.text)
+            doc = page.parent
+            added = doc.xref_stream(page.get_contents()[-1])
+            # A fresh BT still inherits the original text scale and spacing.
+            # Set defaults inside the slot's q/Q, leaving subsequent shows intact.
+            content = slot.splice(data, edits, b"BT 0 Tc 0 Tw 100 Tz 0 Ts ET\n" + added)
+            page.set_contents(overlay.new_stream_object(doc, "<<>>", content, compress=True))
+        # Use actual traced centres with either engine's font metrics.
+        for span in inspector.text_spans(page):
+            if span.visibility != "visible" and span.text == word.text:
+                boxes = [pymupdf.Rect(c[2]) for c in span.chars]
+                local = _centers_box(tuple((b.tl + b.br) / 2 for b in boxes))
+                if rect.contains(local):
+                    return list(local)
+        raise ValueError("realigned hidden word does not fit the printed selection")
+    return layer_rect
 
 
 @dataclass
@@ -402,6 +501,50 @@ def _record_jpx_write(doc: pymupdf.Document, writes: list[_JpxWrite]) -> None:
             write.mask_regions.update(overlay.changed_region(write.mask_work, doc=doc))
 
 
+def _flat_dark_scan(page, rect, *, printed):
+    """Recognize a solid reverse-contrast writing surface in displayed pixels."""
+    band = (pymupdf.Rect(rect) * page.rotation_matrix + (0, -2, 0, 2)) & page.rect
+    pix = page.get_pixmap(clip=band, matrix=pymupdf.Matrix(2, 2), colorspace=pymupdf.csRGB, alpha=False)
+    if not pix.width or not pix.height:
+        return False
+    rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+    rim = np.concatenate((rgb[0], rgb[-1]))
+    paper = np.median(rim, axis=0)
+    if paper.max() >= 96 or np.percentile(np.abs(rim-paper), 95) > 8:
+        return False
+    return np.percentile(rgb, 98) > paper.max()+40 if printed else np.max(np.abs(rgb-paper)) < 12
+
+
+def _calibrated_scan_word(page: pymupdf.Page, op: TextEdit, layer_rect) -> dict | None:
+    """Use a measured scan line for stationary JPEG edits or type on a flat dark panel."""
+    if op.scope != "word" or not op.value.strip():
+        return None
+    box = pymupdf.Rect(op.rect) * page.rotation_matrix
+    images = page.get_images()
+    if box.width < box.height or len(images) != 1 or images[0][1] or images[0][4] != 8:
+        return None
+    local = clone_edit.needs_local_scan_edit(page, op.rect)
+    if not local and images[0][8] != "DCTDecode":
+        return None
+    try:
+        plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False, layer_rect=layer_rect)
+    except (ValueError, RuntimeError, NotImplementedError):
+        return None
+    if not plan.ok or plan.font_scale != 1:
+        return None
+    if local:
+        if layer_rect is None or any(s.visibility == "visible" for s in inspector.text_spans(page)):
+            return None
+        if not _flat_dark_scan(page, plan.affected_rect_unrot, printed=True):
+            return None
+    elif plan.shift_px or plan.clusters:
+        return None
+    before = page.get_displaylist()
+    result = reflow.apply_scan_line_shift(page.parent, plan, layer_rect=layer_rect)
+    reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
+    return result
+
+
 def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) -> list[dict]:
     """Replay active operations in paint order and publish one complete revision."""
     src, dst = Path(src), Path(dst)
@@ -475,6 +618,8 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                                 raise ValueError("blank insertion would cover visible native text")
                             result = None
                             if (op.blank_bounds and clone_edit.needs_local_scan_edit(page, op.rect)
+                                    and not (_flat_dark_scan(page, op.blank_bounds, printed=False)
+                                             and _flat_dark_scan(page, op.sample_rect, printed=True))
                                     and inspector.classify_region(doc, page, op.blank_bounds).route == inspector.SCAN_IMAGE_ONLY):
                                 result = clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value)
                             if result is None or result.get("status") == "no_room":
@@ -486,21 +631,23 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                             edit_rect = op.rect
                             box = pymupdf.Rect(edit_rect) * page.rotation_matrix
                             with _normalized_legacy_texttrace(page):
-                                if op.scope == "word" and op.layer_rect is not None and box.width >= box.height:
+                                layer_rect = _align_hidden_word(page, pymupdf.Rect(edit_rect), op.layer_rect)
+                                result = _calibrated_scan_word(page, op, layer_rect)
+                                if result is None and op.scope == "word" and layer_rect is not None and box.width >= box.height:
                                     # The optical word and the hidden text strip have distinct
                                     # bounds. Preserve the neighbouring print whenever it fits.
                                     result = clone_edit.edit_printed_document(
-                                        doc, op.page, edit_rect, op.value, ocr=False, layer_rect=op.layer_rect,
+                                        doc, op.page, edit_rect, op.value, ocr=False, layer_rect=layer_rect,
                                         enforce_room=True)
                                     if result.get("status") == "no_room" and not clone_edit.needs_local_scan_edit(page, edit_rect):
                                         before = page.get_displaylist()
                                         result = reflow.edit_scan_document(doc, op.page, edit_rect, op.value, use_ocr=False,
-                                                                           layer_rect=op.layer_rect, min_scale_x=.8)
+                                                                           layer_rect=layer_rect, min_scale_x=.8)
                                         if result.get("status") != "no_room":
                                             reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
-                                else:
+                                elif result is None:
                                     result = clone_edit.edit_printed_document(
-                                        doc, op.page, edit_rect, op.value, ocr=False, layer_rect=op.layer_rect,
+                                        doc, op.page, edit_rect, op.value, ocr=False, layer_rect=layer_rect,
                                         reflow=op.scope == "word")
                         else:
                             raise ValueError("unknown text edit")

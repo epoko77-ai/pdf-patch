@@ -403,7 +403,35 @@ def test_clone_edit_minor_growth_in_place_and_blocked_neighbor_cap(tmp_path):
     assert inside1 > 30
     assert outside1 == 0
 
-    # 2) Blocked neighbor (draw a vertical table border right after NEXTWORD so shift is blocked).
+    # 2a) Truly blocked neighbor: NEXTWORD right after SECRET and vertical table border
+    # immediately after NEXTWORD -> zero free space to expand or shift, stays strictly in rect.
+    img_tight = Image.new("RGB", (int(w_pt * scale), int(h_pt * scale)), (248, 248, 248))
+    d_t = ImageDraw.Draw(img_tight)
+    d_t.text((80, 100), "SECRET", fill=(20, 20, 20), font=font)
+    secret_end_px = 70 + int(xs.max())
+    d_t.text((secret_end_px + 10, 100), "NEXTWORD", fill=(20, 20, 20), font=font)
+    arr_t = np.asarray(img_tight).mean(axis=2)
+    _, xn_t = np.where(arr_t[90:150, secret_end_px + 6 : 450] < 180)
+    nb_end_px = secret_end_px + 6 + int(xn_t.max())
+    d_t.rectangle([nb_end_px + 4, 60, nb_end_px + 10, 200], fill=(20, 20, 20))
+    src_tight = _make_scan_pdf(tmp_path / "blocked_tight.pdf", img_tight, page_w=w_pt, page_h=h_pt)
+    dst_tight = tmp_path / "blocked_tight_out.pdf"
+    with overlay.open_copy(str(src_tight), str(dst_tight)) as doc:
+        rep_t = clone_edit.edit_printed_document(doc, 1, rect, "XECRETSECRET", ocr=False, reflow=True)
+        assert rep_t.get("status") != "no_room"
+        assert rep_t.get("clusters_shifted", 0) == 0
+        overlay.save_incremental(doc)
+    inside_t, outside_t = _outside_changed_pixels(src_tight, dst_tight, rect, pad_pt=1.0)
+    assert inside_t > 30
+    assert outside_t == 0
+    with pymupdf.open(str(dst_tight)) as doc:
+        words_t = [w for w in doc[0].get_text("words") if w[4] == "XECRETSECRET"]
+        assert words_t, "replacement must be readable in text layer"
+        cx_t = 0.5 * (words_t[0][0] + words_t[0][2])
+        assert rect.x0 <= cx_t <= rect.x1, "replacement center must stay inside target rect"
+
+    # 2b) Partial free space before vertical table border (x=410): FIXR19 uses available free
+    # space by pushing NEXTWORD cleanly up to the border before condensing, never touching border.
     img2 = img.copy()
     d2 = ImageDraw.Draw(img2)
     d2.rectangle([410, 60, 416, 200], fill=(20, 20, 20))
@@ -412,15 +440,19 @@ def test_clone_edit_minor_growth_in_place_and_blocked_neighbor_cap(tmp_path):
     with overlay.open_copy(str(src2), str(dst2)) as doc:
         rep2 = clone_edit.edit_printed_document(doc, 1, rect, "XECRETSECRET", ocr=False, reflow=True)
         assert rep2.get("status") != "no_room"
+        assert rep2.get("clusters_shifted", 0) >= 1
+        assert rep2.get("scale_x", 0.0) >= 0.70
+        assert rep2.get("size_scale", 0.0) >= 0.85
         overlay.save_incremental(doc)
-    inside2, outside2 = _outside_changed_pixels(src2, dst2, rect, pad_pt=1.0)
+    # Everything at/past the vertical table border (x >= 408 px = 204 pt) must stay untouched.
+    cell_rect = pymupdf.Rect(rect.x0, rect.y0, 408.0 / scale, rect.y1)
+    inside2, outside2 = _outside_changed_pixels(src2, dst2, cell_rect, pad_pt=1.0)
     assert inside2 > 30
     assert outside2 == 0
     with pymupdf.open(str(dst2)) as doc:
         words = [w for w in doc[0].get_text("words") if w[4] == "XECRETSECRET"]
         assert words, "replacement must be readable in text layer"
-        cx = 0.5 * (words[0][0] + words[0][2])
-        assert rect.x0 <= cx <= rect.x1, "replacement center must stay inside target rect"
+        assert words[0][2] < 408.0 / scale, "replacement must stay strictly left of table border"
 
 
 # ---------------------------------------------------------------------------

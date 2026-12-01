@@ -58,6 +58,23 @@ MIN_WIDTH_RATIO = MIN_EXTENDED_CONDENSE_X * MIN_EXTENDED_SIZE_SCALE  # 0.325 (ex
 _PUNCT_CHARS = set(".,-·:;~'\"`")
 _DESCENDER_LATIN = set("gjpqy")
 _NO_DESCENDER_LATIN = set("acehkmnorsuvwxz")
+_X_HEIGHT_LATIN = set("acemnorsuvwxz")
+
+
+@dataclass
+class _FallbackStyle:
+    """Resolved fallback face + synthesized weight/blur calibration for one edit."""
+
+    chain: fonts.FontChain
+    primary_path: str
+    primary_index: int
+    primary_pil: ImageFont.FreeTypeFont
+    primary_size: float
+    stroke_width: int = 0
+    morph_delta: float = 0.0
+    blur_sigma: float = 0.0
+    cjk_bot_offset: float | None = None
+    latin_bot_offset: float | None = None
 
 
 # ------------------------------------------------------------------ data models (ephemeral per edit)
@@ -74,6 +91,104 @@ class _CharBox:
     confidence: float
     span_id: int
     line_id: int
+    word_id: int = 0
+
+
+@dataclass(frozen=True)
+class _OpticalSyllable:
+    """One real-ink segmented syllable/glyph on a horizontal line (ephemeral)."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    comp_ids: tuple[int, ...]
+
+    @property
+    def w(self) -> int:
+        return self.x1 - self.x0
+
+    @property
+    def h(self) -> int:
+        return self.y1 - self.y0
+
+
+@dataclass(frozen=True)
+class _OpticalWord:
+    """One real-ink optical word bounded by >= 0.25 em inter-word gaps (ephemeral)."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    syllables: tuple[_OpticalSyllable, ...]
+
+    @property
+    def w(self) -> int:
+        return self.x1 - self.x0
+
+    @property
+    def h(self) -> int:
+        return self.y1 - self.y0
+
+
+@dataclass
+class _LocatedWordInk:
+    """Real-ink location of the target word snapped to whole syllables (ephemeral)."""
+
+    ink_x0: int
+    ink_y0: int
+    ink_x1: int
+    ink_y1: int
+    erase_x0: int
+    erase_y0: int
+    erase_x1: int
+    erase_y1: int
+    work_x0: int
+    work_y0: int
+    work_x1: int
+    work_y1: int
+    drifted_x: bool
+    drifted_y: bool
+    syllables: tuple[_OpticalSyllable, ...]
+    line_med_syl_w: float
+    line_ink_h: float
+    line_full_bot: float
+    neighbor_left_x1: int | None
+    neighbor_right_x0: int | None
+    win_sx0: int
+    win_sy0: int
+    win_labels: np.ndarray
+    win_crop: np.ndarray
+    win_darkness: np.ndarray
+    win_bg_surface: np.ndarray | None
+    win_paper: np.ndarray
+    win_peak: float
+
+    @property
+    def drifted(self) -> bool:
+        return self.drifted_x or self.drifted_y
+
+
+@dataclass
+class _LineInkInfo:
+    """Ephemeral real-ink word/syllable segmentation for one source line."""
+
+    sx0: int
+    sy0: int
+    labels: np.ndarray
+    crop: np.ndarray
+    darkness: np.ndarray
+    bg_surface: np.ndarray | None
+    paper: np.ndarray
+    words: tuple[_OpticalWord, ...]
+    all_syllables: tuple[_OpticalSyllable, ...]
+    med_syl_w_px: float
+    full_cjk_h_px: float
+    baseline_px: float
+    line_ink_h: float
+    char_to_syllable: dict[int, _OpticalSyllable | None]
+    word_mapped: dict[int, bool]
 
 
 @dataclass
@@ -191,6 +306,21 @@ def _is_cjk(ch: str) -> bool:
         or 0x3130 <= cp <= 0x318F  # Hangul Compatibility Jamo
         or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
     )
+
+
+def _is_full_height_cjk(ch: str) -> bool:
+    """True for CJK/Hangul syllables spanning the full em-box height (excluding open
+    horizontal-vowel syllables without batchim such as '보', '구', '소' which sit ~18% shorter)."""
+    if not _is_cjk(ch):
+        return False
+    cp = ord(ch)
+    if 0xAC00 <= cp <= 0xD7A3:
+        idx = cp - 0xAC00
+        jong = idx % 28
+        jung = (idx // 28) % 21
+        if jong == 0 and jung in (8, 12, 13, 17, 18):  # ㅗ, ㅛ, ㅜ, ㅠ, ㅡ without batchim
+            return False
+    return True
 
 
 def _is_latin_cap(ch: str) -> bool:
@@ -350,6 +480,7 @@ def _assign_lines(chars: list[_CharBox]) -> list[_CharBox]:
             char=cb.char, bbox_disp=cb.bbox_disp, origin_disp=cb.origin_disp,
             advance_pt=cb.advance_pt, has_baseline=cb.has_baseline, source=cb.source,
             confidence=cb.confidence, span_id=cb.span_id, line_id=line_ids[i],
+            word_id=cb.word_id,
         )
         for i, cb in enumerate(chars)
     ]
@@ -360,23 +491,33 @@ def _text_layer_chars(page: pymupdf.Page, spans: list[inspector.Span]) -> list[_
     rot = page.rotation_matrix
     out: list[_CharBox] = []
     span_id = 0
+    word_id = 0
     for sp in spans:
         if sp.visibility == "visible":
             continue
-        span_entries: list[tuple[str, pymupdf.Rect, pymupdf.Point]] = []
+        span_entries: list[tuple[str, pymupdf.Rect, pymupdf.Point, int]] = []
+        had_space = False
         for ch, origin, box in sp.chars:
             if ch.isspace():
+                if span_entries and not had_space:
+                    word_id += 1
+                    had_space = True
                 continue
             r_disp = rect_to_displayed(page, pymupdf.Rect(box))
             if r_disp.is_empty or r_disp.width <= 0 or r_disp.height <= 0:
                 continue
             o_disp = pymupdf.Point(origin) * rot
-            span_entries.append((ch, r_disp, o_disp))
+            if span_entries and not had_space:
+                prev_r = span_entries[-1][1]
+                if r_disp.x0 - prev_r.x1 > 0.25 * max(prev_r.height, r_disp.height, 1.0):
+                    word_id += 1
+            had_space = False
+            span_entries.append((ch, r_disp, o_disp, word_id))
         if not span_entries:
             continue
 
-        for i, (ch, r_disp, o_disp) in enumerate(span_entries):
-            if i + 1 < len(span_entries):
+        for i, (ch, r_disp, o_disp, wid) in enumerate(span_entries):
+            if i + 1 < len(span_entries) and span_entries[i + 1][3] == wid:
                 nxt_x = span_entries[i + 1][2].x
                 adv = nxt_x - o_disp.x
                 if not (0.25 * r_disp.width <= adv <= 3.0 * max(r_disp.width, r_disp.height)):
@@ -387,10 +528,11 @@ def _text_layer_chars(page: pymupdf.Page, spans: list[inspector.Span]) -> list[_
                 _CharBox(
                     char=ch, bbox_disp=r_disp, origin_disp=o_disp,
                     advance_pt=float(adv), has_baseline=True, source="text_layer",
-                    confidence=1.0, span_id=span_id, line_id=0,
+                    confidence=1.0, span_id=span_id, line_id=0, word_id=wid,
                 )
             )
         span_id += 1
+        word_id += 1
     return _assign_lines(out)
 
 
@@ -426,43 +568,58 @@ def _ocr_chars(page: pymupdf.Page, *, dpi: int = 200) -> list[_CharBox]:
     disp_box = pymupdf.Rect(0, 0, page.rect.width, page.rect.height)
     out: list[_CharBox] = []
     span_id = 0
+    word_id = 0
     for idx, (quad, txt) in enumerate(zip(boxes, txts)):
         txt_s = str(txt or "").strip()
         if not txt_s:
             continue
         char_items = word_results[idx] if idx < len(word_results) else None
-        items: list[tuple[str, float, pymupdf.Rect]] = []
+        items: list[tuple[str, float, pymupdf.Rect, int]] = []
+        had_space = False
         if char_items:
             for item in char_items:
                 if not (isinstance(item, (tuple, list)) and len(item) >= 3 and item[2] is not None):
                     continue
                 ch = str(item[0])
                 if not ch or ch.isspace():
+                    if items and not had_space:
+                        word_id += 1
+                        had_space = True
                     continue
                 conf = float(item[1]) if item[1] is not None else 0.8
                 x0, y0, x1, y1 = _quad_bbox(item[2])
                 r = pymupdf.Rect(x0 / scale, y0 / scale, x1 / scale, y1 / scale) & disp_box
                 if r.is_empty:
                     continue
-                items.append((ch, conf, r))
+                if items and not had_space:
+                    prev_r = items[-1][2]
+                    if r.x0 - prev_r.x1 > 0.25 * max(prev_r.height, r.height, 1.0):
+                        word_id += 1
+                had_space = False
+                items.append((ch, conf, r, word_id))
         if not items:
             # Proportional fallback along the line quad.
             lx0, ly0, lx1, ly1 = _quad_bbox(quad)
             weights = [0.5 if c.isascii() else 1.0 for c in txt_s]
             tot = sum(weights) or 1.0
             acc = 0.0
+            had_space = False
             for ch, wt in zip(txt_s, weights):
                 cx0 = lx0 + (lx1 - lx0) * (acc / tot)
                 acc += wt
                 cx1 = lx0 + (lx1 - lx0) * (acc / tot)
                 if ch.isspace():
+                    if items and not had_space:
+                        word_id += 1
+                        had_space = True
                     continue
                 r = pymupdf.Rect(cx0 / scale, ly0 / scale, cx1 / scale, ly1 / scale) & disp_box
                 if not r.is_empty:
-                    items.append((ch, 0.75, r))
+                    had_space = False
+                    items.append((ch, 0.75, r, word_id))
 
-        for i, (ch, conf, r) in enumerate(items):
-            if i + 1 < len(items):
+        for i, (ch, conf, r, wid) in enumerate(items):
+            if i + 1 < len(items) and items[i + 1][3] == wid:
                 adv = items[i + 1][2].x0 - r.x0
                 if not (0.25 * r.width <= adv <= 2.5 * max(r.width, r.height)):
                     adv = r.width
@@ -473,10 +630,11 @@ def _ocr_chars(page: pymupdf.Page, *, dpi: int = 200) -> list[_CharBox]:
                     char=ch, bbox_disp=r,
                     origin_disp=pymupdf.Point(r.x0, r.y1 - 0.16 * r.height),
                     advance_pt=float(adv), has_baseline=False, source="ocr",
-                    confidence=conf, span_id=span_id, line_id=0,
+                    confidence=conf, span_id=span_id, line_id=0, word_id=wid,
                 )
             )
         span_id += 1
+        word_id += 1
     return _assign_lines(out)
 
 
@@ -525,7 +683,157 @@ def _ink_darkness(crop: np.ndarray, paper: np.ndarray, cmyk: bool) -> np.ndarray
     return np.max(np.abs(crop.astype(np.float32) - paper), axis=2)
 
 
-def _segment_glyph(uimg: _UprightImage, cb: _CharBox) -> _SegmentedGlyph | None:
+def _measure_stroke_width(depth: np.ndarray, peak: float | None = None) -> float:
+    """Medial-ridge stroke diameter at half contrast in pixels (2x subpixel on small glyphs)."""
+    if depth.size == 0:
+        return 0.0
+    if peak is None:
+        nz = depth[depth > 0.05]
+        if nz.size < 2:
+            return 0.0
+        peak = float(np.percentile(nz, 95))
+    if peak <= 1e-4:
+        return 0.0
+    h, w = depth.shape[:2]
+    scale = 2 if min(h, w) < 40 else 1
+    arr = (
+        cv2.resize(depth.astype(np.float32), None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR)
+        if scale == 2
+        else depth.astype(np.float32)
+    )
+    mask = (arr > peak * 0.5).astype(np.uint8)
+    if not mask.any():
+        return 0.0
+    dist = cv2.distanceTransform(np.pad(mask, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    ridge = (dist > 0) & (dist >= cv2.dilate(dist, np.ones((3, 3), np.uint8)) - 0.01)
+    if ridge.any():
+        diams = (2.0 * dist[ridge]) / float(scale)
+        lo, hi = np.percentile(diams, [25, 75])
+        return max(0.5, float(np.mean(np.clip(diams, lo, hi))))
+    mean_d = float(dist[mask != 0].mean())
+    return max(0.5, (2.0 * mean_d - 1.0) if scale == 2 else (4.0 * mean_d - 2.0))
+
+
+def _measure_stem_hv(mask_bool: np.ndarray) -> tuple[float, float]:
+    """Measure parallel-sided (vertical_stem_px, horizontal_stem_px) medians on a glyph mask."""
+    if mask_bool.size == 0 or not mask_bool.any():
+        return 0.0, 0.0
+    ink = np.pad(mask_bool.astype(bool), 2)
+    ys = np.where(ink.any(axis=1))[0]
+    if not ys.size:
+        return 0.0, 0.0
+    gh = max(4, int(ys[-1] - ys[0] + 1))
+    reach = max(1, int(round(gh * 0.04)))
+
+    def _stems(lines: np.ndarray) -> float:
+        edges = np.argwhere(lines[:, 1:] != lines[:, :-1])
+        if len(edges) < 2:
+            return 0.0
+        y, start = edges[::2].T
+        end = edges[1::2, 1]
+        lo = (y - reach).clip(0, len(lines) - 1)
+        hi = (y + reach).clip(0, len(lines) - 1)
+        w_lim = lines.shape[1] - 1
+        good = (end - start) < max(6, 0.35 * gh)
+        for side in (lo, hi):
+            s2 = np.minimum(start + 2, w_lim)
+            e1 = np.maximum(end - 1, 0)
+            s_1 = np.maximum(start - 1, 0)
+            e2 = np.minimum(end + 2, w_lim)
+            good &= lines[side, s2] & lines[side, e1] & ~lines[side, s_1] & ~lines[side, e2]
+        return float(np.median((end - start)[good])) if good.any() else 0.0
+
+    return _stems(ink), _stems(ink.T)
+
+
+def _measure_edge_blur_sigma(diff: np.ndarray, peak: float, sx: float, sy: float) -> float:
+    """Return matched Gaussian blur sigma (0.0 on crisp digital slides, calibrated on soft scans)."""
+    default_sigma = 0.45 * math.sqrt(sx * sy) / (300.0 / 72.0)
+    if diff.size == 0 or peak < 20.0:
+        return default_sigma if default_sigma > 0.2 else 0.0
+    mask = (diff > 0.5 * peak).astype(np.uint8)
+    if int(mask.sum()) < 8:
+        return default_sigma if default_sigma > 0.2 else 0.0
+    k3 = np.ones((3, 3), np.uint8)
+    k5 = np.ones((5, 5), np.uint8)
+    d1 = cv2.dilate(mask, k3) > 0
+    d2 = (cv2.dilate(mask, k5) > 0) & ~d1
+    if int(d2.sum()) < 8:
+        return 0.0
+    # Crisp digital renders drop to near-zero contrast 2 px outside the half-contrast edge.
+    tail = float(np.mean(diff[d2])) / max(peak, 1.0)
+    if tail < 0.08:
+        return 0.0
+    if tail < 0.14:
+        return min(default_sigma, 0.28)
+    return default_sigma if default_sigma > 0.2 else 0.0
+
+
+def _detect_font_class(
+    mask_bool: np.ndarray,
+    spans: list[inspector.Span],
+    rect: pymupdf.Rect,
+    *,
+    stroke_ratio: float = 0.0,
+    dark_bg: bool = False,
+) -> str:
+    """Infer 'sans' vs 'serif' from stroke stem contrast, span font hints, and backdrop."""
+    v_stem, h_stem = _measure_stem_hv(mask_bool)
+    if v_stem >= 3.0 and h_stem >= 1.5:
+        return "serif" if (h_stem / v_stem) < 0.63 else "sans"
+    # Check hidden text-layer font name ONLY when it explicitly names a known serif or sans family.
+    from . import fields as _fields
+
+    for sp in spans:
+        if sp.visibility == "visible" or not pymupdf.Rect(sp.bbox).intersects(rect):
+            continue
+        fname = _fields.fix_mojibake(sp.font or "").lower()
+        if not fname or "glyphless" in fname:
+            continue
+        if any(h in fname for h in _fields.SERIF_HINTS):
+            return "serif"
+        if any(h in fname for h in _fields.SANS_HINTS):
+            return "sans"
+    if dark_bg or stroke_ratio >= 0.115:
+        return "sans"
+    return "serif"
+
+
+def _sample_core_ink(
+    crop_f: np.ndarray,
+    darkness: np.ndarray,
+    mask: np.ndarray,
+    *,
+    stroke_w_hint: float | None = None,
+) -> np.ndarray:
+    """Sample true stroke-centerline ink colour without antialiased fringe dimming."""
+    sw = stroke_w_hint if stroke_w_hint is not None else _measure_stroke_width(darkness * mask)
+    use_mask = mask
+    if sw >= 3.5:
+        eroded = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        if int(eroded.sum()) >= 8:
+            use_mask = eroded
+    vals = darkness[use_mask]
+    if vals.size == 0:
+        vals = darkness[mask]
+        use_mask = mask
+    p_lo = 65.0 if sw >= 3.5 else 80.0
+    lo = float(np.percentile(vals, p_lo))
+    hi = float(np.percentile(vals, 99.0)) if vals.size >= 25 else float(vals.max())
+    core = use_mask & (darkness >= lo) & (darkness <= hi)
+    if not core.any():
+        core = use_mask & (darkness >= lo)
+    if not core.any():
+        core = use_mask
+    return np.median(crop_f[core], axis=0).astype(np.float32)
+
+
+def _segment_glyph(
+    uimg: _UprightImage,
+    cb: _CharBox,
+    *,
+    bg_override: tuple[int, int, np.ndarray] | None = None,
+) -> _SegmentedGlyph | None:
     """Segment one glyph's connected components inside ``cb`` and build a soft alpha matte."""
     x0, y0, x1, y1 = uimg.disp_to_upright(cb.bbox_disp)
     bw, bh = x1 - x0, y1 - y0
@@ -545,14 +853,69 @@ def _segment_glyph(uimg: _UprightImage, cb: _CharBox) -> _SegmentedGlyph | None:
     crop = uimg.crop_upright(px0, py0, px1, py1)
     n_ch = crop.shape[2]
     cmyk = n_ch == 4
+    bg_surface: np.ndarray | None = None
 
     if uimg.bilevel:
         ink_mask = crop[..., 0] < 128
         paper = np.full(n_ch, 255.0, np.float32)
         darkness = ink_mask.astype(np.float32) * 255.0
     else:
-        paper = _estimate_paper(crop, cmyk)
-        darkness = _ink_darkness(crop, paper, cmyk)
+        # Use per-pixel reconstructed background when provided or when the crop sits on a
+        # striped/gradient/photo backdrop whose top/bottom margins vary significantly.
+        if bg_override is not None:
+            ox_b, oy_b, bg_arr = bg_override
+            bh_b, bw_b = bg_arr.shape[:2]
+            ix0, iy0 = max(px0, ox_b), max(py0, oy_b)
+            ix1, iy1 = min(px1, ox_b + bw_b), min(py1, oy_b + bh_b)
+            if ix0 <= x0 + 1.5 and iy0 <= y0 + 1.5 and ix1 >= x1 - 1.5 and iy1 >= y1 - 1.5:
+                bg_flat_spread = float(
+                    np.max(np.percentile(bg_arr.reshape(-1, n_ch), 90, axis=0)
+                           - np.percentile(bg_arr.reshape(-1, n_ch), 10, axis=0))
+                )
+                if bg_flat_spread <= 18.0:
+                    # Fill outside bg_override with reconstructed paper median rather than raw crop
+                    # so glyph strokes extending slightly beyond bg_override are never zeroed out.
+                    bg_med = np.median(bg_arr.reshape(-1, n_ch), axis=0).astype(np.float32)
+                    bg_surface = np.broadcast_to(bg_med, crop.shape).copy()
+                else:
+                    bg_surface = crop.astype(np.float32)
+                bg_surface[iy0 - py0:iy1 - py0, ix0 - px0:ix1 - px0] = bg_arr[
+                    iy0 - oy_b:iy1 - oy_b, ix0 - ox_b:ix1 - ox_b
+                ]
+        if bg_surface is None and crop.shape[0] >= 8 and crop.shape[1] >= 8:
+            # Inspect top/bottom margins (not left/right rims, which often touch sibling letters).
+            top_rim = crop[0].astype(np.float32)
+            bot_rim = crop[-1].astype(np.float32)
+            top_spread = float(np.max(np.percentile(top_rim, 85, axis=0) - np.percentile(top_rim, 15, axis=0)))
+            bot_spread = float(np.max(np.percentile(bot_rim, 85, axis=0) - np.percentile(bot_rim, 15, axis=0)))
+            tb_shift = float(np.max(np.abs(np.median(top_rim, axis=0) - np.median(bot_rim, axis=0))))
+            r_top = max(2, min(crop.shape[0] // 4, int(math.floor(y0)) - py0))
+            if r_top >= 3:
+                row_meds = np.median(crop[:r_top].astype(np.float32), axis=1)
+                hstripe_spread = float(np.max(row_meds.max(axis=0) - row_meds.min(axis=0)))
+            else:
+                hstripe_spread = 0.0
+            if min(top_spread, bot_spread) > 16.0 or tb_shift > 16.0 or hstripe_spread > 16.0:
+                v_pad = max(2, int(round(0.14 * bh)))
+                bx0_r = max(2, int(math.floor(x0)) - px0 - 1)
+                by0_r = max(2, int(math.floor(y0)) - py0 - v_pad)
+                bx1_r = min(crop.shape[1] - 2, int(math.ceil(x1)) - px0 + 1)
+                by1_r = min(crop.shape[0] - 2, int(math.ceil(y1)) - py0 + v_pad)
+                if bx1_r > bx0_r + 1 and by1_r > by0_r + 1:
+                    ep = erase.erase_patch(
+                        np.ascontiguousarray(crop),
+                        (bx0_r, by0_r, bx1_r, by1_r),
+                        protect_lines=True,
+                        seed=0,
+                    )
+                    bg_surface = crop.astype(np.float32)
+                    bg_surface[by0_r:by1_r, bx0_r:bx1_r] = ep.astype(np.float32)
+        if bg_surface is not None:
+            paper = np.median(bg_surface.reshape(-1, n_ch), axis=0).astype(np.float32)
+            darkness = np.max(np.abs(crop.astype(np.float32) - bg_surface), axis=2)
+        else:
+            paper = _estimate_paper(crop, cmyk)
+            darkness = _ink_darkness(crop, paper, cmyk)
         nz = darkness[darkness > 10.0]
         if nz.size < 2:
             return None
@@ -598,7 +961,8 @@ def _segment_glyph(uimg: _UprightImage, cb: _CharBox) -> _SegmentedGlyph | None:
             continue
         comp_ys, comp_xs = np.nonzero(labels == k)
         in_x = float(((comp_xs + px0 >= x0 - 1.5) & (comp_xs + px0 <= x1 + 1.5)).mean())
-        in_y = float(((comp_ys + py0 >= y0 - 1.5) & (comp_ys + py0 <= y1 + 1.5)).mean())
+        y_pad_in = max(2.0, 0.22 * bh) if _is_cjk(cb.char) else 1.5
+        in_y = float(((comp_ys + py0 >= y0 - y_pad_in) & (comp_ys + py0 <= y1 + y_pad_in)).mean())
         if in_x < 0.55 or in_y < 0.55:
             continue
         kept_ids.append(k)
@@ -607,6 +971,8 @@ def _segment_glyph(uimg: _UprightImage, cb: _CharBox) -> _SegmentedGlyph | None:
         return None
 
     # Drop detached border/bleed pieces that sit far above/below the primary glyph stroke.
+    # Preserve detached Hangul jamo ticks (e.g. top stroke of ㅎ / ㅊ) inside the syllable box.
+    is_cjk_char = _is_cjk(cb.char)
     if len(kept_ids) > 1:
         main_k = max(kept_ids, key=lambda k: int(stats[k, cv2.CC_STAT_AREA]))
         mt = int(stats[main_k, cv2.CC_STAT_TOP])
@@ -621,9 +987,15 @@ def _segment_glyph(uimg: _UprightImage, cb: _CharBox) -> _SegmentedGlyph | None:
             kb = kt + int(stats[k, cv2.CC_STAT_HEIGHT])
             kh = max(1, kb - kt)
             vgap = max(kt - mb, mt - kb, 0)
-            if vgap >= 2 and kh <= max(6, int(0.30 * mh)) and mw > 0.45 * mh:
-                continue
-            if max(mb, kb) - min(mt, kt) > max(int(round(1.45 * mh)), int(round(1.15 * bh))):
+            inside_char_y = (
+                (py0 + kt >= y0 - max(3.0, 0.12 * bh))
+                and (py0 + kb <= y1 + max(4.0, 0.14 * bh))
+            )
+            if not (is_cjk_char and inside_char_y):
+                if vgap >= 2 and kh <= max(6, int(0.30 * mh)) and mw > 0.45 * mh:
+                    continue
+            max_span_h = max(int(round(1.45 * mh)), int(round((1.25 if is_cjk_char else 1.18) * bh)))
+            if max(mb, kb) - min(mt, kt) > max_span_h:
                 continue
             pruned.append(k)
         kept_ids = pruned
@@ -668,26 +1040,31 @@ def _segment_glyph(uimg: _UprightImage, cb: _CharBox) -> _SegmentedGlyph | None:
     all_dil = cv2.dilate(ink_mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     clean = ~all_dil
     crop_f = crop.astype(np.float32)
-    if int(clean.sum()) >= 12:
+    if bg_surface is not None:
+        src_paper = np.median(bg_surface[support], axis=0).astype(np.float32) if support.any() else paper
+    elif int(clean.sum()) >= 12:
         src_paper = np.median(crop_f[clean], axis=0).astype(np.float32)
     else:
         src_paper = paper
 
-    # Estimate solid ink color from the darkest quartile of the glyph core.
-    core_dark = darkness[kept]
-    cutoff = float(np.percentile(core_dark, 75))
-    dark_core = kept & (darkness >= cutoff)
-    if not dark_core.any():
-        dark_core = kept
-    src_ink = np.median(crop_f[dark_core], axis=0).astype(np.float32)
+    # Estimate solid ink color from the high-contrast core of the glyph strokes.
+    src_ink = _sample_core_ink(crop_f, darkness, kept)
 
-    vec = src_ink - src_paper
-    denom = float(np.dot(vec, vec))
-    if denom < 16.0:
-        return None
+    if bg_surface is not None:
+        bg_ref = bg_surface
+        vec_field = src_ink[None, None, :] - bg_ref
+        denom_field = np.sum(vec_field * vec_field, axis=2)
+        if float(np.median(denom_field[kept])) < 16.0:
+            return None
+        proj = np.sum((crop_f - bg_ref) * vec_field, axis=2) / np.maximum(denom_field, 16.0)
+    else:
+        vec = src_ink - src_paper
+        denom = float(np.dot(vec, vec))
+        if denom < 16.0:
+            return None
+        # Linear alpha matte: P = (1 - a) * paper + a * ink.
+        proj = np.tensordot(crop_f - src_paper[None, None, :], vec, axes=([2], [0])) / denom
 
-    # Linear alpha matte: P = (1 - a) * paper + a * ink.
-    proj = np.tensordot(crop_f - src_paper[None, None, :], vec, axes=([2], [0])) / denom
     if int(clean.sum()) >= 12:
         bg_proj = np.abs(proj[clean])
         noise_sigma = max(0.02, min(0.09, float(np.median(bg_proj)) * 1.4826))
@@ -717,6 +1094,8 @@ def _segment_region_components(
     uy0: int,
     ux1: int,
     uy1: int,
+    *,
+    bg_crop: np.ndarray | None = None,
 ) -> tuple[float | None, float | None, np.ndarray | None, np.ndarray]:
     """Measure baseline, cap height, ink color, and paper color directly from ink inside a pixel rect."""
     crop = uimg.crop_upright(ux0, uy0, ux1, uy1)
@@ -730,6 +1109,17 @@ def _segment_region_components(
         ink_mask = crop[..., 0] < 128
         paper = np.full(n_ch, 255.0, np.float32)
         darkness = ink_mask.astype(np.float32) * 255.0
+    elif bg_crop is not None and bg_crop.shape == crop.shape:
+        bg_f = bg_crop.astype(np.float32)
+        paper = np.median(bg_f.reshape(-1, n_ch), axis=0).astype(np.float32)
+        darkness = np.max(np.abs(crop.astype(np.float32) - bg_f), axis=2)
+        nz = darkness[darkness > 10.0]
+        if nz.size < 4:
+            return None, None, None, paper
+        peak = float(np.percentile(nz, 90))
+        if peak < 20.0:
+            return None, None, None, paper
+        ink_mask = darkness > max(18.0, min(80.0, 0.25 * peak))
     else:
         paper = _estimate_paper(crop, cmyk)
         darkness = _ink_darkness(crop, paper, cmyk)
@@ -764,7 +1154,7 @@ def _segment_region_components(
         if ch_h >= rh - 1 and cw <= max(4, int(0.18 * rw)):
             continue
         box = (ux0 + cl, uy0 + ct, ux0 + cl + cw, uy0 + ct + ch_h)
-        if rh > 24 and ch_h >= int(0.92 * rh):
+        if rh > 24 and ch_h >= int(0.95 * rh) and cw <= max(6, int(0.25 * rh)):
             frame_boxes.append(box)
             continue
         comp_boxes.append(box)
@@ -774,7 +1164,7 @@ def _segment_region_components(
         comp_boxes = frame_boxes
 
     # Group horizontally overlapping AND vertically adjacent strokes into characters/syllables
-    # (e.g. Hangul jamo or 'i' dots), without gluing detached speckles or adjacent-line bleed.
+    # (e.g. multi-tier Hangul jamo or 'i' dots), without gluing detached speckles or adjacent-line bleed.
     # Process larger primary strokes first so tiny noise dots cannot snowball into clusters.
     comp_boxes.sort(key=lambda b: -((b[2] - b[0]) * (b[3] - b[1])))
     merged_chars: list[tuple[int, int, int, int]] = []
@@ -796,20 +1186,35 @@ def _segment_region_components(
             vgap = max(by0 - py1, py0 - by1, 0)
             max_h_pair = max(ph, bh)
             min_h_pair = min(ph, bh)
-            # Never merge adjacent-line/border bleed touching the crop edge onto an interior glyph.
-            if b_edge != p_edge:
-                continue
-            # Never attach tiny detached scanner specks onto a full glyph (keep thin-stem i/j dots).
-            tall_w = pw if ph >= bh else bw
-            if vgap >= 2 and min_h_pair <= max(7, int(round(0.35 * max_h_pair))) and tall_w > 0.45 * max_h_pair:
-                continue
-            if vgap > max(2, int(round(0.16 * max_h_pair))):
-                continue
+            comb_w = max(px1, bx1) - min(px0, bx0)
             comb_h = max(py1, by1) - min(py0, by0)
-            if comb_h > min(int(round(1.75 * max_h_pair)), int(round(0.85 * rh))):
-                continue
-            if rh > 24 and comb_h >= int(0.92 * rh):
-                continue
+            # Shallow bleed touching the crop edge (e.g. adjacent-line descenders) must not attach,
+            # while a real Hangul jamo grazing the bottom of a tight OCR box SHOULD merge into its syllable.
+            if b_edge != p_edge:
+                edge_h = bh if b_edge else ph
+                if edge_h <= max(8, int(round(0.24 * rh))) and vgap >= max(3, int(round(0.08 * rh))):
+                    continue
+                if comb_h > int(round(1.38 * max(comb_w, 12))):
+                    continue
+            # Never attach tiny detached scanner specks onto a full glyph (keep thin-stem i/j dots
+            # and substantial Hangul jamo components such as ㅎ/ㅊ top ticks).
+            tall_w = pw if ph >= bh else bw
+            is_cjk_jamo_pair = (
+                comb_h <= int(round(1.38 * max(comb_w, 12)))
+                and comb_w >= max(8, int(round(0.40 * rh)))
+                and min_h_pair >= max(4, int(round(0.09 * rh)))
+                and vgap <= max(3, int(round(0.14 * rh)))
+            )
+            if not is_cjk_jamo_pair:
+                if vgap >= 2 and min_h_pair <= max(7, int(round(0.35 * max_h_pair))) and tall_w > 0.45 * max_h_pair:
+                    continue
+                if vgap > max(2, int(round(0.16 * max_h_pair))):
+                    continue
+                if comb_h > min(int(round(1.75 * max_h_pair)), int(round(0.85 * rh))):
+                    continue
+            else:
+                if comb_h > min(int(round(2.9 * max_h_pair)), int(round(0.98 * rh))):
+                    continue
             if vgap < best_vgap:
                 best_vgap = vgap
                 best_i = i
@@ -824,10 +1229,7 @@ def _segment_region_components(
         if uimg.bilevel:
             ink_color = np.zeros(n_ch, np.float32)
         else:
-            gd = darkness[glyph_mask]
-            cut = float(np.percentile(gd, 75))
-            core = glyph_mask & (darkness >= cut)
-            ink_color = np.median(crop.astype(np.float32)[core if core.any() else glyph_mask], axis=0).astype(np.float32)
+            ink_color = _sample_core_ink(crop.astype(np.float32), darkness, glyph_mask)
 
     # Candidate tuples: (height, bottom_y, center_y, top_y, bot_y)
     all_cands = [
@@ -836,7 +1238,7 @@ def _segment_region_components(
         if (b[3] - b[1]) >= max(5, int(0.18 * rh))
     ]
     if rh > 24:
-        non_frame = [c for c in all_cands if c[0] < 0.92 * rh]
+        non_frame = [c for c in all_cands if c[0] < 0.96 * rh]
         if non_frame:
             all_cands = non_frame
     # Ignore edge bleed from adjacent lines/columns when the crop center has >=2 glyph candidates.
@@ -869,9 +1271,158 @@ def _segment_region_components(
 
 
 # ------------------------------------------------------------------ fallback glyph rendering
-def _load_pil_font(font_file: str, size_px: int) -> ImageFont.FreeTypeFont:
+def _load_pil_font(font_file: str, size_px: int, *, index: int = 0) -> ImageFont.FreeTypeFont:
     """Load a Pillow FreeType face from a font file path or bundled `.ttf.xz` asset."""
-    return ImageFont.truetype(fonts._source(font_file), max(1, int(size_px)))
+    return ImageFont.truetype(fonts._source(font_file), max(1, int(size_px)), index=int(index))
+
+
+def _apply_morph_weight(alpha: np.ndarray, morph_delta: float, *, bilevel: bool) -> np.ndarray:
+    """Apply fractional morphological thickening (>0, up to 2 steps) or thinning (<0) to a glyph matte."""
+    if abs(morph_delta) <= 0.02:
+        return alpha
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    if morph_delta > 0.0:
+        steps = min(2.0, float(morph_delta))
+        cur = alpha
+        while steps > 1.0:
+            cur = cv2.dilate(cur, k3)
+            steps -= 1.0
+        dil = cv2.dilate(cur, k3)
+        out = cur * (1.0 - steps) + dil * steps
+    else:
+        t = min(0.55, float(-morph_delta))
+        ero = cv2.erode(alpha, k3)
+        out = alpha * (1.0 - t) + ero * t
+        prev_peak = float(alpha.max())
+        new_peak = float(out.max())
+        if prev_peak >= 0.90 and 0.35 < new_peak < prev_peak * 0.96:
+            out = np.clip(out * (prev_peak / new_peak), 0.0, 1.0)
+    if bilevel:
+        out = (out >= 0.5).astype(np.float32)
+    return out.astype(np.float32)
+
+
+def _candidate_weight_faces(
+    primary_path: str,
+    fclass: str,
+    *,
+    has_cjk: bool,
+    heavy_wanted: bool,
+) -> list[tuple[str, int]]:
+    """Return candidate ``(font_path, face_index)`` pairs from active font dirs matching class/weight.
+
+    Strictly respects ``PDF_PATCH_FONT_DIRS`` via ``fonts.font_dirs()`` so bundled-only mode never
+    leaks system fonts. Never imports ``fontTools`` directly.
+    """
+    out: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _add(path: str, idx: int) -> None:
+        key = (path, idx)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+
+    for p, i in fonts.style_faces(primary_path):
+        _add(p, i)
+
+    idx_map = fonts._index(tuple(fonts.font_dirs()))
+    weight_tokens = ("heavy", "black", "extrabold", "ultrabold", "bold", "semibold", "demibold", "medium")
+    if has_cjk:
+        if fclass == "serif":
+            fam_tokens = ("nanummyeongjo", "notoserifkr", "notoserifcjk", "kopubbatang", "hcrbatang")
+        else:
+            fam_tokens = (
+                "nanumgothic",
+                "pretendard",
+                "notosanskr",
+                "notosanscjk",
+                "applesdgothicneo",
+                "malgun",
+                "kopubdotum",
+                "nanumsquare",
+                "nanumbarungothic",
+                "wantedsans",
+                "spoqahansans",
+            )
+    elif heavy_wanted:
+        if fclass == "serif":
+            fam_tokens = ("notoserifkr", "sourceserif", "ebgaramond", "spectral", "nanummyeongjo")
+        else:
+            fam_tokens = ("pretendard", "applesdgothicneo", "nanumgothic", "archivo", "geist", "worksans", "notosanskr")
+    else:
+        return out
+
+    matched_files: list[tuple[int, str]] = []
+    for fname, fpath in idx_map.items():
+        if fname.endswith(".xz"):
+            continue
+        stem = Path(fname).stem.lower().replace("-", "").replace("_", "").replace(" ", "")
+        fam_rank = -1
+        for rank, ft in enumerate(fam_tokens):
+            if ft in stem:
+                fam_rank = rank
+                break
+        if fam_rank < 0:
+            continue
+        # Skip thin/light/extralight/mono variants when hunting for bold/heavy faces.
+        if any(bad in stem for bad in ("mono", "thin", "ultralight", "extralight", "light", "pen", "brush")):
+            continue
+        if fpath.lower().endswith(".ttc") or any(wt in stem for wt in weight_tokens):
+            matched_files.append((fam_rank, fpath))
+
+    matched_files.sort(key=lambda it: (it[0], it[1]))
+    for _, fpath in matched_files:
+        n_faces = fonts._face_count(fpath)
+        low_name = os.path.basename(fpath).lower()
+        if "applesdgothicneo" in low_name and n_faces >= 17:
+            # Skip duplicate .Apple SD Gothic NeoI odd indices and Thin/Light/UltraLight (8..13).
+            for fi in (0, 2, 4, 6, 14, 16):
+                if fi < n_faces:
+                    _add(fpath, fi)
+        else:
+            for fi in range(n_faces):
+                _add(fpath, fi)
+    return out
+
+
+def _render_probe_metrics(
+    pil_font: ImageFont.FreeTypeFont,
+    text: str,
+    *,
+    stroke_width: int = 0,
+    morph_delta: float = 0.0,
+    bilevel: bool = False,
+) -> tuple[float, float, float, float]:
+    """Render ``text`` at ``anchor='ls'`` and return ``(ink_h, bot_offset, stroke_w, top_offset)``."""
+    size_est = max(12, int(round(getattr(pil_font, "size", 24))))
+    adv = max(float(size_est), float(pil_font.getlength(text)))
+    pad = max(10, stroke_width * 2 + max(8, size_est // 4))
+    w = max(32, int(math.ceil(adv)) + 2 * pad)
+    h = max(32, int(round(size_est * 2.2)) + 2 * stroke_width)
+    ox = float(pad)
+    oy = float(int(round(size_est * 1.45)) + stroke_width)
+    im = Image.new("L", (w, h), 0)
+    kw: dict[str, Any] = {"font": pil_font, "fill": 255, "anchor": "ls"}
+    if stroke_width > 0:
+        kw["stroke_width"] = int(stroke_width)
+        kw["stroke_fill"] = 255
+    ImageDraw.Draw(im).text((ox, oy), text, **kw)
+    alpha = np.asarray(im, np.float32) / 255.0
+    if abs(morph_delta) > 0.02:
+        alpha = _apply_morph_weight(alpha, morph_delta, bilevel=bilevel)
+    elif bilevel:
+        alpha = (alpha >= 0.5).astype(np.float32)
+    ys = np.nonzero((alpha >= 0.45).any(axis=1))[0]
+    if ys.size < 2:
+        ys = np.nonzero((alpha > 0.15).any(axis=1))[0]
+    if ys.size < 2:
+        return 0.0, 0.0, 0.0, 0.0
+    ink_h = float(ys[-1] - ys[0] + 1)
+    bot_off = float(ys[-1] + 1) - oy
+    top_off = float(ys[0]) - oy
+    sw = _measure_stroke_width(alpha)
+    return ink_h, bot_off, sw, top_off
 
 
 def _calibrate_pil_font(
@@ -879,27 +1430,282 @@ def _calibrate_pil_font(
     target_cap_h_px: float,
     *,
     target_cjk_h_px: float | None = None,
+    target_x_h_px: float | None = None,
     sample_text: str = "",
+    index: int = 0,
+    stroke_width: int = 0,
 ) -> ImageFont.FreeTypeFont:
-    """Pick a Pillow pixel font size matching the measured cap/CJK height."""
+    """Pick a Pillow pixel font size matching the measured cap/x/CJK height (including stroke_width)."""
     use_cjk = target_cjk_h_px is not None and any(_is_cjk(c) for c in sample_text)
-    probe_ch = "가" if use_cjk else "0"
-    target_h = float(target_cjk_h_px) if use_cjk else float(target_cap_h_px)
-    divisor = 0.84 if use_cjk else 0.72
-    probe_size = max(8, int(round(target_h / divisor)))
-    f = _load_pil_font(font_file, probe_size)
-    im = Image.new("L", (max(48, probe_size * 2), max(48, probe_size * 2)), 0)
-    d = ImageDraw.Draw(im)
-    ox, oy = probe_size // 2, int(round(probe_size * 1.4))
-    d.text((ox, oy), probe_ch, font=f, fill=255, anchor="ls")
-    ys = np.nonzero(np.asarray(im) > 64)[0]
-    if ys.size >= 4:
-        probe_h = float(ys.max() - ys.min() + 1)
-        if probe_h > 2.0:
-            adj = max(6, int(round(probe_size * (target_h / probe_h))))
-            if adj != probe_size:
-                return _load_pil_font(font_file, adj)
-    return f
+    has_upper = any(_is_latin_cap(c) for c in sample_text)
+    use_x = (
+        not use_cjk
+        and not has_upper
+        and target_x_h_px is not None
+        and any(c in _X_HEIGHT_LATIN for c in sample_text)
+    )
+    if use_cjk:
+        probe_chars = ("한", "가")
+        target_h = float(target_cjk_h_px)
+        divisor = 0.84
+    elif use_x:
+        probe_chars = ("x", "o")
+        target_h = float(target_x_h_px)  # type: ignore[arg-type]
+        divisor = 0.54
+    else:
+        probe_chars = ("0",) if (sample_text and all(not c.isalpha() for c in sample_text)) else ("H", "0")
+        target_h = float(target_cap_h_px)
+        divisor = 0.72
+
+    # Account for stroke_width expanding vertical height by ~2*stroke_width.
+    inner_h = max(4.0, target_h - 2.0 * float(stroke_width))
+    size_cur = max(6, int(round(inner_h / divisor)))
+    best_f = _load_pil_font(font_file, size_cur, index=index)
+    best_err = float("inf")
+
+    for _ in range(3):
+        f = _load_pil_font(font_file, size_cur, index=index)
+        hs = []
+        for pch in probe_chars:
+            ph, _, _, _ = _render_probe_metrics(f, pch, stroke_width=stroke_width)
+            if ph > 2.0:
+                hs.append(ph)
+        if not hs:
+            return f
+        probe_h = float(np.median(hs))
+        err = abs(probe_h - target_h)
+        if err < best_err:
+            best_err = err
+            best_f = f
+        if err <= max(0.8, 0.015 * target_h):
+            return f
+        # Adjust font size proportional to core height minus fixed 2*stroke_width contribution.
+        core_cur = max(2.0, probe_h - 2.0 * float(stroke_width))
+        core_want = max(2.0, target_h - 2.0 * float(stroke_width))
+        next_size = max(5, int(round(size_cur * (core_want / core_cur))))
+        if next_size == size_cur:
+            step = 1 if probe_h < target_h else -1
+            next_size = max(5, size_cur + step)
+            if next_size == size_cur:
+                break
+        size_cur = next_size
+    return best_f
+
+
+def _build_fallback_style(
+    fclass: str,
+    target_cap_h_px: float,
+    target_cjk_h_px: float,
+    *,
+    target_x_h_px: float | None = None,
+    target_stroke_w_px: float | None = None,
+    blur_sigma: float = 0.0,
+    sample_text: str = "",
+    bilevel: bool = False,
+) -> _FallbackStyle:
+    """Resolve fallback font chain, select closest weight face, and synthesize weight if needed."""
+    chain = fonts.resolve("", fclass)
+    has_cjk = any(_is_cjk(c) for c in sample_text)
+    has_upper = any(_is_latin_cap(c) for c in sample_text)
+    use_x = (
+        not has_cjk
+        and not has_upper
+        and target_x_h_px is not None
+        and any(c in _X_HEIGHT_LATIN for c in sample_text)
+    )
+    target_h = target_cjk_h_px if has_cjk else (float(target_x_h_px) if use_x else target_cap_h_px)  # type: ignore[arg-type]
+
+    def _face_covers(path: str, idx: int, chars: str) -> bool:
+        try:
+            tf = _load_pil_font(path, 24, index=idx)
+            for c in chars:
+                bb = tf.getbbox(c)
+                if bb is None or (bb[2] - bb[0]) <= 0 or (bb[3] - bb[1]) <= 0:
+                    return False
+            return True
+        except OSError:
+            return False
+
+    # Pick representative probe text covered by chain.primary so rare Hanja/symbols
+    # (e.g. '金', '㎡') never distort primary-face stroke-width measurement.
+    primary_chars = [
+        c for c in sample_text
+        if not c.isspace()
+        and (_is_cjk(c) if has_cjk else c.isalnum())
+        and _face_covers(chain.primary, 0, c)
+    ]
+    if primary_chars:
+        probe_str = "".join(dict.fromkeys(primary_chars))[:4]
+    else:
+        probe_str = "한글" if has_cjk else ("xno" if use_x else "HA")
+
+    best_path = chain.primary
+    best_idx = 0
+    best_pil = _calibrate_pil_font(
+        best_path,
+        target_cap_h_px,
+        target_cjk_h_px=target_cjk_h_px if has_cjk else None,
+        target_x_h_px=target_x_h_px if use_x else None,
+        sample_text=sample_text,
+        index=0,
+        stroke_width=0,
+    )
+    _, _, best_sw, _ = _render_probe_metrics(best_pil, probe_str, stroke_width=0, bilevel=bilevel)
+
+    stroke_ratio_target = (target_stroke_w_px / max(target_h, 1.0)) if target_stroke_w_px else 0.0
+    heavy_wanted = stroke_ratio_target >= 0.115
+    sw_switch_tol = 0.10 if heavy_wanted else 0.18
+    if (
+        target_stroke_w_px is not None
+        and target_stroke_w_px >= 0.8
+        and (best_sw <= 0.0 or abs(best_sw - target_stroke_w_px) / target_stroke_w_px > sw_switch_tol)
+    ):
+        # 1. Choose the heaviest bundled/system Korean or same-class face that fits best
+        #    (e.g. NanumGothic ExtraBold, Pretendard ExtraBold/Black, Noto Sans KR Black,
+        #    AppleSDGothicNeo Heavy) before synthesizing any remaining stroke weight.
+        base_err = abs(best_sw - target_stroke_w_px)
+        best_score = base_err * (0.95 if not heavy_wanted else 1.0)
+        for cand_path, cand_idx in _candidate_weight_faces(
+            chain.primary, fclass, has_cjk=has_cjk, heavy_wanted=heavy_wanted,
+        ):
+            if cand_path == chain.primary and cand_idx == 0:
+                continue
+            if not _face_covers(cand_path, cand_idx, probe_str):
+                continue
+            try:
+                cand_pil = _calibrate_pil_font(
+                    cand_path,
+                    target_cap_h_px,
+                    target_cjk_h_px=target_cjk_h_px if has_cjk else None,
+                    target_x_h_px=target_x_h_px if use_x else None,
+                    sample_text=sample_text,
+                    index=cand_idx,
+                    stroke_width=0,
+                )
+            except OSError:
+                continue
+            _, _, cand_sw, _ = _render_probe_metrics(cand_pil, probe_str, stroke_width=0, bilevel=bilevel)
+            if cand_sw <= 0.0:
+                continue
+            # Prefer faces <= target weight (+8% tolerance) so any residual delta is crisp thickening.
+            penalty = 1.0 if cand_sw <= target_stroke_w_px * 1.08 else 1.25
+            score = abs(cand_sw - target_stroke_w_px) * penalty
+            if score < best_score:
+                best_score = score
+                best_path = cand_path
+                best_idx = cand_idx
+                best_pil = cand_pil
+                best_sw = cand_sw
+
+    # 2. Synthesize stroke weight when the closest installed/bundled face differs by > 6%.
+    chosen_sw_int = 0
+    chosen_morph = 0.0
+    if target_stroke_w_px is not None and target_stroke_w_px >= 0.8 and best_sw > 0.0:
+        rel_err = abs(best_sw - target_stroke_w_px) / target_stroke_w_px
+        if rel_err > 0.06:
+            if best_sw < target_stroke_w_px:
+                # Cap FreeType stroke_width so Hangul internal counters stay open while ultra-heavy
+                # Korean headlines (stroke/h >= 0.15) and Latin display faces reach full weight.
+                if has_cjk:
+                    sw_cap_frac = 0.12 if stroke_ratio_target >= 0.15 else 0.10
+                else:
+                    sw_cap_frac = 0.18 if stroke_ratio_target >= 0.17 else 0.13
+                max_sw = max(0, int(round(sw_cap_frac * target_h)))
+                est = max(0, int(round((target_stroke_w_px - best_sw) / 1.9)))
+                cand_sws: list[int] = [0]
+                if max_sw >= 1:
+                    lo_s = max(1, min(max_sw, est - 2))
+                    hi_s = min(max_sw, max(1, est + 2))
+                    cand_sws.extend(range(lo_s, hi_s + 1))
+                    if est > 6:
+                        # Coarse brackets when target is huge (display 60pt+).
+                        for mult in (0.75, 1.25):
+                            m_s = int(round(est * mult))
+                            if 1 <= m_s <= max_sw and m_s not in cand_sws:
+                                cand_sws.append(m_s)
+                best_int_err = abs(best_sw - target_stroke_w_px)
+                cur_sw = best_sw
+                for sw_k in sorted(set(cand_sws)):
+                    if sw_k == 0:
+                        continue
+                    pil_k = _calibrate_pil_font(
+                        best_path,
+                        target_cap_h_px,
+                        target_cjk_h_px=target_cjk_h_px if has_cjk else None,
+                        target_x_h_px=target_x_h_px if use_x else None,
+                        sample_text=sample_text,
+                        index=best_idx,
+                        stroke_width=sw_k,
+                    )
+                    _, _, sw_m, _ = _render_probe_metrics(pil_k, probe_str, stroke_width=sw_k, bilevel=bilevel)
+                    err_k = abs(sw_m - target_stroke_w_px)
+                    if err_k < best_int_err:
+                        best_int_err = err_k
+                        chosen_sw_int = sw_k
+                        best_pil = pil_k
+                        cur_sw = sw_m
+                # Fine-tune fractional sub-pixel stroke weight with 6-step binary search (up to 1.8 dilate).
+                if not bilevel and abs(cur_sw - target_stroke_w_px) > 0.05 * target_stroke_w_px:
+                    spread = cur_sw < target_stroke_w_px
+                    hi_cap = 1.80 if (spread and cur_sw < 0.88 * target_stroke_w_px) else (0.95 if spread else 0.50)
+                    lo_m, hi_m = 0.0, hi_cap
+                    best_m_err = abs(cur_sw - target_stroke_w_px)
+                    for _ in range(6):
+                        mid = 0.5 * (lo_m + hi_m)
+                        md = mid if spread else -mid
+                        _, _, sw_m, _ = _render_probe_metrics(
+                            best_pil, probe_str, stroke_width=chosen_sw_int, morph_delta=md, bilevel=False,
+                        )
+                        err_m = abs(sw_m - target_stroke_w_px)
+                        if err_m < best_m_err:
+                            best_m_err = err_m
+                            chosen_morph = md
+                        if (sw_m < target_stroke_w_px) == spread:
+                            lo_m = mid
+                        else:
+                            hi_m = mid
+            elif not bilevel and best_sw > target_stroke_w_px * 1.15:
+                # Target strokes are noticeably thinner than the lightest face -> gentle erosion.
+                lo_m, hi_m = 0.0, 0.50
+                best_m_err = abs(best_sw - target_stroke_w_px)
+                for _ in range(5):
+                    mid = 0.5 * (lo_m + hi_m)
+                    _, _, sw_m, _ = _render_probe_metrics(
+                        best_pil, probe_str, stroke_width=0, morph_delta=-mid, bilevel=False,
+                    )
+                    err_m = abs(sw_m - target_stroke_w_px)
+                    if err_m < best_m_err:
+                        best_m_err = err_m
+                        chosen_morph = -mid
+                    if sw_m > target_stroke_w_px:
+                        lo_m = mid
+                    else:
+                        hi_m = mid
+
+    # Measure exact baseline bottom offsets for CJK and Latin cap with the chosen style.
+    _, cjk_bot, _, _ = _render_probe_metrics(
+        best_pil, "한", stroke_width=chosen_sw_int, morph_delta=chosen_morph, bilevel=bilevel,
+    )
+    _, lat_bot, _, _ = _render_probe_metrics(
+        best_pil, "H", stroke_width=chosen_sw_int, morph_delta=chosen_morph, bilevel=bilevel,
+    )
+
+    # Ensure chain.primary matches best_path when index == 0, or keep chain for multi-script fallback runs.
+    if best_path != chain.primary:
+        chain = fonts.FontChain(tuple(dict.fromkeys((best_path, *chain.paths))), chain.exact)
+    primary_size = float(getattr(best_pil, "size", max(8, int(round(target_cap_h_px / 0.72)))))
+    return _FallbackStyle(
+        chain=chain,
+        primary_path=best_path,
+        primary_index=best_idx,
+        primary_pil=best_pil,
+        primary_size=primary_size,
+        stroke_width=chosen_sw_int,
+        morph_delta=chosen_morph,
+        blur_sigma=blur_sigma,
+        cjk_bot_offset=cjk_bot if cjk_bot != 0.0 or chosen_sw_int > 0 else 0.0,
+        latin_bot_offset=lat_bot,
+    )
 
 
 def _render_fallback_glyph(
@@ -912,27 +1718,49 @@ def _render_fallback_glyph(
     sy: float,
     ink_color: np.ndarray,
     digit_adv_px: float | None,
+    stroke_width: int = 0,
+    morph_delta: float = 0.0,
+    blur_sigma: float | None = None,
+    cjk_bot_offset: float | None = None,
+    latin_bot_offset: float | None = None,
+    cjk_baseline_drop_px: float | None = None,
 ) -> _GlyphPlan:
-    """Render one missing character using a matched installed/OFL font, matched to scan blur."""
+    """Render one missing character using a matched installed/OFL font, weight, and scan blur."""
     adv_nat = float(pil_font.getlength(ch))
     size_est = max(16, int(round(getattr(pil_font, "size", 24))))
-    pad = max(12, size_est)
+    pad = max(12, stroke_width * 2 + max(12, size_est // 2))
     w = max(32, int(math.ceil(adv_nat)) + 2 * pad)
-    h = max(32, size_est * 3)
+    h = max(32, int(round(size_est * 2.4)) + 2 * stroke_width + 16)
     ox = float(pad)
-    oy = float(int(round(size_est * 1.8)))
+    oy = float(int(round(size_est * 1.55)) + stroke_width + 8)
 
     im = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(im).text((ox, oy), ch, font=pil_font, fill=255, anchor="ls")
+    kw: dict[str, Any] = {"font": pil_font, "fill": 255, "anchor": "ls"}
+    if stroke_width > 0:
+        kw["stroke_width"] = int(stroke_width)
+        kw["stroke_fill"] = 255
+    ImageDraw.Draw(im).text((ox, oy), ch, **kw)
     alpha = np.asarray(im, np.float32) / 255.0
+
+    if abs(morph_delta) > 0.02:
+        alpha = _apply_morph_weight(alpha, morph_delta, bilevel=bilevel)
 
     if bilevel:
         alpha = (alpha >= 0.5).astype(np.float32)
     else:
-        sigma = 0.45 * math.sqrt(sx * sy) / (300.0 / 72.0)
-        if sigma > 0.2:
+        sigma = (
+            float(blur_sigma)
+            if blur_sigma is not None
+            else (0.45 * math.sqrt(sx * sy) / (300.0 / 72.0))
+        )
+        if sigma > 0.18:
+            pre_peak = float(alpha.max())
             alpha = cv2.GaussianBlur(alpha, (0, 0), sigma)
             alpha = np.clip(alpha, 0.0, 1.0)
+            post_peak = float(alpha.max())
+            # Never let blur dim thin strokes into grey on dark backgrounds.
+            if pre_peak >= 0.92 and 0.25 < post_peak < pre_peak * 0.96:
+                alpha = np.clip(alpha * (pre_peak / post_peak), 0.0, 1.0)
 
     ays, axs = np.nonzero(alpha > 0.02)
     if ays.size == 0:
@@ -951,12 +1779,20 @@ def _render_fallback_glyph(
     else:
         c_left, c_w = 0, sub.shape[1]
 
-    adv = adv_nat
+    # Align baseline accurately even when stroke_width shifts ink downward or Hangul drop differs.
+    if _is_cjk(ch) and cjk_bot_offset is not None and cjk_baseline_drop_px is not None:
+        dy_top = float(sy0) - (oy + cjk_bot_offset) + cjk_baseline_drop_px
+    elif latin_bot_offset is not None:
+        dy_top = float(sy0) - (oy + latin_bot_offset)
+    else:
+        dy_top = float(sy0) - oy
+
+    adv = adv_nat + (1.2 * float(stroke_width) if stroke_width > 0 else 0.0)
     if ch.isdigit() and digit_adv_px is not None and digit_adv_px >= c_w + 1:
         adv = digit_adv_px
     return _GlyphPlan(
         char=ch, source="rendered", alpha=sub, core_left=c_left, core_w=c_w,
-        dy_top=float(sy0) - oy, advance_px=max(float(c_w) + 1.0, adv),
+        dy_top=dy_top, advance_px=max(float(c_w) + 1.0, adv),
         ink_color=ink_color, font_name=font_basename,
     )
 
@@ -998,11 +1834,167 @@ def _composite_glyph(
     lerp = sub * (1.0 - a3) + ink[None, None, :] * a3
     if cmyk and bool(np.all(ink >= dst_paper - 15.0)):
         sub[...] = np.maximum(sub, lerp)
-    elif not cmyk and bool(np.all(ink <= dst_paper + 15.0)):
+    elif not cmyk and float(dst_paper.min()) >= 160.0 and bool(np.all(ink <= dst_paper - 20.0)):
         # Dark ink on bright paper: never lighten darker underlying table rules.
         sub[...] = np.minimum(sub, lerp)
     else:
         sub[...] = lerp
+
+
+def _composite_moved_cluster(
+    dst_region: np.ndarray,
+    alpha: np.ndarray,
+    paste_x0: int,
+    paste_y0: int,
+    ink_color: np.ndarray,
+    *,
+    bilevel: bool,
+    cmyk: bool,
+    dst_paper: np.ndarray,
+) -> None:
+    """Alpha-matte one shifted same-line neighbor cluster onto ``dst_region`` (separate from
+    ``_composite_glyph`` so scan glyph stencils capture only replacement glyphs)."""
+    rh, rw = dst_region.shape[:2]
+    gh, gw = alpha.shape[:2]
+    x0 = max(0, paste_x0)
+    y0 = max(0, paste_y0)
+    x1 = min(rw, paste_x0 + gw)
+    y1 = min(rh, paste_y0 + gh)
+    if x0 >= x1 or y0 >= y1:
+        return
+    gx0 = x0 - paste_x0
+    gy0 = y0 - paste_y0
+    a = alpha[gy0:gy0 + (y1 - y0), gx0:gx0 + (x1 - x0)]
+    if not (a > 0.0).any():
+        return
+    sub = dst_region[y0:y1, x0:x1]
+    if bilevel:
+        sub[...] = np.where(a[..., None] >= 0.5, 0.0, sub)
+        return
+    a3 = a[..., None]
+    lerp = sub * (1.0 - a3) + ink_color[None, None, :] * a3
+    if cmyk and bool(np.all(ink_color >= dst_paper - 15.0)):
+        sub[...] = np.maximum(sub, lerp)
+    elif not cmyk and float(dst_paper.min()) >= 160.0 and bool(np.all(ink_color <= dst_paper - 20.0)):
+        sub[...] = np.minimum(sub, lerp)
+    else:
+        sub[...] = lerp
+
+
+def _extract_moved_cluster_mattes(
+    before_span: np.ndarray,
+    bg_span: np.ndarray,
+    span_x0: int,
+    span_y0: int,
+    clusters: tuple[_RightCluster, ...],
+    *,
+    bilevel: bool,
+    line_h: int,
+) -> list[tuple[np.ndarray, int, int, np.ndarray]]:
+    """Extract exact antialiased alpha mattes and core ink colors for shifted same-line clusters.
+
+    Each cluster is projected against its exact reconstructed local background ``bg_span``
+    (flat dark/light, stripes, or gradient) so re-compositing at the shifted x-position
+    preserves exact stroke weight, color, and antialiased edges without copying old stripes.
+    """
+    sh, sw, n_ch = before_span.shape
+    out: list[tuple[np.ndarray, int, int, np.ndarray]] = []
+    if not clusters or sh <= 0 or sw <= 0:
+        return out
+
+    # Estimate clean background noise floor to avoid dragging scan/JPEG grain with moved glyphs.
+    noise_floor = 3.0
+    if not bilevel and sw >= 8 and sh >= 4:
+        b_f = before_span.astype(np.float32)
+        bg_f_all = bg_span.astype(np.float32)
+        res_all = np.max(np.abs(b_f - bg_f_all), axis=2)
+        quiet = res_all[res_all < 22.0]
+        if quiet.size >= 32:
+            noise_floor = max(3.0, min(14.0, float(np.percentile(quiet, 95)) + 1.5))
+
+    pad = 2
+    sub_gap = max(3, int(round(0.18 * line_h)))
+    for cl in clusters:
+        lx0 = max(0, cl.x0 - span_x0 - pad)
+        ly0 = max(0, cl.y0 - span_y0 - pad)
+        lx1 = min(sw, cl.x1 - span_x0 + pad)
+        ly1 = min(sh, cl.y1 - span_y0 + pad)
+        if lx1 <= lx0 or ly1 <= ly0:
+            continue
+        src_c = before_span[ly0:ly1, lx0:lx1]
+        bg_c = bg_span[ly0:ly1, lx0:lx1]
+        if bilevel:
+            alpha = (src_c[..., 0] < 128).astype(np.float32)
+            if not (alpha > 0.0).any():
+                continue
+            ys_a, xs_a = np.nonzero(alpha > 0.0)
+            ty0, ty1 = int(ys_a.min()), int(ys_a.max()) + 1
+            tx0, tx1 = int(xs_a.min()), int(xs_a.max()) + 1
+            out.append((
+                alpha[ty0:ty1, tx0:tx1].copy(),
+                span_x0 + lx0 + tx0,
+                span_y0 + ly0 + ty0,
+                np.zeros(n_ch, dtype=np.float32),
+            ))
+            continue
+
+        src_f = src_c.astype(np.float32)
+        bg_f = bg_c.astype(np.float32)
+        diff = np.max(np.abs(src_f - bg_f), axis=2)
+        nz = diff[diff > max(10.0, noise_floor)]
+        if nz.size < 4:
+            continue
+        peak = float(np.percentile(nz, 94))
+        if peak < 18.0:
+            continue
+        ink_mask = diff > max(16.0, min(72.0, 0.25 * peak))
+        if not ink_mask.any():
+            continue
+
+        # Split sub-words separated by >= sub_gap empty columns so differently-colored words keep exact color.
+        col_has = ink_mask.any(axis=0)
+        xs_nz = np.flatnonzero(col_has)
+        if xs_nz.size == 0:
+            continue
+        cuts = np.flatnonzero(np.diff(xs_nz) > sub_gap) + 1
+        groups = np.split(xs_nz, cuts)
+        for grp in groups:
+            gx0 = max(0, int(grp[0]) - pad)
+            gx1 = min(src_f.shape[1], int(grp[-1]) + 1 + pad)
+            sub_mask = ink_mask[:, gx0:gx1]
+            if not sub_mask.any():
+                continue
+            ys_s = np.flatnonzero(sub_mask.any(axis=1))
+            gy0 = max(0, int(ys_s[0]) - pad)
+            gy1 = min(src_f.shape[0], int(ys_s[-1]) + 1 + pad)
+
+            s_patch = src_f[gy0:gy1, gx0:gx1]
+            b_patch = bg_f[gy0:gy1, gx0:gx1]
+            d_patch = diff[gy0:gy1, gx0:gx1]
+            m_patch = ink_mask[gy0:gy1, gx0:gx1]
+
+            c_ink = _sample_core_ink(s_patch, d_patch, m_patch)
+            vec = c_ink[None, None, :] - b_patch
+            denom = np.sum(vec * vec, axis=2)
+            num = np.sum((s_patch - b_patch) * vec, axis=2)
+            alpha = np.clip(num / np.maximum(denom, 1.0), 0.0, 1.0).astype(np.float32)
+
+            # Restrict alpha to a 2-px collar around ink strokes and above noise floor so zero grain moves.
+            collar = cv2.dilate(m_patch.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            alpha = np.where(collar & (d_patch >= noise_floor), alpha, 0.0).astype(np.float32)
+            alpha[alpha < 0.02] = 0.0
+            if not (alpha > 0.0).any():
+                continue
+            ys_a, xs_a = np.nonzero(alpha > 0.0)
+            ty0, ty1 = int(ys_a.min()), int(ys_a.max()) + 1
+            tx0, tx1 = int(xs_a.min()), int(xs_a.max()) + 1
+            out.append((
+                alpha[ty0:ty1, tx0:tx1].copy(),
+                span_x0 + lx0 + gx0 + tx0,
+                span_y0 + ly0 + gy0 + ty0,
+                c_ink,
+            ))
+    return out
 
 
 def _contrast_mrc_foreground(doc, page, parent_xref, placement, rect, dirty_images):
@@ -1105,30 +2097,1581 @@ def _binarize_upright_crop(crop: np.ndarray, bilevel: bool) -> tuple[np.ndarray,
     return dark > thr, dark, paper
 
 
-def _free_right_limit_px(
+def _extract_window_ink(
+    uimg: _UprightImage,
+    sx0: int,
+    sy0: int,
+    sx1: int,
+    sy1: int,
+    *,
+    seed: int = 0,
+    core_box: tuple[int, int, int, int] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, float]:
+    """Extract polarity-agnostic ``(crop, ink_mask, darkness, bg_surface, paper, peak)`` for a window."""
+    crop = uimg.crop_upright(sx0, sy0, sx1, sy1)
+    n_ch = crop.shape[2]
+    cmyk = n_ch == 4
+    ch, cw = crop.shape[:2]
+    if ch < 3 or cw < 3:
+        paper = np.full(n_ch, 0.0 if cmyk else 245.0, np.float32)
+        return crop, np.zeros((ch, cw), dtype=bool), np.zeros((ch, cw), dtype=np.float32), None, paper, 0.0
+
+    if uimg.bilevel:
+        ink = crop[..., 0] < 128
+        paper = np.full(n_ch, 255.0, np.float32)
+        dark = ink.astype(np.float32) * 255.0
+        return crop, ink, dark, None, paper, 255.0 if ink.any() else 0.0
+
+    bg_surface: np.ndarray | None = None
+    is_nonflat = False
+    clean_paper: np.ndarray | None = None
+    if ch >= 8 and cw >= 8:
+        # Sample rows across the full window (always including top/bottom rims) so flat backdrops
+        # whose outer rims graze neighbouring lines still find clean inter-line background rows,
+        # while gradients, stripes, and photos trigger erase_patch background reconstruction.
+        sample_ys = np.unique(
+            np.concatenate([
+                np.array([0, 1, ch - 2, ch - 1]),
+                np.linspace(0, ch - 1, min(ch, 32), dtype=int),
+            ])
+        )
+        clean_row_meds: list[np.ndarray] = []
+        clean_row_ys: list[int] = []
+        for r_i in sample_ys:
+            row_f = crop[int(r_i)].astype(np.float32)
+            r_sp = float(np.max(np.percentile(row_f, 85, axis=0) - np.percentile(row_f, 15, axis=0)))
+            if r_sp <= 16.0:
+                clean_row_meds.append(np.median(row_f, axis=0))
+                clean_row_ys.append(int(r_i))
+        if len(clean_row_meds) >= 2:
+            rm_arr = np.stack(clean_row_meds, axis=0)
+            row_med_spread = float(np.max(rm_arr.max(axis=0) - rm_arr.min(axis=0)))
+            if row_med_spread > 16.0:
+                is_nonflat = True
+            else:
+                # Verify a single narrow band didn't hide a top-to-bottom shift when both rims are clean.
+                top_rim = crop[0].astype(np.float32)
+                bot_rim = crop[-1].astype(np.float32)
+                top_sp = float(np.max(np.percentile(top_rim, 85, axis=0) - np.percentile(top_rim, 15, axis=0)))
+                bot_sp = float(np.max(np.percentile(bot_rim, 85, axis=0) - np.percentile(bot_rim, 15, axis=0)))
+                if top_sp <= 16.0 and bot_sp <= 16.0:
+                    tb_shift = float(np.max(np.abs(np.median(top_rim, axis=0) - np.median(bot_rim, axis=0))))
+                    if tb_shift > 16.0:
+                        is_nonflat = True
+                if not is_nonflat:
+                    clean_paper = np.median(rm_arr, axis=0).astype(np.float32)
+        elif len(clean_row_meds) == 1:
+            clean_paper = clean_row_meds[0].astype(np.float32)
+        else:
+            # Zero clean rows across the entire window: photo, vertical stripes, or horizontal gradient.
+            is_nonflat = True
+
+    if is_nonflat:
+        if uimg.axis_aligned and uimg.upright is not None:
+            ep = erase.erase_patch(
+                np.ascontiguousarray(uimg.upright),
+                (sx0, sy0, sx1, sy1),
+                protect_lines=True,
+                seed=seed,
+            )
+            bg_surface = ep.astype(np.float32)
+        else:
+            ep = erase.erase_patch(
+                np.ascontiguousarray(crop),
+                (0, 0, cw, ch),
+                protect_lines=True,
+                seed=seed,
+            )
+            bg_surface = ep.astype(np.float32)
+        paper = np.median(bg_surface.reshape(-1, n_ch), axis=0).astype(np.float32)
+        dark = np.max(np.abs(crop.astype(np.float32) - bg_surface), axis=2)
+    else:
+        if clean_paper is not None:
+            paper = clean_paper
+        elif ch >= 6:
+            top_rim = crop[0].astype(np.float32)
+            bot_rim = crop[-1].astype(np.float32)
+            top_sp = float(np.max(np.percentile(top_rim, 85, axis=0) - np.percentile(top_rim, 15, axis=0)))
+            bot_sp = float(np.max(np.percentile(bot_rim, 85, axis=0) - np.percentile(bot_rim, 15, axis=0)))
+            if top_sp <= 16.0 and bot_sp <= 16.0:
+                paper = np.median(np.concatenate((top_rim, bot_rim), axis=0), axis=0).astype(np.float32)
+            elif top_sp <= bot_sp:
+                paper = np.median(top_rim, axis=0).astype(np.float32)
+            else:
+                paper = np.median(bot_rim, axis=0).astype(np.float32)
+        else:
+            paper = _estimate_paper(crop, cmyk)
+        dark = _ink_darkness(crop, paper, cmyk)
+
+    nz = np.array([], dtype=np.float32)
+    if core_box is not None:
+        cx0, cy0, cx1, cy1 = core_box
+        cx0, cy0 = max(0, cx0), max(0, cy0)
+        cx1, cy1 = min(cw, cx1), min(ch, cy1)
+        if cx1 > cx0 and cy1 > cy0:
+            sub_d = dark[cy0:cy1, cx0:cx1]
+            nz = sub_d[sub_d > 12.0]
+    if nz.size < 4:
+        nz = dark[dark > 12.0]
+    if nz.size < 4:
+        return crop, np.zeros((ch, cw), dtype=bool), dark, bg_surface, paper, 0.0
+    peak = float(np.percentile(nz, 92))
+    if peak < 20.0:
+        return crop, np.zeros((ch, cw), dtype=bool), dark, bg_surface, paper, peak
+    thr = max(18.0, min(80.0, 0.25 * peak))
+    return crop, dark > thr, dark, bg_surface, paper, peak
+
+
+def _suppress_window_rules(ink: np.ndarray, lh_px: float) -> np.ndarray:
+    """Suppress full-span thin horizontal/vertical table rules before glyph CC analysis."""
+    sh, sw = ink.shape
+    out = ink
+    max_rule_t = max(4, int(round(0.16 * lh_px)))
+    if sw >= max(24, int(round(2.2 * lh_px))):
+        r_hits = out.mean(axis=1) >= 0.80
+        if r_hits.any() and not r_hits.all():
+            edges = np.flatnonzero(np.diff(np.r_[False, r_hits, False]))
+            copied = False
+            for a, b in edges.reshape(-1, 2):
+                if b - a <= max_rule_t:
+                    if not copied:
+                        out = out.copy()
+                        copied = True
+                    out[a:b, :] = False
+    if sh >= max(20, int(round(1.6 * lh_px))):
+        c_hits = out.mean(axis=0) >= 0.85
+        if c_hits.any() and not c_hits.all():
+            edges = np.flatnonzero(np.diff(np.r_[False, c_hits, False]))
+            copied = False
+            for a, b in edges.reshape(-1, 2):
+                if b - a <= max_rule_t:
+                    if not copied:
+                        out = out.copy()
+                        copied = True
+                    out[:, a:b] = False
+    return out
+
+
+def _extract_glyph_ccs(
+    ink: np.ndarray,
+    sx0: int,
+    sy0: int,
+    lh_px: float,
+    *,
+    drop_outer_y_bleed: bool = True,
+) -> tuple[np.ndarray, list[tuple[int, int, int, int, int, int]]]:
+    """Return ``(labels, [(cid, x0, y0, x1, y1, area), ...])`` in upright image coords."""
+    clean_ink = _suppress_window_rules(ink, lh_px)
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(clean_ink.astype(np.uint8), connectivity=8)
+    sh, sw = clean_ink.shape
+    min_area = 1 if lh_px < 14.0 else 2
+    comps: list[tuple[int, int, int, int, int, int]] = []
+    for k in range(1, n_cc):
+        area = int(stats[k, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        cl = int(stats[k, cv2.CC_STAT_LEFT])
+        ct = int(stats[k, cv2.CC_STAT_TOP])
+        cw = int(stats[k, cv2.CC_STAT_WIDTH])
+        ch = int(stats[k, cv2.CC_STAT_HEIGHT])
+        # Reject horizontal rules, vertical borders, solid bars, and hollow enclosing frames.
+        if cw >= max(int(0.80 * sw), int(round(2.2 * lh_px))) and ch <= max(4, int(round(0.18 * lh_px))):
+            continue
+        if ch >= sh - 1 and cw <= max(8, int(round(0.32 * lh_px))):
+            continue
+        if ch >= int(round(1.65 * lh_px)) and cw <= max(8, int(round(0.32 * lh_px))) and ch >= 3.0 * cw:
+            continue
+        if cw >= max(16, int(round(2.2 * lh_px))) and area >= 0.78 * cw * ch:
+            continue
+        if cw >= max(int(round(1.5 * lh_px)), int(round(1.1 * ch))) and ch >= 0.75 * lh_px and area < 0.14 * cw * ch:
+            continue
+        if drop_outer_y_bleed and sh >= int(round(1.35 * lh_px)):
+            if (ct <= 0 or ct + ch >= sh) and ch < 0.65 * lh_px:
+                continue
+        comps.append((k, sx0 + cl, sy0 + ct, sx0 + cl + cw, sy0 + ct + ch, area))
+    return labels, comps
+
+
+def _group_vertical_units(
+    comps: list[tuple[int, int, int, int, int, int]],
+    lh_px: float,
+) -> list[tuple[int, int, int, int, int, tuple[int, ...]]]:
+    """Merge vertically stacked strokes (Hangul jamo, i/j dots, detached top ticks) into units."""
+    if not comps:
+        return []
+    speck_area = max(14, int(round(0.012 * lh_px * lh_px)))
+    ordered = sorted(comps, key=lambda c: -c[5])
+    # Each unit: [x0, y0, x1, y1, area, [cids], core_y0, core_y1, is_substantial]
+    # Small specks/dots attach strictly to a substantial core within 0.18 * lh_px and never
+    # update core_y0/core_y1, preventing dust ladders from chaining into an adjacent line/glyph.
+    units: list[list[Any]] = []
+    for cid, bx0, by0, bx1, by1, barea in ordered:
+        bw, bh = bx1 - bx0, by1 - by0
+        bcx = 0.5 * (bx0 + bx1)
+        is_speck = (max(bw, bh) <= 0.22 * lh_px) and (barea < speck_area)
+        best_i = -1
+        best_gap = 10**9
+        for i, u in enumerate(units):
+            px0, py0, px1, py1 = u[0], u[1], u[2], u[3]
+            pw, ph = px1 - px0, py1 - py0
+            if is_speck and not u[8]:
+                continue
+            ov_x = min(px1, bx1) - max(px0, bx0)
+            is_tick = (
+                (bw <= 0.65 * lh_px and bh <= 0.35 * lh_px and px0 - 1 <= bcx <= px1 + 1)
+                or (pw <= 0.65 * lh_px and ph <= 0.35 * lh_px and bx0 - 1 <= 0.5 * (px0 + px1) <= bx1 + 1)
+            )
+            if not is_tick and ov_x < max(1, int(round(0.30 * min(pw, bw)))):
+                continue
+            if is_speck:
+                vgap = max(by0 - u[7], u[6] - by1, 0)
+                if vgap > max(3, int(round(0.18 * lh_px))):
+                    continue
+            else:
+                vgap = max(by0 - py1, py0 - by1, 0)
+                if vgap > max(3, int(round(0.24 * lh_px))):
+                    continue
+            comb_w = max(px1, bx1) - min(px0, bx0)
+            comb_h = max(py1, by1) - min(py0, by0)
+            if comb_h > max(int(round(1.30 * lh_px)), int(round(1.22 * max(comb_w, 10)))):
+                continue
+            if comb_w > max(int(round(1.32 * lh_px)), max(pw, bw) + 4):
+                continue
+            if vgap < best_gap:
+                best_gap = vgap
+                best_i = i
+        if best_i >= 0:
+            u = units[best_i]
+            u[0] = min(u[0], bx0)
+            u[1] = min(u[1], by0)
+            u[2] = max(u[2], bx1)
+            u[3] = max(u[3], by1)
+            u[4] += barea
+            u[5].append(cid)
+            if not is_speck:
+                u[6] = min(u[6], by0)
+                u[7] = max(u[7], by1)
+                u[8] = True
+        else:
+            units.append([bx0, by0, bx1, by1, barea, [cid], by0, by1, not is_speck])
+
+    # Second pass: merge any 3-tier vertical stacks (e.g. top tick + middle + bottom batchim).
+    changed = True
+    while changed and len(units) > 1:
+        changed = False
+        units.sort(key=lambda u: -u[4])
+        merged: list[list[Any]] = []
+        for u in units:
+            bx0, by0, bx1, by1, barea, bcids, bcy0, bcy1, bsub = u
+            bw, bh = bx1 - bx0, by1 - by0
+            bcx = 0.5 * (bx0 + bx1)
+            best_i = -1
+            best_gap = 10**9
+            for i, m in enumerate(merged):
+                px0, py0, px1, py1 = m[0], m[1], m[2], m[3]
+                pw, ph = px1 - px0, py1 - py0
+                if not bsub and not m[8]:
+                    continue
+                ov_x = min(px1, bx1) - max(px0, bx0)
+                is_tick = (
+                    (bw <= 0.65 * lh_px and bh <= 0.35 * lh_px and px0 - 1 <= bcx <= px1 + 1)
+                    or (pw <= 0.65 * lh_px and ph <= 0.35 * lh_px and bx0 - 1 <= 0.5 * (px0 + px1) <= bx1 + 1)
+                )
+                if not is_tick and ov_x < max(1, int(round(0.32 * min(pw, bw)))):
+                    continue
+                if not bsub:
+                    vgap = max(by0 - m[7], m[6] - by1, 0)
+                    if vgap > max(3, int(round(0.18 * lh_px))):
+                        continue
+                else:
+                    vgap = max(by0 - py1, py0 - by1, 0)
+                    if vgap > max(3, int(round(0.20 * lh_px))):
+                        continue
+                comb_w = max(px1, bx1) - min(px0, bx0)
+                comb_h = max(py1, by1) - min(py0, by0)
+                if comb_h > max(int(round(1.28 * lh_px)), int(round(1.20 * max(comb_w, 10)))):
+                    continue
+                if comb_w > max(int(round(1.30 * lh_px)), max(pw, bw) + 4):
+                    continue
+                if vgap < best_gap:
+                    best_gap = vgap
+                    best_i = i
+            if best_i >= 0:
+                m = merged[best_i]
+                m[0] = min(m[0], bx0)
+                m[1] = min(m[1], by0)
+                m[2] = max(m[2], bx1)
+                m[3] = max(m[3], by1)
+                m[4] += barea
+                m[5].extend(bcids)
+                if bsub:
+                    m[6] = min(m[6], bcy0)
+                    m[7] = max(m[7], bcy1)
+                    m[8] = True
+                changed = True
+            else:
+                merged.append(u)
+        units = merged
+
+    return [(int(u[0]), int(u[1]), int(u[2]), int(u[3]), int(u[4]), tuple(u[5])) for u in units]
+
+
+def _cluster_horizontal_lines(
+    units: list[tuple[int, int, int, int, int, tuple[int, ...]]],
+    lh_px: float,
+) -> list[tuple[int, int, list[tuple[int, int, int, int, int, tuple[int, ...]]]]]:
+    """Cluster vertical glyph units into distinct horizontal text lines ``(y0, y1, units)``."""
+    if not units:
+        return []
+    # Seed line bands from substantial units first so tiny punctuation/ticks attach cleanly.
+    ordered = sorted(units, key=lambda u: (0.5 * (u[1] + u[3]), -(u[3] - u[1])))
+    lines: list[list[Any]] = []  # [ly0, ly1, [units]]
+    row_gap_lim = max(3, int(round(0.18 * lh_px)))
+    for u in ordered:
+        uy0, uy1 = u[1], u[3]
+        uh = max(1, uy1 - uy0)
+        best_i = -1
+        best_score = -1.0
+        for i, ln in enumerate(lines):
+            ly0, ly1 = ln[0], ln[1]
+            lh_cur = max(1, ly1 - ly0)
+            ov_y = min(uy1, ly1) - max(uy0, ly0)
+            vgap = max(uy0 - ly1, ly0 - uy1, 0)
+            comb_h = max(uy1, ly1) - min(uy0, ly0)
+            if ov_y >= 0.22 * min(uh, lh_cur) and comb_h <= int(round(1.55 * max(lh_px, lh_cur))):
+                sc = ov_y / max(1, min(uh, lh_cur))
+                if sc > best_score:
+                    best_score = sc
+                    best_i = i
+            elif vgap < row_gap_lim and comb_h <= int(round(1.26 * lh_px)):
+                sc = 0.20 / (1.0 + vgap)
+                if sc > best_score:
+                    best_score = sc
+                    best_i = i
+        if best_i >= 0:
+            ln = lines[best_i]
+            ln[0] = min(ln[0], uy0)
+            ln[1] = max(ln[1], uy1)
+            ln[2].append(u)
+        else:
+            lines.append([uy0, uy1, [u]])
+    return [(int(ln[0]), int(ln[1]), ln[2]) for ln in lines]
+
+
+def _segment_line_words_and_syllables(
+    line_units: list[tuple[int, int, int, int, int, tuple[int, ...]]],
+    labels: np.ndarray,
+    sx0: int,
+    sy0: int,
+    lh_px: float,
+    *,
+    cjk_hint: bool = False,
+    cjk_x_ranges: list[tuple[float, float]] | None = None,
+) -> tuple[list[_OpticalWord], float, float, float]:
+    """Segment one horizontal line's components into optical words (split by >= 0.25 em empty columns)
+    and whole syllables/glyphs. Returns ``(words, line_ink_h, line_med_syl_w, line_full_bot)``."""
+    if not line_units:
+        return [], lh_px, 0.0, float(sy0)
+    tall_hs = [u[3] - u[1] for u in line_units if (u[3] - u[1]) >= max(4, int(round(0.35 * lh_px)))]
+    if tall_hs:
+        line_ink_h = float(np.percentile(tall_hs, 92)) if len(tall_hs) >= 7 else float(max(tall_hs))
+    else:
+        line_ink_h = max(4.0, float(max(u[3] - u[1] for u in line_units)))
+
+    if cjk_hint:
+        em_px = max(line_ink_h / 0.86, 0.88 * lh_px)
+    else:
+        aspect_vals = [(u[2] - u[0]) / max(1.0, float(u[3] - u[1])) for u in line_units if (u[3] - u[1]) >= 0.65 * line_ink_h]
+        is_square = bool(aspect_vals) and float(np.median(aspect_vals)) >= 0.80
+        em_px = max(line_ink_h / (0.86 if is_square else 0.76), 0.85 * lh_px)
+
+    word_gap_px = max(3, int(round(0.25 * em_px)))
+
+    kept_ids = [cid for u in line_units for cid in u[5]]
+    line_mask = np.isin(labels, kept_ids)
+    col_has = line_mask.any(axis=0)
+    if not col_has.any():
+        return [], line_ink_h, 0.0, float(sy0)
+
+    # Find maximal x-runs separated by empty-column runs of length >= word_gap_px.
+    edges = np.flatnonzero(np.diff(np.r_[False, col_has, False])).reshape(-1, 2)
+    word_intervals: list[tuple[int, int]] = []
+    cur_a, cur_b = int(edges[0, 0]), int(edges[0, 1])
+    for a, b in edges[1:]:
+        a_i, b_i = int(a), int(b)
+        if a_i - cur_b >= word_gap_px:
+            word_intervals.append((sx0 + cur_a, sx0 + cur_b))
+            cur_a, cur_b = a_i, b_i
+        else:
+            cur_b = b_i
+    word_intervals.append((sx0 + cur_a, sx0 + cur_b))
+
+    words: list[_OpticalWord] = []
+    cjk_syl_ws: list[float] = []
+    all_syl_ws: list[float] = []
+    full_bots: list[float] = []
+
+    for wx0, wx1 in word_intervals:
+        w_units = sorted(
+            [u for u in line_units if u[2] > wx0 and u[0] < wx1],
+            key=lambda u: (u[0], u[1]),
+        )
+        if not w_units:
+            continue
+        # Enable side-by-side Hangul jamo merging (ㄱ+ㅐ, ㄷ+ㅐ, ㅊㅓ+ㅣ) strictly on CJK regions,
+        # never on ASCII/numeric characters like "2026." or "42,000,000" or digits in "2026년".
+        pad_r = 0.45 * lh_px
+        if cjk_x_ranges is not None:
+            word_has_cjk = any(
+                min(float(wx1), rx1 + pad_r) > max(float(wx0), rx0 - pad_r)
+                for rx0, rx1 in cjk_x_ranges
+            )
+        else:
+            word_has_cjk = cjk_hint
+        if word_has_cjk and len(w_units) > 1:
+            syl_list: list[list[Any]] = [
+                [u[0], u[1], u[2], u[3], list(u[5])] for u in w_units
+            ]
+            max_jamo_gap = max(2, int(round(0.14 * line_ink_h)))
+            max_syl_w = int(round(1.12 * line_ink_h))
+            partial_w_lim = 0.76 * line_ink_h
+            i = 0
+            while i + 1 < len(syl_list):
+                a, b = syl_list[i], syl_list[i + 1]
+                aw, ah = a[2] - a[0], a[3] - a[1]
+                bw, bh = b[2] - b[0], b[3] - b[1]
+                gap = b[0] - a[2]
+                comb_w = max(a[2], b[2]) - min(a[0], b[0])
+                pair_mid = 0.5 * (min(a[0], b[0]) + max(a[2], b[2]))
+                pair_is_cjk = (
+                    True
+                    if cjk_x_ranges is None
+                    else any(rx0 - pad_r <= pair_mid <= rx1 + pad_r for rx0, rx1 in cjk_x_ranges)
+                )
+                # Never glue tiny baseline punctuation ('.', ',') onto an adjacent glyph.
+                is_tiny_punct = (
+                    (bw < 0.30 * line_ink_h and bh < 0.35 * line_ink_h)
+                    or (aw < 0.30 * line_ink_h and ah < 0.35 * line_ink_h)
+                )
+                if (
+                    pair_is_cjk
+                    and not is_tiny_punct
+                    and gap <= max_jamo_gap
+                    and comb_w <= max_syl_w
+                    and (aw < partial_w_lim or bw < partial_w_lim)
+                ):
+                    a[0] = min(a[0], b[0])
+                    a[1] = min(a[1], b[1])
+                    a[2] = max(a[2], b[2])
+                    a[3] = max(a[3], b[3])
+                    a[4].extend(b[4])
+                    syl_list.pop(i + 1)
+                else:
+                    i += 1
+            syllables = tuple(
+                _OpticalSyllable(int(s[0]), int(s[1]), int(s[2]), int(s[3]), tuple(s[4]))
+                for s in syl_list
+            )
+        else:
+            syllables = tuple(
+                _OpticalSyllable(int(u[0]), int(u[1]), int(u[2]), int(u[3]), u[5])
+                for u in w_units
+            )
+        ow_x0 = min(s.x0 for s in syllables)
+        ow_y0 = min(s.y0 for s in syllables)
+        ow_x1 = max(s.x1 for s in syllables)
+        ow_y1 = max(s.y1 for s in syllables)
+        words.append(_OpticalWord(ow_x0, ow_y0, ow_x1, ow_y1, syllables))
+        for s in syllables:
+            if s.h >= 0.55 * line_ink_h:
+                all_syl_ws.append(float(s.w))
+                s_mid = 0.5 * (s.x0 + s.x1)
+                s_is_cjk = (
+                    word_has_cjk
+                    if cjk_x_ranges is None
+                    else any(rx0 - pad_r <= s_mid <= rx1 + pad_r for rx0, rx1 in cjk_x_ranges)
+                )
+                if s_is_cjk and s.w >= 0.65 * line_ink_h:
+                    cjk_syl_ws.append(float(s.w))
+            if s.h >= 0.85 * line_ink_h:
+                full_bots.append(float(s.y1))
+
+    med_syl_w = (
+        float(np.median(cjk_syl_ws))
+        if cjk_syl_ws
+        else (float(np.median(all_syl_ws)) if all_syl_ws else 0.0)
+    )
+    full_bot = (
+        float(np.median(full_bots))
+        if full_bots
+        else float(np.median([w.y1 for w in words]))
+    )
+    return words, line_ink_h, med_syl_w, full_bot
+
+
+def _segment_optical_syllable(
+    uimg: _UprightImage,
+    syl: _OpticalSyllable,
+    win_sx0: int,
+    win_sy0: int,
+    win_labels: np.ndarray,
+    win_crop: np.ndarray,
+    win_darkness: np.ndarray,
+    win_bg_surface: np.ndarray | None,
+    win_paper: np.ndarray,
+) -> _SegmentedGlyph | None:
+    """Build a soft-alpha ``_SegmentedGlyph`` directly from a whole segmented ``_OpticalSyllable``."""
+    wh, ww = win_labels.shape[:2]
+    n_ch = win_crop.shape[2]
+    pad = max(3, int(round(0.18 * max(syl.w, syl.h, 8))))
+    rx0 = max(0, syl.x0 - win_sx0 - pad)
+    ry0 = max(0, syl.y0 - win_sy0 - pad)
+    rx1 = min(ww, syl.x1 - win_sx0 + pad)
+    ry1 = min(wh, syl.y1 - win_sy0 + pad)
+    if rx1 - rx0 < 2 or ry1 - ry0 < 2:
+        return None
+
+    sub_labels = win_labels[ry0:ry1, rx0:rx1]
+    kept = np.isin(sub_labels, syl.comp_ids)
+    if not kept.any():
+        return None
+    ys, xs = np.nonzero(kept)
+    cy0, cy1 = int(ys.min()), int(ys.max()) + 1
+    cx0, cx1 = int(xs.min()), int(xs.max()) + 1
+    px0 = win_sx0 + rx0
+    py0 = win_sy0 + ry0
+
+    if uimg.bilevel:
+        alpha = kept[cy0:cy1, cx0:cx1].astype(np.float32)
+        return _SegmentedGlyph(
+            alpha=alpha,
+            gx0=px0 + cx0,
+            gy0=py0 + cy0,
+            core_x0=px0 + cx0,
+            core_y0=py0 + cy0,
+            core_x1=px0 + cx1,
+            core_y1=py0 + cy1,
+            ink_color=np.zeros(n_ch, np.float32),
+            paper_color=np.full(n_ch, 255.0, np.float32),
+        )
+
+    other = (sub_labels > 0) & ~kept
+    dil_r = 1 if (cy1 - cy0) < 24 else 2
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dil_r + 1, 2 * dil_r + 1))
+    support = cv2.dilate(kept.astype(np.uint8), kernel) > 0
+    if other.any():
+        dist_kept = cv2.distanceTransform((~kept).astype(np.uint8), cv2.DIST_L2, 3)
+        dist_other = cv2.distanceTransform((~other).astype(np.uint8), cv2.DIST_L2, 3)
+        support &= dist_kept <= dist_other
+
+    sub_crop_f = win_crop[ry0:ry1, rx0:rx1].astype(np.float32)
+    sub_dark = win_darkness[ry0:ry1, rx0:rx1]
+    all_ink = sub_labels > 0
+    all_dil = cv2.dilate(all_ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    clean = ~all_dil
+
+    sub_bg = win_bg_surface[ry0:ry1, rx0:rx1] if win_bg_surface is not None else None
+    if sub_bg is not None:
+        src_paper = np.median(sub_bg[support], axis=0).astype(np.float32) if support.any() else win_paper
+    elif int(clean.sum()) >= 12:
+        src_paper = np.median(sub_crop_f[clean], axis=0).astype(np.float32)
+    else:
+        src_paper = win_paper
+
+    src_ink = _sample_core_ink(sub_crop_f, sub_dark, kept)
+    if sub_bg is not None:
+        vec_field = src_ink[None, None, :] - sub_bg
+        denom_field = np.sum(vec_field * vec_field, axis=2)
+        if float(np.median(denom_field[kept])) < 16.0:
+            return None
+        proj = np.sum((sub_crop_f - sub_bg) * vec_field, axis=2) / np.maximum(denom_field, 16.0)
+    else:
+        vec = src_ink - src_paper
+        denom = float(np.dot(vec, vec))
+        if denom < 16.0:
+            return None
+        proj = np.tensordot(sub_crop_f - src_paper[None, None, :], vec, axes=([2], [0])) / denom
+
+    if int(clean.sum()) >= 12:
+        bg_proj = np.abs(proj[clean])
+        noise_sigma = max(0.02, min(0.09, float(np.median(bg_proj)) * 1.4826))
+    else:
+        noise_sigma = 0.04
+    lo = min(0.14, 2.5 * noise_sigma)
+    alpha_full = np.clip((proj - lo) / max(1.0 - lo, 0.25), 0.0, 1.0).astype(np.float32)
+    alpha_full[~support] = 0.0
+
+    ays, axs = np.nonzero(alpha_full > 0.02)
+    if ays.size == 0:
+        return None
+    sy0_a, sy1_a = int(ays.min()), int(ays.max()) + 1
+    sx0_a, sx1_a = int(axs.min()), int(axs.max()) + 1
+    return _SegmentedGlyph(
+        alpha=alpha_full[sy0_a:sy1_a, sx0_a:sx1_a].copy(),
+        gx0=px0 + sx0_a,
+        gy0=py0 + sy0_a,
+        core_x0=px0 + cx0,
+        core_y0=py0 + cy0,
+        core_x1=px0 + cx1,
+        core_y1=py0 + cy1,
+        ink_color=src_ink,
+        paper_color=src_paper,
+    )
+
+
+def _locate_target_word_ink(
+    uimg: _UprightImage,
+    ux0: int,
+    uy0: int,
+    ux1: int,
+    uy1: int,
+    *,
+    page_chars: list[_CharBox] | None = None,
+    orig_in_rect: list[tuple[int, _CharBox]] | None = None,
+    new_text: str = "",
+    raw_px_bounds: tuple[int, int, int, int] | None = None,
+    seed: int = 0,
+) -> _LocatedWordInk | None:
+    """Locate the target word's real ink in a window expanded +-40% H / +-20% V (up to +-6.5 pt)
+    around ``(ux0, uy0, ux1, uy1)``, bounded by >= 0.25 em inter-word gaps and inter-line gaps,
+    and snap to whole syllables/glyphs without touching neighbours."""
+    if not uimg.axis_aligned or uimg.upright is None:
+        return None
+    img_w, img_h = uimg.upright_size()
+    rw, rh = ux1 - ux0, uy1 - uy0
+    if rw < 4 or rh < 6:
+        return None
+
+    lh_px = float(rh)
+    # Expand search window +-40% H / +-20% V around hidden/OCR box, allowing up to +-6.5 pt
+    # drift on smaller body lines while remaining strictly bounded by inter-word & inter-line gaps.
+    max_drift_x = max(6, int(round(max(0.40 * lh_px, min(0.60 * lh_px, 6.5 * uimg.sx)))))
+    max_drift_y = max(4, int(round(max(0.20 * lh_px, min(0.55 * lh_px, 6.5 * uimg.sy)))))
+    read_pad_x = max_drift_x + max(12, int(round(0.65 * lh_px)))
+    read_pad_y = max_drift_y + max(6, int(round(0.25 * lh_px)))
+
+    sx0 = max(0, ux0 - read_pad_x)
+    sy0 = max(0, uy0 - read_pad_y)
+    sx1 = min(img_w, ux1 + read_pad_x)
+    sy1 = min(img_h, uy1 + read_pad_y)
+    if sx1 - sx0 < 4 or sy1 - sy0 < 4:
+        return None
+
+    core_box = (
+        max(0, ux0 - max_drift_x - sx0),
+        max(0, uy0 - max_drift_y - sy0),
+        min(sx1 - sx0, ux1 + max_drift_x - sx0),
+        min(sy1 - sy0, uy1 + max_drift_y - sy0),
+    )
+    crop, ink, dark, bg_surface, paper, peak = _extract_window_ink(
+        uimg, sx0, sy0, sx1, sy1, seed=seed, core_box=core_box,
+    )
+    if not ink.any() or peak < 20.0:
+        return None
+
+    labels, comps = _extract_glyph_ccs(ink, sx0, sy0, lh_px, drop_outer_y_bleed=True)
+    if not comps:
+        return None
+
+    units = _group_vertical_units(comps, lh_px)
+    if not units:
+        return None
+
+    lines = _cluster_horizontal_lines(units, lh_px)
+    if not lines:
+        return None
+
+    # Score candidate horizontal lines by ink area overlapping [ux0, uy0, ux1, uy1] first,
+    # then expanded drift window [ux0-max_drift_x..ux1+max_drift_x, uy0-max_drift_y..uy1+max_drift_y].
+    box_cy = 0.5 * (uy0 + uy1)
+    best_line_idx = -1
+    best_line_score: tuple[float, float, float] = (-1.0, -1.0, -1e9)
+    for li, (ly0, ly1, lunits) in enumerate(lines):
+        if ly0 > uy1 + max_drift_y or ly1 < uy0 - max_drift_y:
+            continue
+        direct_area = 0.0
+        drift_area = 0.0
+        for u in lunits:
+            ov_dx = max(0, min(u[2], ux1) - max(u[0], ux0))
+            ov_dy = max(0, min(u[3], uy1) - max(u[1], uy0))
+            if ov_dx > 0 and ov_dy > 0:
+                direct_area += float(ov_dx * ov_dy)
+            ov_ex = max(0, min(u[2], ux1 + max_drift_x) - max(u[0], ux0 - max_drift_x))
+            ov_ey = max(0, min(u[3], uy1 + max_drift_y) - max(u[1], uy0 - max_drift_y))
+            if ov_ex > 0 and ov_ey > 0:
+                drift_area += float(ov_ex * ov_ey)
+        if direct_area <= 0.0 and drift_area <= 0.0:
+            continue
+        lcy = 0.5 * (ly0 + ly1)
+        sc = (direct_area, drift_area, -abs(lcy - box_cy))
+        if sc > best_line_score:
+            best_line_score = sc
+            best_line_idx = li
+
+    if best_line_idx < 0:
+        return None
+
+    tgt_ly0, tgt_ly1, tgt_units = lines[best_line_idx]
+    # Track vertical neighbours (other lines overlapping our horizontal window) so AA collar never spills.
+    above_line_y1: int | None = None
+    below_line_y0: int | None = None
+    for li, (ly0, ly1, lunits) in enumerate(lines):
+        if li == best_line_idx:
+            continue
+        if not any(u[2] > ux0 - max_drift_x and u[0] < ux1 + max_drift_x for u in lunits):
+            continue
+        if ly1 <= tgt_ly0:
+            above_line_y1 = ly1 if above_line_y1 is None else max(above_line_y1, ly1)
+        elif ly0 >= tgt_ly1:
+            below_line_y0 = ly0 if below_line_y0 is None else min(below_line_y0, ly0)
+
+    cjk_hint = any(_is_cjk(c) for c in new_text) or (
+        bool(orig_in_rect) and any(_is_cjk(cb.char) for _, cb in orig_in_rect)
+    )
+    cjk_x_ranges: list[tuple[float, float]] | None = None
+    if page_chars:
+        if orig_in_rect:
+            ref_lid = orig_in_rect[0][1].line_id
+            line_cbs = [cb for cb in page_chars if cb.line_id == ref_lid]
+        else:
+            line_cbs = []
+            for cb in page_chars:
+                cx0_u, cy0_u, cx1_u, cy1_u = uimg.disp_to_upright(cb.bbox_disp)
+                if cy1_u > tgt_ly0 - max_drift_y and cy0_u < tgt_ly1 + max_drift_y and cx1_u > sx0 and cx0_u < sx1:
+                    line_cbs.append(cb)
+        if line_cbs:
+            cjk_x_ranges = [
+                (uimg.disp_to_upright(cb.bbox_disp)[0], uimg.disp_to_upright(cb.bbox_disp)[2])
+                for cb in line_cbs
+                if _is_cjk(cb.char)
+            ]
+    opt_words, line_ink_h, line_med_syl_w, line_full_bot = _segment_line_words_and_syllables(
+        tgt_units, labels, sx0, sy0, lh_px, cjk_hint=cjk_hint, cjk_x_ranges=cjk_x_ranges,
+    )
+    if not opt_words:
+        return None
+
+    # Select optical word(s) corresponding to [ux0, ux1].
+    selected_words: list[_OpticalWord] = []
+    for ow in opt_words:
+        ov_x = max(0, min(ow.x1, ux1) - max(ow.x0, ux0))
+        if ov_x <= 0:
+            continue
+        ov_frac_w = ov_x / max(1.0, float(ow.w))
+        wc = 0.5 * (ow.x0 + ow.x1)
+        # Never grab tiny neighbouring punctuation barely grazed by a drifted edge.
+        if ow.w < 0.35 * lh_px and not (ux0 <= wc <= ux1) and ov_frac_w < 0.65:
+            continue
+        if (
+            ov_frac_w >= 0.42
+            or (ux0 <= wc <= ux1)
+            or (ow.x0 >= ux0 - max_drift_x and ow.x1 <= ux1 + max_drift_x and ov_x >= 0.30 * min(ow.w, rw))
+        ):
+            selected_words.append(ow)
+
+    # Extreme drift on a narrow 1-char word where [ux0, ux1] missed the glyph completely:
+    # pick the single nearest optical word strictly inside the drift window.
+    if not selected_words:
+        box_cx = 0.5 * (ux0 + ux1)
+        near_cands = [
+            ow for ow in opt_words
+            if ow.x0 >= ux0 - max_drift_x and ow.x1 <= ux1 + max_drift_x
+        ]
+        if near_cands:
+            selected_words = [min(near_cands, key=lambda ow: abs(0.5 * (ow.x0 + ow.x1) - box_cx))]
+        else:
+            # Fallback: any word overlapping [ux0, ux1] at all (e.g. substring inside a long unspaced word).
+            ov_cands = [ow for ow in opt_words if min(ow.x1, ux1) > max(ow.x0, ux0)]
+            if not ov_cands:
+                return None
+            selected_words = [max(ov_cands, key=lambda ow: min(ow.x1, ux1) - max(ow.x0, ux0))]
+
+    # Resolve whole-word vs intentional substring selection.
+    orig_ids = {idx_c for idx_c, _ in (orig_in_rect or ())}
+    unselected_same_line: list[tuple[float, float]] = []
+    if page_chars and orig_in_rect:
+        ref_lid = orig_in_rect[0][1].line_id
+        for idx_c, cb in enumerate(page_chars):
+            if idx_c in orig_ids or cb.line_id != ref_lid:
+                continue
+            cx0_u, _, cx1_u, _ = uimg.disp_to_upright(cb.bbox_disp)
+            unselected_same_line.append((cx0_u, cx1_u))
+
+    chosen_syls: list[_OpticalSyllable] = []
+    for ow in selected_words:
+        whole_word_count_match = (
+            len(selected_words) == 1
+            and bool(orig_in_rect)
+            and len(ow.syllables) == len(orig_in_rect)
+            and not any(
+                ux_a >= ow.x0 - 2 and ux_b <= ow.x1 + 2 and (ux_b <= ux0 + 2 or ux_a >= ux1 - 2)
+                for ux_a, ux_b in unselected_same_line
+            )
+        )
+        protrudes_far = (
+            ow.x0 < ux0 - int(round(1.6 * max_drift_x))
+            or ow.x1 > ux1 + int(round(1.6 * max_drift_x))
+            or (
+                (ow.x0 < ux0 - max_drift_x or ow.x1 > ux1 + max_drift_x)
+                and (
+                    ow.w > 1.35 * max(1, rw)
+                    or any(
+                        min(float(ow.x1), ux_b) - max(float(ow.x0), ux_a) >= 0.45 * max(1.0, ux_b - ux_a)
+                        for ux_a, ux_b in unselected_same_line
+                    )
+                )
+            )
+        )
+        if not whole_word_count_match and protrudes_far:
+            # Much wider optical word (e.g. substring "2026" inside "2026년"): snap to overlapping whole syllables.
+            sub_syls = [
+                s for s in ow.syllables
+                if (
+                    max(0, min(s.x1, ux1) - max(s.x0, ux0)) >= 0.30 * max(1, s.w)
+                    or (
+                        max(0, min(s.x1, ux1) - max(s.x0, ux0)) >= 0.20 * max(1, s.w)
+                        and s.x0 >= ux0 - max_drift_x
+                        and s.x1 <= ux1 + max_drift_x
+                    )
+                )
+            ]
+            chosen_syls.extend(sub_syls if sub_syls else list(ow.syllables))
+            continue
+
+        # Guard against accidentally swallowing an intentionally unselected trailing/leading glyph
+        # (e.g. selecting "2026" inside aligned "2026.") when the selection is cleanly aligned.
+        cuts_x0 = any(s.x0 < ux0 < s.x1 for s in ow.syllables)
+        cuts_x1 = any(s.x0 < ux1 < s.x1 for s in ow.syllables)
+        if (
+            not cuts_x0
+            and not cuts_x1
+            and orig_in_rect
+            and unselected_same_line
+            and len(ow.syllables) > len(orig_in_rect)
+        ):
+            filtered_syls: list[_OpticalSyllable] = []
+            for s in ow.syllables:
+                ov_in = max(0, min(s.x1, ux1) - max(s.x0, ux0))
+                if ov_in >= 0.50 * max(1, s.w):
+                    filtered_syls.append(s)
+                    continue
+                claimed_outside = any(
+                    max(0.0, min(float(s.x1), ux_b) - max(float(s.x0), ux_a)) >= 0.65 * max(1.0, float(s.w))
+                    for ux_a, ux_b in unselected_same_line
+                )
+                if not claimed_outside:
+                    filtered_syls.append(s)
+            chosen_syls.extend(filtered_syls if filtered_syls else list(ow.syllables))
+        else:
+            chosen_syls.extend(ow.syllables)
+
+    if not chosen_syls:
+        return None
+
+    chosen_syls.sort(key=lambda s: s.x0)
+    ink_x0 = min(s.x0 for s in chosen_syls)
+    ink_y0 = min(s.y0 for s in chosen_syls)
+    ink_x1 = max(s.x1 for s in chosen_syls)
+    ink_y1 = max(s.y1 for s in chosen_syls)
+
+    # Locate nearest unselected neighbour on the same line (left and right) to bound AA padding.
+    chosen_set = set(chosen_syls)
+    all_line_syls = [s for ow in opt_words for s in ow.syllables if s not in chosen_set]
+    left_nbs = [s.x1 for s in all_line_syls if s.x1 <= ink_x0]
+    right_nbs = [s.x0 for s in all_line_syls if s.x0 >= ink_x1]
+    nb_left_x1 = max(left_nbs) if left_nbs else None
+    nb_right_x0 = min(right_nbs) if right_nbs else None
+
+    aa_pad = 0 if uimg.bilevel else (1 if line_ink_h < 36.0 else 2)
+    erase_x0 = max(0, ink_x0 - aa_pad)
+    erase_x1 = min(img_w, ink_x1 + aa_pad)
+    erase_y0 = max(0, ink_y0 - aa_pad)
+    erase_y1 = min(img_h, ink_y1 + aa_pad)
+    # Catch 1-LSB antialiased halo pixels right outside `aa_pad` on smooth/flat backdrops so
+    # strict zero-residue checks never see a surviving 1-level fringe row or column.
+    if not uimg.bilevel and dark.size > 0:
+        max_ext = aa_pad + 2
+        while erase_x0 > max(0, ink_x0 - max_ext):
+            rx = (erase_x0 - 1) - sx0
+            ry0_d, ry1_d = max(0, erase_y0 - sy0), min(dark.shape[0], erase_y1 - sy0)
+            if 0 <= rx < dark.shape[1] and ry1_d > ry0_d and float(dark[ry0_d:ry1_d, rx].max()) > 0.5:
+                erase_x0 -= 1
+            else:
+                break
+        while erase_x1 < min(img_w, ink_x1 + max_ext):
+            rx = erase_x1 - sx0
+            ry0_d, ry1_d = max(0, erase_y0 - sy0), min(dark.shape[0], erase_y1 - sy0)
+            if 0 <= rx < dark.shape[1] and ry1_d > ry0_d and float(dark[ry0_d:ry1_d, rx].max()) > 0.5:
+                erase_x1 += 1
+            else:
+                break
+        while erase_y0 > max(0, ink_y0 - max_ext):
+            ry = (erase_y0 - 1) - sy0
+            rx0_d, rx1_d = max(0, erase_x0 - sx0), min(dark.shape[1], erase_x1 - sx0)
+            if 0 <= ry < dark.shape[0] and rx1_d > rx0_d and float(dark[ry, rx0_d:rx1_d].max()) > 0.5:
+                erase_y0 -= 1
+            else:
+                break
+        while erase_y1 < min(img_h, ink_y1 + max_ext):
+            ry = erase_y1 - sy0
+            rx0_d, rx1_d = max(0, erase_x0 - sx0), min(dark.shape[1], erase_x1 - sx0)
+            if 0 <= ry < dark.shape[0] and rx1_d > rx0_d and float(dark[ry, rx0_d:rx1_d].max()) > 0.5:
+                erase_y1 += 1
+            else:
+                break
+
+    # Strictly clamp erase box away from any horizontal or vertical neighbour ink & its AA halo.
+    if nb_left_x1 is not None:
+        gap_l = ink_x0 - nb_left_x1
+        guard_l = max(1, min(3, gap_l // 2)) if gap_l >= 2 else 0
+        erase_x0 = max(erase_x0, min(ink_x0, nb_left_x1 + guard_l))
+    if nb_right_x0 is not None:
+        gap_r = nb_right_x0 - ink_x1
+        guard_r = max(1, min(3, gap_r // 2)) if gap_r >= 2 else 0
+        erase_x1 = min(erase_x1, max(ink_x1, nb_right_x0 - guard_r))
+    if above_line_y1 is not None:
+        gap_t = ink_y0 - above_line_y1
+        guard_t = max(1, min(3, gap_t // 2)) if gap_t >= 2 else 0
+        erase_y0 = max(erase_y0, min(ink_y0, above_line_y1 + guard_t))
+    if below_line_y0 is not None:
+        gap_b = below_line_y0 - ink_y1
+        guard_b = max(1, min(3, gap_b // 2)) if gap_b >= 2 else 0
+        erase_y1 = min(erase_y1, max(ink_y1, below_line_y0 - guard_b))
+
+    # Detect whether the input box drifted or intruded into neighbours along each axis independently.
+    # Also detect 1-px antialiased fringe leaking outside an ink-grazing edge.
+    aa_thr = max(14.0, min(40.0, 0.12 * peak))
+    def _has_outer_aa_x(edge_x: int, step: int) -> bool:
+        if uimg.bilevel:
+            return False
+        rx_edge = edge_x - sx0
+        ry_a = max(0, ink_y0 - sy0)
+        ry_b = min(dark.shape[0], ink_y1 - sy0)
+        if not (0 <= rx_edge < dark.shape[1]) or ry_b <= ry_a:
+            return False
+        rx_out = rx_edge + step
+        if not (0 <= rx_out < dark.shape[1]):
+            return False
+        return bool((dark[ry_a:ry_b, rx_out] > aa_thr).any())
+
+    def _has_outer_aa_y(edge_y: int, step: int) -> bool:
+        if uimg.bilevel:
+            return False
+        ry_edge = edge_y - sy0
+        rx_a = max(0, ink_x0 - sx0)
+        rx_b = min(dark.shape[1], ink_x1 - sx0)
+        if not (0 <= ry_edge < dark.shape[0]) or rx_b <= rx_a:
+            return False
+        ry_out = ry_edge + step
+        if not (0 <= ry_out < dark.shape[0]):
+            return False
+        return bool((dark[ry_out, rx_a:rx_b] > aa_thr).any())
+
+    aa_leak_l = (ink_x0 == ux0) and _has_outer_aa_x(ux0, -1) and (nb_left_x1 is None or ux0 - 1 > nb_left_x1)
+    aa_leak_r = (ink_x1 == ux1) and _has_outer_aa_x(ux1 - 1, 1) and (nb_right_x0 is None or ux1 + 1 < nb_right_x0)
+    aa_leak_t = (ink_y0 == uy0) and _has_outer_aa_y(uy0, -1) and (above_line_y1 is None or uy0 - 1 > above_line_y1)
+    aa_leak_b = (ink_y1 == uy1) and _has_outer_aa_y(uy1 - 1, 1) and (below_line_y0 is None or uy1 + 1 < below_line_y0)
+
+    if uimg.bilevel and raw_px_bounds is not None:
+        rx0_raw, ry0_raw, rx1_raw, ry1_raw = raw_px_bounds
+        # On 1-bit scans, tolerate a 1-px raster_selection inset/rounding clipping on an
+        # aligned rect so lossless outside-rect bounds hold, while real >= 2 px drift snaps.
+        drifted_x = (
+            (ink_x0 < rx0_raw - 1)
+            or (ink_x1 > rx1_raw + 1)
+            or (nb_left_x1 is not None and nb_left_x1 >= ux0)
+            or (nb_right_x0 is not None and nb_right_x0 <= ux1)
+        )
+        drifted_y = (
+            (ink_y0 < ry0_raw - 1)
+            or (ink_y1 > ry1_raw + 1)
+            or (above_line_y1 is not None and above_line_y1 >= uy0)
+            or (below_line_y0 is not None and below_line_y0 <= uy1)
+        )
+    else:
+        drifted_x = (
+            (ink_x0 < ux0)
+            or (ink_x1 > ux1)
+            or aa_leak_l
+            or aa_leak_r
+            or (nb_left_x1 is not None and nb_left_x1 >= ux0)
+            or (nb_right_x0 is not None and nb_right_x0 <= ux1)
+        )
+        drifted_y = (
+            (ink_y0 < uy0)
+            or (ink_y1 > uy1)
+            or aa_leak_t
+            or aa_leak_b
+            or (above_line_y1 is not None and above_line_y1 >= uy0)
+            or (below_line_y0 is not None and below_line_y0 <= uy1)
+        )
+
+    if drifted_x:
+        work_x0, work_x1 = erase_x0, erase_x1
+    else:
+        work_x0, work_x1 = ux0, ux1
+        if not uimg.bilevel and raw_px_bounds is not None:
+            # Expand up to the strictly-inside-rect pixel edges when ink or faint AA halo sits in
+            # the 0.5 pt raster_selection inset (zero pixels outside the user rect are touched).
+            in_x0 = max(0, raw_px_bounds[0] + 1)
+            in_x1 = min(img_w, raw_px_bounds[2] - 1)
+            if in_x0 < work_x0 and erase_x0 < work_x0:
+                work_x0 = max(in_x0, erase_x0)
+            if in_x1 > work_x1 and erase_x1 > work_x1:
+                work_x1 = min(in_x1, erase_x1)
+        erase_x0 = max(work_x0, erase_x0)
+        erase_x1 = min(work_x1, erase_x1)
+
+    if drifted_y:
+        work_y0, work_y1 = erase_y0, erase_y1
+    else:
+        work_y0, work_y1 = uy0, uy1
+        if not uimg.bilevel and raw_px_bounds is not None:
+            in_y0 = max(0, raw_px_bounds[1] + 1)
+            in_y1 = min(img_h, raw_px_bounds[3] - 1)
+            if in_y0 < work_y0 and erase_y0 < work_y0:
+                work_y0 = max(in_y0, erase_y0)
+            if in_y1 > work_y1 and erase_y1 > work_y1:
+                work_y1 = min(in_y1, erase_y1)
+        erase_y0 = max(work_y0, erase_y0)
+        erase_y1 = min(work_y1, erase_y1)
+
+    if work_x1 <= work_x0 or work_y1 <= work_y0:
+        return None
+
+    return _LocatedWordInk(
+        ink_x0=ink_x0,
+        ink_y0=ink_y0,
+        ink_x1=ink_x1,
+        ink_y1=ink_y1,
+        erase_x0=erase_x0,
+        erase_y0=erase_y0,
+        erase_x1=erase_x1,
+        erase_y1=erase_y1,
+        work_x0=work_x0,
+        work_y0=work_y0,
+        work_x1=work_x1,
+        work_y1=work_y1,
+        drifted_x=drifted_x,
+        drifted_y=drifted_y,
+        syllables=tuple(chosen_syls),
+        line_med_syl_w=line_med_syl_w,
+        line_ink_h=line_ink_h,
+        line_full_bot=line_full_bot,
+        neighbor_left_x1=nb_left_x1,
+        neighbor_right_x0=nb_right_x0,
+        win_sx0=sx0,
+        win_sy0=sy0,
+        win_labels=labels,
+        win_crop=crop,
+        win_darkness=dark,
+        win_bg_surface=bg_surface,
+        win_paper=paper,
+        win_peak=peak,
+    )
+
+
+def _build_line_ink_info(
+    uimg: _UprightImage,
+    line_items: list[tuple[int, _CharBox]],
+    *,
+    seed: int = 0,
+) -> _LineInkInfo | None:
+    """Segment a source line's real ink into whole syllables/words and map hidden chars cleanly."""
+    if not line_items or not uimg.axis_aligned or uimg.upright is None:
+        return None
+    img_w, img_h = uimg.upright_size()
+    rects_u = [uimg.disp_to_upright(cb.bbox_disp) for _, cb in line_items]
+    lx0 = int(math.floor(min(r[0] for r in rects_u)))
+    ly0 = int(math.floor(min(r[1] for r in rects_u)))
+    lx1 = int(math.ceil(max(r[2] for r in rects_u)))
+    ly1 = int(math.ceil(max(r[3] for r in rects_u)))
+    box_hs = [r[3] - r[1] for r in rects_u if (r[3] - r[1]) > 1.0]
+    if not box_hs:
+        return None
+    lh_px = float(np.median(box_hs))
+    if lh_px < 4.0:
+        return None
+
+    pad_x = max(8, int(round(max(0.55 * lh_px, 8.0 * uimg.sx))))
+    pad_y = max(6, int(round(max(0.35 * lh_px, 7.0 * uimg.sy))))
+    sx0 = max(0, lx0 - pad_x)
+    sy0 = max(0, ly0 - pad_y)
+    sx1 = min(img_w, lx1 + pad_x)
+    sy1 = min(img_h, ly1 + pad_y)
+    if sx1 - sx0 < 4 or sy1 - sy0 < 4:
+        return None
+
+    crop, ink, dark, bg_surface, paper, peak = _extract_window_ink(
+        uimg, sx0, sy0, sx1, sy1, seed=seed,
+    )
+    if not ink.any() or peak < 20.0:
+        return None
+
+    labels, comps = _extract_glyph_ccs(ink, sx0, sy0, lh_px, drop_outer_y_bleed=True)
+    if not comps:
+        return None
+    units = _group_vertical_units(comps, lh_px)
+    if not units:
+        return None
+    lines = _cluster_horizontal_lines(units, lh_px)
+    if not lines:
+        return None
+
+    # Pick the horizontal line band best overlapping the line's hidden boxes.
+    lcy_ref = 0.5 * (ly0 + ly1)
+    best_li = -1
+    best_sc: tuple[float, float] = (-1.0, -1e9)
+    for li, (by0, by1, lunits) in enumerate(lines):
+        area_ov = 0.0
+        for u in lunits:
+            ovx = max(0, min(u[2], lx1 + pad_x // 2) - max(u[0], lx0 - pad_x // 2))
+            ovy = max(0, min(u[3], ly1 + pad_y // 2) - max(u[1], ly0 - pad_y // 2))
+            area_ov += float(ovx * ovy)
+        sc = (area_ov, -abs(0.5 * (by0 + by1) - lcy_ref))
+        if sc > best_sc:
+            best_sc = sc
+            best_li = li
+    if best_li < 0:
+        return None
+
+    cjk_hint = any(_is_cjk(cb.char) for _, cb in line_items)
+    cjk_x_ranges = [
+        (r[0], r[2]) for (_, cb), r in zip(line_items, rects_u) if _is_cjk(cb.char)
+    ]
+    opt_words, line_ink_h, med_syl_w, line_full_bot = _segment_line_words_and_syllables(
+        lines[best_li][2], labels, sx0, sy0, lh_px,
+        cjk_hint=cjk_hint, cjk_x_ranges=cjk_x_ranges,
+    )
+    if not opt_words:
+        return None
+
+    all_syls = tuple(s for ow in opt_words for s in ow.syllables)
+    # Group hidden line chars by word_id (sorted left-to-right).
+    by_word: dict[int, list[tuple[int, _CharBox]]] = {}
+    for idx_c, cb in line_items:
+        by_word.setdefault(cb.word_id, []).append((idx_c, cb))
+    hidden_words: list[tuple[int, list[tuple[int, _CharBox]]]] = []
+    for wid, items in by_word.items():
+        items.sort(key=lambda it: it[1].bbox_disp.x0)
+        hidden_words.append((wid, items))
+    hidden_words.sort(key=lambda pair: pair[1][0][1].bbox_disp.x0)
+
+    char_to_syl: dict[int, _OpticalSyllable | None] = {}
+    word_mapped: dict[int, bool] = {}
+    claimed_ow: set[int] = set()
+    max_match_drift = max(8.0, max(0.55 * lh_px, 8.0 * uimg.sx))
+
+    # Case A: Match each hidden word (or adjacent group of split hidden words overlapping the
+    # same optical word — e.g. when a corrupted narrow Glyphless char box splits '개인정' + '보'
+    # inside optical word '개인정보') 1-to-1 against segmented whole optical syllables.
+    hw_best_ow: list[int] = []
+    hw_group_ow: list[int] = []
+    for wid, hitems in hidden_words:
+        hx0 = min(uimg.disp_to_upright(cb.bbox_disp)[0] for _, cb in hitems)
+        hx1 = max(uimg.disp_to_upright(cb.bbox_disp)[2] for _, cb in hitems)
+        hw_w = max(1.0, hx1 - hx0)
+        hcx = 0.5 * (hx0 + hx1)
+        best_owi = -1
+        best_ow_sc = (-1.0, -1e9)
+        best_grp_owi = -1
+        best_grp_sc = (-1.0, -1e9)
+        for owi, ow in enumerate(opt_words):
+            ov = max(0.0, min(float(ow.x1), hx1) - max(float(ow.x0), hx0))
+            dist = abs(0.5 * (ow.x0 + ow.x1) - hcx)
+            if ov <= 0.0 and dist > max_match_drift:
+                continue
+            sc = (ov, -dist)
+            if ov >= 0.45 * hw_w or (ow.x0 - max_match_drift <= hcx <= ow.x1 + max_match_drift):
+                if sc > best_grp_sc:
+                    best_grp_sc = sc
+                    best_grp_owi = owi
+            if ow.x0 < hx0 - max_match_drift * 1.5 or ow.x1 > hx1 + max_match_drift * 1.5:
+                continue
+            if sc > best_ow_sc:
+                best_ow_sc = sc
+                best_owi = owi
+        hw_best_ow.append(best_owi)
+        hw_group_ow.append(best_grp_owi)
+
+    # First try grouping consecutive hidden words that point to the exact same optical word.
+    owi_to_hw_indices: dict[int, list[int]] = {}
+    for hwi, owi in enumerate(hw_group_ow):
+        if owi >= 0:
+            owi_to_hw_indices.setdefault(owi, []).append(hwi)
+    grouped_mapped_hws: set[int] = set()
+    for owi, hwi_list in owi_to_hw_indices.items():
+        if len(hwi_list) < 2:
+            continue
+        ow = opt_words[owi]
+        combined_items = [it for hwi in hwi_list for it in hidden_words[hwi][1]]
+        comb_hx0 = min(uimg.disp_to_upright(cb.bbox_disp)[0] for _, cb in combined_items)
+        comb_hx1 = max(uimg.disp_to_upright(cb.bbox_disp)[2] for _, cb in combined_items)
+        if (
+            len(combined_items) == len(ow.syllables)
+            and all(_is_cjk(cb.char) for _, cb in combined_items)
+            and ow.x0 >= comb_hx0 - max_match_drift * 1.5
+            and ow.x1 <= comb_hx1 + max_match_drift * 1.5
+        ):
+            claimed_ow.add(owi)
+            for hwi in hwi_list:
+                grouped_mapped_hws.add(hwi)
+                word_mapped[hidden_words[hwi][0]] = True
+            for (idx_c, _), syl in zip(combined_items, ow.syllables):
+                char_to_syl[idx_c] = syl
+
+    for hwi, (wid, hitems) in enumerate(hidden_words):
+        if hwi in grouped_mapped_hws:
+            continue
+        best_owi = hw_best_ow[hwi]
+        if best_owi >= 0 and best_owi not in claimed_ow:
+            ow = opt_words[best_owi]
+            if len(ow.syllables) == len(hitems):
+                claimed_ow.add(best_owi)
+                word_mapped[wid] = True
+                for (idx_c, _), syl in zip(hitems, ow.syllables):
+                    char_to_syl[idx_c] = syl
+                continue
+
+        # No 1-to-1 optical-word syllable match: match individual chars ONLY when the hidden char
+        # box is whole (not a partial narrow box) and maps unambiguously to a single syllable.
+        word_mapped[wid] = False
+        cjk_ws = [uimg.disp_to_upright(cb.bbox_disp)[2] - uimg.disp_to_upright(cb.bbox_disp)[0]
+                  for _, cb in hitems if _is_cjk(cb.char)]
+        word_has_corrupt_cjk_boxes = bool(cjk_ws) and med_syl_w > 0.0 and (
+            min(cjk_ws) < 0.70 * med_syl_w or (max(cjk_ws) / max(min(cjk_ws), 1.0) > 1.55)
+        )
+        for idx_c, cb in hitems:
+            cx0_u, _, cx1_u, _ = uimg.disp_to_upright(cb.bbox_disp)
+            cw_u = max(1.0, cx1_u - cx0_u)
+            if _is_cjk(cb.char) and (word_has_corrupt_cjk_boxes or (med_syl_w > 0.0 and cw_u < 0.70 * med_syl_w)):
+                char_to_syl[idx_c] = None
+                continue
+            # Find unique whole syllable overlapping this char box cleanly.
+            ov_syls = [
+                (max(0.0, min(float(s.x1), cx1_u) - max(float(s.x0), cx0_u)), s)
+                for s in all_syls
+            ]
+            ov_syls = [(ov, s) for ov, s in ov_syls if ov > 0.0]
+            ov_syls.sort(key=lambda p: -p[0])
+            if not ov_syls:
+                char_to_syl[idx_c] = None
+                continue
+            top_ov, top_s = ov_syls[0]
+            sec_ov = ov_syls[1][0] if len(ov_syls) > 1 else 0.0
+            if (
+                top_ov >= 0.55 * min(float(top_s.w), cw_u)
+                and sec_ov < 0.30 * cw_u
+                and (_is_cjk(cb.char) or top_s.w <= max(1.65 * cw_u, 1.05 * line_ink_h))
+            ):
+                char_to_syl[idx_c] = top_s
+            else:
+                char_to_syl[idx_c] = None
+
+    # Fallback: if a single-span unspaced line matched globally 1-to-1 with all syllables on the line,
+    # recover clean 1-to-1 mapping across the line!
+    all_line_sorted = sorted(line_items, key=lambda it: it[1].bbox_disp.x0)
+    if (
+        len(all_syls) == len(all_line_sorted)
+        and any(not word_mapped.get(wid, False) for wid, _ in hidden_words)
+        and all(_is_cjk(cb.char) for _, cb in all_line_sorted)
+    ):
+        for (idx_c, cb), syl in zip(all_line_sorted, all_syls):
+            char_to_syl[idx_c] = syl
+            word_mapped[cb.word_id] = True
+
+    cjk_mapped_ws = [
+        float(char_to_syl[ic].w)
+        for ic, cb in line_items
+        if _is_cjk(cb.char) and char_to_syl.get(ic) is not None
+    ]
+    if cjk_mapped_ws:
+        med_syl_w = float(np.median(cjk_mapped_ws))
+
+    # Measure full-height CJK height & true baseline on this source line (excluding short open syllables!).
+    full_cjk_hs: list[float] = []
+    full_cjk_bots: list[float] = []
+    lat_bases: list[float] = []
+    for idx_c, cb in line_items:
+        syl = char_to_syl.get(idx_c)
+        if syl is None:
+            continue
+        if _is_full_height_cjk(cb.char):
+            full_cjk_hs.append(float(syl.h))
+            full_cjk_bots.append(float(syl.y1))
+        elif _is_baseline_anchor(cb.char):
+            lat_bases.append(float(syl.y1))
+
+    full_cjk_h = float(np.median(full_cjk_hs)) if full_cjk_hs else line_ink_h
+    if lat_bases:
+        baseline_px = float(np.median(lat_bases))
+    elif full_cjk_bots:
+        baseline_px = float(np.median(full_cjk_bots)) - _HANGUL_BELOW_BASELINE * full_cjk_h
+    else:
+        baseline_px = line_full_bot - (_HANGUL_BELOW_BASELINE * full_cjk_h if cjk_hint else 0.0)
+
+    return _LineInkInfo(
+        sx0=sx0,
+        sy0=sy0,
+        labels=labels,
+        crop=crop,
+        darkness=dark,
+        bg_surface=bg_surface,
+        paper=paper,
+        words=tuple(opt_words),
+        all_syllables=all_syls,
+        med_syl_w_px=med_syl_w,
+        full_cjk_h_px=full_cjk_h,
+        baseline_px=baseline_px,
+        line_ink_h=line_ink_h,
+        char_to_syllable=char_to_syl,
+        word_mapped=word_mapped,
+    )
+
+
+@dataclass(frozen=True)
+class _RightCluster:
+    """One same-line ink word/cluster to the right of the edited word (ephemeral)."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+
+@dataclass(frozen=True)
+class _RightLineLayout:
+    """Free-space and same-line suffix layout to the right of ``orig_ux1`` (ephemeral)."""
+
+    hard_limit_x: int
+    direct_free_x: int
+    clusters: tuple[_RightCluster, ...]
+    band_y0: int
+    band_y1: int
+    word_gap_px: int
+
+
+def _extract_clean_gutter_rows(
+    uimg: _UprightImage,
+    sx0: int,
+    y_edge: int,
+    sx1: int,
+    direction: int,
+    max_rows: int,
+    target_contrast: float,
+) -> tuple[np.ndarray, int, int]:
+    """Scan outward from ``y_edge`` (``-1`` up, ``+1`` down), stopping before adjacent-line ink.
+
+    Returns ``(rows_in_image_order, y0, y1)`` with shape ``(R, sx1 - sx0, C)`` float32.
+    """
+    _, img_h = uimg.upright_size()
+    if sx1 <= sx0 or max_rows <= 0:
+        return np.empty((0, max(0, sx1 - sx0), uimg.work.shape[2]), dtype=np.float32), y_edge, y_edge
+    if direction < 0:
+        y0 = max(0, y_edge - max_rows)
+        y1 = max(0, min(img_h, y_edge))
+        if y1 <= y0:
+            return np.empty((0, sx1 - sx0, uimg.work.shape[2]), dtype=np.float32), y0, y1
+        raw = uimg.crop_upright(sx0, y0, sx1, y1).astype(np.float32)
+        outward = raw[::-1]  # index 0 is closest to the target line
+    else:
+        y0 = max(0, min(img_h, y_edge))
+        y1 = min(img_h, y_edge + max_rows)
+        if y1 <= y0:
+            return np.empty((0, sx1 - sx0, uimg.work.shape[2]), dtype=np.float32), y0, y1
+        raw = uimg.crop_upright(sx0, y0, sx1, y1).astype(np.float32)
+        outward = raw
+
+    n_rows, sw = outward.shape[:2]
+    if n_rows <= 1 or sw < 4:
+        return raw, y0, y1
+
+    spike_thr = max(30.0, min(65.0, 0.30 * target_contrast)) if target_contrast > 25.0 else 34.0
+
+    def _diag_min_diff(row_a: np.ndarray, row_b: np.ndarray) -> np.ndarray:
+        best = np.max(np.abs(row_a - row_b), axis=1)
+        for sh in (-2, -1, 1, 2):
+            if abs(sh) >= sw:
+                continue
+            d = np.full(sw, 999.0, dtype=np.float32)
+            if sh > 0:
+                d[sh:] = np.max(np.abs(row_a[sh:] - row_b[:-sh]), axis=1)
+                d[:sh] = best[:sh]
+            else:
+                k = -sh
+                d[:-k] = np.max(np.abs(row_a[:-k] - row_b[k:]), axis=1)
+                d[-k:] = best[-k:]
+            best = np.minimum(best, d)
+        return best
+
+    # If the very first row grazes a descender/ascender of the target line while row 1 is cleaner, skip row 0.
+    start_idx = 0
+    if n_rows >= 3:
+        d01 = _diag_min_diff(outward[0], outward[1])
+        d12 = _diag_min_diff(outward[1], outward[2])
+        s01 = float(np.percentile(d01, 98) - np.percentile(d01, 50))
+        s12 = float(np.percentile(d12, 98) - np.percentile(d12, 50))
+        if s01 > spike_thr and s12 <= 0.6 * spike_thr:
+            start_idx = 1
+
+    keep_end = start_idx + 1
+    prev = outward[start_idx]
+    for i in range(start_idx + 1, n_rows):
+        dd = _diag_min_diff(outward[i], prev)
+        spread = float(np.percentile(dd, 98) - np.percentile(dd, 50))
+        if spread > spike_thr:
+            break
+        keep_end = i + 1
+        prev = outward[i]
+
+    kept = outward[start_idx:keep_end]
+    if direction < 0:
+        kept_img = kept[::-1]
+        ky0 = y1 - keep_end
+        ky1 = y1 - start_idx
+        return kept_img, ky0, ky1
+    return kept, y0 + start_idx, y0 + keep_end
+
+
+def _detect_collar_vert_stripes(
+    uimg: _UprightImage,
+    ux0: int,
+    uy0: int,
+    ux1: int,
+    uy1: int,
+    line_h: int,
+    target_contrast: float,
+) -> tuple[bool, float]:
+    """Detect whether the target word's own clean background has repeating vertical stripes."""
+    img_w, img_h = uimg.upright_size()
+    pad_x = max(24, line_h)
+    sx0 = max(0, ux0 - pad_x)
+    sx1 = min(img_w, ux1 + pad_x)
+    if sx1 - sx0 < 24:
+        return False, 0.0
+    pad_y = max(6, min(20, line_h // 2))
+    strips = []
+    if uy0 >= 4:
+        g_top, _, _ = _extract_clean_gutter_rows(uimg, sx0, uy0, sx1, -1, pad_y, target_contrast)
+        if g_top.shape[0] >= 3:
+            strips.append(g_top)
+    if uy1 + 4 <= img_h:
+        g_bot, _, _ = _extract_clean_gutter_rows(uimg, sx0, uy1, sx1, +1, pad_y, target_contrast)
+        if g_bot.shape[0] >= 3:
+            strips.append(g_bot)
+    if not strips:
+        return False, 0.0
+    cat = np.concatenate(strips, axis=0)
+    col_med = np.median(cat, axis=0)  # (W, C)
+    w = col_med.shape[0]
+    amp = float(np.max(np.percentile(col_med, 95, axis=0) - np.percentile(col_med, 5, axis=0)))
+    if amp < 10.0:
+        return False, 0.0
+    # Check if col_med is periodic along x (vertical stripes) rather than a monotonic gradient or single step.
+    max_lag = min(48, w // 2)
+    if max_lag < 4:
+        return False, 0.0
+    var1 = max(
+        float(np.mean(np.max(np.abs(col_med[k:] - col_med[:-k]), axis=1)))
+        for k in (1, 2, 3, 4) if k < w
+    )
+    if var1 < 3.0:
+        return False, 0.0
+    best_err = 1e9
+    for lag in range(3, max_lag + 1):
+        err = float(np.mean(np.max(np.abs(col_med[lag:] - col_med[:-lag]), axis=1)))
+        if err < best_err:
+            best_err = err
+    if best_err <= min(5.5, 0.25 * var1):
+        return True, amp
+    return False, 0.0
+
+
+def _detect_directional_ray(
+    strips: list[np.ndarray],
+) -> tuple[int, int] | None:
+    """Detect a repeating diagonal stripe direction ``(dx, dy)`` in clean gutter strips."""
+    valid = [s for s in strips if s.shape[0] >= 4 and s.shape[1] >= 12]
+    if not valid:
+        return None
+
+    def _shift_err(dx: int, dy: int) -> float | None:
+        num = 0.0
+        den = 0
+        ax, ay = abs(dx), abs(dy)
+        for s in valid:
+            sh, sw = s.shape[:2]
+            if sh <= ay + 1 or sw <= ax + 2:
+                continue
+            ys0 = slice(0, sh - ay) if dy >= 0 else slice(ay, sh)
+            ys1 = slice(ay, sh) if dy >= 0 else slice(0, sh - ay)
+            xs0 = slice(0, sw - ax) if dx >= 0 else slice(ax, sw)
+            xs1 = slice(ax, sw) if dx >= 0 else slice(0, sw - ax)
+            step_x = max(1, (sw - ax) // 128)
+            a = s[ys0, xs0][:, ::step_x]
+            b = s[ys1, xs1][:, ::step_x]
+            d = np.max(np.abs(a - b), axis=2)
+            num += float(np.minimum(d, 64.0).sum())
+            den += d.size
+        return (num / den) if den else None
+
+    best: tuple[float, int, int] | None = None
+    for dx, dy in ((1, -1), (1, 1), (2, -1), (1, -2), (2, 1), (1, 2)):
+        along = _shift_err(dx, dy)
+        perps = [e for k in (1, 2, 4) if (e := _shift_err(-k * dy, k * dx)) is not None]
+        perp = max(perps) if perps else None
+        if along is None or perp is None or perp < 3.0:
+            continue
+        if along > min(5.5, 0.25 * perp):
+            continue
+        ratio = along / perp
+        if best is None or ratio < best[0]:
+            best = (ratio, dx, dy)
+    return (best[1], best[2]) if best is not None else None
+
+
+def _scan_line_right_layout(
     uimg: _UprightImage,
     page: pymupdf.Page,
     ux0: int,
     uy0: int,
     ux1: int,
     uy1: int,
-) -> int:
-    """Return the rightmost upright pixel x of free paper on the same line (up to cell border / margin - 18 pt)."""
+    *,
+    orig_ink_x1: int | None = None,
+    target_bg: np.ndarray | None = None,
+    target_ink_color: np.ndarray | None = None,
+    target_contrast: float = 0.0,
+    pre_erased_patch: np.ndarray | None = None,
+    max_right_disp: float | None = None,
+) -> _RightLineLayout:
+    """Inspect the local background and same-line ink to the right of ``ux1``.
+
+    Free space is any region whose pixels match the local background model (flat dark
+    panels, light paper, diagonal/horizontal/vertical stripes, or gradients) with no
+    ink, stopping at vector/pixel vertical rules, strong panel edges, contrast collapse,
+    non-text graphics, column gutters, or the page margin.
+    """
     img_w, img_h = uimg.upright_size()
     line_h = max(8, uy1 - uy0)
     rect_disp = uimg.upright_to_disp_rect(ux0, uy0, ux1, uy1)
     margin_right_disp = max(rect_disp.x1, float(page.rect.width) - PAGE_MARGIN_PT)
+    if max_right_disp is not None:
+        margin_right_disp = min(margin_right_disp, max(rect_disp.x1, float(max_right_disp)))
     margin_x_px, _, _, _ = uimg.disp_to_upright(
         pymupdf.Rect(margin_right_disp, rect_disp.y0, margin_right_disp, rect_disp.y1)
     )
     limit_x = min(img_w - 1, max(ux1, int(math.floor(margin_x_px))))
-    if limit_x <= ux1 + 2:
-        return ux1
-
-    # 1. Check vector vertical rules if present.
     rule_pad = max(3, int(round(0.16 * line_h)))
     min_gain = max(3, int(round(0.10 * line_h)))
+    word_gap = max(4, int(round(0.32 * line_h)))
     ymid = 0.5 * (uy0 + uy1)
+    ref_ink_x1 = ux1 if orig_ink_x1 is None else min(ux1, orig_ink_x1)
+
+    if limit_x <= ux1 + 2:
+        return _RightLineLayout(ux1, ux1, (), uy0, uy1, word_gap)
+
+    # 1. Stop at vector vertical rules if present.
     try:
         rot = page.rotation_matrix
         for d in page.get_drawings():
@@ -1144,18 +3687,37 @@ def _free_right_limit_px(
         pass
 
     if limit_x <= ux1 + 2:
-        return ux1
+        return _RightLineLayout(ux1, ux1, (), uy0, uy1, word_gap)
 
-    # 2. Detect pixel-level vertical cell borders spanning above and below this line.
+    # 2. Detect pixel-level vertical cell borders spanning above and below this line
+    #    (ignoring repeating vertical stripes already present in the target's collar).
+    has_v_stripes, v_stripe_amp = (
+        (False, 0.0)
+        if uimg.bilevel
+        else _detect_collar_vert_stripes(uimg, ux0, uy0, ux1, uy1, line_h, target_contrast)
+    )
     ext_y0 = max(0, uy0 - int(round(0.9 * line_h)))
     ext_y1 = min(img_h, uy1 + int(round(0.9 * line_h)))
     if ext_y1 - ext_y0 >= max(16, int(1.4 * line_h)):
         vstrip = uimg.crop_upright(ux1, ext_y0, limit_x, ext_y1)
-        vink, _, _ = _binarize_upright_crop(vstrip, uimg.bilevel)
-        vink_w = cv2.dilate(vink.astype(np.uint8), np.ones((1, 3), np.uint8)) > 0
-        rule_cols = np.flatnonzero(vink_w.mean(axis=0) >= 0.72)
+        mid_rel = int(round(ymid)) - ext_y0
+        if uimg.bilevel:
+            vink, _, _ = _binarize_upright_crop(vstrip, True)
+            vink_w = cv2.dilate(vink.astype(np.uint8), np.ones((1, 3), np.uint8)) > 0
+            rule_cols = np.flatnonzero(vink_w.mean(axis=0) >= 0.72)
+        else:
+            vf = vstrip.astype(np.float32)
+            if vf.shape[1] >= 4:
+                step_thr = max(36.0, v_stripe_amp + 22.0) if has_v_stripes else 20.0
+                step_grad = np.max(np.abs(vf[:, 2:] - vf[:, :-2]), axis=2)
+                edge_bin = step_grad >= step_thr
+                edge_w = cv2.dilate(edge_bin.astype(np.uint8), np.ones((1, 3), np.uint8)) > 0
+                rule_cols = np.flatnonzero(edge_w.mean(axis=0) >= 0.72) + 1
+                vink_w = np.pad(edge_w, ((0, 0), (1, 1)))
+            else:
+                rule_cols = np.array([], dtype=np.int64)
+                vink_w = np.zeros(vstrip.shape[:2], dtype=bool)
         if rule_cols.size:
-            mid_rel = int(round(ymid)) - ext_y0
             for c_rel in rule_cols:
                 col_ink = vink_w[:, c_rel]
                 above = col_ink[:max(1, mid_rel - line_h // 2)].mean() if mid_rel > line_h // 2 else 1.0
@@ -1165,39 +3727,423 @@ def _free_right_limit_px(
                     break
 
     if limit_x <= ux1 + 2:
-        return ux1
+        return _RightLineLayout(ux1, ux1, (), uy0, uy1, word_gap)
 
-    # 3. Stop before any real neighbor printed ink on the same horizontal band,
-    #    keeping a normal word-space gap so we never crowd or overwrite adjacent text.
-    v_inset = max(1, int(round(0.10 * line_h)))
-    sy0 = min(uy1 - 1, uy0 + v_inset)
-    sy1 = max(sy0 + 1, uy1 - v_inset)
-    strip = uimg.crop_upright(ux1, sy0, limit_x, sy1)
-    ink, _, _ = _binarize_upright_crop(strip, uimg.bilevel)
+    # 3. Build clean inter-line gutters above/below [uy0, uy1] and detect panel edges / contrast loss.
+    v_pad = max(2, min(14, int(round(0.14 * line_h))))
+    band_y0 = max(0, uy0 - v_pad)
+    band_y1 = min(img_h, uy1 + v_pad)
+    gutter_pad = max(8, min(28, line_h // 2))
+    g_top = np.empty((0, limit_x - ux1, uimg.work.shape[2]), dtype=np.float32)
+    g_bot = np.empty((0, limit_x - ux1, uimg.work.shape[2]), dtype=np.float32)
+
+    if not uimg.bilevel:
+        # Clamp band_y0/band_y1 strictly away from any adjacent-line ink detected via clean gutters.
+        g_top_raw, gt_y0, gt_y1 = _extract_clean_gutter_rows(
+            uimg, ux1, uy0, limit_x, -1, gutter_pad, target_contrast,
+        )
+        g_bot_raw, gb_y0, gb_y1 = _extract_clean_gutter_rows(
+            uimg, ux1, uy1, limit_x, +1, gutter_pad, target_contrast,
+        )
+        if g_top_raw.shape[0] >= 1:
+            band_y0 = max(band_y0, min(uy0, gt_y0 + 1))
+            if gt_y1 - gt_y0 <= 2:
+                band_y0 = uy0
+        if g_bot_raw.shape[0] >= 1:
+            band_y1 = min(band_y1, max(uy1, gb_y1 - 1))
+            if gb_y1 - gb_y0 <= 2:
+                band_y1 = uy1
+        if band_y1 <= band_y0 + 2:
+            band_y0, band_y1 = uy0, uy1
+        g_top, _, _ = _extract_clean_gutter_rows(
+            uimg, ux1, band_y0, limit_x, -1, gutter_pad, target_contrast,
+        )
+        g_bot, _, _ = _extract_clean_gutter_rows(
+            uimg, ux1, band_y1, limit_x, +1, gutter_pad, target_contrast,
+        )
+
+        # Panel-edge (strong sustained background shift) & contrast-loss detector.
+        sw = limit_x - ux1
+        sf_check = uimg.crop_upright(ux1, band_y0, limit_x, band_y1).astype(np.float32)
+        bg_parts = [g for g in (g_top, g_bot) if g.shape[0] >= 1]
+        bg_col: np.ndarray | None = (
+            np.median(np.concatenate(bg_parts, axis=0), axis=0) if bg_parts else None
+        )
+        t_bg = (
+            target_bg.astype(np.float32)
+            if target_bg is not None
+            else (
+                np.median(pre_erased_patch.reshape(-1, sf_check.shape[2]), axis=0).astype(np.float32)
+                if pre_erased_patch is not None and pre_erased_patch.size
+                else (np.median(bg_col[:min(16, sw)], axis=0).astype(np.float32) if bg_col is not None else None)
+            )
+        )
+
+        # Check whether target sits inside a tight pill/card whose exterior starts in the gutter.
+        tight_card = (
+            bg_col is not None
+            and t_bg is not None
+            and sw >= 8
+            and float(np.max(np.abs(np.median(bg_col[:min(12, sw)], axis=0) - t_bg))) >= 35.0
+        )
+
+        if tight_card and t_bg is not None and sw >= 10:
+            row_diff = np.max(np.abs(sf_check - t_bg[None, None, :]), axis=2)
+            col_shift_frac = (row_diff >= 42.0).mean(axis=0)
+            col_vstd = sf_check.std(axis=0).max(axis=1)
+            solid_ext = (col_shift_frac >= 0.78) & (col_vstd <= 20.0)
+            # Require at least 8 consecutive solid exterior columns to distinguish card edge from text ink.
+            run_len = 0
+            for ci in range(sw):
+                if solid_ext[ci]:
+                    run_len += 1
+                    if run_len >= 8:
+                        edge_c = ci - run_len + 1
+                        limit_x = min(limit_x, max(ux1, ux1 + edge_c - rule_pad))
+                        break
+                else:
+                    run_len = 0
+        elif bg_col is not None and sw >= 16:
+            # Sliding left vs right vs far-right background means catch sharp & soft panel edges
+            # while ignoring smooth gradients (small local step) and periodic stripes (averages out).
+            win = max(10, min(24, line_h // 2))
+            far_win = max(24, 2 * win)
+            bg_pad = np.pad(bg_col, ((win + 1, far_win + 1), (0, 0)), mode="edge")
+            csum = np.vstack([np.zeros((1, bg_col.shape[1]), dtype=np.float64), np.cumsum(bg_pad, axis=0, dtype=np.float64)])
+            xs_idx = np.arange(sw) + (win + 1)
+            left_m = (csum[xs_idx - 1] - csum[xs_idx - win - 1]) / float(win)
+            right_m = (csum[xs_idx + win + 1] - csum[xs_idx + 1]) / float(win)
+            far_m = (csum[xs_idx + far_win + 1] - csum[xs_idx + 1]) / float(far_win)
+            step_mag = np.max(np.abs(right_m - left_m), axis=1)
+            far_mag = np.max(np.abs(far_m - left_m), axis=1)
+            panel_thresh = max(45.0, v_stripe_amp + 25.0) if has_v_stripes else 45.0
+            cand_edges = np.flatnonzero((step_mag >= panel_thresh) & (far_mag >= panel_thresh - 5.0))
+            if cand_edges.size:
+                for ce in cand_edges:
+                    e_i = int(ce)
+                    r_a = min(sw, e_i + 2)
+                    r_b = min(sw, e_i + win + 2)
+                    if r_b <= r_a:
+                        continue
+                    lm = left_m[e_i].astype(np.float32)
+                    # Confirm the shift also spans the text band itself (not a gutter-only graphic).
+                    band_shift = np.max(np.abs(sf_check[:, r_a:r_b] - lm[None, None, :]), axis=2)
+                    if float((band_shift >= 30.0).mean()) >= 0.65:
+                        # Refine to first transition column before `e_i`.
+                        e_ref = e_i
+                        for back in range(max(0, e_i - win), e_i + 1):
+                            if float(np.max(np.abs(bg_col[back] - lm))) >= 18.0:
+                                e_ref = back
+                                break
+                        limit_x = min(limit_x, max(ux1, ux1 + e_ref - rule_pad))
+                        break
+
+            # Contrast-loss guard on gradients / tinted panels: stop if target ink loses readability.
+            if target_ink_color is not None and target_contrast >= 60.0 and limit_x > ux1 + 2:
+                sw_cur = limit_x - ux1
+                ink_f = target_ink_color.astype(np.float32)
+                col_c = np.max(np.abs(right_m[:sw_cur].astype(np.float32) - ink_f[None, :]), axis=1)
+                min_c = max(48.0, 0.32 * target_contrast)
+                low_c = np.flatnonzero(col_c < min_c)
+                if low_c.size:
+                    limit_x = min(limit_x, max(ux1, ux1 + int(low_c[0]) - rule_pad))
+
+    if limit_x <= ux1 + 2:
+        return _RightLineLayout(ux1, ux1, (), band_y0, band_y1, word_gap)
+
+    # 4. Detect real same-line ink inside [band_y0:band_y1, ux1:limit_x] against the local background model.
+    strip = uimg.crop_upright(ux1, band_y0, limit_x, band_y1)
+    sh, sw, n_ch = strip.shape
+    if uimg.bilevel:
+        ink = strip[..., 0] < 128
+    else:
+        sf = strip.astype(np.float32)
+        # Re-slice clean gutters to the updated limit_x (and pad horizontally for diagonal ray lookups).
+        ray_pad = min(img_w, max(16, int(math.ceil(2.1 * sh)) + 4))
+        gx0 = max(0, ux1 - ray_pad)
+        gx1 = min(img_w, limit_x + ray_pad)
+        off_l = ux1 - gx0
+        g_top_p, _, _ = _extract_clean_gutter_rows(uimg, gx0, band_y0, gx1, -1, gutter_pad, target_contrast)
+        g_bot_p, _, _ = _extract_clean_gutter_rows(uimg, gx0, band_y1, gx1, +1, gutter_pad, target_contrast)
+
+        g_top_s = g_top_p[:, off_l:off_l + sw] if g_top_p.shape[0] else g_top_p
+        g_bot_s = g_bot_p[:, off_l:off_l + sw] if g_bot_p.shape[0] else g_bot_p
+
+        # Model 1: Vertical linear interpolation between clean top & bottom gutters.
+        # Exact for flat dark/light panels, H/V/diagonal gradients, and vertical stripes.
+        has_t = g_top_s.shape[0] >= 1
+        has_b = g_bot_s.shape[0] >= 1
+        top_row = np.median(g_top_s[-min(3, g_top_s.shape[0]):], axis=0) if has_t else None
+        bot_row = np.median(g_bot_s[:min(3, g_bot_s.shape[0])], axis=0) if has_b else None
+        if top_row is not None and bot_row is not None:
+            t_y = ((np.arange(sh, dtype=np.float32) + 0.5) / float(sh + 1.0))[:, None, None]
+            pred_v = top_row[None, :, :] * (1.0 - t_y) + bot_row[None, :, :] * t_y
+        elif top_row is not None:
+            pred_v = np.broadcast_to(top_row[None, :, :], sf.shape)
+        elif bot_row is not None:
+            pred_v = np.broadcast_to(bot_row[None, :, :], sf.shape)
+        elif target_bg is not None:
+            pred_v = np.broadcast_to(target_bg.astype(np.float32)[None, None, :], sf.shape)
+        else:
+            pred_v = np.broadcast_to(_estimate_paper(strip, n_ch == 4)[None, None, :], sf.shape)
+
+        # If target sits inside a tight card/pill whose exterior differs from target_bg, also compare against target_bg.
+        dev = np.max(np.abs(sf - pred_v), axis=2)
+        if target_bg is not None and (top_row is not None or bot_row is not None):
+            ref_chk = top_row if top_row is not None else bot_row
+            assert ref_chk is not None
+            if float(np.max(np.abs(np.median(ref_chk[:min(12, sw)], axis=0) - target_bg))) >= 30.0:
+                dev = np.max(np.abs(sf - target_bg.astype(np.float32)[None, None, :]), axis=2)
+
+        # Model 2: Directional diagonal stripe ray predictor (exact for diagonal stripes & striped margins).
+        ray = _detect_directional_ray([g_top_p, g_bot_p])
+        if ray is not None and (g_top_p.shape[0] >= 1 or g_bot_p.shape[0] >= 1):
+            dx_r, dy_r = ray
+            top_pad_row = (
+                np.median(g_top_p[-min(3, g_top_p.shape[0]):], axis=0) if g_top_p.shape[0] else None
+            )
+            bot_pad_row = (
+                np.median(g_bot_p[:min(3, g_bot_p.shape[0])], axis=0) if g_bot_p.shape[0] else None
+            )
+            gw_p = gx1 - gx0
+            yy_g = np.arange(sh, dtype=np.float32)[:, None]
+            xx_g = (np.arange(sw, dtype=np.float32) + float(off_l))[None, :]
+            slope = float(dx_r) / float(dy_r)
+            xt = np.rint(xx_g + (-1.0 - yy_g) * slope).astype(np.int32)
+            xb = np.rint(xx_g + (float(sh) - yy_g) * slope).astype(np.int32)
+            ok_t = (top_pad_row is not None) & (xt >= 0) & (xt < gw_p)
+            ok_b = (bot_pad_row is not None) & (xb >= 0) & (xb < gw_p)
+            xt_c = np.clip(xt, 0, gw_p - 1)
+            xb_c = np.clip(xb, 0, gw_p - 1)
+            both_r = ok_t & ok_b
+            if top_pad_row is not None and bot_pad_row is not None and both_r.any():
+                c_t = top_pad_row[xt_c]
+                c_b = bot_pad_row[xb_c]
+                agree_thr = max(18.0, min(40.0, 0.22 * target_contrast)) if target_contrast > 25.0 else 22.0
+                agree = both_r & (np.max(np.abs(c_t - c_b), axis=2) <= agree_thr)
+                if agree.any():
+                    t_y = ((yy_g + 0.5) / float(sh + 1.0))[..., None]
+                    pred_r = c_t * (1.0 - t_y) + c_b * t_y
+                    dev_r = np.max(np.abs(sf - pred_r), axis=2)
+                    dev = np.where(agree, np.minimum(dev, dev_r), dev)
+            elif top_pad_row is not None and ok_t.any():
+                dev_r = np.max(np.abs(sf - top_pad_row[xt_c]), axis=2)
+                dev = np.where(ok_t, np.minimum(dev, dev_r), dev)
+            elif bot_pad_row is not None and ok_b.any():
+                dev_r = np.max(np.abs(sf - bot_pad_row[xb_c]), axis=2)
+                dev = np.where(ok_b, np.minimum(dev, dev_r), dev)
+
+        # Model 3: Horizontal stripe profile (exact for horizontal bands / ruled shading).
+        if pre_erased_patch is not None and pre_erased_patch.shape[0] >= 4 and pre_erased_patch.shape[1] >= 4:
+            ep_f = pre_erased_patch.astype(np.float32)
+            row_med_ep = np.median(ep_f, axis=1)  # (ep_h, C)
+            h_spread = float(np.max(np.percentile(row_med_ep, 95, axis=0) - np.percentile(row_med_ep, 5, axis=0)))
+            row_var = float(np.median(np.max(np.percentile(ep_f, 85, axis=1) - np.percentile(ep_f, 15, axis=1), axis=1)))
+            if h_spread > 10.0 and row_var < max(8.0, 0.35 * h_spread):
+                h_prof = np.empty((sh, n_ch), dtype=np.float32)
+                ep_h = ep_f.shape[0]
+                for yi in range(sh):
+                    abs_y = band_y0 + yi
+                    if uy0 <= abs_y < uy0 + ep_h:
+                        h_prof[yi] = row_med_ep[abs_y - uy0]
+                    else:
+                        h_prof[yi] = np.median(sf[yi], axis=0)
+                # Track gentle horizontal gradient on top of horizontal stripes via gutter mean offset.
+                if top_row is not None or bot_row is not None:
+                    g_col = (
+                        0.5 * (top_row + bot_row)
+                        if (top_row is not None and bot_row is not None)
+                        else (top_row if top_row is not None else bot_row)
+                    )
+                    assert g_col is not None
+                    g_base = np.median(g_col[:min(16, sw)], axis=0)
+                    pred_h = h_prof[:, None, :] + (g_col - g_base[None, :])[None, :, :]
+                else:
+                    pred_h = np.broadcast_to(h_prof[:, None, :], sf.shape)
+                dev_h = np.max(np.abs(sf - pred_h), axis=2)
+                dev = np.minimum(dev, dev_h)
+
+        # Estimate clean background noise floor from gutters so JPEG grain never triggers ink.
+        bg_noise = 0.0
+        noise_diffs = []
+        for g_arr in (g_top_s, g_bot_s):
+            if g_arr.shape[0] >= 2 and g_arr.shape[1] >= 4:
+                noise_diffs.append(np.abs(np.diff(g_arr, axis=1)).reshape(-1, n_ch))
+        if noise_diffs:
+            bg_noise = float(np.max(np.median(np.concatenate(noise_diffs, axis=0), axis=0)) / 0.954)
+        thr_ink = (
+            max(22.0, min(58.0, 0.28 * target_contrast), 4.5 * bg_noise)
+            if target_contrast > 25.0
+            else max(24.0, 4.5 * bg_noise)
+        )
+        ink = dev > thr_ink
+
+    # Suppress thin full-span horizontal rules before CC analysis.
+    ink = _suppress_window_rules(ink, float(line_h))
+
+    # 5. Extract same-line shiftable word clusters, stopping at non-text obstacles or column gutters.
+    clusters_list: list[_RightCluster] = []
     if ink.any():
-        sh, sw = ink.shape
         n_cc, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
         min_h = max(4, int(round(0.28 * line_h)))
         min_area = max(12, int(round(0.05 * line_h * line_h)))
-        first_ink_x: int | None = None
+        min_punct_area = max(3, int(round(0.005 * line_h * line_h)))
+
+        major_ccs: list[tuple[int, int, int, int]] = []
+        minor_ccs: list[tuple[int, int, int, int, int]] = []
+        obstacle_x: int | None = None
+
         for k in range(1, n_cc):
             area = int(stats[k, cv2.CC_STAT_AREA])
             cl = int(stats[k, cv2.CC_STAT_LEFT])
+            ct = int(stats[k, cv2.CC_STAT_TOP])
             cw = int(stats[k, cv2.CC_STAT_WIDTH])
             ch = int(stats[k, cv2.CC_STAT_HEIGHT])
-            # Ignore thin full-span underline rules and tiny scanner dust specks.
+            # Ignore thin full-span underline rules.
             if cw >= max(24, int(0.70 * sw)) and ch <= max(4, int(0.20 * line_h)):
                 continue
-            if ch < min_h and area < min_area:
+            # Solid non-text graphic/box obstacle (wide solid block or tall vertical graphic).
+            fill_r = area / float(max(1, cw * ch))
+            if (cw >= max(24, int(round(3.5 * line_h))) and ch >= int(round(0.70 * line_h)) and fill_r >= 0.65):
+                obstacle_x = cl if obstacle_x is None else min(obstacle_x, cl)
                 continue
-            first_ink_x = cl if first_ink_x is None else min(first_ink_x, cl)
-        if first_ink_x is not None:
-            word_gap = max(4, int(round(0.35 * line_h)))
-            limit_x = min(limit_x, max(ux1, ux1 + first_ink_x - word_gap))
+            # Check if a band-spanning CC extends way beyond the line (photo/icon/frame/vertical bar).
+            if ct <= 1 and ct + ch >= sh - 1 and ch >= int(round(0.92 * sh)):
+                # Probe slightly outside band_y0/band_y1 at this x-span to check vertical continuity.
+                px_a = ux1 + cl
+                px_b = min(img_w, ux1 + cl + cw)
+                extra_above = 0
+                extra_below = 0
+                probe_h = max(6, int(round(0.45 * line_h)))
+                if band_y0 >= probe_h and not uimg.bilevel and target_bg is not None:
+                    p_up = uimg.crop_upright(px_a, band_y0 - probe_h, px_b, band_y0).astype(np.float32)
+                    if float((np.max(np.abs(p_up - target_bg[None, None, :]), axis=2) > 28.0).mean()) >= 0.35:
+                        extra_above = probe_h
+                if band_y1 + probe_h <= img_h and not uimg.bilevel and target_bg is not None:
+                    p_dn = uimg.crop_upright(px_a, band_y1, px_b, band_y1 + probe_h).astype(np.float32)
+                    if float((np.max(np.abs(p_dn - target_bg[None, None, :]), axis=2) > 28.0).mean()) >= 0.35:
+                        extra_below = probe_h
+                if extra_above + extra_below >= probe_h and (extra_above > 0 or extra_below > 0):
+                    obstacle_x = cl if obstacle_x is None else min(obstacle_x, cl)
+                    continue
 
+            if ch >= min_h or area >= min_area:
+                major_ccs.append((ux1 + cl, band_y0 + ct, ux1 + cl + cw, band_y0 + ct + ch))
+            elif area >= min_punct_area:
+                minor_ccs.append((ux1 + cl, band_y0 + ct, ux1 + cl + cw, band_y0 + ct + ch, area))
+
+        if obstacle_x is not None:
+            limit_x = min(limit_x, max(ux1, ux1 + obstacle_x - word_gap))
+
+        # Keep minor CCs (punctuation, Hangul top ticks / bottom jamo bars) only when attached to or near real glyphs;
+        # discard isolated scanner dust specks in the open right margin.
+        kept_ccs: list[tuple[int, int, int, int]] = [
+            b for b in major_ccs if b[0] < limit_x
+        ]
+        punct_reach = max(6, int(round(0.85 * line_h)))
+        y_ok_lo = uy0 - int(round(0.15 * line_h))
+        y_ok_hi = uy1 + int(round(0.15 * line_h))
+        for mx0, my0, mx1, my1, _ in minor_ccs:
+            if mx0 >= limit_x:
+                continue
+            overlaps_major_x = any(not (mx1 < bx0 - 2 or mx0 > bx1 + 2) for bx0, _, bx1, _ in kept_ccs)
+            near_major = any(
+                min(abs(mx0 - bx1), abs(bx0 - mx1)) <= punct_reach
+                for bx0, _, bx1, _ in kept_ccs
+            ) or (mx0 - ref_ink_x1 <= punct_reach)
+            in_line_y = my0 >= y_ok_lo and my1 <= y_ok_hi
+            if overlaps_major_x or (near_major and in_line_y):
+                kept_ccs.append((mx0, my0, mx1, my1))
+
+        if kept_ccs:
+            kept_ccs.sort(key=lambda b: b[0])
+            merge_gap = max(3, int(round(0.24 * line_h)))
+            merged: list[list[int]] = []
+            for x0_c, y0_c, x1_c, y1_c in kept_ccs:
+                if merged and x0_c <= merged[-1][2] + merge_gap:
+                    merged[-1][1] = min(merged[-1][1], y0_c)
+                    merged[-1][2] = max(merged[-1][2], x1_c)
+                    merged[-1][3] = max(merged[-1][3], y1_c)
+                else:
+                    merged.append([x0_c, y0_c, x1_c, y1_c])
+
+            # Column gutter separation: never shift an independent table/footer column to the right.
+            col_gutter = max(int(round(2.5 * line_h)), int(round(26.0 * uimg.sx)))
+            if merged[0][0] - ref_ink_x1 >= col_gutter:
+                limit_x = min(limit_x, max(ux1, merged[0][0] - word_gap))
+                merged = []
+            else:
+                keep_n = len(merged)
+                for idx_m in range(1, len(merged)):
+                    if merged[idx_m][0] - merged[idx_m - 1][2] >= col_gutter:
+                        limit_x = min(limit_x, max(ux1, merged[idx_m][0] - word_gap))
+                        keep_n = idx_m
+                        break
+                merged = merged[:keep_n]
+
+            clusters_list = [
+                _RightCluster(x0=m[0], y0=m[1], x1=m[2], y1=m[3])
+                for m in merged
+                if m[2] <= limit_x + 2
+            ]
+
+    if clusters_list:
+        direct_free = min(limit_x, max(ux1, clusters_list[0].x0 - word_gap))
+    else:
+        direct_free = limit_x
+
+    if direct_free <= ux1 + min_gain:
+        direct_free = ux1
     if limit_x <= ux1 + min_gain:
-        return ux1
-    return max(ux1, limit_x)
+        limit_x = ux1
+        clusters_list = []
+        direct_free = ux1
+
+    # Preserve exact original inter-word gap when shifting mid-line neighbors.
+    if clusters_list:
+        measured_gap = clusters_list[0].x0 - ref_ink_x1
+        eff_gap = int(np.clip(measured_gap, max(4, int(round(0.24 * line_h))), max(12, int(round(0.85 * line_h)))))
+    else:
+        eff_gap = word_gap
+
+    return _RightLineLayout(
+        hard_limit_x=max(ux1, limit_x),
+        direct_free_x=max(ux1, direct_free),
+        clusters=tuple(clusters_list),
+        band_y0=band_y0,
+        band_y1=band_y1,
+        word_gap_px=eff_gap,
+    )
+
+
+def _free_right_limit_px(
+    uimg: _UprightImage,
+    page: pymupdf.Page,
+    ux0: int,
+    uy0: int,
+    ux1: int,
+    uy1: int,
+    *,
+    page_chars: list[_CharBox] | None = None,
+    target_contrast: float = 0.0,
+    target_bg: np.ndarray | None = None,
+    target_ink_color: np.ndarray | None = None,
+    pre_erased_patch: np.ndarray | None = None,
+) -> int:
+    """Return the rightmost upright pixel x of free background on the same line (up to ink / border / panel edge / margin)."""
+    layout = _scan_line_right_layout(
+        uimg,
+        page,
+        ux0,
+        uy0,
+        ux1,
+        uy1,
+        target_bg=target_bg,
+        target_ink_color=target_ink_color,
+        target_contrast=target_contrast,
+        pre_erased_patch=pre_erased_patch,
+    )
+    return layout.direct_free_x
 
 
 def _is_blank_scan_region(uimg: _UprightImage, ux0: int, uy0: int, ux1: int, uy1: int) -> bool:
@@ -2118,9 +5064,11 @@ def _edit_printed_doc(
     layer_rect=None,
     min_scale_x: float | None = None,
     expand_right: bool = False,
+    allow_push: bool = False,
     max_right_disp: float | None = None,
     enforce_room: bool = False,
     allow_blank_wrap: bool = False,
+    snap_to_ink: bool = True,
 ) -> dict[str, Any]:
     if not 1 <= page_number <= doc.page_count:
         raise ValueError("page number outside document")
@@ -2240,23 +5188,155 @@ def _edit_printed_doc(
     else:
         text_source = "none"
 
-    # Ephemeral segmentation memo for THIS edit only (never leaves this call).
+    seed = zlib.crc32(f"{page_number}|{rect.x0:.2f},{rect.y0:.2f},{rect.x1:.2f},{rect.y1:.2f}".encode())
+    orig_rect_disp = rect_disp
+
+    # Identify hidden/OCR chars inside the original input selection BEFORE snapping to real ink.
+    orig_in_rect: list[tuple[int, _CharBox]] = []
+    for idx_c, cb in enumerate(page_chars):
+        cx = (cb.bbox_disp.x0 + cb.bbox_disp.x1) * 0.5
+        cy = (cb.bbox_disp.y0 + cb.bbox_disp.y1) * 0.5
+        if orig_rect_disp.x0 - 0.5 <= cx <= orig_rect_disp.x1 + 0.5 and orig_rect_disp.y0 - 0.5 <= cy <= orig_rect_disp.y1 + 0.5:
+            orig_in_rect.append((idx_c, cb))
+    orig_in_rect.sort(key=lambda it: it[1].bbox_disp.x0)
+
+    # Never trust hidden-layer word/char boxes for pixel work: locate the target word's real ink
+    # via connected components in an expanded window bounded by >= 0.25 em inter-word gaps.
+    raw_rx0, raw_ry0, raw_rx1, raw_ry1 = target_uimg.disp_to_upright(rect_disp)
+    raw_px_bounds = (
+        max(0, int(math.floor(raw_rx0 + 1e-4))),
+        max(0, int(math.floor(raw_ry0 + 1e-4))),
+        min(img_w, int(math.ceil(raw_rx1 - 1e-4))),
+        min(img_h, int(math.ceil(raw_ry1 - 1e-4))),
+    )
+    located = (
+        _locate_target_word_ink(
+            target_uimg,
+            ux0,
+            uy0,
+            ux1,
+            uy1,
+            page_chars=page_chars,
+            orig_in_rect=orig_in_rect,
+            new_text=new_text,
+            raw_px_bounds=raw_px_bounds,
+            seed=seed,
+        )
+        if snap_to_ink
+        else None
+    )
+    ink_snapped = bool(located is not None and located.drifted)
+    real_ink_rect = rect
+    if located is not None:
+        ux0, uy0, ux1, uy1 = located.work_x0, located.work_y0, located.work_x1, located.work_y1
+        real_ink_rect = rect_from_displayed(
+            page,
+            target_uimg.upright_to_disp_rect(
+                located.erase_x0, located.erase_y0, located.erase_x1, located.erase_y1,
+            ),
+        )
+    base_eff_rect = (
+        rect_from_displayed(page, target_uimg.upright_to_disp_rect(ux0, uy0, ux1, uy1))
+        if ink_snapped
+        else rect
+    )
+    if ink_snapped:
+        rect_disp = target_uimg.upright_to_disp_rect(ux0, uy0, ux1, uy1)
+
+    # Pre-reconstruct the target region background once so striped, gradient, and photo backdrops
+    # separate cleanly from ink strokes during measurement AND can be reused directly in Step 5.
+    pre_erased_patch: np.ndarray | None = None
+    before_roi_pre: np.ndarray | None = None
+    roi_diff: np.ndarray | None = None
+    roi_ink_mask: np.ndarray | None = None
+    roi_peak = 0.0
+    if not target_uimg.bilevel and target_uimg.axis_aligned and target_uimg.upright is not None:
+        before_roi_pre = target_uimg.upright[uy0:uy1, ux0:ux1].copy()
+        pre_erased_patch = erase.erase_patch(
+            np.ascontiguousarray(target_uimg.upright),
+            (ux0, uy0, ux1, uy1),
+            protect_lines=True,
+            seed=seed,
+        )
+        roi_diff = np.max(
+            np.abs(before_roi_pre.astype(np.float32) - pre_erased_patch.astype(np.float32)),
+            axis=2,
+        )
+        nz_roi = roi_diff[roi_diff > 12.0]
+        if nz_roi.size >= 4:
+            roi_peak = float(np.percentile(nz_roi, 92))
+            if roi_peak >= 20.0:
+                roi_ink_mask = roi_diff > max(18.0, min(85.0, 0.28 * roi_peak))
+
+    target_bg_override = (
+        (ux0, uy0, pre_erased_patch.astype(np.float32))
+        if pre_erased_patch is not None
+        else None
+    )
+
+    # Ephemeral segmentation memos for THIS edit only (never leave this call).
     seg_memo: dict[int, _SegmentedGlyph | None] = {}
+    line_ink_memo: dict[tuple[int, int], _LineInkInfo | None] = {}
+    syl_seg_memo: dict[tuple[int, int, int], _SegmentedGlyph | None] = {}
     span_chars_map: dict[int, list[tuple[int, _CharBox]]] = {}
     line_chars_map: dict[int, list[tuple[int, _CharBox]]] = {}
     for idx_c, cb in enumerate(page_chars):
         span_chars_map.setdefault(cb.span_id, []).append((idx_c, cb))
         line_chars_map.setdefault(cb.line_id, []).append((idx_c, cb))
 
-    def _get_seg(idx_c: int) -> tuple[_SegmentedGlyph | None, _UprightImage | None]:
+    def _get_line_ink(line_id: int, src_uimg: _UprightImage) -> _LineInkInfo | None:
+        key = (line_id, src_uimg.placement.xref)
+        if key not in line_ink_memo:
+            litems = [
+                (ic, cb_i)
+                for ic, cb_i in line_chars_map.get(line_id, [])
+                if _uimg_for_point_disp(
+                    pymupdf.Point(
+                        0.5 * (cb_i.bbox_disp.x0 + cb_i.bbox_disp.x1),
+                        0.5 * (cb_i.bbox_disp.y0 + cb_i.bbox_disp.y1),
+                    )
+                ) is src_uimg
+            ]
+            line_ink_memo[key] = _build_line_ink_info(src_uimg, litems, seed=seed)
+        return line_ink_memo[key]
+
+    def _get_seg(idx_c: int, *, use_target_bg: bool = False) -> tuple[_SegmentedGlyph | None, _UprightImage | None]:
         cb = page_chars[idx_c]
         center = pymupdf.Point((cb.bbox_disp.x0 + cb.bbox_disp.x1) * 0.5, (cb.bbox_disp.y0 + cb.bbox_disp.y1) * 0.5)
         uimg = _uimg_for_point_disp(center)
         if uimg is None:
             return None, None
         if idx_c not in seg_memo:
-            seg_memo[idx_c] = _segment_glyph(uimg, cb)
+            bg_ov = target_bg_override if (use_target_bg and uimg is target_uimg) else None
+            seg_memo[idx_c] = _segment_glyph(uimg, cb, bg_override=bg_ov)
         return seg_memo[idx_c], uimg
+
+    def _get_whole_seg(idx_c: int) -> tuple[_SegmentedGlyph | None, _UprightImage | None, _LineInkInfo | None]:
+        """Segment ``idx_c`` from its real-ink line's whole segmented syllable when possible."""
+        cb = page_chars[idx_c]
+        center = pymupdf.Point((cb.bbox_disp.x0 + cb.bbox_disp.x1) * 0.5, (cb.bbox_disp.y0 + cb.bbox_disp.y1) * 0.5)
+        uimg = _uimg_for_point_disp(center)
+        if uimg is None:
+            return None, None, None
+        if uimg.axis_aligned and uimg.upright is not None:
+            linfo = _get_line_ink(cb.line_id, uimg)
+            if linfo is not None:
+                syl = linfo.char_to_syllable.get(idx_c)
+                if syl is not None:
+                    skey = (cb.line_id, uimg.placement.xref, idx_c)
+                    if skey not in syl_seg_memo:
+                        syl_seg_memo[skey] = _segment_optical_syllable(
+                            uimg, syl, linfo.sx0, linfo.sy0, linfo.labels,
+                            linfo.crop, linfo.darkness, linfo.bg_surface, linfo.paper,
+                        )
+                    seg = syl_seg_memo[skey]
+                    if seg is not None:
+                        return seg, uimg, linfo
+                if _is_cjk(cb.char):
+                    # Reject unmapped/partial CJK hidden boxes rather than slicing half a glyph.
+                    return None, uimg, linfo
+        seg, uimg = _get_seg(idx_c)
+        return seg, uimg, None
 
     # Detect mis-stretched OCR spans (e.g. legacy fixed-width CJK fallback metrics on ASCII).
     span_trusted: dict[int, bool] = {}
@@ -2269,11 +5349,12 @@ def _edit_printed_doc(
             span_trusted[span_id] = True
             return True
         has_big_gap = any(
-            items[i + 1][1].bbox_disp.x0 - items[i][1].bbox_disp.x1 > 0.45 * max(items[i][1].bbox_disp.width, 1.0)
+            items[i + 1][1].word_id == items[i][1].word_id
+            and items[i + 1][1].bbox_disp.x0 - items[i][1].bbox_disp.x1 > 0.45 * max(items[i][1].bbox_disp.width, 1.0)
             for i in range(len(items) - 1)
         )
         if has_big_gap:
-            last_seg, _ = _get_seg(items[-1][0])
+            last_seg, _, _ = _get_whole_seg(items[-1][0])
             if last_seg is None:
                 span_trusted[span_id] = False
                 return False
@@ -2289,45 +5370,59 @@ def _edit_printed_doc(
         items = span_chars_map.get(span_id, [])
         anchors: list[float] = []
         hangul_bots: list[float] = []
+        full_hangul_bots: list[float] = []
         latin_cap_hs_pt: list[float] = []
         cjk_hs_px: list[float] = []
+        full_cjk_hs_px: list[float] = []
         cjk_hs_pt: list[float] = []
+        full_cjk_hs_pt: list[float] = []
         for idx_c, cb in items:
-            seg, uimg = _get_seg(idx_c)
+            seg, uimg, _ = _get_whole_seg(idx_c)
             if seg is None or uimg is None:
                 continue
             if _is_baseline_anchor(cb.char):
                 anchors.append(float(seg.core_y1))
             elif _is_cjk(cb.char):
                 hangul_bots.append(float(seg.core_y1))
+                if _is_full_height_cjk(cb.char):
+                    full_hangul_bots.append(float(seg.core_y1))
             if _is_latin_cap(cb.char):
                 latin_cap_hs_pt.append(seg.core_h / uimg.sy)
             elif _is_cjk(cb.char):
                 cjk_hs_px.append(float(seg.core_h))
                 cjk_hs_pt.append(seg.core_h / uimg.sy)
+                if _is_full_height_cjk(cb.char):
+                    full_cjk_hs_px.append(float(seg.core_h))
+                    full_cjk_hs_pt.append(seg.core_h / uimg.sy)
 
-        # If the span had no full-height chars (e.g. standalone punctuation), consult the same line.
-        if (not anchors or (not latin_cap_hs_pt and not cjk_hs_pt)) and items:
-            line_id = items[0][1].line_id
-            for idx_c, cb in line_chars_map.get(line_id, []):
-                if cb.span_id == span_id:
-                    continue
-                seg, uimg = _get_seg(idx_c)
-                if seg is None or uimg is None:
-                    continue
-                if not anchors and _is_baseline_anchor(cb.char):
-                    anchors.append(float(seg.core_y1))
-                if not latin_cap_hs_pt and _is_latin_cap(cb.char):
-                    latin_cap_hs_pt.append(seg.core_h / uimg.sy)
-                elif not cjk_hs_pt and _is_cjk(cb.char):
-                    cjk_hs_px.append(float(seg.core_h))
-                    cjk_hs_pt.append(seg.core_h / uimg.sy)
+        # Consult same line when span lacks full-height anchors (e.g. standalone punctuation or '보').
+        if (not anchors and not full_hangul_bots) or (not latin_cap_hs_pt and not full_cjk_hs_pt):
+            if items:
+                line_id = items[0][1].line_id
+                for idx_c, cb in line_chars_map.get(line_id, []):
+                    if cb.span_id == span_id:
+                        continue
+                    seg, uimg, _ = _get_whole_seg(idx_c)
+                    if seg is None or uimg is None:
+                        continue
+                    if not anchors and _is_baseline_anchor(cb.char):
+                        anchors.append(float(seg.core_y1))
+                    if not full_hangul_bots and _is_full_height_cjk(cb.char):
+                        full_hangul_bots.append(float(seg.core_y1))
+                    if not latin_cap_hs_pt and _is_latin_cap(cb.char):
+                        latin_cap_hs_pt.append(seg.core_h / uimg.sy)
+                    elif not full_cjk_hs_pt and _is_full_height_cjk(cb.char):
+                        full_cjk_hs_px.append(float(seg.core_h))
+                        full_cjk_hs_pt.append(seg.core_h / uimg.sy)
 
+        use_cjk_bots = full_hangul_bots or hangul_bots
+        use_cjk_hs_px = full_cjk_hs_px or cjk_hs_px
+        use_cjk_hs_pt = full_cjk_hs_pt or cjk_hs_pt
         if anchors:
             base_px = float(np.median(anchors))
-        elif hangul_bots:
-            ch_med = float(np.median(cjk_hs_px)) if cjk_hs_px else 0.0
-            base_px = float(np.median(hangul_bots)) - _HANGUL_BELOW_BASELINE * ch_med
+        elif use_cjk_bots:
+            ch_med = float(np.median(use_cjk_hs_px)) if use_cjk_hs_px else 0.0
+            base_px = float(np.median(use_cjk_bots)) - _HANGUL_BELOW_BASELINE * ch_med
         elif items and items[0][1].has_baseline:
             p_base = items[0][1].origin_disp * fallback_uimg.m_d2u
             base_px = float(p_base.y)
@@ -2339,8 +5434,8 @@ def _edit_printed_doc(
 
         if latin_cap_hs_pt:
             cap_pt = float(np.median(latin_cap_hs_pt))
-        elif cjk_hs_pt:
-            cap_pt = float(np.median(cjk_hs_pt)) * _CJK_TO_CAP
+        elif use_cjk_hs_pt:
+            cap_pt = float(np.median(use_cjk_hs_pt)) * _CJK_TO_CAP
         elif items:
             cap_pt = float(np.median([cb.bbox_disp.height for _, cb in items])) * 0.72
         else:
@@ -2350,37 +5445,60 @@ def _edit_printed_doc(
         span_metrics_memo[span_id] = res
         return res
 
-    # 2. Analyse original text inside the selected region BEFORE erasing.
-    orig_in_rect: list[tuple[int, _CharBox]] = []
-    for idx_c, cb in enumerate(page_chars):
-        cx = (cb.bbox_disp.x0 + cb.bbox_disp.x1) * 0.5
-        cy = (cb.bbox_disp.y0 + cb.bbox_disp.y1) * 0.5
-        if rect_disp.x0 - 0.5 <= cx <= rect_disp.x1 + 0.5 and rect_disp.y0 - 0.5 <= cy <= rect_disp.y1 + 0.5:
-            orig_in_rect.append((idx_c, cb))
-    orig_in_rect.sort(key=lambda it: it[1].bbox_disp.x0)
-
+    # 2. Analyse original real ink inside the snapped target word BEFORE erasing.
     orig_segs: list[tuple[_CharBox, _SegmentedGlyph | None]] = []
     target_anchors: list[float] = []
     target_hangul_bots: list[float] = []
+    target_full_hangul_bots: list[float] = []
     target_latin_cap_hs_px: list[float] = []
+    target_x_hs_px: list[float] = []
     target_cjk_hs_px: list[float] = []
+    target_full_cjk_hs_px: list[float] = []
     target_inks: list[np.ndarray] = []
     digit_advs_px: list[float] = []
     gaps_px: list[float] = []
 
+    use_located_slots = (
+        located is not None
+        and len(orig_in_rect) > 0
+        and len(located.syllables) == len(orig_in_rect)
+    )
     prev_seg: _SegmentedGlyph | None = None
-    for idx_c, cb in orig_in_rect:
-        seg, uimg = _get_seg(idx_c)
+    for pos_o, (idx_c, cb) in enumerate(orig_in_rect):
+        if use_located_slots and located is not None:
+            seg = _segment_optical_syllable(
+                target_uimg,
+                located.syllables[pos_o],
+                located.win_sx0,
+                located.win_sy0,
+                located.win_labels,
+                located.win_crop,
+                located.win_darkness,
+                located.win_bg_surface,
+                located.win_paper,
+            )
+            uimg: _UprightImage | None = target_uimg
+        elif ink_snapped and located is not None and located.syllables:
+            # Never fall back to drifted hidden char boxes when real ink was localized.
+            seg, uimg, _ = _get_whole_seg(idx_c)
+        else:
+            seg, uimg = _get_seg(idx_c, use_target_bg=True)
         orig_segs.append((cb, seg))
         if seg is not None and uimg is target_uimg:
             if _is_baseline_anchor(cb.char):
                 target_anchors.append(float(seg.core_y1))
             elif _is_cjk(cb.char):
                 target_hangul_bots.append(float(seg.core_y1))
+                if _is_full_height_cjk(cb.char):
+                    target_full_hangul_bots.append(float(seg.core_y1))
             if _is_latin_cap(cb.char):
                 target_latin_cap_hs_px.append(float(seg.core_h))
+            elif cb.char in _X_HEIGHT_LATIN:
+                target_x_hs_px.append(float(seg.core_h))
             elif _is_cjk(cb.char):
                 target_cjk_hs_px.append(float(seg.core_h))
+                if _is_full_height_cjk(cb.char):
+                    target_full_cjk_hs_px.append(float(seg.core_h))
             target_inks.append(seg.ink_color)
             if prev_seg is not None:
                 gap = float(seg.core_x0 - prev_seg.core_x1)
@@ -2394,26 +5512,133 @@ def _edit_printed_doc(
             if seg is None or adv_px >= seg.core_w * 0.85:
                 digit_advs_px.append(adv_px)
 
-    reg_base, reg_cap, reg_ink, dst_paper = _segment_region_components(target_uimg, ux0, uy0, ux1, uy1)
+    # Image-only (or unaligned-count drifted) real-ink syllable metrics directly from located syllables.
     has_cjk_new = any(_is_cjk(c) for c in new_text)
+    if located is not None and located.syllables and (not orig_in_rect or (ink_snapped and not use_located_slots)):
+        prev_loc_s: _SegmentedGlyph | None = None
+        for syl in located.syllables:
+            s_loc = _segment_optical_syllable(
+                target_uimg,
+                syl,
+                located.win_sx0,
+                located.win_sy0,
+                located.win_labels,
+                located.win_crop,
+                located.win_darkness,
+                located.win_bg_surface,
+                located.win_paper,
+            )
+            if s_loc is None:
+                prev_loc_s = None
+                continue
+            target_inks.append(s_loc.ink_color)
+            if has_cjk_new:
+                if s_loc.core_h >= 0.75 * located.line_ink_h:
+                    target_cjk_hs_px.append(float(s_loc.core_h))
+                    target_hangul_bots.append(float(s_loc.core_y1))
+                if s_loc.core_h >= 0.88 * located.line_ink_h:
+                    target_full_cjk_hs_px.append(float(s_loc.core_h))
+                    target_full_hangul_bots.append(float(s_loc.core_y1))
+            else:
+                if s_loc.core_h >= 0.72 * located.line_ink_h:
+                    target_latin_cap_hs_px.append(float(s_loc.core_h))
+                    target_anchors.append(float(s_loc.core_y1))
+            if prev_loc_s is not None:
+                gap = float(s_loc.core_x0 - prev_loc_s.core_x1)
+                if 0.0 <= gap <= 0.6 * max(s_loc.core_h, prev_loc_s.core_h, 6.0):
+                    gaps_px.append(gap)
+            prev_loc_s = s_loc
+
+    # Also consult up to 8 nearest same-line neighbor chars (segmented as whole real-ink syllables)
+    # to stabilize size, stroke width, and font class when the target word is short or stacked-jamo.
+    nb_cjk_hs_px: list[float] = []
+    nb_full_cjk_hs_px: list[float] = []
+    nb_full_hangul_bots: list[float] = []
+    nb_lat_cap_hs_px: list[float] = []
+    nb_x_hs_px: list[float] = []
+    nb_stroke_ws: list[float] = []
+    target_line_id: int | None = orig_in_rect[0][1].line_id if orig_in_rect else None
+    if orig_in_rect:
+        orig_ids = {idx_c for idx_c, _ in orig_in_rect}
+        ref_line_id = orig_in_rect[0][1].line_id
+        ref_box_h = float(np.median([cb.bbox_disp.height for _, cb in orig_in_rect]))
+        t_cx = 0.5 * (rect_disp.x0 + rect_disp.x1)
+        nb_pool = [
+            (abs(0.5 * (cb.bbox_disp.x0 + cb.bbox_disp.x1) - t_cx), idx_c, cb)
+            for idx_c, cb in line_chars_map.get(ref_line_id, [])
+            if idx_c not in orig_ids
+            and 0.72 * ref_box_h <= cb.bbox_disp.height <= 1.32 * ref_box_h
+        ]
+        nb_pool.sort(key=lambda item: item[0])
+        for _, idx_c, cb in nb_pool[:8]:
+            seg, uimg, _ = _get_whole_seg(idx_c)
+            if seg is None or uimg is not target_uimg:
+                continue
+            if _is_cjk(cb.char):
+                nb_cjk_hs_px.append(float(seg.core_h))
+                if _is_full_height_cjk(cb.char):
+                    nb_full_cjk_hs_px.append(float(seg.core_h))
+                    nb_full_hangul_bots.append(float(seg.core_y1))
+            elif _is_latin_cap(cb.char):
+                nb_lat_cap_hs_px.append(float(seg.core_h))
+            elif cb.char in _X_HEIGHT_LATIN:
+                nb_x_hs_px.append(float(seg.core_h))
+            sw_nb = _measure_stroke_width(seg.alpha)
+            if sw_nb >= 0.6:
+                nb_stroke_ws.append(sw_nb)
+
+    reg_base, reg_cap, reg_ink, dst_paper = _segment_region_components(
+        target_uimg, ux0, uy0, ux1, uy1, bg_crop=pre_erased_patch,
+    )
+    target_x_h_px: float | None = (
+        float(np.median(target_x_hs_px))
+        if target_x_hs_px
+        else (float(np.median(nb_x_hs_px)) if nb_x_hs_px else None)
+    )
 
     if target_latin_cap_hs_px:
         med_lat = float(np.median(target_latin_cap_hs_px))
+        nb_agrees = bool(nb_lat_cap_hs_px) and abs(med_lat - float(np.median(nb_lat_cap_hs_px))) <= 0.18 * med_lat
         # Guard against OCR char boxes polluted by stamp/frame borders above/below the glyphs.
-        if reg_cap is not None and med_lat > 1.35 * reg_cap:
+        if reg_cap is not None and med_lat > 1.35 * reg_cap and not nb_agrees:
             med_lat = reg_cap
         target_cap_h_px = med_lat
+        cjk_ref_pool = target_full_cjk_hs_px or nb_full_cjk_hs_px or target_cjk_hs_px or nb_cjk_hs_px
         target_cjk_h_px = (
-            float(np.median(target_cjk_hs_px))
-            if target_cjk_hs_px
+            float(np.median(cjk_ref_pool))
+            if cjk_ref_pool
             else target_cap_h_px / _CJK_TO_CAP
         )
     elif target_cjk_hs_px:
-        med_cjk = float(np.median(target_cjk_hs_px))
-        if reg_cap is not None and med_cjk > 1.35 * reg_cap:
+        # Prefer full-height Hangul/CJK syllables so short open syllables ('보', '구') do not shrink em size.
+        if target_full_cjk_hs_px:
+            med_cjk = float(np.median(target_full_cjk_hs_px))
+        elif nb_full_cjk_hs_px:
+            med_cjk = float(np.median(nb_full_cjk_hs_px))
+        else:
+            med_cjk = float(max(target_cjk_hs_px))
+        nb_ref_pool = nb_full_cjk_hs_px or nb_cjk_hs_px
+        nb_agrees = bool(nb_ref_pool) and abs(med_cjk - float(np.median(nb_ref_pool))) <= 0.18 * med_cjk
+        if reg_cap is not None and med_cjk > 1.35 * reg_cap and not nb_agrees:
             med_cjk = reg_cap
         target_cjk_h_px = med_cjk
-        target_cap_h_px = target_cjk_h_px * _CJK_TO_CAP
+        target_cap_h_px = (
+            float(np.median(nb_lat_cap_hs_px))
+            if nb_lat_cap_hs_px
+            else target_cjk_h_px * _CJK_TO_CAP
+        )
+    elif target_x_hs_px and nb_lat_cap_hs_px:
+        target_cap_h_px = float(np.median(nb_lat_cap_hs_px))
+        cjk_ref_pool = nb_full_cjk_hs_px or nb_cjk_hs_px
+        target_cjk_h_px = (
+            float(np.median(cjk_ref_pool))
+            if cjk_ref_pool
+            else target_cap_h_px / _CJK_TO_CAP
+        )
+    elif target_x_hs_px:
+        # Lowercase-only Latin word with no cap-height neighbours: convert x-height -> cap-height.
+        target_cap_h_px = float(np.median(target_x_hs_px)) / 0.72
+        target_cjk_h_px = target_cap_h_px / _CJK_TO_CAP
     elif reg_cap is not None:
         if has_cjk_new:
             target_cjk_h_px = reg_cap
@@ -2428,14 +5653,21 @@ def _edit_printed_doc(
         target_cap_h_px = max(6.0, 0.68 * (uy1 - uy0))
         target_cjk_h_px = target_cap_h_px / _CJK_TO_CAP
 
+    measured_hangul_bot_px: float | None = None
+    hangul_bot_pool = target_full_hangul_bots or nb_full_hangul_bots or target_hangul_bots
     if target_anchors:
         target_baseline_px = float(np.median(target_anchors))
-    elif target_hangul_bots:
-        target_baseline_px = float(np.median(target_hangul_bots)) - _HANGUL_BELOW_BASELINE * target_cjk_h_px
+        if hangul_bot_pool:
+            measured_hangul_bot_px = float(np.median(hangul_bot_pool))
+    elif hangul_bot_pool:
+        measured_hangul_bot_px = float(np.median(hangul_bot_pool))
+        target_baseline_px = measured_hangul_bot_px - _HANGUL_BELOW_BASELINE * target_cjk_h_px
     elif reg_base is not None:
-        target_baseline_px = (
-            reg_base - _HANGUL_BELOW_BASELINE * target_cjk_h_px if has_cjk_new else reg_base
-        )
+        if has_cjk_new:
+            measured_hangul_bot_px = reg_base
+            target_baseline_px = reg_base - _HANGUL_BELOW_BASELINE * target_cjk_h_px
+        else:
+            target_baseline_px = reg_base
     elif orig_in_rect and orig_in_rect[0][1].has_baseline:
         target_baseline_px = float((orig_in_rect[0][1].origin_disp * target_uimg.m_d2u).y)
     else:
@@ -2446,7 +5678,43 @@ def _edit_printed_doc(
     n_ch = target_uimg.work.shape[2]
     cmyk = n_ch == 4
 
-    if target_inks:
+    # Measure stroke width, edge sharpness, font class, and core ink directly from target strokes.
+    target_stroke_w_px: float | None = None
+    target_blur_sigma: float = 0.0 if target_uimg.bilevel else (
+        0.45 * math.sqrt(target_uimg.sx * target_uimg.sy) / (300.0 / 72.0)
+    )
+    roi_core_ink: np.ndarray | None = None
+    if roi_ink_mask is not None and roi_diff is not None and before_roi_pre is not None and int(roi_ink_mask.sum()) >= 8:
+        sw_roi = _measure_stroke_width(roi_diff * roi_ink_mask, peak=roi_peak)
+        if sw_roi >= 0.6:
+            # Stabilize stacked-jamo target words (e.g. '유출') with same-line matching-weight neighbors
+            # (strictly within +-22% so bold words next to regular neighbors never dilute weight).
+            matching_nb = [v for v in nb_stroke_ws if abs(v - sw_roi) <= 0.22 * max(sw_roi, 1.0)]
+            target_stroke_w_px = (
+                0.5 * sw_roi + 0.5 * float(np.median(matching_nb))
+                if matching_nb
+                else sw_roi
+            )
+        target_blur_sigma = _measure_edge_blur_sigma(roi_diff, roi_peak, target_uimg.sx, target_uimg.sy)
+        roi_core_ink = _sample_core_ink(
+            before_roi_pre.astype(np.float32), roi_diff, roi_ink_mask, stroke_w_hint=target_stroke_w_px,
+        )
+    elif nb_stroke_ws:
+        target_stroke_w_px = float(np.median(nb_stroke_ws))
+
+    if target_stroke_w_px is None:
+        seg_sws = [
+            _measure_stroke_width(s.alpha)
+            for _, s in orig_segs
+            if s is not None and s.alpha is not None and s.alpha.size >= 16
+        ]
+        seg_sws = [v for v in seg_sws if v >= 0.6]
+        if seg_sws:
+            target_stroke_w_px = float(np.median(seg_sws))
+
+    if roi_core_ink is not None:
+        dst_ink_color = roi_core_ink
+    elif target_inks:
         dst_ink_color = np.median(np.stack(target_inks, axis=0), axis=0).astype(np.float32)
     elif reg_ink is not None:
         dst_ink_color = reg_ink
@@ -2462,7 +5730,30 @@ def _edit_printed_doc(
         if float(np.max(np.abs(dst_ink_color - dst_paper))) < 45.0:
             dst_ink_color = np.full(n_ch, 235.0, np.float32)
 
-    segmentation_failed = (not any(s is not None for _, s in orig_segs)) and (reg_cap is None)
+    target_contrast = float(np.max(np.abs(dst_ink_color - dst_paper)))
+    dark_bg = (
+        not target_uimg.bilevel
+        and ((255.0 - float(np.mean(dst_paper[:3]))) * (1.0 - float(dst_paper[3]) / 255.0) < 120.0
+             if cmyk else float(np.mean(dst_paper)) < 120.0)
+    )
+    ref_h_for_ratio = target_cjk_h_px if has_cjk_new else target_cap_h_px
+    stroke_ratio = (target_stroke_w_px / max(ref_h_for_ratio, 1.0)) if target_stroke_w_px else 0.0
+    if font_class is not None:
+        detected_fclass = font_class
+    elif roi_ink_mask is not None and int(roi_ink_mask.sum()) >= 16:
+        detected_fclass = _detect_font_class(
+            roi_ink_mask, spans, rect, stroke_ratio=stroke_ratio, dark_bg=dark_bg,
+        )
+    else:
+        detected_fclass = _detect_font_class(
+            np.zeros((1, 1), dtype=bool), spans, rect, stroke_ratio=stroke_ratio, dark_bg=dark_bg,
+        )
+
+    segmentation_failed = (
+        (not any(s is not None for _, s in orig_segs))
+        and (reg_cap is None)
+        and (located is None or not located.syllables)
+    )
 
     # Also measure digit advance from nearby same-height digits if the target had none.
     if not digit_advs_px:
@@ -2472,9 +5763,11 @@ def _edit_printed_doc(
     orig_digit_adv_px = float(np.median(digit_advs_px)) if digit_advs_px else None
     orig_gap_px = float(np.median(gaps_px)) if gaps_px else max(2.0, 0.13 * target_cap_h_px)
     est_box_h_pt = float(np.median([cb.bbox_disp.height for _, cb in orig_in_rect])) if orig_in_rect else target_cap_h_pt / 0.72
+    target_med_syl_w_px = located.line_med_syl_w if located is not None else 0.0
 
-    # 3. For each character in new_text, look up the nearest same-character, ±10% height match
-    #    on the current page image, or fall back to rendering with fonts.resolve.
+    # 3. For each character in new_text, look up the nearest whole-syllable same-line/style match
+    #    on the current page image (rejecting partial sources < 70% of line median syllable width),
+    #    or fall back to weight-matched rendering via fonts.resolve.
     same_slots = (
         len(new_text) > 0
         and len(new_text) == len(orig_segs)
@@ -2487,34 +5780,35 @@ def _edit_printed_doc(
     for idx_c, cb in enumerate(page_chars):
         by_char.setdefault(cb.char, []).append(idx_c)
 
-    fallback_chain: fonts.FontChain | None = None
-    fallback_primary_size: float | None = None
-    fallback_pil_cache: dict[tuple[str, float], ImageFont.FreeTypeFont] = {}
+    fallback_style: _FallbackStyle | None = None
+    fallback_pil_cache: dict[tuple[str, int, float], ImageFont.FreeTypeFont] = {}
     fallback_basename: str | None = None
 
-    def _ensure_fallback_chain() -> tuple[fonts.FontChain, float]:
-        nonlocal fallback_chain, fallback_primary_size
-        if fallback_chain is None:
-            fclass = font_class or "serif"
-            fallback_chain = fonts.resolve("", fclass)
-            primary_pil = _calibrate_pil_font(
-                fallback_chain.primary,
+    def _ensure_fallback_style(probe_sample: str) -> _FallbackStyle:
+        nonlocal fallback_style
+        if fallback_style is None:
+            fallback_style = _build_fallback_style(
+                detected_fclass,
                 target_cap_h_px,
-                target_cjk_h_px=target_cjk_h_px if has_cjk_new else None,
-                sample_text=new_text,
+                target_cjk_h_px,
+                target_x_h_px=target_x_h_px,
+                target_stroke_w_px=target_stroke_w_px,
+                blur_sigma=target_blur_sigma,
+                sample_text=probe_sample or new_text,
+                bilevel=target_uimg.bilevel,
             )
-            fallback_primary_size = float(
-                getattr(primary_pil, "size", max(8, int(round(target_cap_h_px / 0.72))))
+            fallback_pil_cache[(fallback_style.primary_path, fallback_style.primary_index, 1.0)] = (
+                fallback_style.primary_pil
             )
-            fallback_pil_cache[(fallback_chain.primary, 1.0)] = primary_pil
-        return fallback_chain, fallback_primary_size  # type: ignore[return-value]
+        return fallback_style
 
-    def _pil_face_for_run(run: fonts.FontRun, primary_size: float) -> tuple[ImageFont.FreeTypeFont, str]:
-        key = (run.path, run.scale)
+    def _pil_face_for_run(run: fonts.FontRun, style: _FallbackStyle) -> tuple[ImageFont.FreeTypeFont, str]:
+        f_idx = style.primary_index if run.path == style.primary_path else 0
+        key = (run.path, f_idx, run.scale)
         pil_font = fallback_pil_cache.get(key)
         if pil_font is None:
-            scaled = max(6, int(round(primary_size * run.scale)))
-            pil_font = _load_pil_font(run.path, scaled)
+            scaled = max(6, int(round(style.primary_size * run.scale)))
+            pil_font = _load_pil_font(run.path, scaled, index=f_idx)
             fallback_pil_cache[key] = pil_font
         return pil_font, os.path.basename(run.path)
 
@@ -2530,7 +5824,12 @@ def _edit_printed_doc(
             )
             continue
 
-        if same_slots:
+        if same_slots and orig_segs[pos_i][1] is not None:
+            osg = orig_segs[pos_i][1]
+            assert osg is not None
+            sb = target_uimg.upright_to_disp_rect(osg.core_x0, osg.core_y0, osg.core_x1, osg.core_y1)
+            ref_pt = pymupdf.Point((sb.x0 + sb.x1) * 0.5, (sb.y0 + sb.y1) * 0.5)
+        elif same_slots:
             sb = orig_segs[pos_i][0].bbox_disp
             ref_pt = pymupdf.Point((sb.x0 + sb.x1) * 0.5, (sb.y0 + sb.y1) * 0.5)
         elif len(new_text) > 1:
@@ -2540,14 +5839,15 @@ def _edit_printed_doc(
             ref_pt = target_center
 
         cands = by_char.get(ch, [])
-        # Prefer high-confidence OCR boxes over low-confidence ones, then nearest Euclidean distance.
-        def _cand_key(idx_c: int) -> tuple[int, float]:
+        # Prefer high-confidence sources, then same-line / nearest Euclidean distance.
+        def _cand_key(idx_c: int) -> tuple[int, int, float]:
             cb = page_chars[idx_c]
             cx = (cb.bbox_disp.x0 + cb.bbox_disp.x1) * 0.5
             cy = (cb.bbox_disp.y0 + cb.bbox_disp.y1) * 0.5
             dist = math.hypot(cx - ref_pt.x, cy - ref_pt.y)
             low_conf = 1 if cb.confidence < 0.70 else 0
-            return (low_conf, dist)
+            other_line = 0 if (target_line_id is not None and cb.line_id == target_line_id) else 1
+            return (low_conf, other_line if _is_cjk(ch) else 0, dist)
 
         chosen_plan: _GlyphPlan | None = None
         for idx_c in sorted(cands, key=_cand_key):
@@ -2556,26 +5856,80 @@ def _edit_printed_doc(
                 continue
             if not _is_span_trusted(cb.span_id):
                 continue
-            # Loose box-height pre-filter before running connected components.
-            if not (0.45 * est_box_h_pt <= cb.bbox_disp.height <= 2.1 * max(est_box_h_pt, target_cap_h_pt)):
+            # Loose box-height pre-filter for OTHER lines; on the same line, inspect real ink
+            # directly so a corrupted narrow/short hidden char box never blocks a valid whole glyph.
+            if (target_line_id is None or cb.line_id != target_line_id) and not (
+                0.45 * est_box_h_pt <= cb.bbox_disp.height <= 2.1 * max(est_box_h_pt, target_cap_h_pt)
+            ):
                 continue
 
-            seg, src_uimg = _get_seg(idx_c)
+            seg, src_uimg, linfo = _get_whole_seg(idx_c)
             if seg is None or src_uimg is None:
                 continue
 
-            src_base_px, src_span_cap_pt = _span_baseline_and_cap(cb.span_id, src_uimg)
+            rx = target_uimg.sx / src_uimg.sx
+            ry = target_uimg.sy / src_uimg.sy
+
+            # Reject partial/cut CJK syllables (< 70% of line's median syllable width) or merged blobs.
             if _is_cjk(ch):
-                cand_h_pt = seg.core_h / src_uimg.sy
+                src_med_w = linfo.med_syl_w_px if linfo is not None else 0.0
+                if src_med_w > 0.0 and (seg.core_w < 0.70 * src_med_w or seg.core_w > 1.38 * src_med_w):
+                    continue
+                if target_med_syl_w_px > 0.0 and (
+                    seg.core_w * rx < 0.70 * target_med_syl_w_px
+                    or seg.core_w * rx > 1.38 * target_med_syl_w_px
+                ):
+                    continue
+                # Fallback guard when line has only 1 syllable: reject partial width < 62% of height.
+                if src_med_w <= 0.0 and target_med_syl_w_px <= 0.0 and seg.core_w < 0.62 * max(seg.core_h, 1):
+                    continue
+            elif ch.isalnum() and ch not in "ilIjtfr1":
+                if seg.core_w < max(2.5, 0.30 * seg.core_h):
+                    continue
+
+            if linfo is not None and _is_cjk(ch):
+                src_base_px = linfo.baseline_px
+                src_full_cjk_pt = linfo.full_cjk_h_px / src_uimg.sy
+                if _is_full_height_cjk(ch):
+                    cand_h_pt = seg.core_h / src_uimg.sy
+                else:
+                    # Short open Hangul syllables ('보', '구', '소') are ~17% shorter than full em:
+                    # match their source line's full-height CJK size and sanity-check their own height.
+                    cand_h_pt = src_full_cjk_pt
+                    own_h_pt = seg.core_h / src_uimg.sy
+                    if not (0.65 * target_cjk_h_pt <= own_h_pt <= 1.15 * target_cjk_h_pt):
+                        continue
                 ref_h_pt = target_cjk_h_pt
-            elif _is_latin_cap(ch):
-                cand_h_pt = seg.core_h / src_uimg.sy
-                ref_h_pt = target_cap_h_pt
             else:
-                cand_h_pt = src_span_cap_pt
-                ref_h_pt = target_cap_h_pt
+                src_base_px, src_span_cap_pt = _span_baseline_and_cap(cb.span_id, src_uimg)
+                if _is_cjk(ch):
+                    cand_h_pt = (
+                        seg.core_h / src_uimg.sy
+                        if _is_full_height_cjk(ch)
+                        else src_span_cap_pt / _CJK_TO_CAP
+                    )
+                    ref_h_pt = target_cjk_h_pt
+                elif _is_latin_cap(ch):
+                    cand_h_pt = seg.core_h / src_uimg.sy
+                    ref_h_pt = target_cap_h_pt
+                else:
+                    cand_h_pt = src_span_cap_pt
+                    ref_h_pt = target_cap_h_pt
+
             if abs(cand_h_pt - ref_h_pt) / max(ref_h_pt, 1e-6) > HEIGHT_TOLERANCE:
                 continue
+
+            # Ensure cloned glyph stroke weight is compatible (never clone thin body into bold headline).
+            if (
+                target_stroke_w_px is not None
+                and target_stroke_w_px >= 1.8
+                and seg.core_h >= 16
+                and not target_uimg.bilevel
+            ):
+                cand_sw = _measure_stroke_width(seg.alpha) * math.sqrt(rx * ry)
+                sw_tol = 0.30 if (target_line_id is not None and cb.line_id == target_line_id) else 0.20
+                if cand_sw >= 0.6 and abs(cand_sw - target_stroke_w_px) / target_stroke_w_px > sw_tol:
+                    continue
 
             alpha = seg.alpha
             dy_top = float(seg.gy0) - src_base_px
@@ -2583,8 +5937,6 @@ def _edit_printed_doc(
             core_w = seg.core_w
 
             # Rescale ONLY when source and destination image strips have different DPI (>2%).
-            rx = target_uimg.sx / src_uimg.sx
-            ry = target_uimg.sy / src_uimg.sy
             if abs(rx - 1.0) > 0.02 or abs(ry - 1.0) > 0.02:
                 nw = max(1, int(round(alpha.shape[1] * rx)))
                 nh = max(1, int(round(alpha.shape[0] * ry)))
@@ -2611,9 +5963,10 @@ def _edit_printed_doc(
             use_ink = dst_ink_color if dst_ink_color.shape == (n_ch,) else (
                 seg.ink_color if seg.ink_color.shape == (n_ch,) else dst_ink_color
             )
-            unrot_src = rect_from_displayed(page, cb.bbox_disp)
-            cx = (cb.bbox_disp.x0 + cb.bbox_disp.x1) * 0.5
-            cy = (cb.bbox_disp.y0 + cb.bbox_disp.y1) * 0.5
+            src_real_disp = src_uimg.upright_to_disp_rect(seg.core_x0, seg.core_y0, seg.core_x1, seg.core_y1)
+            unrot_src = rect_from_displayed(page, src_real_disp)
+            cx = (src_real_disp.x0 + src_real_disp.x1) * 0.5
+            cy = (src_real_disp.y0 + src_real_disp.y1) * 0.5
             dist_pt = math.hypot(cx - ref_pt.x, cy - ref_pt.y)
             chosen_plan = _GlyphPlan(
                 char=ch, source="cloned", alpha=alpha, core_left=core_left, core_w=core_w,
@@ -2630,14 +5983,20 @@ def _edit_printed_doc(
             plans.append(None)
 
     if pending_fallback:
-        chain, primary_size = _ensure_fallback_chain()
         fallback_text = "".join(ch for _, ch in pending_fallback)
-        runs = chain.runs(fallback_text)
+        style = _ensure_fallback_style(fallback_text)
+        runs = style.chain.runs(fallback_text)
+        cjk_drop_px = (
+            measured_hangul_bot_px - target_baseline_px
+            if measured_hangul_bot_px is not None
+            else _HANGUL_BELOW_BASELINE * target_cjk_h_px
+        )
         cursor = 0
         for run in runs:
-            pil_font, fbase = _pil_face_for_run(run, primary_size)
+            pil_font, fbase = _pil_face_for_run(run, style)
             if fallback_basename is None:
                 fallback_basename = fbase
+            run_sw = style.stroke_width if run.path == style.primary_path else int(round(style.stroke_width * run.scale))
             for ch in run.text:
                 plan_idx, _ = pending_fallback[cursor]
                 cursor += 1
@@ -2647,6 +6006,12 @@ def _edit_printed_doc(
                     sx=target_uimg.sx, sy=target_uimg.sy,
                     ink_color=dst_ink_color,
                     digit_adv_px=orig_digit_adv_px,
+                    stroke_width=run_sw,
+                    morph_delta=style.morph_delta,
+                    blur_sigma=style.blur_sigma,
+                    cjk_bot_offset=style.cjk_bot_offset if run.path == style.primary_path else None,
+                    latin_bot_offset=style.latin_bot_offset if run.path == style.primary_path else None,
+                    cjk_baseline_drop_px=cjk_drop_px,
                 )
 
     plans_resolved: list[_GlyphPlan] = [p for p in plans if p is not None]
@@ -2659,18 +6024,88 @@ def _edit_printed_doc(
 
     orig_ux1 = ux1
     work_ux1 = ux1
-    eff_rect = rect
+    work_uy0 = uy0
+    work_uy1 = uy1
+    eff_rect = base_eff_rect
     expanded_right = False
+    moved_clusters: tuple[_RightCluster, ...] = ()
+    moved_shift_px = 0
+    repl_clip_ux1 = work_ux1
     avail_w = float(work_ux1 - ux0)
     # Measure original ink horizontal span inside [ux0, ux1] for anchoring.
     valid_orig_xs = [(s.core_x0, s.core_x1) for _, s in orig_segs if s is not None]
-    if valid_orig_xs:
+    if located is not None and located.ink_x1 > located.ink_x0:
+        anchor_left = float(max(ux0, located.ink_x0))
+        anchor_right = float(min(ux1, located.ink_x1))
+    elif valid_orig_xs:
         anchor_left = float(max(ux0, min(a for a, _ in valid_orig_xs)))
         anchor_right = float(min(ux1, max(b for _, b in valid_orig_xs)))
+    elif roi_ink_mask is not None and roi_ink_mask.any():
+        ink_cols = np.flatnonzero(roi_ink_mask.any(axis=0))
+        anchor_left = float(ux0 + int(ink_cols[0]))
+        anchor_right = float(ux0 + int(ink_cols[-1]) + 1)
     else:
         pad_edge = min(4.0, 0.05 * avail_w)
         anchor_left = float(ux0) + pad_edge
         anchor_right = float(ux1) - pad_edge
+    # Keep left-aligned replacements anchored to the original word's left ink edge
+    # when room enforcement is active, rather than sliding left into cell padding.
+    anchor_origin_x = float(ux0)
+    if (
+        enforce_room
+        and eff_align == "left"
+        and anchor_left > float(ux0) + 1.0
+        and (anchor_left - float(ux0)) <= 0.25 * max(1.0, float(orig_ux1 - ux0))
+    ):
+        anchor_origin_x = anchor_left
+        avail_w = float(work_ux1) - anchor_origin_x
+
+    def _expand_work_bounds(
+        desired_x1_px: int,
+        desired_y0_px: int,
+        desired_y1_px: int,
+        hard_cap_x: int,
+    ) -> tuple[int, int, int, pymupdf.Rect]:
+        """Grow ``eff_rect`` and compute inward-safe upright pixel bounds within ``hard_cap_x``."""
+        cap_x = min(img_w, max(orig_ux1, hard_cap_x))
+        tx1 = min(cap_x, max(orig_ux1, desired_x1_px))
+        ty0 = max(0, min(uy0, desired_y0_px))
+        ty1 = min(img_h, max(uy1, desired_y1_px))
+        cand_disp = target_uimg.upright_to_disp_rect(ux0, ty0, tx1, ty1)
+        cand_rect = eff_rect | rect_from_displayed(page, cand_disp)
+        _, ry0_c, rx1_c, ry1_c = target_uimg.disp_to_upright(
+            rect_to_displayed(page, overlay.raster_selection(target_p, cand_rect))
+        )
+        if target_uimg.axis_aligned:
+            sx1 = min(cap_x, int(math.floor(rx1_c + 1e-4)))
+            sy0 = max(ty0, int(math.ceil(ry0_c - 1e-4)))
+            sy1 = min(ty1, int(math.floor(ry1_c + 1e-4)))
+            # Compensate for overlay.raster_selection's tiny 1-sample inward guard when room allows.
+            if sx1 < tx1 or sy0 > ty0 or sy1 < ty1:
+                dx_pt = (tx1 - sx1 + 1) / target_uimg.sx if sx1 < tx1 else 0.0
+                dy0_pt = (sy0 - ty0 + 1) / target_uimg.sy if sy0 > ty0 else 0.0
+                dy1_pt = (ty1 - sy1 + 1) / target_uimg.sy if sy1 < ty1 else 0.0
+                max_disp = target_uimg.upright_to_disp_rect(ux0, max(0, ty0 - 2), min(img_w, cap_x + 2), min(img_h, ty1 + 2))
+                grown_disp = pymupdf.Rect(
+                    cand_disp.x0,
+                    max(max_disp.y0, cand_disp.y0 - dy0_pt),
+                    min(max_disp.x1, cand_disp.x1 + dx_pt),
+                    min(max_disp.y1, cand_disp.y1 + dy1_pt),
+                )
+                cand_rect = eff_rect | rect_from_displayed(page, grown_disp)
+                _, ry0_c, rx1_c, ry1_c = target_uimg.disp_to_upright(
+                    rect_to_displayed(page, overlay.raster_selection(target_p, cand_rect))
+                )
+                sx1 = min(cap_x, int(math.floor(rx1_c + 1e-4)))
+                sy0 = max(0, int(math.ceil(ry0_c - 1e-4)))
+                sy1 = min(img_h, int(math.floor(ry1_c + 1e-4)))
+            sy0 = min(uy0, sy0)
+            sy1 = max(uy1, sy1)
+        else:
+            sx1 = min(cap_x, int(math.ceil(rx1_c - 1e-6)))
+            sy0 = ty0
+            sy1 = ty1
+        return max(orig_ux1, sx1), sy0, sy1, cand_rect
 
     # Compute each glyph's core-ink x placement (relative to ux0).
     overflow = False
@@ -2679,60 +6114,208 @@ def _edit_printed_doc(
     used_size_scale = 1.0
     paste_positions: list[tuple[int, int]] = []  # (paste_x0_rel, paste_y0_rel)
 
-    if same_slots and all(s is not None for _, s in orig_segs):
-        # Exact 1-to-1 slot preservation: center each replacement glyph in its original slot.
+    use_same_slots = same_slots and all(s is not None for _, s in orig_segs)
+    if use_same_slots:
+        cand_pos: list[tuple[int, int]] = []
+        prev_r = -10**9
+        collides = False
         for g, (_, orig_s) in zip(plans, orig_segs):
             assert orig_s is not None
             slot_cx = 0.5 * (orig_s.core_x0 + orig_s.core_x1)
             px = int(round(slot_cx - 0.5 * g.core_w - g.core_left)) - ux0
-            py = int(round(target_baseline_px + g.dy_top)) - uy0
-            paste_positions.append((px, py))
-    else:
+            py = int(round(target_baseline_px + g.dy_top)) - work_uy0
+            c_l = px + g.core_left
+            c_r = c_l + g.core_w
+            if c_l < prev_r - 2 or c_l < -2 or c_r > (work_ux1 - ux0) + 2:
+                collides = True
+                break
+            prev_r = c_r
+            cand_pos.append((px, py))
+        if not collides:
+            paste_positions = cand_pos
+        else:
+            use_same_slots = False
+
+    if not use_same_slots:
         # Printed-line fitting order:
-        # 1) free paper to the right (up to cell border / page margin - 18 pt / neighbor ink),
+        # 1) free local-background space to the right (including pushing mid-line same-line
+        #    neighbor ink right into free space, up to panel edge / rule / column / margin),
         # 2) tighter letter spacing,
         # 3) horizontal condense down to 70 %,
-        # 4) size down to 85 % with baseline kept (refuse only if < 60 % width needed).
+        # 4) size down to 85 % with baseline kept (extended/refuse when enforce_room=True).
         advs = [g.advance_px for g in plans]
         if plans and plans[-1].source != "space" and plans[-1].core_w > 0:
             # The last character has no following character, so drop trailing inter-char gap.
             advs[-1] = min(advs[-1], float(plans[-1].core_w) + 1.0)
         total_w = sum(advs)
+
+        def _resize_plans_preserve_peak(scale_x_eff: float, scale_y_eff: float) -> None:
+            # Horizontal condensing shrinks vertical stems; gently compensate bold stems horizontally.
+            h_boost = 0.0
+            if (
+                not target_uimg.bilevel
+                and scale_x_eff < 0.88
+                and target_stroke_w_px is not None
+                and target_stroke_w_px >= 4.0
+            ):
+                h_boost = min(1.0, 0.24 * (1.0 - scale_x_eff) * target_stroke_w_px)
+            for g in plans:
+                if g.alpha is not None and (scale_x_eff < 0.995 or scale_y_eff < 0.995):
+                    prev_peak = float(g.alpha.max())
+                    nw = max(1, int(round(g.alpha.shape[1] * scale_x_eff)))
+                    nh = max(1, int(round(g.alpha.shape[0] * scale_y_eff)))
+                    interp = cv2.INTER_NEAREST if target_uimg.bilevel else cv2.INTER_AREA
+                    resized = cv2.resize(g.alpha, (nw, nh), interpolation=interp)
+                    if target_uimg.bilevel:
+                        resized = (resized >= 0.5).astype(np.float32)
+                    else:
+                        new_peak = float(resized.max())
+                        if prev_peak >= 0.90 and 0.25 < new_peak < prev_peak * 0.95:
+                            resized = np.clip(resized * (prev_peak / new_peak), 0.0, 1.0).astype(np.float32)
+                        if h_boost > 0.05 and resized.shape[1] >= 6:
+                            dil = cv2.dilate(resized, np.ones((1, 3), np.uint8))
+                            resized = np.clip(resized + h_boost * (dil - resized), 0.0, 1.0).astype(np.float32)
+                    g.alpha = resized
+                    g.dy_top *= scale_y_eff
+                    g.core_left = int(round(g.core_left * scale_x_eff))
+                    g.core_w = max(1, int(round(g.core_w * scale_x_eff)))
+
+        # Never expand outside [ux0, orig_ux1] or push neighbors when the run already fits
+        # in-place (100% scale with tighter tracking, or same-word-length tiny <= 7% metric drift).
+        box_w_orig = float(orig_ux1 - ux0)
+        orig_char_count = max(
+            len(orig_in_rect),
+            len(located.syllables) if located is not None and located.syllables else 0,
+        )
+        if orig_char_count == 0 and target_uimg.upright is not None and orig_ux1 > ux0 and uy1 > uy0:
+            crop_u = target_uimg.upright[uy0:uy1, ux0:orig_ux1].astype(np.float32)
+            bg_c = dst_paper.astype(np.float32)
+            if crop_u.ndim == 3 and bg_c.size == crop_u.shape[2]:
+                cdiff = np.linalg.norm(crop_u - bg_c.reshape(1, 1, -1), axis=2)
+                cpeak = float(np.percentile(cdiff, 98))
+                if cpeak > 20.0:
+                    col_on = (cdiff >= 0.35 * cpeak).any(axis=0)
+                    # Count separated glyph column runs inside the original box.
+                    edges = np.flatnonzero(np.diff(np.pad(col_on.astype(np.int8), 1)))
+                    orig_char_count = len(edges) // 2
+        same_or_shorter_word = (
+            orig_char_count > 0
+            and " " not in new_text.strip()
+            and len(new_text.strip()) <= orig_char_count
+        )
+        stay_in_place = False
+        if total_w > avail_w and total_w <= box_w_orig and plans:
+            anchor_origin_x = float(ux0)
+            avail_w = box_w_orig
+            stay_in_place = True
+        elif same_or_shorter_word and total_w > avail_w and plans:
+            inplace_advs = [
+                max(2.0, av * 0.70) if g.source == "space" else float(g.core_w) + 0.5
+                for g, av in zip(plans, advs)
+            ]
+            inplace_tot = sum(inplace_advs)
+            if inplace_tot <= box_w_orig and total_w > inplace_tot:
+                anchor_origin_x = float(ux0)
+                avail_w = box_w_orig
+                t_g = (avail_w - inplace_tot) / (total_w - inplace_tot)
+                advs = [mn + t_g * (av - mn) for mn, av in zip(inplace_advs, advs)]
+                total_w = sum(advs)
+                stay_in_place = True
+            elif box_w_orig / max(inplace_tot, 1.0) >= 0.80:
+                # Same-length word whose fallback glyphs are mildly wider (e.g. bundled Nanum
+                # uppercase vs Helvetica) fits cleanly in-place without disturbing neighbors.
+                anchor_origin_x = float(ux0)
+                avail_w = box_w_orig
+                stay_in_place = True
+
+        pending_push: _RightLineLayout | None = None
+        can_use_free_space = expand_right and (not stay_in_place) and (eff_align != "right" or enforce_room)
+
         if total_w > avail_w and plans:
-            # Stage 1: expand into free paper to the right (only when reflow/expand_right is enabled).
-            if expand_right:
-                free_limit = _free_right_limit_px(target_uimg, page, ux0, uy0, orig_ux1, uy1)
-                if max_right_disp is not None:
-                    cap_x_px, _, _, _ = target_uimg.disp_to_upright(
-                        pymupdf.Rect(max_right_disp, rect_disp.y0, max_right_disp, rect_disp.y1)
-                    )
-                    free_limit = min(free_limit, max(orig_ux1, int(math.floor(cap_x_px))))
-                if free_limit > orig_ux1 + 1:
-                    desired_ux1 = min(free_limit, ux0 + int(math.ceil(total_w)) + 2)
-                    cand_disp = target_uimg.upright_to_disp_rect(ux0, uy0, desired_ux1, uy1)
-                    cand_rect = rect | rect_from_displayed(page, cand_disp)
-                    _, _, cand_rx1_f, _ = target_uimg.disp_to_upright(
-                        rect_to_displayed(page, overlay.raster_selection(target_p, cand_rect))
-                    )
-                    safe_ux1 = (
-                        min(free_limit, int(math.floor(cand_rx1_f + 1e-4)))
-                        if target_uimg.axis_aligned
-                        else min(free_limit, int(math.ceil(cand_rx1_f - 1e-6)))
-                    )
-                    if safe_ux1 > orig_ux1:
-                        work_ux1 = safe_ux1
-                        eff_rect = cand_rect
-                        expanded_right = True
-                        avail_w = float(work_ux1 - ux0)
-                        if eff_align == "right":
-                            anchor_right = float(work_ux1) - min(4.0, 0.05 * avail_w)
+            # Stage 1: use free local-background space to the right FIRST (last-word expansion
+            # or mid-line push of same-line right-hand words into free space).
+            if can_use_free_space:
+                if eff_align == "left" and anchor_left >= float(ux0):
+                    anchor_origin_x = anchor_left
+                    avail_w = max(1.0, float(work_ux1) - anchor_origin_x)
+                right_layout = _scan_line_right_layout(
+                    target_uimg,
+                    page,
+                    ux0,
+                    uy0,
+                    orig_ux1,
+                    uy1,
+                    orig_ink_x1=int(math.ceil(anchor_right)),
+                    target_bg=dst_paper,
+                    target_ink_color=dst_ink_color,
+                    target_contrast=target_contrast,
+                    pre_erased_patch=pre_erased_patch,
+                    max_right_disp=max_right_disp,
+                )
+                min_gain_px = max(3, int(round(0.10 * max(8, uy1 - uy0))))
+                direct_limit = right_layout.direct_free_x
+                # Check if replacement fits in direct free space (no neighbor movement needed).
+                if (not right_layout.clusters) or (
+                    direct_limit > orig_ux1 + 1
+                    and int(math.ceil(anchor_origin_x + total_w)) + 2 <= direct_limit
+                ):
+                    if direct_limit > orig_ux1 + 1:
+                        desired_ux1 = min(direct_limit, int(math.ceil(anchor_origin_x + total_w)) + 2)
+                        sx1, sy0, sy1, cand_rect = _expand_work_bounds(desired_ux1, uy0, uy1, direct_limit)
+                        if sx1 > orig_ux1:
+                            work_ux1 = sx1
+                            work_uy0 = sy0
+                            work_uy1 = sy1
+                            repl_clip_ux1 = work_ux1
+                            eff_rect = cand_rect
+                            expanded_right = True
+                            avail_w = float(work_ux1) - anchor_origin_x
+                            if eff_align == "right":
+                                anchor_right = float(work_ux1) - min(4.0, 0.05 * avail_w)
+                elif (
+                    allow_push
+                    and right_layout.clusters
+                    and eff_align != "right"
+                    and target_uimg.axis_aligned
+                    and target_uimg.upright is not None
+                ):
+                    # Mid-line word: push right-hand same-line clusters into free space before condensing!
+                    first_nb_x0 = right_layout.clusters[0].x0
+                    last_nb_x1 = right_layout.clusters[-1].x1
+                    tail_free_px = max(0, right_layout.hard_limit_x - last_nb_x1)
+                    if tail_free_px > min_gain_px:
+                        max_repl_right = first_nb_x0 + tail_free_px - right_layout.word_gap_px
+                        max_repl_avail = float(max_repl_right) - anchor_origin_x
+                        if max_repl_avail > avail_w + 1.0:
+                            pending_push = right_layout
+                            avail_w = max_repl_avail
+                    elif direct_limit > orig_ux1 + 1:
+                        # Neighbor is blocked, but use any clean gap before it.
+                        desired_ux1 = min(direct_limit, int(math.ceil(anchor_origin_x + total_w)) + 2)
+                        sx1, sy0, sy1, cand_rect = _expand_work_bounds(desired_ux1, uy0, uy1, direct_limit)
+                        if sx1 > orig_ux1:
+                            work_ux1 = sx1
+                            work_uy0 = sy0
+                            work_uy1 = sy1
+                            repl_clip_ux1 = work_ux1
+                            eff_rect = cand_rect
+                            expanded_right = True
+                            avail_w = float(work_ux1) - anchor_origin_x
 
             if total_w > avail_w:
-                # Stage 2: tighten inter-character spacing down to tight core width + 0.5 px.
-                min_advs = [
-                    max(2.0, g.advance_px * 0.65) if g.source == "space" else float(g.core_w) + 0.5
-                    for g in plans
-                ]
+                # Stage 2: tighten inter-character spacing while keeping legible glyph separation.
+                if enforce_room:
+                    min_advs = [
+                        max(2.0, av * 0.65)
+                        if g.source == "space"
+                        else min(av, float(g.core_w) + max(0.5, 0.70 * max(0.0, av - float(g.core_w))))
+                        for g, av in zip(plans, advs)
+                    ]
+                else:
+                    min_advs = [
+                        max(2.0, av * 0.65) if g.source == "space" else float(g.core_w) + 0.5
+                        for g, av in zip(plans, advs)
+                    ]
                 min_tot = sum(min_advs)
                 if min_tot <= avail_w and total_w > min_tot:
                     t = (avail_w - min_tot) / (total_w - min_tot)
@@ -2782,21 +6365,15 @@ def _edit_printed_doc(
                             )
                         eff_scale_x = used_scale_x * used_size_scale
                         advs = [mn * eff_scale_x for mn in min_advs]
-                        for g in plans:
-                            if g.alpha is not None and (eff_scale_x < 0.995 or used_size_scale < 0.995):
-                                nw = max(1, int(round(g.alpha.shape[1] * eff_scale_x)))
-                                nh = max(1, int(round(g.alpha.shape[0] * used_size_scale)))
-                                interp = cv2.INTER_NEAREST if target_uimg.bilevel else cv2.INTER_AREA
-                                g.alpha = cv2.resize(g.alpha, (nw, nh), interpolation=interp)
-                                if target_uimg.bilevel:
-                                    g.alpha = (g.alpha >= 0.5).astype(np.float32)
-                                g.dy_top *= used_size_scale
-                                g.core_left = int(round(g.core_left * eff_scale_x))
-                                g.core_w = max(1, int(round(g.core_w * eff_scale_x)))
+                        _resize_plans_preserve_peak(eff_scale_x, used_size_scale)
                         total_w = sum(advs)
                     else:
-                        overflow = True
-                        extra_width_pt = round((min_tot - avail_w) / target_uimg.sx, 2)
+                        if stay_in_place and raw_ratio >= 0.96:
+                            overflow = False
+                            extra_width_pt = 0.0
+                        else:
+                            overflow = True
+                            extra_width_pt = round((min_tot - avail_w) / target_uimg.sx, 2)
                         if min_scale_x is not None and raw_ratio < min_scale_x - 1e-6:
                             return {
                                 "page": page_number,
@@ -2811,17 +6388,19 @@ def _edit_printed_doc(
                                     f"even at {int(round(min_scale_x * 100))}% width; use a shorter replacement."
                                 ),
                             }
-                        used_scale_x = max(0.35, raw_ratio)
-                        advs = [mn * used_scale_x for mn in min_advs]
-                        for g in plans:
-                            if g.alpha is not None and used_scale_x < 0.99:
-                                nw = max(1, int(round(g.alpha.shape[1] * used_scale_x)))
-                                interp = cv2.INTER_NEAREST if target_uimg.bilevel else cv2.INTER_AREA
-                                g.alpha = cv2.resize(g.alpha, (nw, g.alpha.shape[0]), interpolation=interp)
-                                if target_uimg.bilevel:
-                                    g.alpha = (g.alpha >= 0.5).astype(np.float32)
-                                g.core_left = int(round(g.core_left * used_scale_x))
-                                g.core_w = max(1, int(round(g.core_w * used_scale_x)))
+                        # Follow the same condense >= 70% -> size >= 85% cascade before deeper condense.
+                        if raw_ratio >= MIN_CONDENSE_X:
+                            used_scale_x = min(1.0, raw_ratio)
+                            used_size_scale = 1.0
+                        elif raw_ratio >= MIN_CONDENSE_X * MIN_SIZE_SCALE:
+                            used_scale_x = MIN_CONDENSE_X
+                            used_size_scale = max(MIN_SIZE_SCALE, min(1.0, raw_ratio / MIN_CONDENSE_X))
+                        else:
+                            used_size_scale = MIN_SIZE_SCALE
+                            used_scale_x = max(0.35, min(MIN_CONDENSE_X, raw_ratio / MIN_SIZE_SCALE))
+                        eff_scale_x = used_scale_x * used_size_scale
+                        advs = [mn * eff_scale_x for mn in min_advs]
+                        _resize_plans_preserve_peak(eff_scale_x, used_size_scale)
                         total_w = sum(advs)
 
         if eff_align == "right":
@@ -2829,72 +6408,185 @@ def _edit_printed_doc(
         elif eff_align == "center":
             x_cur = ux0 + 0.5 * (avail_w - total_w)
         else:
-            x_cur = anchor_left
-        # Keep the entire laid-out run strictly within [ux0, work_ux1] whenever it fits.
-        if total_w <= avail_w:
+            x_cur = anchor_origin_x if (pending_push is not None or expanded_right or stay_in_place) else anchor_left
+
+        # Commit mid-line cluster push using the exact final laid-out replacement width.
+        if pending_push is not None:
+            first_nb_x0 = pending_push.clusters[0].x0
+            last_nb_x1 = pending_push.clusters[-1].x1
+            tail_free_px = max(0, pending_push.hard_limit_x - last_nb_x1)
+            needed_shift = int(math.ceil(x_cur + total_w + pending_push.word_gap_px - first_nb_x0))
+            if needed_shift > 0:
+                clamped_shift = min(tail_free_px, needed_shift)
+                des_y0 = min(uy0, pending_push.band_y0, *(c.y0 - 2 for c in pending_push.clusters))
+                des_y1 = max(uy1, pending_push.band_y1, *(c.y1 + 2 for c in pending_push.clusters))
+                des_x1 = min(pending_push.hard_limit_x, max(orig_ux1, last_nb_x1 + clamped_shift + 2))
+                sx1, sy0, sy1, cand_rect = _expand_work_bounds(des_x1, des_y0, des_y1, pending_push.hard_limit_x)
+                # Ensure the rightmost shifted cluster fits strictly inside sx1.
+                clamped_shift = min(clamped_shift, max(0, sx1 - last_nb_x1 - 1))
+                if clamped_shift > 0:
+                    moved_clusters = pending_push.clusters
+                    moved_shift_px = clamped_shift
+                    work_ux1 = sx1
+                    work_uy0 = sy0
+                    work_uy1 = sy1
+                    eff_rect = cand_rect
+                    expanded_right = True
+                    repl_clip_ux1 = min(
+                        work_ux1,
+                        max(orig_ux1, first_nb_x0 + moved_shift_px - max(2, pending_push.word_gap_px // 2)),
+                    )
+            else:
+                # Replacement ended up fitting before first_nb_x0; expand into gap only if needed.
+                gap_limit = pending_push.direct_free_x
+                if x_cur + total_w > work_ux1 and gap_limit > orig_ux1 + 1:
+                    des_x1 = min(gap_limit, int(math.ceil(x_cur + total_w)) + 2)
+                    sx1, sy0, sy1, cand_rect = _expand_work_bounds(des_x1, uy0, uy1, gap_limit)
+                    if sx1 > orig_ux1:
+                        work_ux1 = sx1
+                        work_uy0 = sy0
+                        work_uy1 = sy1
+                        repl_clip_ux1 = work_ux1
+                        eff_rect = cand_rect
+                        expanded_right = True
+
+        # Keep the entire laid-out run strictly within [ux0, repl_clip_ux1] whenever it fits.
+        eff_right_box = repl_clip_ux1 if moved_shift_px > 0 else work_ux1
+        if total_w <= float(eff_right_box - ux0):
             if x_cur < ux0:
                 x_cur = float(ux0)
-            if x_cur + total_w > work_ux1:
-                x_cur = float(work_ux1) - total_w
+            if x_cur + total_w > eff_right_box:
+                x_cur = float(eff_right_box) - total_w
 
         for g, adv in zip(plans, advs):
             slot_cx = x_cur + 0.5 * adv
             px = int(round(slot_cx - 0.5 * g.core_w - g.core_left)) - ux0
-            py = int(round(target_baseline_px + g.dy_top)) - uy0
+            py = int(round(target_baseline_px + g.dy_top)) - work_uy0
             paste_positions.append((px, py))
             x_cur += adv
 
+    # When horizontally expanded, allow small vertical gutter growth (<= 6 px) ONLY when a
+    # replacement glyph's actual bitmap height exceeds (work_uy1 - work_uy0) (e.g. a descender
+    # or full syllable added to a shorter word) so we never vertically squish individual glyphs.
+    if expanded_right and target_uimg.axis_aligned and target_uimg.upright is not None:
+        cur_h = max(1, work_uy1 - work_uy0)
+        max_gh = max((g.alpha.shape[0] for g in plans if g.alpha is not None), default=0)
+        if max_gh > cur_h:
+            need_top_abs = work_uy0
+            need_bot_abs = work_uy1
+            for glyph, (_, py) in zip(plans, paste_positions):
+                if glyph.alpha is None:
+                    continue
+                gh = glyph.alpha.shape[0]
+                if gh > cur_h:
+                    need_top_abs = min(need_top_abs, work_uy0 + py)
+                    need_bot_abs = max(need_bot_abs, work_uy0 + py + gh)
+            pad_up = min(6, max(0, work_uy0 - need_top_abs))
+            pad_dn = min(6, max(0, need_bot_abs - work_uy1))
+            if pad_up > 0 or pad_dn > 0:
+                new_y0_cand = max(0, work_uy0 - pad_up)
+                new_y1_cand = min(img_h, work_uy1 + pad_dn)
+                _, sy0_g, sy1_g, cand_rect_g = _expand_work_bounds(work_ux1, new_y0_cand, new_y1_cand, work_ux1)
+                if sy0_g < work_uy0 or sy1_g > work_uy1:
+                    dy_shift = work_uy0 - sy0_g
+                    work_uy0 = sy0_g
+                    work_uy1 = sy1_g
+                    eff_rect = cand_rect_g
+                    if dy_shift != 0:
+                        paste_positions = [(px, py + dy_shift) for px, py in paste_positions]
+
     # A misregistered OCR baseline or source slot can put an otherwise fitting
     # digit across the edge. Fit the actual bitmap, including its antialiasing.
+    box_w_repl = max(1, (repl_clip_ux1 if moved_shift_px > 0 else work_ux1) - ux0)
+    box_h_work = max(1, work_uy1 - work_uy0)
     for i, (glyph, (px, py)) in enumerate(zip(plans, paste_positions)):
         if glyph.alpha is None:
             continue
         h, w = glyph.alpha.shape
-        factor = min(1.0, (uy1 - uy0) / h, (work_ux1 - ux0) / w)
+        factor = min(1.0, box_h_work / h, box_w_repl / w)
         if factor < 1:
             w, h = max(1, round(w * factor)), max(1, round(h * factor))
+            prev_pk = float(glyph.alpha.max())
             glyph.alpha = cv2.resize(glyph.alpha, (w, h), interpolation=cv2.INTER_AREA)
-        paste_positions[i] = (int(np.clip(px, 0, work_ux1 - ux0 - w)), int(np.clip(py, 0, uy1 - uy0 - h)))
+            if not target_uimg.bilevel:
+                new_pk = float(glyph.alpha.max())
+                if prev_pk >= 0.90 and 0.25 < new_pk < prev_pk * 0.95:
+                    glyph.alpha = np.clip(glyph.alpha * (prev_pk / new_pk), 0.0, 1.0).astype(np.float32)
+        paste_positions[i] = (int(np.clip(px, 0, box_w_repl - w)), int(np.clip(py, 0, box_h_work - h)))
 
-    # 5. Erase ONLY the original selected printed region [ux0, orig_ux1], then composite glyphs.
-    seed = zlib.crc32(f"{page_number}|{rect.x0:.2f},{rect.y0:.2f},{rect.x1:.2f},{rect.y1:.2f}".encode())
+    # 5. Erase ONLY the original selected printed region (plus old positions of shifted clusters),
+    #    then composite replacement glyphs and exact re-composited shifted clusters.
     dirty_images: dict[int, tuple[np.ndarray, bool]] = {}
 
     if target_uimg.axis_aligned and target_uimg.upright is not None:
-        # Erase in upright coordinates so horizontal/vertical rule protection aligns with reading axes.
-        before_roi = target_uimg.upright[uy0:uy1, ux0:orig_ux1].copy()
-        erased_full = erase.erase_region(
-            np.ascontiguousarray(target_uimg.upright),
-            (ux0, uy0, orig_ux1, uy1),
-            protect_lines=True,
-            seed=seed,
+        fringe_pad = 2 if not target_uimg.bilevel else 0
+        if moved_clusters and moved_shift_px > 0:
+            erase_end_x = min(work_ux1, max(orig_ux1, moved_clusters[-1].x1 + fringe_pad))
+        else:
+            erase_end_x = orig_ux1
+
+        reuse_pre = (
+            pre_erased_patch is not None
+            and erase_end_x == orig_ux1
+            and work_uy0 == uy0
+            and work_uy1 == uy1
         )
+        before_roi = (
+            before_roi_pre
+            if (reuse_pre and before_roi_pre is not None)
+            else target_uimg.upright[work_uy0:work_uy1, ux0:erase_end_x].copy()
+        )
+        erased_patch = (
+            pre_erased_patch
+            if reuse_pre
+            else erase.erase_patch(
+                np.ascontiguousarray(target_uimg.upright),
+                (ux0, work_uy0, erase_end_x, work_uy1),
+                protect_lines=True,
+                seed=seed,
+            )
+        )
+        assert erased_patch is not None
         # Single-unit fallback: when glyph segmentation failed on merged/ornate ink and
         # protect_lines left the word untouched, erase the whole word box unless a continuous
         # table rule extends beyond the selection edges.
-        if segmentation_failed and not target_uimg.bilevel:
+        if segmentation_failed and not target_uimg.bilevel and not (moved_clusters and moved_shift_px > 0):
             ink_before, _, _ = _binarize_upright_crop(before_roi, False)
             if int(ink_before.sum()) >= 8:
-                er_sub = erased_full[uy0:uy1, ux0:orig_ux1]
-                changed_ink = (np.abs(er_sub.astype(np.int16) - before_roi.astype(np.int16)).max(axis=2) > 12) & ink_before
+                changed_ink = (np.abs(erased_patch.astype(np.int16) - before_roi.astype(np.int16)).max(axis=2) > 12) & ink_before
                 if float(changed_ink.sum()) < 0.15 * float(ink_before.sum()):
                     pad_ext = 6
                     has_outer_rule = False
-                    if ux0 >= pad_ext and orig_ux1 + pad_ext <= img_w:
-                        l_ext, _, _ = _binarize_upright_crop(target_uimg.upright[uy0:uy1, ux0 - pad_ext:ux0], False)
-                        r_ext, _, _ = _binarize_upright_crop(target_uimg.upright[uy0:uy1, orig_ux1:orig_ux1 + pad_ext], False)
+                    if ux0 >= pad_ext and erase_end_x + pad_ext <= img_w:
+                        l_ext, _, _ = _binarize_upright_crop(target_uimg.upright[work_uy0:work_uy1, ux0 - pad_ext:ux0], False)
+                        r_ext, _, _ = _binarize_upright_crop(target_uimg.upright[work_uy0:work_uy1, erase_end_x:erase_end_x + pad_ext], False)
                         if (l_ext.mean(axis=1) > 0.65).any() and (r_ext.mean(axis=1) > 0.65).any():
                             has_outer_rule = True
                     if not has_outer_rule:
-                        erased_full = erase.erase_region(
+                        erased_patch = erase.erase_patch(
                             np.ascontiguousarray(target_uimg.upright),
-                            (ux0, uy0, orig_ux1, uy1),
+                            (ux0, work_uy0, erase_end_x, work_uy1),
                             protect_lines=False,
                             seed=seed,
                         )
-        region_f = target_uimg.upright[uy0:uy1, ux0:work_ux1].astype(np.float32)
-        region_f[:, :orig_ux1 - ux0] = erased_full[uy0:uy1, ux0:orig_ux1].astype(np.float32)
-        cleared_upright = (before_roi[..., 0] < 128) & (erased_full[uy0:uy1, ux0:orig_ux1, 0] >= 128)
+
+        # Extract exact antialiased mattes of moved right-hand clusters against the reconstructed background
+        # BEFORE overwriting the canvas.
+        moved_mattes: list[tuple[np.ndarray, int, int, np.ndarray]] = []
+        if moved_clusters and moved_shift_px > 0:
+            moved_mattes = _extract_moved_cluster_mattes(
+                before_roi,
+                erased_patch,
+                ux0,
+                work_uy0,
+                moved_clusters,
+                bilevel=target_uimg.bilevel,
+                line_h=max(8, uy1 - uy0),
+            )
+
+        region_f = target_uimg.upright[work_uy0:work_uy1, ux0:work_ux1].astype(np.float32)
+        region_f[:, :erase_end_x - ux0] = erased_patch.astype(np.float32)
+        cleared_upright = (before_roi[..., 0] < 128) & (erased_patch[..., 0] >= 128)
 
         for g, (px, py) in zip(plans, paste_positions):
             _composite_glyph(
@@ -2903,14 +6595,26 @@ def _edit_printed_doc(
                 dst_paper=dst_paper, fallback_ink=dst_ink_color,
             )
 
+        for m_alpha, src_mx0, src_my0, m_ink in moved_mattes:
+            _composite_moved_cluster(
+                region_f,
+                m_alpha,
+                src_mx0 + moved_shift_px - ux0,
+                src_my0 - work_uy0,
+                m_ink,
+                bilevel=target_uimg.bilevel,
+                cmyk=cmyk,
+                dst_paper=dst_paper,
+            )
+
         out_roi = np.rint(region_f).clip(0, 255).astype(np.uint8)
-        target_uimg.upright[uy0:uy1, ux0:work_ux1] = out_roi
+        target_uimg.upright[work_uy0:work_uy1, ux0:work_ux1] = out_roi
         target_uimg.sync_work_to_raw()
         target_uimg.dirty = True
         dirty_images[target_p.xref] = (target_uimg.raw, target_uimg.is_mask)
 
         if mask_kind is not None and bgs:
-            pr = overlay.inward_pixels(target_p, rect)
+            pr = overlay.inward_pixels(target_p, eff_rect if (moved_clusters and moved_shift_px > 0) else rect)
             # Map upright cleared mask back to raw pixel orientation for MRC background cleanup.
             raw_cleared_full = np.zeros(target_uimg.work.shape[:2], dtype=bool)
             # Mirror view transform on boolean array.
@@ -2927,9 +6631,9 @@ def _edit_printed_doc(
                     v_clr = v_clr[::-1, :]
                 if m.b < 0:
                     v_clr = v_clr[:, ::-1]
-            v_clr[uy0:uy1, ux0:orig_ux1] = cleared_upright
+            v_clr[work_uy0:work_uy1, ux0:erase_end_x] = cleared_upright
             _erase_mrc_backgrounds(
-                doc, page, target_p, rect, pr,
+                doc, page, target_p, eff_rect if (moved_clusters and moved_shift_px > 0) else rect, pr,
                 raw_cleared_full[pr.y0:pr.y1, pr.x0:pr.x1],
                 bgs, seed, dirty_images,
             )
@@ -2946,7 +6650,7 @@ def _edit_printed_doc(
             target_uimg.work[...] = erased_raw
 
         # Render upright glyph alpha + ink canvas and warp onto raw patch.
-        erased_upright = target_uimg.crop_upright(ux0, uy0, work_ux1, uy1).astype(np.float32)
+        erased_upright = target_uimg.crop_upright(ux0, work_uy0, work_ux1, work_uy1).astype(np.float32)
         for g, (px, py) in zip(plans, paste_positions):
             _composite_glyph(
                 erased_upright, g, px, py,
@@ -2956,7 +6660,7 @@ def _edit_printed_doc(
         pr_eff = overlay.inward_pixels(target_p, eff_rect)
         quad_eff = overlay.inward_mask(target_p, eff_rect, pr_eff)
         m_u2i = ~target_uimg.m_d2u * target_uimg.m_d2i
-        m_p2r = pymupdf.Matrix(1, 0, 0, 1, ux0, uy0) * m_u2i * pymupdf.Matrix(1, 0, 0, 1, -pr_eff.x0, -pr_eff.y0)
+        m_p2r = pymupdf.Matrix(1, 0, 0, 1, ux0, work_uy0) * m_u2i * pymupdf.Matrix(1, 0, 0, 1, -pr_eff.x0, -pr_eff.y0)
         mc = pixel_center_matrix(m_p2r)
         m23 = np.array([[mc.a, mc.c, mc.e], [mc.b, mc.d, mc.f]], dtype=np.float64)
         warped = cv2.warpAffine(
@@ -2987,18 +6691,147 @@ def _edit_printed_doc(
     log["selections"] = [eff_rect]
     encoding_used = _reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log)
 
-    # 7. Sync searchable hidden text layer in stream reading order using standard fonts only.
+    # 7. Sync searchable hidden text layer in stream reading order at exact real ink positions
+    #    (emitting one box per word for multi-word replacements, plus shifted boxes for moved words).
+    placed_boxes = [
+        (ux0 + px, work_uy0 + py, ux0 + px + g.alpha.shape[1], work_uy0 + py + g.alpha.shape[0])
+        for g, (px, py) in zip(plans, paste_positions)
+        if g.alpha is not None and g.alpha.size > 0
+    ]
+    if placed_boxes:
+        pl_disp = target_uimg.upright_to_disp_rect(
+            max(ux0, min(b[0] for b in placed_boxes)),
+            max(work_uy0, min(b[1] for b in placed_boxes)),
+            min(work_ux1, max(b[2] for b in placed_boxes)),
+            min(work_uy1, max(b[3] for b in placed_boxes)),
+        )
+        placed_ink_rect = rect_from_displayed(page, pl_disp)
+        if placed_ink_rect.is_empty or placed_ink_rect.width < 1.0 or placed_ink_rect.height < 1.0:
+            placed_ink_rect = eff_rect
+    else:
+        placed_ink_rect = eff_rect
+
+    # Build per-word exact ink insertions for the replacement run.
     clean_text = new_text.strip()
+    repl_insertions: list[tuple[str, pymupdf.Rect]] = []
+    if clean_text:
+        cur_chars: list[str] = []
+        cur_boxes: list[tuple[int, int, int, int]] = []
+        for g, (px, py) in zip(plans, paste_positions):
+            if g.source == "space":
+                if cur_chars and cur_boxes:
+                    wd = target_uimg.upright_to_disp_rect(
+                        max(ux0, min(b[0] for b in cur_boxes)),
+                        max(work_uy0, min(b[1] for b in cur_boxes)),
+                        min(work_ux1, max(b[2] for b in cur_boxes)),
+                        min(work_uy1, max(b[3] for b in cur_boxes)),
+                    )
+                    wr = rect_from_displayed(page, wd)
+                    if not wr.is_empty and wr.width >= 0.5 and wr.height >= 0.5:
+                        repl_insertions.append(("".join(cur_chars), wr))
+                cur_chars = []
+                cur_boxes = []
+            else:
+                cur_chars.append(g.char)
+                if g.alpha is not None and g.alpha.size > 0:
+                    cur_boxes.append((ux0 + px, work_uy0 + py, ux0 + px + g.alpha.shape[1], work_uy0 + py + g.alpha.shape[0]))
+        if cur_chars and cur_boxes:
+            wd = target_uimg.upright_to_disp_rect(
+                max(ux0, min(b[0] for b in cur_boxes)),
+                max(work_uy0, min(b[1] for b in cur_boxes)),
+                min(work_ux1, max(b[2] for b in cur_boxes)),
+                min(work_uy1, max(b[3] for b in cur_boxes)),
+            )
+            wr = rect_from_displayed(page, wd)
+            if not wr.is_empty and wr.width >= 0.5 and wr.height >= 0.5:
+                repl_insertions.append(("".join(cur_chars), wr))
+
+    insert_rect = placed_ink_rect if (ink_snapped or expanded_right) else eff_rect
+    if not (expanded_right or moved_shift_px > 0):
+        repl_insertions = [(clean_text, insert_rect)] if clean_text else []
+    elif not repl_insertions and clean_text:
+        repl_insertions = [(clean_text, insert_rect)]
+
+    # Match and shift same-line hidden text words that moved with `moved_clusters`.
+    shifted_redact_rects: list[pymupdf.Rect] = []
+    shifted_insertions: list[tuple[str, pymupdf.Rect]] = []
+    if moved_clusters and moved_shift_px > 0 and page_chars:
+        orig_char_ids = {idx_c for idx_c, _ in orig_in_rect}
+        shift_dx_pt = float(moved_shift_px) / target_uimg.sx
+        # Estimate drift between hidden word boxes and real ink so drifted words match accurately.
+        drift_dx_pt = 0.0
+        drift_dy_pt = 0.0
+        if located is not None and orig_in_rect:
+            o_u = orig_in_rect[0][1].bbox_disp
+            for _, cb_o in orig_in_rect[1:]:
+                o_u = o_u | cb_o.bbox_disp
+            ink_u_disp = target_uimg.upright_to_disp_rect(
+                located.ink_x0, located.ink_y0, located.ink_x1, located.ink_y1,
+            )
+            drift_dx_pt = float(ink_u_disp.x0 - o_u.x0)
+            drift_dy_pt = float(ink_u_disp.y0 - o_u.y0)
+
+        mc_disp = target_uimg.upright_to_disp_rect(
+            moved_clusters[0].x0, work_uy0, moved_clusters[-1].x1, work_uy1,
+        )
+        # Group same-line hidden chars by word_id.
+        by_word: dict[tuple[int, int], list[_CharBox]] = {}
+        for idx_c, cb in enumerate(page_chars):
+            if cb.source != "text_layer" or idx_c in orig_char_ids:
+                continue
+            ov_y = min(orig_rect_disp.y1, cb.bbox_disp.y1) - max(orig_rect_disp.y0, cb.bbox_disp.y0)
+            min_h_d = max(1.0, min(orig_rect_disp.height, cb.bbox_disp.height))
+            same_line = (target_line_id is not None and cb.line_id == target_line_id) or (ov_y >= 0.30 * min_h_d)
+            if not same_line:
+                continue
+            by_word.setdefault((cb.line_id, cb.word_id), []).append(cb)
+
+        matched_words: list[tuple[float, str, pymupdf.Rect]] = []
+        for w_chars in by_word.values():
+            w_chars.sort(key=lambda c: c.bbox_disp.x0)
+            w_txt = "".join(c.char for c in w_chars).strip()
+            if not w_txt:
+                continue
+            wb = w_chars[0].bbox_disp
+            for c_w in w_chars[1:]:
+                wb = wb | c_w.bbox_disp
+            est_cx = 0.5 * (wb.x0 + wb.x1) + drift_dx_pt
+            if mc_disp.x0 - 6.0 <= est_cx <= mc_disp.x1 + 6.0 and wb.x0 >= orig_rect_disp.x0 - 2.0:
+                matched_words.append((wb.x0, w_txt, wb))
+        matched_words.sort(key=lambda item: item[0])
+        for _, w_txt, wb in matched_words:
+            wb_unrot = rect_from_displayed(page, wb)
+            ins_w = min(0.4, wb_unrot.width * 0.1, wb_unrot.height * 0.1)
+            shifted_redact_rects.append(wb_unrot + (ins_w, ins_w, -ins_w, -ins_w))
+            new_wb_disp = pymupdf.Rect(
+                wb.x0 + drift_dx_pt + shift_dx_pt,
+                wb.y0 + drift_dy_pt,
+                wb.x1 + drift_dx_pt + shift_dx_pt,
+                wb.y1 + drift_dy_pt,
+            )
+            shifted_insertions.append((w_txt, rect_from_displayed(page, new_wb_disp)))
+
+    all_insertions = repl_insertions + shifted_insertions
+    use_sep_words = (len(all_insertions) > 1) or bool(shifted_insertions)
     if layer_rect is not None:
         # OCR word bounds describe ink. A coarse hidden line can lay out its
         # characters at different positions, so remove its matched run separately.
-        _sync_hidden_text_in_order(page, [pymupdf.Rect(layer_rect)], eff_rect, clean_text)
+        redact_list = [pymupdf.Rect(layer_rect)] + shifted_redact_rects
+        _sync_hidden_text_in_order(page, redact_list, all_insertions, separate_words=use_sep_words)
     elif has_hidden_overlap:
-        inset = min(0.4, rect.width * 0.1, rect.height * 0.1)
-        redact_r = rect + (inset, inset, -inset, -inset)
-        _sync_hidden_text_in_order(page, [redact_r], eff_rect if expanded_right else redact_r, clean_text)
-    elif clean_text:
-        overlay.insert_hidden_text(page, eff_rect, clean_text)
+        if orig_in_rect:
+            hidden_union = rect_from_displayed(page, orig_in_rect[0][1].bbox_disp)
+            for _, cb_h in orig_in_rect[1:]:
+                hidden_union |= rect_from_displayed(page, cb_h.bbox_disp)
+            # Keep redaction bounded to the originally selected hidden chars.
+            h_base = hidden_union if not hidden_union.is_empty else rect
+        else:
+            h_base = rect
+        inset = min(0.4, h_base.width * 0.1, h_base.height * 0.1)
+        redact_r = h_base + (inset, inset, -inset, -inset)
+        _sync_hidden_text_in_order(page, [redact_r] + shifted_redact_rects, all_insertions, separate_words=use_sep_words)
+    elif all_insertions:
+        _sync_hidden_text_in_order(page, [], all_insertions, separate_words=use_sep_words)
 
     # 8. Mandatory provenance log (never records old/new strings; mode is always "edit-printed").
     overlay.write_raster_log(doc, [log])
@@ -3035,7 +6868,12 @@ def _edit_printed_doc(
         "scale_x": round(used_scale_x, 4),
         "size_scale": round(used_size_scale, 4),
     }
-    if expanded_right:
+    if moved_clusters and moved_shift_px > 0:
+        out_report["clusters_shifted"] = len(moved_clusters)
+        out_report["shift_px"] = float(moved_shift_px)
+        out_report["shift_pt"] = round(float(moved_shift_px) / target_uimg.sx, 2)
+        out_report["hidden_words_shifted"] = len(shifted_insertions)
+    if expanded_right or ink_snapped or moved_shift_px > 0:
         out_report["affected_rect"] = [round(float(v), 2) for v in eff_rect]
     return out_report
 
@@ -3043,22 +6881,32 @@ def _edit_printed_doc(
 def _sync_hidden_text_in_order(
     page: pymupdf.Page,
     redact_rects: list[pymupdf.Rect],
-    insert_rect: pymupdf.Rect,
-    text: str,
+    insertions: list[tuple[str, pymupdf.Rect]],
+    *,
+    separate_words: bool = False,
 ) -> None:
     """Replace hidden OCR text at its original stream position in reading order."""
-    insertions = [(text, insert_rect)] if text else []
+    clean_ins = [(tok, r) for tok, r in insertions if tok]
     if redact_rects:
         try:
             from . import reflow as _reflow
 
-            _reflow._replace_hidden_run(page, redact_rects, insertions)
+            _reflow._replace_hidden_run(page, redact_rects, clean_ins, separate_words=separate_words)
             return
-        except (ValueError, RuntimeError, KeyError):
+        except (ValueError, RuntimeError, KeyError, ZeroDivisionError):
             pass
         overlay.redact_text_only(page, redact_rects)
-    if text:
-        overlay.insert_hidden_text(page, insert_rect, text)
+    for tok, r in clean_ins:
+        if separate_words and len(clean_ins) > 1:
+            font = pymupdf.Font("helv") if tok.isascii() else fonts.subset_font("korea", tok + " ")
+            disp = r * page.rotation_matrix
+            tok_len = font.text_length(tok)
+            if tok_len > 0:
+                sp = disp.width * font.text_length(" ") / tok_len
+                r_pad = (disp + (-sp, 0, sp, 0)) * page.derotation_matrix
+                overlay.insert_hidden_text(page, r_pad, " " + tok + " ", font=font)
+                continue
+        overlay.insert_hidden_text(page, r, tok)
 
 
 def _clusters_are_only_speckles(page: pymupdf.Page, plan: Any) -> bool:
@@ -3111,8 +6959,6 @@ def edit_printed_document(
     if not 1 <= page <= len(doc):
         raise ValueError("page number outside document")
     pg = doc[page - 1]
-    if reflow and needs_local_scan_edit(pg, r):
-        reflow, enforce_room = False, True
     before = pg.get_displaylist()
     rotation = pg.rotation
     display = rect_to_displayed(pg, r)
@@ -3132,74 +6978,29 @@ def edit_printed_document(
                 down = vector.y > 0
                 break
         pg.set_rotation((rotation + (270 if down else 90)) % 360)
-    used_reflow = False
     try:
         if vertical:
             # Vertical columns do not reflow horizontally: keep pixel changes strictly inside `r`,
-            # applying tighter spacing -> 70% condense -> 85% size (60% floor) when reflow=True.
+            # applying tighter spacing -> 70% condense -> 85% size (extended floor) when reflow/enforce_room=True.
+            eff_enforce_v = bool(reflow) if enforce_room is None else bool(enforce_room)
             report = _edit_printed_doc(
                 doc, page, r, new_text, align=align, use_ocr=ocr,
                 font_class=font_class, layer_rect=layer_rect,
-                enforce_room=reflow,
+                expand_right=False,
+                allow_push=False,
+                enforce_room=eff_enforce_v,
+                snap_to_ink=False,
             )
-        elif reflow:
-            from . import reflow as _reflow
-            plan = _reflow.plan_scan_line_shift(
-                pg, r, new_text, doc=doc, layer_rect=layer_rect,
-                font_class=font_class, use_ocr=ocr,
-            )
-            # Guard against reflow._measure_scan_target_ink mistaking a full-height
-            # narrow leading glyph (e.g. 'S' in a tight OCR box) for a vertical rule
-            # when ch_h >= rh - 1, which shifts ink_x0 right and inflates shift_px / affected_rect.
-            if (
-                plan.ok
-                and (plan.ink_x0_px - plan.edit_box_px[0]) > max(6.0, 0.45 * plan.cap_h_px)
-            ):
-                r_pad = (r + (0.0, -0.30, 0.0, 0.30)) & page_box(pg)
-                if not r_pad.is_empty:
-                    plan_pad = _reflow.plan_scan_line_shift(
-                        pg, r_pad, new_text, doc=doc, layer_rect=layer_rect,
-                        font_class=font_class, use_ocr=ocr,
-                    )
-                    if (
-                        plan_pad.ok
-                        and plan_pad.ink_x0_px < plan.ink_x0_px - 3.0
-                        and (
-                            plan_pad.shift_px < plan.shift_px - 2.0
-                            or plan_pad.affected_rect_unrot[2] < plan.affected_rect_unrot[2] - 0.5
-                        )
-                    ):
-                        plan = plan_pad
-            speckle_only = bool(plan.clusters) and _clusters_are_only_speckles(pg, plan)
-            edit_w_px = max(1.0, float(plan.edit_box_px[2] - plan.edit_box_px[0]))
-            minor_growth = plan.shift_px <= max(4.0, 0.22 * edit_w_px)
-            if plan.ok and plan.shift_px > 1.0 and not minor_growth and plan.clusters and not speckle_only:
-                # Genuinely growing edit with real neighbor words that fit by shifting right.
-                used_reflow = True
-                report = _reflow.apply_scan_line_shift(doc, plan, font_class=font_class, layer_rect=layer_rect)
-            else:
-                # Same-width/minor-growth edit (never disturb neighbors!), open right margin,
-                # speckle-only margin, or tighter same-line fit:
-                # expand right ONLY when plan.ok permits free paper without real clusters;
-                # otherwise fit strictly inside `r` via the extended spacing/condense/size chain.
-                allow_right = bool(plan.ok and not (plan.clusters and not speckle_only))
-                max_right_disp = (
-                    float((pymupdf.Rect(plan.affected_rect_unrot) * pg.rotation_matrix).x1)
-                    if allow_right else None
-                )
-                report = _edit_printed_doc(
-                    doc, page, r, new_text, align=align, use_ocr=ocr,
-                    font_class=font_class, layer_rect=layer_rect,
-                    expand_right=allow_right,
-                    max_right_disp=max_right_disp,
-                    enforce_room=True,
-                    allow_blank_wrap=True,
-                )
         else:
+            # Horizontal scan lines always use free local-background space first (and push
+            # mid-line same-line ink right into free space) before any spacing/condense/size.
+            eff_enforce = bool(reflow) if enforce_room is None else bool(enforce_room)
             report = _edit_printed_doc(
                 doc, page, r, new_text, align=align, use_ocr=ocr,
                 font_class=font_class, layer_rect=layer_rect,
-                enforce_room=bool(enforce_room),
+                expand_right=True,
+                allow_push=True,
+                enforce_room=eff_enforce,
                 allow_blank_wrap=True,
             )
     finally:
@@ -3207,7 +7008,7 @@ def edit_printed_document(
             pg.set_rotation(rotation)
     if report.get("status") == "no_room":
         return report
-    if used_reflow or report.get("affected_rect"):
+    if report.get("affected_rect"):
         from . import reflow as _reflow
         _reflow.verify_reflow(before, doc[page - 1], report, new_text, refresh_images=True)
     else:

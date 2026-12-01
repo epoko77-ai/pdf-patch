@@ -482,6 +482,126 @@ def _split_line_proportional(bbox: tuple[float, float, float, float], text: str)
     return out
 
 
+def _strip_ink_mask(
+    strip: np.ndarray,
+    *,
+    inset_strip: bool = False,
+    bg_collar: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Return a boolean ink mask for a text strip on light, dark, or colored backgrounds."""
+    import cv2
+
+    if strip is None or not strip.size or strip.shape[0] < 2 or strip.shape[1] < 2:
+        return None
+    ref = bg_collar if (bg_collar is not None and bg_collar.size and bg_collar.shape[0] >= 2 and bg_collar.shape[1] >= 2) else None
+    if strip.ndim == 3:
+        gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+        if ref is not None:
+            ref_g = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY) if ref.ndim == 3 else ref
+            rim = np.concatenate([ref[0], ref[-1], ref[:, 0], ref[:, -1]], axis=0).astype(np.float32)
+            bg_col = np.median(rim, axis=0)
+            bg_luma = float(np.median(np.concatenate([ref_g[0], ref_g[-1], ref_g[:, 0], ref_g[:, -1]])))
+            bg_spread = 0.0
+        elif inset_strip:
+            bg_col = np.median(strip.reshape(-1, strip.shape[2]).astype(np.float32), axis=0)
+            bg_luma = float(np.median(gray))
+            bg_spread = 0.0
+        else:
+            rim = np.concatenate([strip[0], strip[-1], strip[:, 0], strip[:, -1]], axis=0).astype(np.float32)
+            bg_col = np.median(rim, axis=0)
+            bg_luma = float(np.median(np.concatenate([gray[0], gray[-1], gray[:, 0], gray[:, -1]])))
+            top_iqr = float(np.max(np.percentile(strip[0].astype(np.float32), 75, axis=0) - np.percentile(strip[0].astype(np.float32), 25, axis=0)))
+            bot_iqr = float(np.max(np.percentile(strip[-1].astype(np.float32), 75, axis=0) - np.percentile(strip[-1].astype(np.float32), 25, axis=0)))
+            bg_spread = min(40.0, min(top_iqr, bot_iqr))
+    else:
+        gray = strip
+        if ref is not None:
+            ref_g = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY) if ref.ndim == 3 else ref
+            rim_g = np.concatenate([ref_g[0], ref_g[-1], ref_g[:, 0], ref_g[:, -1]]).astype(np.float32)
+            bg_luma = float(np.median(rim_g))
+            bg_spread = 0.0
+        elif inset_strip:
+            bg_luma = float(np.median(gray))
+            bg_spread = 0.0
+        else:
+            rim_g = np.concatenate([gray[0], gray[-1], gray[:, 0], gray[:, -1]]).astype(np.float32)
+            bg_luma = float(np.median(rim_g))
+            top_iqr = float(np.percentile(gray[0].astype(np.float32), 75) - np.percentile(gray[0].astype(np.float32), 25))
+            bot_iqr = float(np.percentile(gray[-1].astype(np.float32), 75) - np.percentile(gray[-1].astype(np.float32), 25))
+            bg_spread = min(40.0, min(top_iqr, bot_iqr))
+        bg_col = np.array([bg_luma], dtype=np.float32)
+
+    paper_hi = float(np.percentile(gray, 90))
+    dark_lo = float(np.percentile(gray, 5))
+    # Classic light paper: keep standard threshold semantics while also detecting chromatic ink.
+    if bg_luma >= 140.0 and paper_hi >= 100.0:
+        ink: np.ndarray | None = None
+        if paper_hi - dark_lo >= 24.0:
+            thr = min(215.0, paper_hi - max(24.0, 0.30 * (paper_hi - dark_lo)))
+            ink = gray < thr
+        if strip.ndim == 3:
+            diff_rgb = np.max(np.abs(strip.astype(np.float32) - bg_col), axis=2)
+            p95_c = float(np.percentile(diff_rgb, 95))
+            if p95_c >= max(36.0, bg_spread + 22.0):
+                c_ink = diff_rgb > max(32.0, bg_spread + 18.0, 0.38 * p95_c)
+                ink = c_ink if ink is None else (ink | c_ink)
+        if ink is None or not ink.any():
+            return None
+        return ink
+
+    # Dark or mid-tone colored background (slides, navy/burgundy panels, dark stripes/gradients):
+    if strip.ndim == 3:
+        diff = np.max(np.abs(strip.astype(np.float32) - bg_col), axis=2)
+    else:
+        diff = np.abs(gray.astype(np.float32) - bg_luma)
+    peak = float(np.percentile(diff, 97))
+    if peak < max(28.0, bg_spread + 20.0):
+        return None
+    thr = max(24.0, bg_spread + 14.0, 0.32 * peak)
+    ink = diff > thr
+    if not ink.any() or float(ink.mean()) > 0.80:
+        return None
+    return ink
+
+
+def _fallback_ink_mask(interior: np.ndarray) -> np.ndarray | None:
+    """Return an ink mask for small single-line crops on light paper OR crisp bright-on-dark slides.
+
+    Returns ``None`` on solid/textured dark book covers lacking crisp bright strokes.
+    """
+    import cv2
+
+    if interior is None or not interior.size or interior.shape[0] < 3 or interior.shape[1] < 3:
+        return None
+    gray = cv2.cvtColor(interior, cv2.COLOR_BGR2GRAY) if interior.ndim == 3 else interior
+    # Use overall median (not 1-px outer border, which can be a dark page/frame stroke).
+    bg_luma = float(np.median(gray))
+    if bg_luma >= 110.0:
+        paper = float(np.percentile(gray, 90))
+        if paper < 110.0:
+            return None
+        ink = gray < min(210.0, paper - 28.0)
+        if not ink.any() or float(ink.mean()) > 0.75:
+            return None
+        return ink
+    # Dark background: require crisp high-contrast bright/colored strokes (>= 65 channel diff)
+    # so dark cloth covers and blank black pages never hallucinate text.
+    if interior.ndim == 3:
+        bg_col = np.median(interior.reshape(-1, interior.shape[2]).astype(np.float32), axis=0)
+        diff = np.max(np.abs(interior.astype(np.float32) - bg_col), axis=2)
+    else:
+        diff = np.abs(gray.astype(np.float32) - bg_luma)
+    p98 = float(np.percentile(diff, 98))
+    if p98 < 65.0:
+        return None
+    thr = max(45.0, 0.35 * p98)
+    ink = diff > thr
+    frac = float(ink.mean())
+    if frac < 0.003 or frac > 0.65:
+        return None
+    return ink
+
+
 def _split_line_words(
     line_quad: Any,
     text: str,
@@ -536,12 +656,13 @@ def _split_line_words(
         vy1 = min(ih_i, int(np.ceil(ly1)))
         if vx1 - vx0 >= 3 and vy1 - vy0 >= 8:
             strip_v = img_bgr[vy0:vy1, vx0:vx1]
-            gray_v = cv2.cvtColor(strip_v, cv2.COLOR_BGR2GRAY) if strip_v.ndim == 3 else strip_v
-            paper_v = float(np.percentile(gray_v, 90))
-            dark_v = float(np.percentile(gray_v, 5))
-            if paper_v >= 100.0 and paper_v - dark_v >= 24.0:
-                thr_v = min(215.0, paper_v - max(24.0, 0.30 * (paper_v - dark_v)))
-                ink_v = gray_v < thr_v
+            pad_c = max(4, int(round(0.25 * lw)))
+            collar_v = img_bgr[
+                max(0, int(np.floor(ly0)) - pad_c):min(ih_i, int(np.ceil(ly1)) + pad_c),
+                max(0, int(np.floor(lx0)) - pad_c):min(iw_i, int(np.ceil(lx1)) + pad_c),
+            ]
+            ink_v = _strip_ink_mask(strip_v, inset_strip=True, bg_collar=collar_v)
+            if ink_v is not None:
                 min_px = max(1, int(0.06 * (vx1 - vx0)))
                 v_row_has_ink = ink_v.sum(axis=1) > min_px
                 v_strip_y0 = vy0
@@ -579,12 +700,13 @@ def _split_line_words(
         hy1 = min(ih_i, int(np.ceil(ly1 - 0.10 * lh)))
         if hx1 - hx0 >= 8 and hy1 - hy0 >= 4:
             strip_h = img_bgr[hy0:hy1, hx0:hx1]
-            gray_h = cv2.cvtColor(strip_h, cv2.COLOR_BGR2GRAY) if strip_h.ndim == 3 else strip_h
-            paper_h = float(np.percentile(gray_h, 90))
-            dark_h = float(np.percentile(gray_h, 5))
-            if paper_h >= 100.0 and paper_h - dark_h >= 24.0:
-                thr_h = min(215.0, paper_h - max(24.0, 0.30 * (paper_h - dark_h)))
-                ink_h = gray_h < thr_h
+            pad_c = max(4, int(round(0.25 * lh)))
+            collar_h = img_bgr[
+                max(0, int(np.floor(ly0)) - pad_c):min(ih_i, int(np.ceil(ly1)) + pad_c),
+                max(0, int(np.floor(lx0)) - pad_c):min(iw_i, int(np.ceil(lx1)) + pad_c),
+            ]
+            ink_h = _strip_ink_mask(strip_h, inset_strip=True, bg_collar=collar_h)
+            if ink_h is not None:
                 if hx1 - hx0 >= 20:
                     r_rows = ink_h.mean(axis=1) >= 0.78
                     if r_rows.any():
@@ -753,16 +875,8 @@ def _refine_word_boxes_to_ink(
         return tokens
 
     strip = img_bgr[sy0:sy1, sx0:sx1]
-    gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY) if strip.ndim == 3 else strip
-    paper = float(np.percentile(gray, 90))
-    if paper < 100.0:
-        return tokens
-    dark_ref = float(np.percentile(gray, 5))
-    if paper - dark_ref < 24.0:
-        return tokens
-    thresh = min(215.0, paper - max(24.0, 0.30 * (paper - dark_ref)))
-    ink = gray < thresh
-    if not ink.any():
+    ink = _strip_ink_mask(strip, inset_strip=False)
+    if ink is None:
         return tokens
 
     sh, sw = ink.shape
@@ -955,6 +1069,10 @@ def _refine_word_boxes_to_ink(
                 return ch_c < 0.28 * max_span and cw_c >= 3.5 * ch_c
             return cw_c < 0.28 * max_span and ch_c >= 3.5 * cw_c
 
+        has_cjk_tok = any(
+            (0xAC00 <= ord(ch) <= 0xD7A3) or (0x4E00 <= ord(ch) <= 0x9FFF)
+            for ch in tok
+        )
         major = [
             c for c in grp
             if not _is_flat_rule_crumb(c)
@@ -970,10 +1088,22 @@ def _refine_word_boxes_to_ink(
                 tol_u = max(0.60 * med_t, 0.34 * thick_ref)
                 band_lo = med_u - 0.55 * med_t
                 band_hi = med_u + 0.55 * med_t
+                tok_u0, tok_u1 = (wy0, wy1) if horizontal else (wx0, wx1)
+                tok_span = max(1.0, tok_u1 - tok_u0)
+                # Stacked Hangul syllables (e.g. '유출', '홍길동') split into upper and lower jamo
+                # tiers (~45% of line height each); never drop the opposite tier inside [tok_u0, tok_u1].
+                keep_stacked_tier = has_cjk_tok and med_t < 0.72 * tok_span
                 core_major = [
                     c for c, cu in zip(major, centers_u)
-                    if abs(cu - med_u) <= tol_u
-                    and (min(c[3] if horizontal else c[2], band_hi) - max(c[1] if horizontal else c[0], band_lo)) > 0.0
+                    if (
+                        abs(cu - med_u) <= tol_u
+                        and (min(c[3] if horizontal else c[2], band_hi) - max(c[1] if horizontal else c[0], band_lo)) > 0.0
+                    )
+                    or (
+                        keep_stacked_tier
+                        and (c[1] if horizontal else c[0]) >= tok_u0 - max(2.0, 0.12 * tok_span)
+                        and (c[3] if horizontal else c[2]) <= tok_u1 + max(2.0, 0.12 * tok_span)
+                    )
                 ]
                 if core_major:
                     major = core_major
@@ -990,14 +1120,27 @@ def _refine_word_boxes_to_ink(
                 if cu0 >= core_u0 - 1.0 and cu1 <= core_u1 + 1.0 and c[4] >= 3:
                     filtered.append(c)
                     continue
-                # Preserve compact horizontal diacritics/dots ('i', 'j') directly over a stem.
+                # Preserve compact horizontal diacritics/dots ('i', 'j') and detached Hangul top ticks
+                # (e.g. top bar of 'ㅊ'/'ㅎ' in '출', '홍') directly above a syllable body.
                 if horizontal and c[4] >= 4:
                     cw_c, ch_c = c[2] - c[0], c[3] - c[1]
+                    max_tick_w = 0.65 * thick_ref if has_cjk_tok else 0.35 * thick_ref
+                    max_tick_ar = 4.2 if has_cjk_tok else 2.5
                     if (
-                        cw_c <= 0.35 * thick_ref
+                        cw_c <= max_tick_w
                         and ch_c <= 0.35 * thick_ref
-                        and cw_c < 2.5 * max(1.0, ch_c)
+                        and cw_c < max_tick_ar * max(1.0, ch_c)
                         and core_u0 - 0.38 * max_span <= c[1] <= core_u0 + 1.0
+                        and any(min(c[2], m[2]) - max(c[0], m[0]) > 0.0 for m in major)
+                    ):
+                        filtered.append(c)
+                        continue
+                    # Also preserve bottom Hangul jamo bars (e.g. 'ㅗ'/'ㅡ') sitting directly under a body.
+                    if (
+                        has_cjk_tok
+                        and cw_c <= 0.95 * thick_ref
+                        and ch_c <= 0.35 * thick_ref
+                        and core_u1 - 1.0 <= c[3] <= core_u1 + 0.38 * max_span
                         and any(min(c[2], m[2]) - max(c[0], m[0]) > 0.0 for m in major)
                     ):
                         filtered.append(c)
@@ -1405,15 +1548,9 @@ def _single_line_fallback(engine: Any, img_bgr: np.ndarray) -> tuple[list[Any], 
         return None
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
     ix0, iy0, ix1, iy1 = _strip_white_pad_bounds(gray)
-    interior = gray[iy0:iy1, ix0:ix1]
-    if not interior.size:
-        return None
-    paper = float(np.percentile(interior, 90))
-    if paper < 110.0:
-        # Solid dark background / cover (e.g. black book binding): never invent text.
-        return None
-    ink = interior < min(210.0, paper - 28.0)
-    if ink.mean() > 0.75:
+    interior = img_bgr[iy0:iy1, ix0:ix1] if img_bgr.ndim == 3 else gray[iy0:iy1, ix0:ix1]
+    ink = _fallback_ink_mask(interior)
+    if ink is None:
         return None
     bbox = _central_ink_bbox(ink)
     if bbox is None:
@@ -1604,8 +1741,8 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
         if not has_center:
             gray_chk = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
             ix0, iy0, ix1, iy1 = _strip_white_pad_bounds(gray_chk)
-            interior_chk = gray_chk[iy0:iy1, ix0:ix1]
-            if interior_chk.size and float(np.percentile(interior_chk, 90)) >= 110.0:
+            interior_chk = img[iy0:iy1, ix0:ix1] if img.ndim == 3 else gray_chk[iy0:iy1, ix0:ix1]
+            if _fallback_ink_mask(interior_chk) is not None:
                 low_scale = min(scale * 0.60, 370.0 / max_dim_pt)
                 if low_scale < scale - 0.15 and low_scale >= 1.0:
                     img_lo, left_lo, top_lo = _page_image(page, low_scale)
@@ -1672,9 +1809,9 @@ def region_words(
     rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
-    # Pad with the local paper tone (never solid black) so DBNet sees clean margins.
+    # Pad with the local background tone (median, polarity-agnostic) so DBNet sees clean margins.
     border_samples = np.concatenate([bgr[0], bgr[-1], bgr[:, 0], bgr[:, -1]], axis=0)
-    bg = tuple(int(v) for v in np.percentile(border_samples, 85, axis=0))
+    bg = tuple(int(v) for v in np.median(border_samples, axis=0))
     pad = max(16, int(round(12.0 * scale)))
     padded = cv2.copyMakeBorder(bgr, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=bg)
 

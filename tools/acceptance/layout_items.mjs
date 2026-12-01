@@ -1,3 +1,4 @@
+import { observeScanEdit } from './browser.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 
@@ -128,10 +129,11 @@ async function scanTrial(j, fits) {
   j.result.observations.push({ trial: fits ? 'shift' : 'no_room', ocr_prefill: await editor.inputValue() });
   await editor.fill(fits ? edit.new : edit.new.repeat(12));
   if (fits) {
+    const scanEdit = await observeScanEdit(page);
     await editor.press('Enter');
     await editor.waitFor({ state: 'hidden', timeout: j.timeout });
     await j.repainted(full, hash);
-    await j.save('scan-line', [{ key: 'scan-line', page: 1, checklist: 14 }]);
+    await j.save('scan-line', [{ key: 'scan-line', page: 1, checklist: 14, scan_edit: await scanEdit() }]);
   } else {
     await page.evaluate(watchNoRoom);
     await editor.press('Enter');

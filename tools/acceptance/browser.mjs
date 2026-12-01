@@ -20,9 +20,10 @@ export const fieldValues = [
   { key: 'contact', at: [463, 231], text: '010-2345-6789' },
 ];
 
-export function oracle(op, args) {
+export function oracle(op, args, edition) {
   const proc = spawnSync(python, ['-BI', path.join(here, 'pdf_oracle.py'), op], {
     input: JSON.stringify(args), encoding: 'utf8', timeout: 120000,
+    env: edition === 'web' ? { ...process.env, PDF_PATCH_FONT_DIRS: path.join(root, 'src/pdf_patch/assets/fonts') } : process.env,
   });
   if (proc.error) throw proc.error;
   assert.equal(proc.status, 0, proc.stderr || proc.stdout);
@@ -31,6 +32,35 @@ export function oracle(op, args) {
 
 export function reason(error) {
   return String(error.message || error).replace(/\u001b\[[\d;]*m/g, '').replace(/\?t=[\w-]+/g, '?t=…');
+}
+
+// Record the input to glyph painting, including the exact optical and hidden
+// boxes selected by the gesture. Both transports expose the same request.
+export async function observeScanEdit(page) {
+  let desktop;
+  const observe = req => {
+    if (new URL(req.url()).pathname === '/api/edit-text' && req.method() === 'POST')
+      desktop = req.postDataJSON();
+  };
+  page.on('request', observe);
+  await page.evaluate(() => {
+    const post = Worker.prototype.postMessage;
+    window.accScanEdit = undefined;
+    Worker.prototype.postMessage = function (job, ...args) {
+      if (job?.path === '/api/edit-text') {
+        window.accScanEdit = JSON.parse(new TextDecoder().decode(job.bytes));
+        Worker.prototype.postMessage = post;
+      }
+      return post.call(this, job, ...args);
+    };
+    window.accEndScanObserver = () => { Worker.prototype.postMessage = post; };
+  });
+  return async () => {
+    page.off('request', observe);
+    const web = await page.evaluate(() => { window.accEndScanObserver(); return window.accScanEdit; });
+    assert.ok(desktop || web, 'missing scan paint replay input');
+    return desktop || web;
+  };
 }
 
 export async function choose(page, selector, filename) {
@@ -221,10 +251,11 @@ export class Journey {
     } else {
       assert.equal(initial, old, 'printed editor must prefill the clicked word');
     }
+    const scanEdit = options.scan && await observeScanEdit(page);
     await this.replaceText(input, text + (options.suffix && initial === old + options.suffix ? options.suffix : ''));
     await input.waitFor({ state: 'hidden', timeout: this.timeout });
     await this.repainted(rect, hash);
-    return { key, rect, page: 1, old, text, ...options };
+    return { key, rect, page: 1, old, text, ...options, ...(scanEdit && { scan_edit: await scanEdit() }) };
   }
 
   async offers() {
@@ -301,7 +332,7 @@ export class Journey {
     await page.locator('#download').click();
     if (await first === 'check') await dialog.click();
     await (await download).saveAs(dest);
-    const result = oracle('verify', { src: this.src, dest, targets, directory: this.directory });
+    const result = oracle('verify', { src: this.src, dest, targets, directory: this.directory }, this.result.edition);
     this.result.pdfs.push({ file: path.basename(dest), ...result });
     for (const error of result.errors) this.result.failures.push(label + ' — ' + error);
     if (await page.locator('#dialog[open]').isVisible()) await page.locator('#dialog-close').click();

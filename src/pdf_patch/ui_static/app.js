@@ -33,7 +33,7 @@ function request(path, opts = {}) {
 }
 
 function setImage(img, path) {
-  if (pendingImages.delete(img)) previewObserver.unobserve(img);
+  if (pendingImages.delete(img)) previewObserver?.unobserve(img);
   if (window.pdfPatchTransport) window.pdfPatchTransport.setImage(img, path);
   else img.src = path;
 }
@@ -43,18 +43,45 @@ function setImage(img, path) {
 let previewObserver;
 const pendingImages = new WeakMap();
 function setPageImage(img, path, defer) {
-  if (!defer || typeof IntersectionObserver === "undefined") {
+  if (!defer) {
     setImage(img, path);
     return;
   }
+  pendingImages.set(img, path);
+  if (typeof IntersectionObserver === "undefined") return;
   previewObserver ??= new IntersectionObserver(entries => {
     for (const {target, isIntersecting} of entries) {
       if (!isIntersecting) continue;
       if (target.isConnected && pendingImages.has(target)) setImage(target, pendingImages.get(target));
     }
   }, {rootMargin: "300px"});
-  pendingImages.set(img, path);
   previewObserver.observe(img);
+}
+
+// Older webviews can still open the first page without rendering every scan.
+let loadVisiblePreviews;
+function loadPendingImage(img) {
+  const path = img && pendingImages.get(img);
+  if (path) setImage(img, path);
+}
+if (typeof IntersectionObserver === "undefined") {
+  let scheduled = false;
+  loadVisiblePreviews = () => {
+    if (scheduled || !window.innerHeight) return;
+    scheduled = true;
+    setTimeout(() => {
+      scheduled = false;
+      for (const selector of [".page img", ".thumb img"]) {
+        for (const img of document.querySelectorAll(selector)) {
+          if (!pendingImages.has(img)) continue;
+          const box = img.getBoundingClientRect();
+          if (box.bottom > 0 && box.top < window.innerHeight) loadPendingImage(img);
+        }
+      }
+    }, 0);
+  };
+  document.addEventListener("scroll", loadVisiblePreviews, true);
+  window.addEventListener("resize", loadVisiblePreviews);
 }
 
 let mode = 0;
@@ -224,6 +251,10 @@ function showCoach() {
 function updateActivePage(p) {
   if (!info || !info.loaded) return;
   currentPage = Math.max(1, Math.min(info.pages, p));
+  if (typeof IntersectionObserver === "undefined") {
+    loadPendingImage(pageEl(currentPage)?.querySelector("img"));
+    loadPendingImage(document.querySelector(`.thumb[data-p="${currentPage}"] img`));
+  }
   $("edit-page").hidden = mode !== 1 || info.issued;
   $("page-indicator").textContent = `${currentPage} / ${info.pages}`;
   $("prev-page").disabled = currentPage <= 1;
@@ -365,6 +396,7 @@ function placeField(f) {
 }
 
 function setupObserver() {
+  loadVisiblePreviews?.();
   if (pageObserver) {
     pageObserver.disconnect();
     pageObserver = null;
@@ -387,6 +419,65 @@ function setupObserver() {
     { threshold: [0, 0.25, 0.5, 0.75, 1] },
   );
   document.querySelectorAll(".page-wrap").forEach((w) => pageObserver.observe(w));
+}
+
+// Queue one source page at a time so navigation and edits can run between reads.
+let analysisJob;
+const analysisMeter = document.createElement("label");
+const analysisCaption = document.createElement("span");
+const analysisBar = document.createElement("progress");
+if (!$("load-meter")) {
+  analysisMeter.id = "load-meter";
+  analysisCaption.id = "load-caption";
+  analysisBar.id = "load-progress";
+}
+analysisMeter.hidden = true;
+analysisCaption.setAttribute("role", "status");
+analysisMeter.append(analysisCaption, analysisBar);
+$("feedback").prepend(analysisMeter);
+
+function showAnalysis(name, done, total) {
+  analysisCaption.textContent = t("ui.analyzing", { file: name }) + (total ? ` ${done} / ${total} ` : " ");
+  if (total) {
+    analysisBar.max = total;
+    analysisBar.value = done;
+  } else analysisBar.removeAttribute("value");
+  analysisMeter.hidden = false;
+}
+
+async function analyzePages(doc) {
+  if (!info?.pending_pages?.length || analysisJob === doc) return;
+  analysisJob = doc;
+  try {
+    while (info.doc_id === doc && info.pending_pages.length) {
+      showAnalysis(info.filename, info.pages - info.pending_pages.length, info.pages);
+      // Give the foreground render, file picker and pending edit first use of the transport.
+      await new Promise(resolve => setTimeout(resolve, 100));
+      if (info.doc_id !== doc) break;
+      if (uploading || busy) continue;
+      const page = info.pending_pages.includes(currentPage) ? currentPage : info.pending_pages[0];
+      if (!page) break;
+      const next = await api("/api/analyze-page", { doc_id: doc, page });
+      if (info.doc_id !== doc || next.version !== info.version) continue;
+      info.pending_pages = next.pending_pages;
+      const previous = new Set(info.fields.map(f => f.id));
+      info.fields = next.fields;
+      syncProposals();
+      refreshFieldNames();
+      for (const field of info.fields) {
+        if (!previous.has(field.id) && pageEl(field.page)) placeField(field);
+      }
+      refreshTools();
+      recognizePages();
+    }
+  } catch (error) {
+    if (info.doc_id === doc && !uploading) setStatus(error.message, true);
+  } finally {
+    if (analysisJob === doc) {
+      analysisJob = null;
+      if (!uploading) analysisMeter.hidden = true;
+    }
+  }
 }
 
 function renderDocument() {
@@ -413,6 +504,7 @@ function renderDocument() {
   }
   syncProposals();
   batchPanel.sync();
+  analyzePages(info.doc_id);
   updateHeaderControls();
   const root = $("pages");
   const thumbs = $("thumbs");
@@ -935,7 +1027,7 @@ async function uploadFile(file) {
       dialog.showModal();
       if (!await decision) return;
     }
-    setStatus(t("ui.analyzing", { file: file.name }));
+    showAnalysis(file.name);
     const r = await request(`/api/upload?name=${encodeURIComponent(file.name || "document.pdf")}`, {
       method: "POST",
       headers: { "X-Token": token, "Content-Type": "application/pdf" },
@@ -955,6 +1047,7 @@ async function uploadFile(file) {
     if (!info || !info.loaded) showStartError(e.message);
   } finally {
     uploading = false;
+    if (!info?.pending_pages?.length) analysisMeter.hidden = true;
     $("open-pdf").disabled = false;
     $("switch-pdf").disabled = false;
     $("file-input").value = "";

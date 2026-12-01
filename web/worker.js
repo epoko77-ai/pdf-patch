@@ -165,7 +165,7 @@ function prioritizeHoverPrefetch(hoverReq) {
 function isBackgroundRequest(data) {
   if (data.op !== 'request' || typeof data.path !== 'string') return false;
   const route = data.path.split('?')[0];
-  if (route === '/api/ocr' || route.startsWith('/api/thumb/')) return true;
+  if (route === '/api/analyze-page' || route === '/api/ocr' || route.startsWith('/api/thumb/')) return true;
   return isWordsPrefetch(data);
 }
 

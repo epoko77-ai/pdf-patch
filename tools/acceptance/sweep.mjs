@@ -175,7 +175,7 @@ async function enter(value, modifier = input.tagName === 'TEXTAREA' ? 'Control' 
   await lastAction;
   if (!applied || !selected) throw Object.assign(Error('Enter closed the input without applying the edit'), { silent: true });
   const planned = process.env.SWEEP_OBSERVER ? JSON.parse(py.runPython('import json; json.dumps(_sweep_regions)')) : [];
-  return { ...applied, planned, submitted_rect: selected.rect, submitted_route: selected.route };
+  return { ...applied, planned, submitted_edit: selected, submitted_rect: selected.rect, submitted_route: selected.route };
 }
 for await (const line of readline.createInterface({ input: process.stdin })) {
   try {

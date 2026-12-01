@@ -124,40 +124,45 @@ def _is_cjk(ch: str) -> bool:
     )
 
 
-def _snap_axis_dir(d: tuple[float, float]) -> tuple[float, float]:
+def _reading_direction(d: tuple[float, float]) -> tuple[float, float]:
     dx, dy = float(d[0]), float(d[1])
     norm = math.hypot(dx, dy)
     if norm < 1e-6:
         return (1.0, 0.0)
     dx, dy = dx / norm, dy / norm
-    if abs(dx) >= abs(dy):
-        return (1.0, 0.0) if dx >= 0 else (-1.0, 0.0)
-    return (0.0, 1.0) if dy >= 0 else (0.0, -1.0)
+    # Ignore matrix rounding near cardinal directions without turning slanted
+    # text boxes into staircases of horizontal baselines.
+    if abs(dy) < 1e-5:
+        return (math.copysign(1., dx), 0.)
+    if abs(dx) < 1e-5:
+        return (0., math.copysign(1., dy))
+    return round(dx, 6), round(dy, 6)
 
 
 def _reading_frame(
     page: pymupdf.Page,
     text_dir: tuple[float, float],
 ) -> tuple[tuple[float, float], pymupdf.Matrix, pymupdf.Matrix, tuple[float, float]]:
-    """Return ``(dir_unrot, to_reading, from_reading, (read_w, read_h))``."""
-    ux, uy = _snap_axis_dir(text_dir)
-    rm = page.rotation_matrix
-    d_disp = pymupdf.Point(ux, uy) * rm - pymupdf.Point(0, 0) * rm
-    if abs(d_disp.x - 1.0) < 1e-3 and abs(d_disp.y) < 1e-3:
-        return (ux, uy), rm, page.derotation_matrix, (float(page.rect.width), float(page.rect.height))
-    pb = page_box(page)
-    w, h = float(pb.width), float(pb.height)
-    if (ux, uy) == (1.0, 0.0):
-        return (1.0, 0.0), pymupdf.Identity, pymupdf.Identity, (w, h)
-    # Build an orthonormal transform mapping (ux, uy) -> (+1, 0), (-uy, ux) -> (0, +1).
-    if (ux, uy) == (0.0, -1.0):
-        m = pymupdf.Matrix(0, 1, -1, 0, h, 0)
-        return (ux, uy), m, ~m, (h, w)
-    if (ux, uy) == (-1.0, 0.0):
-        m = pymupdf.Matrix(-1, 0, 0, -1, w, h)
-        return (ux, uy), m, ~m, (w, h)
-    m = pymupdf.Matrix(0, -1, 1, 0, 0, w)
-    return (ux, uy), m, ~m, (h, w)
+    """Rotate unrotated page coordinates into the text's own baseline frame."""
+    ux, uy = _reading_direction(text_dir)
+    m = pymupdf.Matrix(ux, -uy, uy, ux, 0, 0)
+    bounds = page_box(page) * m
+    m.e, m.f = -bounds.x0, -bounds.y0
+    return (ux, uy), m, ~m, (bounds.width, bounds.height)
+
+
+def _glyph_box(char: tuple, transform: pymupdf.Matrix) -> pymupdf.Rect:
+    """Recover the oriented trace rectangle using its centre and baseline origin."""
+    box = pymupdf.Rect(char[3])
+    if not transform.a or not transform.b:
+        return box * transform
+    centre = ((box.tl + box.br) / 2) * transform
+    origin = pymupdf.Point(char[2]) * transform
+    width = 2 * (centre.x - origin.x)
+    # The projected AABB is |cos| * width + |sin| * height along page x.
+    a, b = abs(transform.a), abs(transform.b)
+    height = (box.height - b * width) / a if a > b else (box.width - a * width) / b
+    return pymupdf.Rect(origin.x, centre.y - height / 2, origin.x + width, centre.y + height / 2)
 
 
 # ------------------------------------------------------------------ PDF font & stream primitives
@@ -180,6 +185,81 @@ def _resource_stack(page: pymupdf.Page, owner_xref: int | None = None):
         yield resources
 
 
+class _Outline(mupdf.FzPathWalker2):
+    """Record the same cubic path representation for TrueType, CFF and Type1."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.commands = []
+        self.x = self.y = 0.
+        self.use_virtual_moveto()
+        self.use_virtual_lineto()
+        self.use_virtual_curveto()
+        self.use_virtual_closepath()
+        if path.m_internal:
+            mupdf.fz_walk_path(path, self, self.m_internal)
+
+    def moveto(self, ctx, x, y):
+        if not self.commands:
+            # TrueType side bearings can translate otherwise identical paths.
+            self.x, self.y = x, y
+        self.commands.append(("M", x - self.x, y - self.y))
+
+    def lineto(self, ctx, x, y):
+        self.commands.append(("L", x - self.x, y - self.y))
+
+    def curveto(self, ctx, x1, y1, x2, y2, x3, y3):
+        self.commands.append(("C", x1 - self.x, y1 - self.y, x2 - self.x, y2 - self.y,
+                              x3 - self.x, y3 - self.y))
+
+    def closepath(self, ctx):
+        self.commands.append(("Z",))
+
+
+def _duplicates_notdef(face, gid: int) -> bool:
+    """Detect a positive glyph ID containing the embedded face's missing-glyph outline."""
+    wrapped = mupdf.FzFont(mupdf.ll_fz_keep_font(face))
+    matrix = mupdf.FzMatrix()
+    bounds = pymupdf.Rect(mupdf.fz_bound_glyph(wrapped, gid, matrix))
+    missing = pymupdf.Rect(mupdf.fz_bound_glyph(wrapped, 0, matrix))
+    if missing.is_empty or abs(bounds.width-missing.width) > .0001 or abs(bounds.height-missing.height) > .0001:
+        return False
+
+    absent = _Outline(mupdf.fz_outline_glyph(wrapped, 0, matrix)).commands
+    return bool(absent) and _Outline(mupdf.fz_outline_glyph(wrapped, gid, matrix)).commands == absent
+
+
+def _unicode_glyph(font, u: int, code: int) -> bool:
+    """Check for a drawable glyph and reconcile Identity-H with the face's Unicode cmap."""
+    if font.kind == "Type3":
+        return True  # Type3 CharProc codes can start at zero.
+    fd = font.desc.m_internal
+    gid = font.desc.pdf_font_cid_to_gid(font.cid(code))
+    if gid <= 0 or (not chr(u).isspace() and _duplicates_notdef(fd.font, gid)):
+        return False
+    if font.kind != "Type0" or font.length != 2:
+        return True
+    mapped = mupdf.ll_fz_encode_character(fd.font, u)
+    if mapped:
+        return gid == mapped
+    if font.has_unicode_cmap is None:
+        from fontTools.ttLib import TTFont, TTLibError
+
+        font.has_unicode_cmap = False
+        if fd.font.buffer:
+            data = mupdf.ll_fz_buffer_storage_memoryview(fd.font.buffer, False)
+            try:
+                with TTFont(io.BytesIO(data), fontNumber=0) as tt:
+                    font.has_unicode_cmap = "cmap" in tt and bool(tt.getBestCmap())
+            except TTLibError:
+                pass  # A raw CFF font program need not include an sfnt cmap.
+    if font.has_unicode_cmap:
+        return False
+    # A subset may intentionally omit its TrueType cmap. In that case a
+    # positive ToUnicode entry, rather than a CID extracted as Unicode, is needed.
+    return bool(fd.to_unicode and mupdf.ll_pdf_lookup_cmap(fd.to_unicode, font.cid(code)) == u)
+
+
 @dataclass
 class _Font:
     xref: int
@@ -190,6 +270,7 @@ class _Font:
     desc: mupdf.PdfFontDesc
     identity_gid: bool
     referencer: int = 0
+    has_unicode_cmap: bool | None = None
 
     @classmethod
     def load(cls, page: pymupdf.Page, info: tuple, owner_xref: int | None = None) -> _Font:
@@ -282,7 +363,7 @@ class _Font:
             if cid < 0:
                 return
             gid = self.desc.pdf_font_cid_to_gid(cid)
-            if gid <= 0 and self.kind != "Type3":
+            if (gid <= 0 and self.kind != "Type3") or not _unicode_glyph(self, u, code):
                 return
             if not self.length:
                 try:
@@ -353,8 +434,16 @@ class _Glyph:
         # multiplying by Tf. Preserve that order when replacing Tj with a TJ
         # displacement, including ties at a device pixel or extraction boundary.
         em = np.float32(self.font.width(self.code)) * np.float32(.001)
-        amount = float(em) * 1000 + 1000 * spacing / self.state.size
-        return _number(-amount).encode()
+        size = np.float32(self.state.size)
+        step = em * size + np.float32(spacing)
+        # Numeric TJ multiplies by Tf before converting from thousandths.
+        unit = np.float32(.001)
+        amount = step / unit / size
+        if amount * size * unit != step:
+            amount = min((amount, np.nextafter(amount, np.float32(-np.inf)),
+                          np.nextafter(amount, np.float32(np.inf))),
+                         key=lambda n: abs(n * size * unit - step))
+        return _number(-float(amount)).encode()
 
 
 @dataclass
@@ -365,6 +454,7 @@ class _Show:
     prefix: bytes
     state_after: _State
     tlm_after: pymupdf.Matrix
+    actual_text: tuple = ()
 
     def tagged(self, tag: str) -> bytes:
         chunks = [self.prefix]
@@ -410,7 +500,7 @@ def _operators(page: pymupdf.Page, data: bytes, owner_xref: int | None = None):
     """Tokenize a PDF content stream with MuPDF's lexer."""
     stream = mupdf.fz_open_buffer(pymupdf.JM_BufferFromBytes(data))
     lex = mupdf.PdfLexbuf(mupdf.PDF_LEXBUF_SMALL)
-    args, depth = [], 0
+    args = []
     while True:
         start = stream.fz_tell()
         kind = mupdf.pdf_lex(stream, lex)
@@ -418,9 +508,8 @@ def _operators(page: pymupdf.Page, data: bytes, owner_xref: int | None = None):
         if kind == mupdf.PDF_TOK_EOF:
             break
         if kind == mupdf.PDF_TOK_OPEN_DICT:
-            depth += 1
-        if depth:
-            depth -= kind == mupdf.PDF_TOK_CLOSE_DICT
+            obj = mupdf.pdf_parse_dict(pymupdf._as_pdf_document(page.parent), stream, lex)
+            args.append((kind, obj, end-2, stream.fz_tell()))
             continue
         raw = data[start:end].lstrip(b"\x00\t\n\x0c\r ")
         while raw.startswith(b"%"):
@@ -436,6 +525,11 @@ def _operators(page: pymupdf.Page, data: bytes, owner_xref: int | None = None):
                 stream.fz_read_byte()
             with _resource_stack(page, owner_xref=owner_xref) as resources:
                 mupdf.pdf_load_inline_image(pdf, resources, image_dict, stream)
+            # ASCIIHex / ASCII85 decoders can stop after the final sample,
+            # leaving the optional end-of-data marker ahead of the EI token.
+            eod = re.match(rb"[\x00\t\n\f\r ]*(?:~>|>)", data[stream.fz_tell():stream.fz_tell()+32])
+            if eod:
+                stream.fz_seek(eod.end(), 1)
             if mupdf.pdf_lex(stream, lex) != mupdf.PDF_TOK_KEYWORD or lex.m_internal.scratch != "EI":
                 raise ValueError("invalid inline image terminator")
         else:
@@ -484,8 +578,32 @@ def _shows(
         res_dict = mupdf.pdf_page_resources(pymupdf._as_pdf_page(page.this))
 
     tlm = pymupdf.Identity
+    properties = []
     for op, args, end in _operators(page, data, owner_xref=owner_xref):
-        if op == "q":
+        if op in ("BDC", "BMC"):
+            override = None
+            if op == "BDC" and len(args) == 2:
+                prop = args[1]
+                if prop[0] == mupdf.PDF_TOK_OPEN_DICT:
+                    obj, start, stop = prop[1:]
+                else:
+                    obj = res_dict.pdf_dict_gets("Properties").pdf_dict_gets(_name(prop[1]))
+                    start, stop = prop[2], prop[2]+len(prop[1])
+                if obj.pdf_dict_gets("ActualText").m_internal:
+                    # The replacement has its own Unicode mapping. Remove the
+                    # stale override only on this invocation, retaining MCID,
+                    # language and every other marked-content property.
+                    local = mupdf.pdf_copy_dict(obj)
+                    local.pdf_dict_dels("ActualText")
+                    buf = mupdf.fz_new_buffer(128)
+                    out = mupdf.FzOutput(buf)
+                    mupdf.pdf_print_obj(out, local, 1, 1)
+                    out.fz_close_output()
+                    override = (start, stop, bytes(mupdf.fz_buffer_storage_memoryview(buf, False)))
+            properties.append(override)
+        elif op == "EMC" and properties:
+            properties.pop()
+        elif op == "q":
             stack.append(replace(state))
         elif op == "Q" and stack:
             state = stack.pop()
@@ -556,6 +674,7 @@ def _shows(
                         prefix=prefix,
                         state_after=replace(state),
                         tlm_after=pymupdf.Matrix(tlm),
+                        actual_text=tuple(prop for prop in properties if prop),
                     )
                     shows.append(show)
     return shows
@@ -1216,6 +1335,8 @@ class Plan:
     affected_rect: tuple[float, float, float, float]
     space_width: float = 0.0
     scale_floor: float = MIN_HORIZONTAL_SCALE
+    tracking: float = 0.
+    block_shift: float = 0.
 
     @property
     def ok(self) -> bool:
@@ -1325,13 +1446,13 @@ def _build_lines_from_chars(
     for char, span in visible_chars:
         if span.get("wmode"):
             continue
-        if _snap_axis_dir(span["dir"]) != reading_dir:
+        if _reading_direction(span["dir"]) != reading_dir:
             continue
         ch_str = chr(char[0])
         if ch_str.isspace():
             continue
         r_unrot = pymupdf.Rect(char[3])
-        r_read = r_unrot * to_reading
+        r_read = _glyph_box(char, to_reading)
         if r_read.is_empty or r_read.width <= 0 or r_read.height <= 0:
             continue
         o_unrot = pymupdf.Point(char[2])
@@ -1466,7 +1587,7 @@ def extract_page_lines(
             float(page.rect.height),
         )
     if reading_dir is None:
-        dirs = Counter(_snap_axis_dir(s["dir"]) for _, s in visible if not s.get("wmode"))
+        dirs = Counter(_reading_direction(s["dir"]) for _, s in visible if not s.get("wmode"))
         reading_dir = dirs.most_common(1)[0][0] if dirs else (1.0, 0.0)
     rdir, to_read, from_read, rsize = _reading_frame(page, reading_dir)
     v_rules, _ = _extract_vector_rules(page, to_read, rsize)
@@ -1485,7 +1606,7 @@ def extract_line_words(page: pymupdf.Page, rect) -> tuple[list[Word], int, int]:
 
     # Infer reading direction from visible chars whose centers fall in sel.
     hit_dirs = Counter(
-        _snap_axis_dir(span["dir"])
+        _reading_direction(span["dir"])
         for char, span in visible
         if not span.get("wmode")
         and not chr(char[0]).isspace()
@@ -1494,7 +1615,7 @@ def extract_line_words(page: pymupdf.Page, rect) -> tuple[list[Word], int, int]:
     if not hit_dirs:
         # Fallback to intersection overlap if rect clips a word edge.
         hit_dirs = Counter(
-            _snap_axis_dir(span["dir"])
+            _reading_direction(span["dir"])
             for char, span in visible
             if not span.get("wmode")
             and not chr(char[0]).isspace()
@@ -1565,7 +1686,7 @@ def _normalize_line_words(
             target_unrot |= r
 
     hit_dirs = Counter(
-        _snap_axis_dir(span["dir"])
+        _reading_direction(span["dir"])
         for char, span in visible
         if not span.get("wmode")
         and not chr(char[0]).isspace()
@@ -2617,7 +2738,7 @@ def _collect_picked_for_removal(
             if key in seen:
                 continue
             seen.add(key)
-            all_vis.append((char, span, pymupdf.Rect(char[3]) * plan.to_reading))
+            all_vis.append((char, span, _glyph_box(char, plan.to_reading)))
 
     picked: list[tuple[tuple, dict]] = []
     picked_keys: set[tuple[str, tuple]] = set()
@@ -2630,7 +2751,7 @@ def _collect_picked_for_removal(
         for char, span, cr in all_vis:
             if chr(char[0]).isspace():
                 continue
-            if _snap_axis_dir(span["dir"]) != plan.reading_dir:
+            if _reading_direction(span["dir"]) != plan.reading_dir:
                 continue
             if (span["font"], char[1], char[2], char[0]) in keys:
                 key = (span["font"], char)
@@ -2662,7 +2783,7 @@ def _collect_picked_for_removal(
                 continue
             if cr.width <= 0.5 or cr.height <= 0.5:
                 continue
-            if _snap_axis_dir(span["dir"]) != plan.reading_dir:
+            if _reading_direction(span["dir"]) != plan.reading_dir:
                 continue
             c = (cr.tl + cr.br) * 0.5
             if c in band:
@@ -2840,6 +2961,14 @@ def _build_native_replacement_stream(
     stream: list[str] = []
     opacities: dict[tuple[float, float], str] = {}
     last_key: tuple | None = None
+    condensed_stem = 0.
+    if plan.right_bound_kind == "block" and plan.scale_x < .8:
+        examples = {chr(c[0]): g.code for (c, _), g in zip(picked, ordered_glyphs)
+                    if g.font.name == anchor_glyph.font.name and chr(c[0]).isalnum()}
+        ink = _source_ink(anchor_glyph.font, dict(list(examples.items())[:12]))
+        stems = [m.vertical for m in ink.values() if m.vertical]
+        if stems:
+            condensed_stem = median(stems) * (1 - math.sqrt(plan.scale_x))
 
     def emit_glyph(
         font: _Font,
@@ -2942,7 +3071,7 @@ def _build_native_replacement_stream(
             if items:
                 for char, span, glyph in items:
                     o_read = pymupdf.Point(char[2]) * plan.to_reading
-                    r_read = pymupdf.Rect(char[3]) * plan.to_reading
+                    r_read = _glyph_box(char, plan.to_reading)
                     rel_ox = o_read.x - src_w.x0
                     rel_oy = o_read.y - src_w.baseline
                     source_size = float(r_read.height) or src_w.size
@@ -2971,7 +3100,7 @@ def _build_native_replacement_stream(
                 continue
 
         # Replacement word (or fallback if source_word had no direct trace glyph): emit character by character.
-        a_r_read = pymupdf.Rect(anchor_char[3]) * plan.to_reading
+        a_r_read = _glyph_box(anchor_char, plan.to_reading)
         source_em = float(a_r_read.height) or 12.0
         em = pw.size or source_em
         orig_hs = (
@@ -2999,7 +3128,7 @@ def _build_native_replacement_stream(
                 ext = adv
             char_advs.append((ch, target, raw_offset, ext))
             raw_extent = max(raw_extent, raw_offset + ext)
-            raw_offset += adv
+            raw_offset += adv + plan.tracking * em / source_em
 
         # Guard against custom approximate font_metrics underestimating actual font width.
         eff_scale_x = pw.scale_x
@@ -3014,6 +3143,8 @@ def _build_native_replacement_stream(
 
         for _, target, off, _ in char_advs:
             fit = target.fit
+            if condensed_stem:
+                fit = replace(fit, stroke=fit.stroke + condensed_stem)
             if target.font is not anchor_glyph.font and 0. < vertical_fit < 1.:
                 fit = replace(fit, y=fit.y * vertical_fit)
             emit_glyph(
@@ -3088,6 +3219,8 @@ def _split_replacement(page, shows, removed, glyphs, picked, placement=pymupdf.I
                       b"[" + _number(advance).encode() + b"] TJ\n")
     tail = replace(head, prefix=b"", parts=head.parts[cut:])
     edits = [(s.start, s.end, s.edited(set() if keep else removed)) for s in (tail, *changed[1:])]
+    if not keep:
+        edits.extend(dict.fromkeys(prop for show in changed for prop in show.actual_text))
     return slot, edits
 
 
@@ -3240,6 +3373,55 @@ def _fallback_plan(page, plan, picked, spans, word_indices):
                 affected_rect=list(plan.affected_rect), wrapped_lines=plan.wrapped_lines, overflow=False)
 
 
+def _translate_block(page: pymupdf.Page, plan: Plan, picked: list) -> dict:
+    """Shift original show operands, preserving glyphs, fonts, paint, tracking and kerning."""
+    from .native_edit import _replace_invocation
+
+    data, _, shows, marked, invocation = _remove_native_glyphs(page, picked)
+    placement = invocation[2] if invocation else pymupdf.Identity
+    delta = (pymupdf.Point(0, plan.block_shift) * plan.from_reading -
+             pymupdf.Point(0, 0) * plan.from_reading)
+    edits = []
+    for show in shows:
+        if not any(isinstance(p, _Glyph) and p.marker in marked for p in show.parts):
+            continue
+        state = show.state_after
+        matrix = show.tlm_after * (state.ctm or pymupdf.Identity) * placement * pdf_to_page_matrix(page)
+        shift = delta * ~matrix - pymupdf.Point(0, 0) * ~matrix
+        advance = -100000 * shift.x / (state.size * state.hscale)
+        # Ts does not advance the text matrix. Pair an along-baseline TJ
+        # adjustment with its inverse to leave every subsequent show in place.
+        shifted = False
+        chunks = [show.prefix, b"["]
+        for part in show.parts:
+            if isinstance(part, _Glyph):
+                move = part.marker in marked
+                operand = b"<" + part.data.hex().encode() + b">"
+            else:
+                move = False if part.startswith(b"<") else shifted
+                operand = part
+            if move != shifted:
+                if shifted and advance:
+                    chunks.append(_number(-advance).encode())
+                rise = state.rise + shift.y if move else state.rise
+                chunks.append(f"] TJ {_number(rise)} Ts [".encode())
+                if move and advance:
+                    chunks.append(_number(advance).encode())
+                shifted = move
+            chunks.append(operand)
+        if shifted and advance:
+            chunks.append(_number(-advance).encode())
+        chunks.append(f"] TJ {_number(state.rise)} Ts".encode())
+        edits.append((show.start, show.end, b" ".join(chunks)))
+    data = _splice_edits(data, edits)
+    if invocation:
+        data, _ = _replace_invocation(page, invocation[0], data)
+    page.set_contents(overlay.new_stream_object(page.parent, "<<>>", data, compress=True))
+    provenance.write_log(page.parent, [provenance.log_entry(page=plan.page_number, rect=plan.affected_rect,
+                                                            mode=NATIVE_MODE_NAME)])
+    return dict(page=plan.page_number, status="ok", affected_rect=list(plan.affected_rect))
+
+
 def apply_plan(
     doc: pymupdf.Document,
     plan: Plan,
@@ -3262,6 +3444,8 @@ def apply_plan(
         contents = doc.xref_get_key(pg.xref, "Contents")[1]
         resources = doc.xref_get_key(pg.xref, "Resources")[1]
         picked, spans, word_picked_indices = _collect_picked_for_removal(pg, plan)
+        if plan.block_shift:
+            return _translate_block(pg, plan, picked)
         try:
             data, ordered_glyphs, shows, removed, invocation = _remove_native_glyphs(pg, picked)
             placement = invocation[2] if invocation else pymupdf.Identity
@@ -3317,7 +3501,7 @@ def apply_plan(
             known = {
                 chr(c[0]): g.code
                 for (c, _), g in zip(picked, ordered_glyphs)
-                if g.font.xref == anchor_font.xref and c[1] > 0
+                if g.font.xref == anchor_font.xref and c[1] > 0 and _unicode_glyph(g.font, c[0], g.code)
             }
             codes = {ch: known[ch] for ch in new_chars if ch in known}
             codes.update(anchor_font.codes("".join(ch for ch in new_chars if ch not in codes), observed))
@@ -3623,7 +3807,7 @@ def edit_native_document(
     pg = doc[page - 1]
     line_words, start, end = extract_line_words(pg, rect)
     paragraph = None
-    direction = _snap_axis_dir(next(s["dir"] for s in pg.get_texttrace()
+    direction = _reading_direction(next(s["dir"] for s in pg.get_texttrace()
                                     if s["seqno"] == line_words[start].chars[0]["seqno"]))
     if within_block:
         # Baseline grouping can cross columns or continue into the next form
@@ -3787,7 +3971,7 @@ def _continues_across_blocks(group: list[list[Word]], line: list[Word], dy: floa
     indent = (1.5 if len(group) == 1 else .4) * em
     right = max(line[-1].x1, group[0][-1].x1)
     slack = max(2 * em, .20 * (right - curr.x0))
-    return (abs(prev.x0 - curr.x0) <= indent and last[-1].x1 - prev.x0 >= 4 * em
+    return (abs(prev.x0 - curr.x0) <= indent and last[-1].x1 - prev.x0 >= 4 * em * prev.hscale
             and right - last[-1].x1 <= slack)
 
 
@@ -3796,9 +3980,14 @@ def _paragraphs(page: pymupdf.Page, reading_dir):
     lines, direction, forward, inverse, size = extract_page_lines(page, reading_dir=reading_dir)
     vertical, horizontal = _extract_vector_rules(page, forward, size)
     raw = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
-    source = [(b["number"], pymupdf.Rect(line["bbox"]) * forward,
+    def line_box(line):
+        if not direction[0] or not direction[1]:
+            return pymupdf.Rect(line["bbox"]) * forward
+        return (pymupdf.recover_line_quad(line) * forward).rect
+
+    source = [(b["number"], line_box(line),
                (pymupdf.Point(line["spans"][0]["origin"]) * forward).y)
-              for b in raw["blocks"] for line in b.get("lines", []) if line["spans"] and _snap_axis_dir(line["dir"]) == direction]
+              for b in raw["blocks"] for line in b.get("lines", []) if line["spans"] and _reading_direction(line["dir"]) == direction]
     # A narrow gutter may put two source lines in one trace row. Keep their
     # columns separate before looking for a continuation on the next baseline.
     segments = []
@@ -3872,7 +4061,7 @@ def _paragraphs(page: pymupdf.Page, reading_dir):
 
 def _page_paragraphs(page: pymupdf.Page):
     _, visible = _visible_spans_and_chars(page)
-    directions = dict.fromkeys(_snap_axis_dir(span["dir"]) for _, span in visible if not span.get("wmode"))
+    directions = dict.fromkeys(_reading_direction(span["dir"]) for _, span in visible if not span.get("wmode"))
     frames = [_paragraphs(page, d) for d in directions]
     ordered = [(b, frame[3]) for frame in frames for b in frame[0]]
     ordered.sort(key=lambda item: min(w.chars[0]["seqno"] for ln in item[0].lines for w in ln))
@@ -4047,6 +4236,68 @@ def _image_clearance(page, box, inverse, bottom):
     return min(bottom, top + start + int(ink[0])) if ink.size else bottom
 
 
+class _TextClips(mupdf.FzDevice2):
+    """Collect the effective clip at each text paint (including Form BBoxes)."""
+
+    def __init__(self):
+        super().__init__()
+        self.boxes = []
+        self.use_virtual_fill_text()
+        self.use_virtual_stroke_text()
+        self.use_virtual_ignore_text()
+
+    def fill_text(self, ctx, text, ctm, *args):
+        self.boxes.append(pymupdf.Rect(mupdf.fz_device_current_scissor(self)))
+
+    stroke_text = ignore_text = fill_text
+
+
+def _paint_clips(page: pymupdf.Page, paints: list) -> dict[int, pymupdf.Rect]:
+    """Map text paint sequence numbers to the clips active during rendering."""
+    device = _TextClips()
+    try:
+        mupdf.fz_run_page(page.this, device, mupdf.FzMatrix(*page.derotation_matrix), mupdf.FzCookie())
+    finally:
+        mupdf.fz_close_device(device)
+    seqnos = (i for i, (op, _) in enumerate(paints) if op in ("fill-text", "stroke-text", "ignore-text"))
+    return dict(zip(seqnos, device.boxes, strict=True))
+
+
+def _display_bounds(page: pymupdf.Page, blocks: list[_Paragraph], drawings: list[dict],
+                    paints: list) -> dict[int, pymupdf.Rect]:
+    """Use only clips in force at text paint, and enclosing filled rectangles below it."""
+    scissors = _paint_clips(page, paints)
+    panels = []
+    for path in drawings:
+        if path.get("fill") is None:
+            continue
+        r, items = path["rect"], path["items"]
+        # Impress emits rectangles with an extra vertex midway along one edge.
+        if (len(items) == 1 and items[0][0] == "re" or
+                items and all(item[0] == "l" and (
+                    item[1].x == item[2].x and item[1].x in (r.x0, r.x1) or
+                    item[1].y == item[2].y and item[1].y in (r.y0, r.y1)) for item in items)):
+            panels.append((path["seqno"], r))
+    bounds = {}
+    for i, block in enumerate(blocks):
+        seq = block.lines[0][0].chars[0]["seqno"]
+        box = _union(w.unrot_rect for ln in block.lines for w in ln)
+        limit = page_box(page)
+        if seq in scissors:
+            limit &= scissors[seq]
+        for paint, panel in panels:
+            if paint < seq and panel.contains(box):
+                limit &= panel
+        bounds[i] = limit
+    return bounds
+
+
+def _presentation_export(page: pymupdf.Page) -> bool:
+    metadata = page.parent.metadata or {}
+    producer = " ".join(metadata.get(k) or "" for k in ("creator", "producer"))
+    return bool(re.search(r"powerpoint|keynote|impress|google (?:slides|presentations)", producer, re.I))
+
+
 def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
     blocks, direction, forward, inverse, size, vertical, horizontal = frame
     number = page.number + 1
@@ -4055,31 +4306,41 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
     metrics = {}
     # Some office exporters draw each table cell under a separate rectangular
     # clip. A new baseline below that clip disappears even on an empty page.
-    clip_paths = [pymupdf.Rect(d["scissor"])*forward for d in page.get_drawings(extended=True)
-                  if d["type"] == "clip" and d.get("scissor")]
-    clips = {i: min((r for r in clip_paths if r.contains(b.box) and r.height < size[1]*.8),
-                    key=abs, default=None) for i, b in enumerate(blocks)}
+    paints = page.get_bboxlog()
+    drawings = page.get_drawings()
+    backdrop = scope == "paragraph" and any(inspector.has_backdrop(page, b.box * inverse)
+                                             for b in blocks if id(b) in replacements)
+    slide = scope == "paragraph" and (
+        _presentation_export(page) or backdrop and page.rect.width > page.rect.height)
+    panels = _display_bounds(page, blocks, drawings, paints) if slide else {}
+    if slide:
+        clips = {i: bounds * forward for i, bounds in panels.items()}
+    else:
+        clip_paths = [pymupdf.Rect(d["scissor"])*forward for d in page.get_drawings(extended=True)
+                      if d["type"] == "clip" and d.get("scissor")]
+        clips = {i: min((r for r in clip_paths if r.contains(b.box) and r.height < size[1]*.8),
+                        key=abs, default=None) for i, b in enumerate(blocks)}
     for i, block in enumerate(blocks):
         if id(block) in replacements:
             selected = block.lines[word_edit[1]][word_edit[2]:word_edit[3]] if word_edit else block.lines[0]
             m = FontMetrics.from_page(page, selected)
             m.prewarm(new[i])
             metrics[i] = m
-    obstacles = [pymupdf.Rect(r) * forward for event, r in page.get_bboxlog()
+    obstacles = [pymupdf.Rect(r) * forward for event, r in paints
                  if event in ("fill-image", "fill-image-mask", "fill-shade")]
     # bboxlog bounds include the maximum miter extension even for a single
     # straight rule. A horizontal 1 pt rule only occupies .5 pt on each side.
-    for drawing in page.get_drawings():
+    for drawing in drawings:
         r = pymupdf.Rect(drawing["rect"]) * forward
         half = (drawing.get("width") or 0.) / 2
         obstacles.append(r + (-half, -half, half, half))
     obstacles.extend(a.rect * forward for a in (page.annots() or ()))
     obstacles.extend(pymupdf.Rect(s["bbox"]) * forward for s in page.get_texttrace()
-                     if s.get("wmode") or _snap_axis_dir(s["dir"]) != direction)
+                     if s.get("wmode") or _reading_direction(s["dir"]) != direction)
 
-    images = [pymupdf.Rect(r) * forward for event, r in page.get_bboxlog() if event == "fill-image"]
+    images = [pymupdf.Rect(r) * forward for event, r in paints if event == "fill-image"]
     image_bottom = {i: _image_clearance(page, b.box, inverse, size[1])
-                    for i, b in enumerate(blocks) if i in metrics and any(r.contains(b.box) for r in images)}
+                    for i, b in enumerate(blocks) if not slide and i in metrics and any(r.contains(b.box) for r in images)}
 
     def blocked(distance, axis="height"):
         nonlocal shortfall
@@ -4087,7 +4348,7 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
         shortfall = (max(.01, distance), axis)
         return None
 
-    def layout(horizontal_scale, font_scale, fixed_rows):
+    def layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False):
         plans, occupied = [], []
         for i in sorted(range(len(blocks)), key=lambda n: blocks[n].box.y0):
             block = blocks[i]
@@ -4096,12 +4357,12 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
             dy = max([0., *(dest.y1 - box.y0 + min(max(0., box.y0-orig.y1), .2*block.lines[0][0].size)
                             for orig, dest in occupied if orig.y1 <= box.y0 + .01 and dest.y1 > box.y0
                             and dest.x0 < box.x1 and box.x0 < dest.x1)])
-            if i not in metrics and dy > .01 and clips[i] is not None:
+            if not slide and i not in metrics and dy > .01 and clips[i] is not None:
                 return blocked(dy)
             if i not in metrics and dy < .01:
                 occupied.append((box, box))
                 continue
-            if dy > .01 and any(b is not block and (b.box.x1 <= box.x0 or b.box.x0 >= box.x1)
+            if not slide and dy > .01 and any(b is not block and (b.box.x1 <= box.x0 or b.box.x0 >= box.x1)
                     and abs(b.lines[0][0].baseline-block.lines[0][0].baseline) <= .2
                     and (b.box.x0 < box.x1 + block.lines[0][0].size*4
                          and b.box.x1 > box.x0 - block.lines[0][0].size*4) for b in blocks):
@@ -4126,24 +4387,31 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                     if len(block.lines) > 1 and scope == "page":
                         right = min([clip.x1-1., *(b.box.x0-1. for b in blocks if b.box.x0 >= box.x1
                                      and b.box.y0 < box.y1 and b.box.y1 > box.y0)])
-                if scope == "paragraph":
+                if widen:
+                    right = min([clip.x1, *(b.box.x0-1 for b in blocks if b.box.x0 >= box.x1
+                                 and b.box.y0 < box.y1 and b.box.y1 > box.y0)])
+                elif scope == "paragraph":
                     right = min(right, box.x1)
                 width = max(1., right-box.x0)
                 factor = horizontal_scale * font_scale
                 # Keep ordinary words searchable as whole tokens when a
                 # later permitted scale can fit them on one baseline.
-                if any(width < metrics[i].measure(t)*factor and metrics[i].measure(t)*.72 <= width
+                if not slide and any(width < metrics[i].measure(t)*factor and metrics[i].measure(t)*.72 <= width
                        for t in new[i].split()):
                     return blocked(max(metrics[i].measure(t)*factor for t in new[i].split()) - width, "width")
                 rows = _wrap_block(new[i], metrics[i], width, factor)
                 if rows is None:
                     return blocked(max(metrics[i].char_width(c) * factor for c in new[i]) - width, "width")
+                if keep_rows and len(rows) > len(block.lines):
+                    return blocked((len(rows) - len(block.lines)) * block.leading)
                 anchor = words[0]
                 lead = block.leading * font_scale
                 # A widely spaced source paragraph may fit one more baseline
                 # simply by sharing the interline whitespace. Keep at least
                 # a full glyph height and a small gap throughout the paragraph.
-                if scope == "paragraph" and len(rows) > len(block.lines) and ("\n" not in new[i] or font_scale < 1):
+                if tight:
+                    lead = min(lead, anchor.height * font_scale)
+                if not slide and scope == "paragraph" and len(rows) > len(block.lines) and ("\n" not in new[i] or font_scale < 1):
                     stops = [image_bottom.get(i, size[1]), *(b.box.y0 for b in blocks if b is not block and
                              b.box.y0 >= box.y1 and b.box.x0 < right and box.x0 < b.box.x1),
                              *(y for y, a, b in horizontal if box.y1 <= y and a < right and b > box.x0)]
@@ -4175,13 +4443,16 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                         dest = pymupdf.Rect(w.rect) + (0, dy, 0, dy)
                         placements.append(PlacedWord(w.text, li, dest.x0, dest.x1, dest.y0, dest.y1,
                             w.baseline + dy, tuple(dest * inverse), 1., False, w, w.font, w.size, w.color))
-            dest = _union(p.unrot_rect for p in placements) * forward if placements else box
+            dest = _union((p.x0, p.y0, p.x1, p.y1) for p in placements) if placements else box
             if placements:
                 dest.y0 += block.metric_padding[0]
                 dest.y1 += block.metric_padding[1]
             # Never move text through a rule, into an adjacent column, or over an illustration.
             swept = box | dest
             bottom = image_bottom.get(i, size[1])
+            if backdrop and not slide and fit == "auto" and i in metrics:
+                # A label over a scanned sheet retains its original allocated row.
+                bottom = min(bottom, box.y1)
             if clips[i] is not None:
                 bottom = min(bottom, max(box.y1, clips[i].y1))
                 # A shared form clip can contain several independently
@@ -4195,6 +4466,8 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                     bottom = min(bottom, y)
             if dest.y1 > bottom + .01:
                 return blocked(dest.y1 - bottom)
+            if slide and placements and not panels[i].contains(dest * inverse):
+                return blocked(max(dest.y1 - bottom, .01))
             for x, a, b in vertical:
                 if (dest.x0 < x < dest.x1 and a < dest.y1 and b > dest.y0
                         and not (box.x0 < x < box.x1 and a < box.y1 and b > box.y0)):
@@ -4217,8 +4490,30 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                 len(block.lines[0]), new[i], box.x0, block.right, "block", horizontal_scale,
                 max(0, len({p.line_index for p in placements}) - len(block.lines)), False,
                 0., 0, "", placements, words, list(range(len(block.lines))), block.lines, direction,
-                forward, inverse, tuple(swept * inverse), scale_floor=.8))
+                forward, inverse, tuple(swept * inverse), scale_floor=min(.8, horizontal_scale),
+                tracking=metrics[i].tracking if slide and i in metrics else 0.,
+                block_shift=dy if slide and i not in metrics else 0.))
         return plans
+
+    if slide:
+        # A soft-wrapped headline has an authored set of baselines. Fit the
+        # replacement there before pushing independently placed slide captions.
+        if fit == "auto" and all(len(blocks[i].lines) > 1 and "\n" not in new[i] for i in metrics):
+            for percent in range(100, 59, -1):
+                horizontal_scale = percent / 100
+                plans = layout(horizontal_scale, 1., False, keep_rows=True)
+                if plans is not None:
+                    return plans, horizontal_scale, 1., 0.
+        # Keep the authored column and leading when they fit. Try the rest
+        # of the panel and tighter leading before reducing the type uniformly.
+        scales = (1.,) if fit == "extend" else tuple(n / 100 for n in range(100, 79, -1))
+        for scale in scales:
+            for tight in (False, True):
+                for widen in (False, True):
+                    plans = layout(1., scale, False, widen=widen, tight=tight)
+                    if plans is not None:
+                        return plans, 1., scale, 0.
+        return None, 1., scales[-1], (round(shortfall[0], 2), shortfall[1])
 
     shared_clip = any(clips[i] is not None and any(j != i and cell == clips[i] for j, cell in clips.items())
                       for i in metrics)
@@ -4367,6 +4662,8 @@ class ScanShiftPlan:
     blur_sigma: float | None = None
 
     font_scale: float = 1.0
+    slanted_layer: tuple[float, float, float, float] | None = None
+    original_text: str = ""
 
     @property
     def ok(self) -> bool:
@@ -4485,11 +4782,18 @@ def _resolve_scan_target(
 
 def _estimate_paper(crop: np.ndarray, cmyk: bool) -> np.ndarray:
     flat = crop.reshape(-1, crop.shape[2]).astype(np.float32)
+    if not cmyk:
+        rim = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+        background = np.median(rim, axis=0)
+        if background.mean() < 96 and np.median(flat.mean(axis=1)) < 96:
+            return background.astype(np.float32)
     return np.percentile(flat, 10.0 if cmyk else 90.0, axis=0).astype(np.float32)
 
 
 def _ink_darkness(crop: np.ndarray, paper: np.ndarray, cmyk: bool) -> np.ndarray:
     a = crop.astype(np.float32)
+    if not cmyk and paper.mean() < 96:
+        return np.abs(a - paper).max(axis=2)
     diff = (a - paper[None, None, :]) if cmyk else (paper[None, None, :] - a)
     return np.max(np.maximum(diff, 0.0), axis=2)
 
@@ -4905,6 +5209,22 @@ def plan_scan_line_shift(
     all_pl = placements(page)
     spans = inspector.text_spans(page, bboxlog)
     info = inspector.classify_region(doc, page, r, spans=spans, plc=all_pl, bboxlog=bboxlog)
+    slanted_layer = None
+    if info.route == inspector.SCAN_WITH_TEXT_LAYER and layer_rect is None and blank_sample is None:
+        from .session import slanted_hidden_words
+        from .ui import _slanted_ink_word
+
+        for word in slanted_hidden_words(spans, page.rotation_matrix):
+            if not r.contains(word.layer):
+                continue
+            # A direct source-word selection is unambiguous. Keep arbitrary
+            # rectangular selections, including deliberate multiword edits, as-is.
+            source_word = any(w[4] == word.text and max(abs(a-b) for a,b in zip(r, w[:4])) < .02
+                              for w in page.get_text("words"))
+            if source_word and (ink := _slanted_ink_word(page, word)):
+                r = pymupdf.Rect(ink[:4])
+                slanted_layer = tuple(word.layer)
+                break
     if layer_rect is not None:
         band = pymupdf.Rect(layer_rect)
         pad = min(12., rect_to_displayed(page, r).height*.55)
@@ -4975,7 +5295,10 @@ def plan_scan_line_shift(
         limit_right_px = max(ux1, img_w - page_pad_px)
 
     # Measure original target ink geometry.
-    base_px, cap_h_px, cjk_h_px, ink_x0, ink_x1, _, _ = _measure_scan_target_ink(uimg, ux0, uy0, ux1, uy1)
+    base_px, cap_h_px, cjk_h_px, ink_x0, ink_x1, _, paper = _measure_scan_target_ink(uimg, ux0, uy0, ux1, uy1)
+    if blank_sample is None and not uimg.bilevel and len(paper) in (1, 3) and paper.max() < 96:
+        ux0 = max(0, ux0 - 2)
+        ux1 = min(img_w, ux1 + 2)
     old_ink_w = max(float(ink_x1 - ink_x0), 1.0)
 
     if blank_bounds is not None:
@@ -5022,6 +5345,7 @@ def plan_scan_line_shift(
     # Equal-width Hangul syllables and tabular digits occupy an existing
     # printed slot. Match its measured ink width before moving any neighbours.
     fixed_slot = False
+    original = ""
     if layer_rect is not None:
         band = pymupdf.Rect(layer_rect)
         original = "".join(ch for s in spans if s.visibility != "visible" for ch, _, box in s.chars
@@ -5031,7 +5355,11 @@ def plan_scan_line_shift(
                       and min_scale_x * new_w_px <= old_ink_w)
     if fixed_slot:
         cluster_boxes = []
-        band_y0, band_y1 = uy0, uy1
+        if uimg.bilevel:
+            band_y0, band_y1 = uy0, uy1
+        elif len(paper) == 4 or paper.max() >= 96:
+            # Include the antialiased ends of the old strokes at the slot edges.
+            band_y0, band_y1 = max(band_y0, uy0-2), min(band_y1, uy1+2)
         limit_right_px = min(limit_right_px, ink_x1)
 
     # Compute shift, free paper space, condensing scale, or no_room.
@@ -5240,7 +5568,7 @@ def plan_scan_line_shift(
         ink_x0_px=ink_x0,
         ink_x1_px=ink_x1,
         has_hidden_layer=has_hidden,
-        blank_sample=sample_px, blur_sigma=blur_sigma, font_scale=font_scale,
+        blank_sample=sample_px, blur_sigma=blur_sigma, font_scale=font_scale, slanted_layer=slanted_layer, original_text=original,
     )
 
 
@@ -5327,6 +5655,73 @@ def _composite_matte(
         sub[...] = lerp
 
 
+def _match_scan_strokes(alpha: np.ndarray, source: np.ndarray) -> np.ndarray:
+    """Match a new matte to the optical stroke diameter of the nearby printed sample."""
+    def diameter(mask):
+        # Oversampling preserves the subpixel widths of antialiased scanner edges.
+        smooth = cv2.resize(mask.astype(np.float32), None, fx=4, fy=4, interpolation=cv2.INTER_LINEAR)
+        dist = cv2.distanceTransform(np.pad((smooth >= .5).astype(np.uint8), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        ridge = dist[(dist > 0) & (dist >= cv2.dilate(dist, np.ones((3, 3), np.uint8)))]
+        return float((3*np.percentile(ridge, 25) + np.median(ridge))/4) / 2 if ridge.size else 0.
+
+    _, darkness, _ = _binarize_strip(source, False)
+    ink = darkness[darkness > 10]
+    if not ink.size:
+        return alpha
+    reference = diameter(np.clip(darkness / max(1., np.percentile(ink, 95)), 0, 1))
+    current = diameter(alpha)
+    if not reference or not current:
+        return alpha
+    # Opening or closing a full native pixel would overwhelm thin small type.
+    # Interpolate the exterior half of a single-pixel dilation or erosion.
+    delta = float(np.clip((reference-current)/2, -.5, .5))
+    edge = (cv2.dilate if delta > 0 else cv2.erode)(alpha, np.ones((3, 3), np.uint8))
+    return alpha + abs(delta)*(edge-alpha)
+
+
+def _reuse_dark_syllables(matte, outlines, source, plan, ink, paper):
+    """Keep surviving syllables on their original printed baseline on solid slides."""
+    alpha, top = matte
+    old, new = plan.original_text, plan.new_text
+    if not re.fullmatch(r"[가-힣]+", old) or not re.fullmatch(r"[가-힣]+", new):
+        return matte
+    src = np.max(np.abs(source.astype(np.float32)-paper), axis=2) / max(1., np.max(np.abs(ink-paper)))
+    src = np.clip(src, 0, 1)
+
+    def cells(a, count):
+        # Split in the clear vertical gutter nearest each full-width advance.
+        indices = np.flatnonzero((a > .08).any(axis=0))
+        if not indices.size:
+            return []
+        left, right = indices[0], indices[-1]+1
+        pitch = (right-left)/count
+        stops = [left]
+        gutters = np.flatnonzero(~(a > .04).any(axis=0))
+        for number in range(1, count):
+            split = left + number*pitch
+            inside = gutters[np.abs(gutters-split) < pitch*.25]
+            if not inside.size:
+                return []
+            stops.append(int(inside[np.argmin(np.abs(inside-split))]))
+        return list(zip(stops, [*stops[1:], right]))
+
+    original, replacement = cells(src, len(old)), cells(outlines, len(new))
+    if not original or not replacement:
+        return matte
+    band_y0, band_y1 = plan.band_y_px
+    h = band_y1-band_y0
+    if alpha.shape[0] > h:
+        return matte
+    result = np.zeros((h, alpha.shape[1]), np.float32)
+    y = int(np.clip(round(plan.baseline_px + top)-band_y0, 0, h-alpha.shape[0]))
+    result[y:y+alpha.shape[0]] = alpha
+    for char, (l, r) in zip(new, replacement):
+        if char in old:
+            a, b = original[old.index(char)]
+            result[:, l:r] = cv2.resize(src[:, a:b], (r-l, h), interpolation=cv2.INTER_AREA)
+    return result, band_y0 - plan.baseline_px
+
+
 def _render_scan_replacement_matte(
     text: str,
     cap_h_px: float,
@@ -5395,7 +5790,7 @@ def _render_scan_replacement_matte(
     return sub, dy_top
 
 
-def _replace_hidden_run(page, regions, insertions):
+def _replace_hidden_run(page, regions, insertions, *, separate_words=False):
     """Replace OCR shows in stream order, keeping other rows and visible paint intact."""
     if not regions:
         for token, rect in insertions:
@@ -5475,9 +5870,18 @@ def _replace_hidden_run(page, regions, insertions):
     finally:
         page.set_rotation(rotation)
     _local_resources(page)
-    content = []
+    content = [b"BT 0 Tc 0 Tw 100 Tz 0 Ts ET"]
     for token, rect in insertions:
-        overlay.insert_hidden_text(page, rect, token)
+        font = None
+        if separate_words:
+            # Moving a suffix removes its original word separator with the
+            # old show. Keep the separator explicit even on tightly set lines.
+            font = pymupdf.Font("helv") if token.isascii() else fonts.subset_font("korea", token + " ")
+            display = rect * page.rotation_matrix
+            space = display.width * font.text_length(" ") / font.text_length(token)
+            rect = (display + (-space, 0, space, 0)) * page.derotation_matrix
+            token = " " + token + " "
+        overlay.insert_hidden_text(page, rect, token, font=font)
         content.append(doc.xref_stream(page.get_contents()[-1]))
     addition = b"\n".join(content)
     if invocation:
@@ -5525,6 +5929,10 @@ def apply_scan_line_shift(
 
     page = doc[plan.page_number - 1]
     r = pymupdf.Rect(plan.rect)
+    if plan.slanted_layer is not None:
+        from .session import _align_hidden_word
+
+        layer_rect = _align_hidden_word(page, r, plan.slanted_layer)
     top_p, target_p, parent_xref, mask_kind, inverted_mask, is_mask, bgs = _resolve_scan_target(doc, page, r)
     uimg = _build_upright_image(doc, page, target_p, is_mask=is_mask, inverted_mask=inverted_mask)
     img_w, img_h = uimg.upright_size()
@@ -5561,6 +5969,15 @@ def apply_scan_line_shift(
         sy=uimg.sy, blur_sigma=plan.blur_sigma,
     )
 
+    if (repl_matte is not None and not uimg.bilevel and
+            (plan.blank_sample is not None or not cmyk and dst_paper.max() < 96)):
+        alpha, top = repl_matte
+        sample = uimg.crop_upright(*(plan.blank_sample or plan.edit_box_px))
+        repl_matte = _match_scan_strokes(alpha, sample), top
+        if plan.blank_sample is None:
+            source = uimg.crop_upright(ux0, band_y0, ux1, band_y1)
+            repl_matte = _reuse_dark_syllables(repl_matte, alpha, source, plan, dst_ink, dst_paper)
+
     # 3. Erase ONLY the old edit region + old cluster source regions (keep destination paper intact!).
     fringe_pad = 2 if not uimg.bilevel else 0
     erase_x0 = ux0
@@ -5584,7 +6001,17 @@ def apply_scan_line_shift(
         if plan.blank_sample is None:
             erased_full = erase.erase_region(np.ascontiguousarray(uimg.upright),
                 (erase_x0, band_y0, erase_x1, band_y1), protect_lines=True, seed=seed)
-            canvas[:, erase_x0-work_x0:erase_x1-work_x0] = erased_full[band_y0:band_y1, erase_x0:erase_x1]
+            erased = erased_full[band_y0:band_y1, erase_x0:erase_x1]
+            # Inpainting can leave a one-level grey impression even over
+            # uniform paper. Restore its sampled RGB when the surrounding rows
+            # agree on a solid colour. Keep contrasting rules intact.
+            if not uimg.bilevel and band_y0 > 0 and band_y1 < img_h:
+                rim = uimg.upright[[band_y0-1, band_y1], erase_x0:erase_x1].reshape(-1, n_ch)
+                solid = np.median(rim, axis=0)
+                far = uimg.upright[[max(0, band_y0-8), min(img_h-1, band_y1+7)], erase_x0:erase_x1]
+                if np.mean(np.all(far == solid, axis=2)) >= .96 and np.percentile(np.abs(rim-solid), 95) < 5:
+                    erased[np.max(np.abs(erased-solid), axis=2) <= 16] = solid
+            canvas[:, erase_x0-work_x0:erase_x1-work_x0] = erased
 
         # Composite replacement text.
         if repl_matte is not None:
@@ -5733,7 +6160,7 @@ def apply_scan_line_shift(
     # A tall OCR box can overlap a shorter glyph on another baseline.
     # Only centres inside the band whose pixels moved belong to this edit.
     redact_rects = [box & aff_rect for box in redact_rects if box.intersects(aff_rect)]
-    _replace_hidden_run(page, redact_rects, insertions)
+    _replace_hidden_run(page, redact_rects, insertions, separate_words=bool(plan.shifted_hidden_words) or (not cmyk and dst_paper.max() < 96))
 
     # 6. Mandatory provenance log (never records old/new strings; mode is always "edit-printed").
     overlay.write_raster_log(doc, [log])

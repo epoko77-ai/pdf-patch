@@ -422,18 +422,16 @@ def test_clone_edit_dropped_leading_glyph_guard_prevents_shift_spill(tmp_path: P
     padded_rect = tight_rect + (0, -0.35, 0, 0.35)
     src = _make_scan_pdf(tmp_path / "tight_staff.pdf", img, page_w=w_pt, page_h=h_pt)
 
-    with pymupdf.open(str(src)) as d0:
-        sp_ref = reflow.plan_scan_line_shift(d0[0], padded_rect, "XTAFFSTAFF")
-        assert sp_ref.ok
-        allowed = padded_rect | pymupdf.Rect(sp_ref.affected_rect_unrot)
-
     dst = tmp_path / "tight_staff_out.pdf"
     with overlay.open_copy(str(src), str(dst)) as doc:
         rep = clone_edit.edit_printed_document(doc, 1, tight_rect, "XTAFFSTAFF", ocr=False, reflow=True)
         assert rep.get("status") != "no_room"
+        assert rep.get("scale_x") == 1.0 and rep.get("size_scale") == 1.0
         overlay.save_incremental(doc)
 
-    inside, outside = _outside_changed_pixels(src, dst, allowed, pad_pt=1.5)
+    aff = padded_rect | pymupdf.Rect(rep.get("affected_rect") or rep["rect"])
+    assert aff.x1 < 100.0, f"expected XTAFFSTAFF to stay strictly before REPORT (x=100), got {aff}"
+    inside, outside = _outside_changed_pixels(src, dst, aff, pad_pt=1.5)
     assert inside > 50
     assert outside == 0
 

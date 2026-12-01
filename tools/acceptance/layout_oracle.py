@@ -107,6 +107,7 @@ def compare_native(before: pdf.Page, after: pdf.Page, item: int, scale: int) -> 
     source_leads = [b["lines"][1]["spans"][0]["origin"][1] - b["lines"][0]["spans"][0]["origin"][1]
                     for b in source if len(b["lines"]) > 1]
     leading = median(source_leads)
+    stats["source_leading_pt"] = leading
     areas, cursor, growth = [], 0, 0.
     previous_bottom = 0.
     for i, (b, old, new) in enumerate(zip(source, spec["original"], spec["expected"])):

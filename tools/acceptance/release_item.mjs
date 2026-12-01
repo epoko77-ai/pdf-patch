@@ -1,15 +1,27 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 
 // Serve both deployments at one disposable origin. The new shell and its
 // integrity-checked assets come from the actual --web URL.
 export async function firstVisitAfterDeploy(j) {
   const deployed = new URL('./', j.page.url());
-  const get = name => j.page.context().request.get(new URL(name, deployed).href);
+  async function get(name) {
+    if (j.webDirectory) {
+      const file = path.resolve(j.webDirectory, name);
+      assert.ok(file.startsWith(j.webDirectory + path.sep));
+      const mime = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
+        '.json': 'application/json', '.css': 'text/css', '.wasm': 'application/wasm' };
+      return { body: await fs.readFile(file), type: mime[path.extname(file)] || 'application/octet-stream' };
+    }
+    const response = await j.page.context().request.get(new URL(name, deployed).href);
+    assert.ok(response.ok(), 'Missing release asset ' + name);
+    return { body: await response.body(), type: response.headers()['content-type'] };
+  }
   const index = await get('index.html');
-  assert.ok(index.ok());
-  const version = (await index.text()).match(/v\/([a-f0-9]{24})\/shell\.js/)?.[1];
+  const version = index.body.toString().match(/v\/([a-f0-9]{24})\/shell\.js/)?.[1];
   assert.ok(version, 'Deployed index has no content-addressed release');
   const oldHTML = `<nav class="modes">Previous release</nav><script>
     new Worker('./legacy-worker.js');
@@ -38,14 +50,15 @@ export async function firstVisitAfterDeploy(j) {
         return;
       }
       const response = await get(name || 'index.html');
-      res.writeHead(response.status(), { 'Content-Type': response.headers()['content-type'],
+      res.writeHead(200, { 'Content-Type': response.type,
         'Cache-Control': 'no-store' });
-      res.end(await response.body());
+      res.end(response.body);
     } catch { res.writeHead(502).end(); }
   });
   server.listen(0, '127.0.0.1');
   try {
     await once(server, 'listening');
+    if (j.webDirectory) await j.page.context().unrouteAll();
     const url = 'http://127.0.0.1:' + server.address().port + '/editor/';
     await j.page.goto(url);
     await j.page.waitForFunction(() => !!navigator.serviceWorker.controller);

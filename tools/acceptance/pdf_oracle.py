@@ -19,17 +19,19 @@ import numpy as np
 from PIL import Image
 import pymupdf as pdf
 
-from pdf_patch import fields
+from pdf_patch import fields, ocr
 from pdf_patch.geometry import PixelRect, placements
 from pdf_patch.inspector import text_spans
 
 if __package__:
+    from .fidelity import compare_fidelity
     from .layout_oracle import compare_native, compare_scan, edit_spec, paragraph_rows
 else:
     if __name__ == "__main__":
         # The runner uses python -I. Load the adjacent oracle from this checkout.
         sys.path.append(str(Path(__file__).resolve().parent))
     from layout_oracle import compare_native, compare_scan, edit_spec, paragraph_rows
+    from fidelity import compare_fidelity
 
 
 SCALE = 2  # 144 dpi. Allow one device sample for rounding / interpolation.
@@ -82,7 +84,8 @@ def blank_site(page: pdf.Page, number: int) -> dict:
             raise ValueError("expected a visible final body line in the plain document")
     else:
         raise ValueError("blank typing requires fixture 3 or 4")
-    return {"at": at, "reference": list(reference), "text": BLANK_TEXT, "scan": number == 3}
+    return {"at": at, "reference": list(reference), "reference_text": "위임장" if number == 3 else "바랍니다.",
+            "text": BLANK_TEXT, "scan": number == 3}
 
 
 def plan(src: str, number: int, item: int | None = None) -> dict:
@@ -620,6 +623,20 @@ def compare_paragraph(before: pdf.Page, after: pdf.Page, target: dict) -> tuple[
     return stats, errors
 
 
+def _phrase_words(page: pdf.Page, value: str, box: pdf.Rect) -> list[tuple]:
+    """Locate the complete requested phrase in the independently bounded area."""
+    tokens = value.split()
+    words = [w for w in page.get_text("words") if word_center(w) in box]
+    for i in range(len(words)):
+        group = words[i:i+len(tokens)]
+        if [w[4] for w in group] == tokens:
+            return group
+    # Position-only spaces and substrings within a token are common in forms.
+    if len(tokens) == 1:
+        return [(*r, value) for r in page.search_for(value) if (r.tl+r.br)/2 in box][:1]
+    return []
+
+
 def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
     """Compare all pages, including untouched pages, and measure every target separately."""
     errors, stats, page_stats = [], [], []
@@ -657,6 +674,19 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                     stats.append({"key": t["key"], "page": index + 1, "allowed": [list(r) for r in areas],
                                   **detail})
                     errors.extend(f"{t['key']}: {f}" for f in failures)
+                    spec = edit_spec(pa, item)
+                    checks = ([(spec["rect"], spec["region"], spec["old"], spec["new"], 0.)] if item == 14 else
+                              [(block["source"], block["output"], old, text, block["dy_pt"])
+                               for block, old, text in zip(detail["blocks"], spec["original"], spec["expected"])
+                               if block["text_changed"]])
+                    stats[-1]["fidelity"] = []
+                    for source, output, old, text, dy in checks:
+                        group = _phrase_words(pb, text, pdf.Rect(output))
+                        measured, failures = compare_fidelity(pa, pb, source, group, scan=item == 14,
+                            original_text=old, shift_y=dy, leading=detail.get("source_leading_pt"),
+                            scan_edit=t.get("scan_edit"), stencil=t.get("stencil"))
+                        stats[-1]["fidelity"].append(measured)
+                        errors.extend(f"{t['key']}: {f}" for f in failures)
                     for block in detail.get("blocks", []):
                         if block["text_changed"]:
                             crop = pixels(pdf.Rect(block["source"]) | pdf.Rect(block["output"]), a.shape)
@@ -677,6 +707,31 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                 stat = {"key": key, "page": index + 1, "rect": list(box), "allowed": list(outer),
                         "changed_px": int(changed[region].sum()), "darker_px": added, "lighter_px": erased}
                 stats.append(stat)
+                if t.get("old") or item == 15:
+                    source = pdf.Rect(t.get("reference", t["rect"]))
+                    group = _phrase_words(pb, t["text"], box)
+                    stat["fidelity"], failures = compare_fidelity(pa, pb, source, group,
+                        scan=t.get("scan", False), original_text="" if item == 16 else t.get("reference_text", t.get("old", "")),
+                        blank_at=t.get("at") if item == 15 else None, scan_edit=t.get("scan_edit"),
+                        stencil=t.get("stencil"))
+                    errors.extend(f"{key}: {f}" for f in failures)
+                elif t.get("text"):
+                    # Applicant fields start empty. Use the nearest printed
+                    # exemplar, when the original sheet actually contains one.
+                    candidates = pa.get_text("words") or (ocr.page_words(pa) if images else [])
+                    if candidates:
+                        point = (box.tl+box.br)/2
+                        def distance(w):
+                            r = pdf.Rect(w[:4])
+                            return 4*(point.y-word_center(w).y)**2 + max(0, r.x0-point.x, point.x-r.x1)**2
+                        ref = min(candidates, key=distance)
+                        source = pdf.Rect(ref[:4])
+                        stat["fidelity"], failures = compare_fidelity(pa, pb, source,
+                            _phrase_words(pb, t["text"], box), scan=not visible_fonts(pa, source),
+                            original_text=ref[4], blank_at=point)
+                        errors.extend(f"{key}: {f}" for f in failures)
+                    else:
+                        stat["fidelity"] = {"reference_words": 0, "note": "No printed type on the source page"}
                 if item == 16:
                     words = [w[4] for w in pb.get_text("words", sort=True) if box.contains(word_center(w))]
                     if "".join(words) != "".join(t["text"].split()):

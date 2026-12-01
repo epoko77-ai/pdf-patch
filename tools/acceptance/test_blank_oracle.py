@@ -59,7 +59,12 @@ def download(src: Path, dst: Path, number: int, click: tuple, fault: str) -> Non
         if fault != "missing layer":
             hidden = (scan and fault != "vector on scan") or fault in ("raster on native", "invisible")
             text = "2025. 11. 30. 확인" if fault == "wrong date" else BLANK_TEXT
-            page.insert_font(fontname="Addition", fontbuffer=fonts.subset_font(make.FACE, text).buffer)
+            face = make.FACE if scan else make.FACE.with_name("NanumMyeongjo-Regular.ttf")
+            page.insert_font(fontname="Addition", fontbuffer=fonts.subset_font(face, text).buffer)
+            if not scan:
+                source = next(s for s in page.get_texttrace()
+                              if "바랍니다." in "".join(chr(c[0]) for c in s["chars"]))
+                origin = (origin[0], source["chars"][0][2][1])
             at = (x, y + 52) if fault == "distant layer" else origin
             page.insert_text(at, text, fontsize=size, fontname="Addition", render_mode=3 if hidden else 0)
         if fault == "exterior":

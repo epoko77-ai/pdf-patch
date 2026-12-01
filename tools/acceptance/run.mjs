@@ -7,18 +7,24 @@ import { createRequire } from 'node:module';
 import { parseArgs } from 'node:util';
 import { Journey, python, reason, root } from './browser.mjs';
 import { items } from './items.mjs';
+import { pipeDesktop, routeSite } from './live_sweep.mjs';
 
 const { values } = parseArgs({ options: {
   fixtures: { type: 'string' }, web: { type: 'string' }, output: { type: 'string' },
+  'desktop-pipe': { type: 'boolean' }, 'web-dir': { type: 'string' },
   'real-fixtures': { type: 'string' }, items: { type: 'string' }, help: { type: 'boolean', short: 'h' },
 } });
 if (values.help || !values.fixtures) {
-  console.log('node tools/acceptance/run.mjs --fixtures DIR [--real-fixtures DIR] [--web URL] [--output DIR] [--items 16,17,18]\n' +
-    'Runs checks 1–17 per edition and check 18 on the web. Supply the two hand-test PDFs for checks 16–17.\n' +
+  console.log('node tools/acceptance/run.mjs --fixtures DIR [--real-fixtures DIR] [--desktop-pipe] [--web URL | --web-dir DIR] [--output DIR] [--items 16,17,18]\n' +
+    'Runs checks 1–17 and 19 per edition and check 18 on the web. Supply the two hand-test PDFs for checks 16–17.\n' +
     '--output chooses a new run directory. Default: out/acceptance-runs/<timestamp>.');
   process.exit(values.help ? 0 : 2);
 }
 if (values.web && !['http:', 'https:'].includes(new URL(values.web).protocol)) throw Error('--web requires an HTTP(S) URL');
+if (values.web && values['web-dir']) throw Error('Choose --web or --web-dir');
+const webDirectory = values['web-dir'] && path.resolve(values['web-dir']);
+if (webDirectory) await fs.access(path.join(webDirectory, 'index.html'));
+const webURL = webDirectory ? 'https://pdf-patch.test/' : values.web;
 const selected = values.items === undefined ? items.map((_, i) => i + 1) : values.items.split(',').map(Number);
 if (selected.some(n => !Number.isInteger(n) || n < 1 || n > items.length) || new Set(selected).size !== selected.length) {
   throw Error('--items requires distinct checklist numbers from 1 through ' + items.length);
@@ -30,7 +36,7 @@ await fs.mkdir(path.dirname(output), { recursive: true });
 await fs.mkdir(output); // Never mix stale evidence from a previous run.
 const viewport = { width: 1360, height: 920 };
 const results = [];
-const editions = values.web ? ['desktop', 'web'] : ['desktop'];
+const editions = webURL ? ['desktop', 'web'] : ['desktop'];
 const activeServers = new Set();
 
 function startServer() {
@@ -111,12 +117,12 @@ async function runItem(browser, launchError, edition, index) {
     reason: '', timings: { steps: [] }, observations: [], pdfs: [], failures: [], video: null };
   const start = performance.now();
   const timeout = edition === 'web' ? 180000 : 60000;
-  let server, context, page, video, j;
+  let server, context, page, video, j, isolatedBrowser;
   try {
     const startup = performance.now();
-    let url = values.web;
+    let url = webURL;
     try {
-      if (edition === 'desktop') {
+      if (edition === 'desktop' && !values['desktop-pipe']) {
         server = startServer();
         try { url = await server.ready; }
         catch (e) {
@@ -125,10 +131,21 @@ async function runItem(browser, launchError, edition, index) {
         }
       }
       if (launchError) throw Error(launchError);
-      context = await browser.newContext({ locale: 'ko-KR', viewport, acceptDownloads: true,
+      if (values['desktop-pipe']) {
+        // Closing a context exits single-process Chromium. Isolate checklist items.
+        isolatedBrowser = await chromium.launch({ headless: true, ...(process.env.PW_CHANNEL ? { channel: process.env.PW_CHANNEL } : {}),
+          args: ['--single-process', '--in-process-gpu', '--disable-gpu'] });
+      }
+      context = await (isolatedBrowser || browser).newContext({ locale: 'ko-KR', viewport, acceptDownloads: true,
+        serviceWorkers: webDirectory && index !== 17 ? 'block' : 'allow',
         recordVideo: { dir: directory, size: viewport } });
       context.setDefaultTimeout(edition === 'web' ? 30000 : 15000);
+      if (edition === 'web' && webDirectory) await routeSite(context, url, webDirectory);
       page = await context.newPage();
+      if (edition === 'desktop' && values['desktop-pipe']) {
+        server = await pipeDesktop(page);
+        url = server.url;
+      }
       video = page.video();
       page.on('dialog', async dialog => {
         // Opening the second fixture in item 5 intentionally discards the preceding draft.
@@ -137,6 +154,7 @@ async function runItem(browser, launchError, edition, index) {
       });
       page.on('pageerror', e => result.observations.push({ page_error: reason(e) }));
       j = new Journey(page, directory, fixtures, timeout, result, realFixtures);
+      j.webDirectory = webDirectory;
       await page.goto(url, { waitUntil: edition === 'desktop' ? 'networkidle' : 'domcontentloaded', timeout });
       await page.locator('#open-pdf').waitFor();
       await j.crop('before', '#drop-zone');
@@ -172,7 +190,9 @@ async function runItem(browser, launchError, edition, index) {
         result.video = dir + '/video.webm';
       }
     } catch (e) { result.failures.push('Finalize video — ' + reason(e)); }
-    await stopServer(server?.child);
+    if (server?.stop) await server.stop();
+    else await stopServer(server?.child);
+    await isolatedBrowser?.close();
   }
   if (!result.video && !result.failures.length) result.failures.push('Missing item video');
   result.timings.total_ms = Math.round(performance.now() - start);
@@ -185,10 +205,11 @@ async function runItem(browser, launchError, edition, index) {
   console.log(edition, result.item, result.status, short(result.reason));
 }
 
-let browser, launchError;
+let browser, chromium, launchError;
 try {
   const playwright = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
-  browser = await playwright.chromium.launch({ headless: true });
+  chromium = playwright.chromium;
+  if (!values['desktop-pipe']) browser = await chromium.launch({ headless: true, ...(process.env.PW_CHANNEL ? { channel: process.env.PW_CHANNEL } : {}) });
 } catch (e) {
   launchError = setupReason(e);
   console.error(launchError);

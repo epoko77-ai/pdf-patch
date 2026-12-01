@@ -546,8 +546,15 @@ def test_session_aligns_hidden_word_and_falls_back_on_tight_cell(tmp_path: Path)
         pdf_rect = list(w[:4])
         layer_rect = [pdf_rect[0] + 2.0, (pdf_rect[1] + pdf_rect[3]) / 2 - 0.25, pdf_rect[2] - 2.0, (pdf_rect[1] + pdf_rect[3]) / 2 + 0.25]
 
-    # Pass an OCR ink rect shifted slightly relative to pdf_rect.
-    ocr_rect = [pdf_rect[0] + 0.2, pdf_rect[1] + 2.0, pdf_rect[2] + 0.2, pdf_rect[3] - 1.0]
+    # Pass the actual optical ink rect of "08589" (offset from the Helvetica hidden PDF word box).
+    arr_c = np.asarray(canvas)
+    ys_08, xs_08 = np.nonzero(arr_c[:, 70:160].min(axis=2) < 245)
+    ocr_rect = [
+        float(70 + int(xs_08.min())) / 2.0,
+        float(int(ys_08.min())) / 2.0,
+        float(70 + int(xs_08.max()) + 1) / 2.0,
+        float(int(ys_08.max()) + 1) / 2.0,
+    ]
 
     # 2x longer replacement inside tight table column: reflow refuses at 80%, clone_edit fallback fits cleanly!
     dst = tmp_path / "tight_out.pdf"

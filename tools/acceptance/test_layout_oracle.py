@@ -7,6 +7,7 @@ import pymupdf as pdf
 import pytest
 
 from pdf_patch import fonts, overlay
+from pdf_patch.geometry import placements
 from fixtures import make
 from layout_oracle import PAGE_EDITS, PARAGRAPH_TEXT, SCAN_NEW
 from pdf_oracle import plan, verify
@@ -92,7 +93,7 @@ def native_download(src: Path, dst: Path, item: int, fault: str) -> None:
         overlay.save_incremental(doc)
 
 
-def scan_download(src: Path, dst: Path, fault: str) -> None:
+def scan_download(src: Path, dst: Path, fault: str) -> tuple:
     with overlay.open_copy(str(src), str(dst)) as doc, pdf.open() as lettering:
         page = doc[0]
         image = page.get_images()[0][0]
@@ -121,6 +122,7 @@ def scan_download(src: Path, dst: Path, fault: str) -> None:
             make.install(page, text)
             make.write(page, (83 if fault == "detached" else 42, 86), text, size=16, hidden=True)
         overlay.save_incremental(doc)
+        return (raster.min(axis=2) != 255).astype(np.uint8), placements(page)[0]
 
 
 @pytest.mark.parametrize("item,fault,expected", [
@@ -139,11 +141,12 @@ def scan_download(src: Path, dst: Path, fault: str) -> None:
 def test_layout_download(sources, tmp_path, item, fault, expected):
     src = sources[item]
     dst = tmp_path / "edited.pdf"
+    target = {"key": "edit", "page": 1, "checklist": item}
     if item == 14:
-        scan_download(src, dst, fault)
+        target["stencil"] = scan_download(src, dst, fault)
     else:
         native_download(src, dst, item, fault)
-    result = verify(src, dst, [{"key": "edit", "page": 1, "checklist": item}], str(tmp_path))
+    result = verify(src, dst, [target], str(tmp_path))
     if expected:
         assert any(expected in e for e in result["errors"]), result
     else:
@@ -165,5 +168,6 @@ def test_bundled_scan_line(tmp_path):
     src = Path(make.__file__).with_name("8-scan-line.pdf")
     dst = tmp_path / "edited.pdf"
     assert plan(src, 8, 14)["edit"]["new"] == SCAN_NEW
-    scan_download(src, dst, "")
-    assert verify(src, dst, [{"key": "shift", "page": 1, "checklist": 14}], str(tmp_path))["errors"] == []
+    stencil = scan_download(src, dst, "")
+    target = {"key": "shift", "page": 1, "checklist": 14, "stencil": stencil}
+    assert verify(src, dst, [target], str(tmp_path))["errors"] == []

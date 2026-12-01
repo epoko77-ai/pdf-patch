@@ -49,19 +49,223 @@ def _coarse_paper(a: np.ndarray) -> np.ndarray:
     return levels.astype(np.float32)
 
 
-def _paper_and_ink(a: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Find ink against uneven paper and re-estimate tone from unmarked samples."""
-    paper = _coarse_paper(a)
+def _inpaint_array(a: np.ndarray, mask: np.ndarray, radius: int = 5) -> np.ndarray:
+    """Inpaint masked pixels from surrounding clean samples (supports 1, 3, and 4 channels)."""
+    import cv2
+
+    h, w, c = a.shape
+    mask_u8 = (mask.astype(np.uint8) * 255)
+    if not mask_u8.any():
+        return a.copy()
+    if mask_u8.all():
+        return a.copy()
+    # Downsample very large tiles before Telea inpainting so 4K display edits stay fast.
+    scale = 1.0
+    max_side = max(h, w)
+    if max_side > 1200:
+        scale = 1200.0 / max_side
+        sw, sh = max(16, int(round(w * scale))), max(16, int(round(h * scale)))
+        src_u8 = np.rint(cv2.resize(a, (sw, sh), interpolation=cv2.INTER_AREA)).clip(0, 255).astype(np.uint8)
+        if src_u8.ndim == 2:
+            src_u8 = src_u8[..., None]
+        m_small = (cv2.resize(mask_u8, (sw, sh), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8) * 255
+        if m_small.all():
+            return a.copy()
+        r_use = max(3, int(round(radius * scale)))
+    else:
+        src_u8 = np.rint(a).clip(0, 255).astype(np.uint8)
+        m_small = mask_u8
+        r_use = max(3, int(radius))
+
+    if c == 1:
+        filled = cv2.inpaint(src_u8[..., 0], m_small, r_use, cv2.INPAINT_TELEA)[..., None]
+    elif c == 3:
+        filled = cv2.inpaint(src_u8, m_small, r_use, cv2.INPAINT_TELEA)
+    else:
+        chans = [cv2.inpaint(src_u8[..., i], m_small, r_use, cv2.INPAINT_TELEA) for i in range(c)]
+        filled = np.stack(chans, axis=2)
+
+    if scale < 1.0:
+        filled = cv2.resize(filled, (w, h), interpolation=cv2.INTER_LINEAR)
+        if filled.ndim == 2:
+            filled = filled[..., None]
+    out = a.copy()
+    out[mask] = filled.astype(np.float32)[mask]
+    return out
+
+
+def _exterior_paper(a: np.ndarray, box: tuple[int, int, int, int],
+                    threshold: np.ndarray) -> np.ndarray | None:
+    """Interpolate background inside ``box`` strictly from surrounding exterior tiles."""
+    h, w, c = a.shape
+    x0, y0, x1, y1 = box
+    sides = int(y0 >= 4) + int(h - y1 >= 4) + int(x0 >= 4) + int(w - x1 >= 4)
+    if sides < 2:
+        return None
+    step = 8 if (min(x1 - x0, y1 - y0) < 48 and max(h, w) <= 640) else 16
+    ph = h + (-h % step)
+    pw = w + (-w % step)
+    ny, nx = ph // step, pw // step
+    padded = np.pad(a, ((0, ph - h), (0, pw - w), (0, 0)), mode="edge")
+    inside = np.zeros((ph, pw), dtype=bool)
+    inside[y0:y1, x0:x1] = True
+
+    tiles = padded.reshape(ny, step, nx, step, c)
+    in_tiles = inside.reshape(ny, step, nx, step)
+    ext_frac = (~in_tiles).mean(axis=(1, 3))
+    valid = ext_frac >= 0.5
+    if int(valid.sum()) < 4:
+        return None
+
+    levels = np.median(tiles, axis=(1, 3)).astype(np.float32)
+    # Recompute partially-overlapping exterior tiles using only their exterior samples.
+    partial = valid & (ext_frac < 0.999)
+    for ty, tx in np.argwhere(partial):
+        ext_px = tiles[ty, :, tx, :, :][~in_tiles[ty, :, tx, :]]
+        if ext_px.size:
+            levels[ty, tx] = np.median(ext_px, axis=0)
+
+    # Reject isolated neighbor-text tiles in the exterior collar using valid-only 3x3 medians.
+    if ny >= 3 and nx >= 3:
+        filtered = levels.copy()
+        for ty, tx in np.argwhere(valid):
+            y_a, y_b = max(0, ty - 1), min(ny, ty + 2)
+            x_a, x_b = max(0, tx - 1), min(nx, tx + 2)
+            v_nb = valid[y_a:y_b, x_a:x_b]
+            if int(v_nb.sum()) >= 3:
+                nb_med = np.median(levels[y_a:y_b, x_a:x_b][v_nb], axis=0)
+                if np.max(np.abs(levels[ty, tx] - nb_med)) > 24.0:
+                    filtered[ty, tx] = nb_med
+        levels = filtered
+
+    if (~valid).any():
+        levels = _inpaint_array(levels, ~valid, radius=3)
+
+    for axis, length in ((0, h), (1, w)):
+        pos = np.clip((np.arange(length) + 0.5) / step - 0.5, 0, levels.shape[axis] - 1)
+        lo = pos.astype(int)
+        frac = (pos - lo).reshape((-1, 1, 1) if axis == 0 else (1, -1, 1))
+        levels = (levels.take(lo, axis=axis) * (1 - frac)
+                  + levels.take(np.ceil(pos).astype(int), axis=axis) * frac)
+    ext_paper = levels.astype(np.float32)
+
+    # Guard against a self-contained coloured badge/pill whose entire interior differs from the surround.
+    inner = a[y0:y1, x0:x1]
+    tol = np.maximum(threshold * 1.5, 22.0)
+    agree_ext = float(np.mean((np.abs(inner - ext_paper[y0:y1, x0:x1]) <= tol).all(axis=2)))
+    if agree_ext < 0.22 and inner.shape[0] >= 4 and inner.shape[1] >= 4:
+        rim = np.concatenate((inner[0], inner[-1], inner[:, 0], inner[:, -1]))
+        rim_med = np.median(rim, axis=0).astype(np.float32)
+        agree_rim = float(np.mean((np.abs(inner - rim_med) <= tol).all(axis=2)))
+        if agree_rim > agree_ext + 0.25:
+            out = ext_paper.copy()
+            out[y0:y1, x0:x1] = rim_med
+            return out
+    return ext_paper
+
+
+def _is_photo_background(a: np.ndarray, clean: np.ndarray) -> bool:
+    """True when clean background pixels exhibit genuine multi-block photographic structure."""
+    h, w, c = a.shape
+    step = 8
+    ny, nx = h // step, w // step
+    if ny < 2 or nx < 2:
+        return False
+    c_blocks = clean[:ny * step, :nx * step].reshape(ny, step, nx, step)
+    pure = c_blocks.all(axis=(1, 3))
+    if int(pure.sum()) < 8:
+        return False
+    a_blocks = a[:ny * step, :nx * step].reshape(ny, step, nx, step, c)
+    means = a_blocks.mean(axis=(1, 3))
+    by, bx = np.nonzero(pure)
+    vals = means[by, bx]  # (N, C)
+    X = np.column_stack((np.ones(len(by), dtype=np.float32),
+                         bx.astype(np.float32) / max(nx, 1),
+                         by.astype(np.float32) / max(ny, 1)))
+    coef, *_ = np.linalg.lstsq(X, vals, rcond=None)
+    resid = vals - X @ coef
+    return float(np.max(np.std(resid, axis=0))) >= 5.5
+
+
+def _plane_gradient_paper(a: np.ndarray, clean: np.ndarray, sigma: np.ndarray) -> np.ndarray | None:
+    """Fit an exact linear RGB plane when clean pixels form a smooth noiseless gradient."""
+    if float(np.max(sigma)) >= 1.5:
+        return None
+    h, w, _ = a.shape
+    ys, xs = np.nonzero(clean)
+    if ys.size < 64:
+        return None
+    step = max(1, ys.size // 4096)
+    ys_s, xs_s = ys[::step], xs[::step]
+    vals = a[ys_s, xs_s].astype(np.float64)
+    span = float(np.max(np.percentile(vals, 95, axis=0) - np.percentile(vals, 5, axis=0)))
+    if span <= 4.0:
+        return None
+    X = np.column_stack((
+        np.ones(ys_s.size, dtype=np.float64),
+        xs_s.astype(np.float64) / max(w, 1),
+        ys_s.astype(np.float64) / max(h, 1),
+    ))
+    coef, *_ = np.linalg.lstsq(X, vals, rcond=None)
+    resid = np.max(np.abs(vals - X @ coef), axis=1)
+    if float(np.percentile(resid, 95)) > 2.5 or float(np.percentile(resid, 99)) > 4.5:
+        return None
+    gx = (np.arange(w, dtype=np.float64) / max(w, 1))[None, :, None]
+    gy = (np.arange(h, dtype=np.float64) / max(h, 1))[:, None, None]
+    plane = coef[0][None, None, :] + gx * coef[1][None, None, :] + gy * coef[2][None, None, :]
+    return np.clip(plane, 0.0, 255.0).astype(np.float32)
+
+
+def _paper_and_ink(a: np.ndarray,
+                   box: tuple[int, int, int, int] | None = None
+                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Find ink against uneven/dark/photo backgrounds and re-estimate tone from unmarked samples."""
+    coarse = _coarse_paper(a)
     # MAD of first differences measures grain without including the illumination gradient.
     diffs = [np.abs(np.diff(a, axis=i)).reshape(-1, a.shape[2]) for i in (0, 1) if a.shape[i] > 1]
     sigma = np.median(np.concatenate(diffs), axis=0) / 0.954 if diffs else np.zeros(a.shape[2])
     threshold = np.maximum(8, 4.5 * sigma)
+
+    paper = coarse
+    ext_paper = _exterior_paper(a, box, threshold) if box is not None else None
+    if ext_paper is not None and box is not None:
+        x0, y0, x1, y1 = box
+        paper = coarse.copy()
+        paper[y0:y1, x0:x1] = ext_paper[y0:y1, x0:x1]
+
     ink = (np.abs(a - paper) > threshold).any(axis=2)
     # Exclude antialiasing and ringing before estimating the local paper colour.
     mask = _box_sum(ink, 2) > 0
     clean = ~mask
+
+    # On highly textured photos, background edges outside `box` can trigger `ink` broadly.
+    # Re-evaluate using a collar-calibrated background threshold so surrounding photo pixels stay clean.
+    if box is not None:
+        x0, y0, x1, y1 = box
+        outside = np.ones(ink.shape, dtype=bool)
+        outside[y0:y1, x0:x1] = False
+        if outside.any() and float(mask[outside].mean()) > 0.45:
+            collar_dev = np.max(np.abs(a - coarse), axis=2)[outside]
+            photo_thr = max(float(threshold.max()), min(55.0, float(np.percentile(collar_dev, 85)) + 10.0))
+            ink_out = np.max(np.abs(a - paper), axis=2) > photo_thr
+            ink = np.where(outside, ink_out, ink)
+            mask = _box_sum(ink, 2) > 0
+            clean = ~mask
+
+    plane = _plane_gradient_paper(a, clean, sigma)
+    if plane is not None:
+        # Refine ink/mask directly against the exact linear gradient plane so zero stroke residue survives.
+        ink = (np.abs(a - plane) > np.maximum(5.0, 4.5 * sigma)).any(axis=2)
+        mask = _box_sum(ink, 2) > 0
+        return plane, ink, mask, False
+
+    is_photo = _is_photo_background(a, clean)
+    if is_photo and mask.any() and clean.any():
+        paper = _inpaint_array(a, mask, radius=5)
+        return paper, ink, mask, True
+
     missing = np.ones_like(clean)
-    for radius in (8, 16, 32, 64):
+    for radius in (8, 16, 32, 64, 128, 256):
         count = _box_sum(clean, radius)
         enough = missing & (count >= 12)
         if enough.any():
@@ -70,7 +274,18 @@ def _paper_and_ink(a: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             missing[enough] = False
         if not missing.any():
             break
-    return paper, ink, mask
+    if missing.any() and clean.any():
+        paper = _inpaint_array(a, missing, radius=5)
+    # On steep noiseless gradients with wide erased strokes (> 32 px), Telea avoids any box-mean step.
+    if box is not None and mask.any() and clean.any() and float(np.max(sigma)) < 1.2:
+        x0, y0, x1, y1 = box
+        inner_mask = mask[y0:y1, x0:x1]
+        if inner_mask.any() and _box_sum(clean, 16)[y0:y1, x0:x1][inner_mask].min() < 12:
+            # Wide stroke inside box: check if background has a meaningful gradient.
+            bg_vals = paper[clean]
+            if bg_vals.size and float(np.max(np.percentile(bg_vals, 95, axis=0) - np.percentile(bg_vals, 5, axis=0))) > 12.0:
+                paper = _inpaint_array(a, mask, radius=5)
+    return paper, ink, mask, False
 
 
 def _paper_grain(a: np.ndarray, paper: np.ndarray, mask: np.ndarray,
@@ -105,21 +320,134 @@ def _paper_grain(a: np.ndarray, paper: np.ndarray, mask: np.ndarray,
     return result
 
 
+def _directional_stripe_paper(tile: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray | None:
+    """Reconstruct angled/wide repeating stripes invariant along a diagonal ray ``(dx, dy)``."""
+    x0, y0, x1, y1 = box
+    th, tw, c = tile.shape
+    bw, bh = x1 - x0, y1 - y0
+    if bw < 2 or bh < 2:
+        return None
+    # Sample collar strips strictly outside `box` to detect directional stripe invariance.
+    strips = [s.astype(np.int16) for s in (tile[:y0], tile[y1:], tile[:, :x0], tile[:, x1:])
+              if s.shape[0] >= 6 and s.shape[1] >= 10]
+    if not strips:
+        return None
+
+    def _shift_err(dx: int, dy: int) -> float | None:
+        num = 0.0
+        den = 0
+        for s in strips:
+            sh, sw = s.shape[:2]
+            ax, ay = abs(dx), abs(dy)
+            if sh <= ay + 2 or sw <= ax + 2:
+                continue
+            ys0 = slice(0, sh - ay) if dy >= 0 else slice(ay, sh)
+            ys1 = slice(ay, sh) if dy >= 0 else slice(0, sh - ay)
+            xs0 = slice(0, sw - ax) if dx >= 0 else slice(ax, sw)
+            xs1 = slice(ax, sw) if dx >= 0 else slice(0, sw - ax)
+            step_x = max(1, (sw - ax) // 96)
+            step_y = max(1, (sh - ay) // 48)
+            a = s[ys0, xs0][::step_y, ::step_x]
+            b = s[ys1, xs1][::step_y, ::step_x]
+            d = np.abs(a - b).max(axis=2)
+            num += float(np.minimum(d, 64).sum())
+            den += d.size
+        return (num / den) if den else None
+
+    best: tuple[float, int, int] | None = None
+    for dx, dy in ((1, -1), (1, 1), (2, -1), (1, -2), (2, 1), (1, 2)):
+        along = _shift_err(dx, dy)
+        perps = [e for k in (1, 2, 4, 8) if (e := _shift_err(-k * dy, k * dx)) is not None]
+        perp = max(perps) if perps else None
+        if along is None or perp is None or perp < 2.5:
+            continue
+        if along > min(4.5, 0.22 * perp):
+            continue
+        ratio = along / perp
+        if best is None or ratio < best[0]:
+            best = (ratio, dx, dy)
+    if best is None:
+        return None
+
+    _, dx, dy = best
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+
+    def _exit_steps(vx: int, vy: int) -> np.ndarray:
+        tx = ((x1 - 1 - xx) // vx + 1) if vx > 0 else ((xx - x0) // (-vx) + 1)
+        ty = ((y1 - 1 - yy) // vy + 1) if vy > 0 else ((yy - y0) // (-vy) + 1)
+        return np.minimum(tx, ty)
+
+    t_pos = _exit_steps(dx, dy)
+    t_neg = _exit_steps(-dx, -dy)
+    ks = np.arange(7, dtype=np.int32)[None, None, :]
+
+    def _sample_side(t_start: np.ndarray, sign: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        ts = t_start[..., None] + ks
+        sx = xx[..., None] + sign * ts * dx
+        sy = yy[..., None] + sign * ts * dy
+        ok = (sx >= 0) & (sx < tw) & (sy >= 0) & (sy < th)
+        sx_c = np.clip(sx, 0, tw - 1)
+        sy_c = np.clip(sy, 0, th - 1)
+        vals = tile[sy_c, sx_c].astype(np.float32)  # (bh, bw, K, c)
+        vals = np.where(ok[..., None], vals, np.nan)
+        has = ok.any(axis=2)
+        med = np.zeros((y1 - y0, x1 - x0, tile.shape[2]), dtype=np.float32)
+        t_med = np.zeros(has.shape, dtype=np.float32)
+        if has.any():
+            med[has] = np.nanmedian(vals[has], axis=1)
+            t_med[has] = np.nanmedian(
+                np.where(ok[has], ts[has].astype(np.float32), np.nan), axis=1
+            )
+        return med, t_med, has
+
+    c_pos, d_pos, has_pos = _sample_side(t_pos, 1)
+    c_neg, d_neg, has_neg = _sample_side(t_neg, -1)
+    both = has_pos & has_neg
+    box_model = tile[y0:y1, x0:x1].astype(np.float32)
+    if both.any():
+        w_pos = (d_neg[both] / np.maximum(d_neg[both] + d_pos[both], 1.0))[:, None]
+        box_model[both] = c_neg[both] * (1.0 - w_pos) + c_pos[both] * w_pos
+    only_pos = has_pos & ~has_neg
+    if only_pos.any():
+        box_model[only_pos] = c_pos[only_pos]
+    only_neg = has_neg & ~has_pos
+    if only_neg.any():
+        box_model[only_neg] = c_neg[only_neg]
+
+    residual = np.abs(box_model - tile[y0:y1, x0:x1].astype(np.float32)).max(axis=2)
+    if float(np.mean(residual <= 9.0)) < 0.35:
+        return None
+    model = tile.astype(np.float32)
+    model[y0:y1, x0:x1] = box_model
+    return model
+
+
 def _periodic_paper(tile: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray | None:
     """Continue a repeating printed background from its phase on both sides of the word."""
     x0, y0, x1, y1 = box
     best = None
     for axis, lo, hi in ((0, y0, y1), (1, x0, x1)):
         rows = tile.swapaxes(0, axis)
-        edges = [r[:, ::max(1, rows.shape[1] // 96)].astype(np.int16)
-                 for r in (rows[:lo], rows[hi:]) if len(r) >= 8]
+        orth_lo_a, orth_hi_a = (x0, x1) if axis == 0 else (y0, y1)
+        orth_mask = np.ones(rows.shape[1], dtype=bool)
+        orth_mask[orth_lo_a:orth_hi_a] = False
+        # For vertical stripes (axis=1), same-line neighbor words sit inside y0:y1; measure
+        # periodicity on the clean orthogonal band when wide enough so neighbor ink cannot mask it.
+        orth_rows = rows[:, orth_mask] if (axis == 1 and int(orth_mask.sum()) >= 16) else rows
+        edges = [r[:, ::max(1, orth_rows.shape[1] // 96)].astype(np.int16)
+                 for r in (orth_rows[:lo], orth_rows[hi:]) if len(r) >= 8]
         if not edges:
             continue
         def error(lag):
             diffs = [np.abs(e[lag:] - e[:-lag]).max(axis=2) for e in edges if len(e) >= lag + 4]
             return sum(np.minimum(d, 64).sum() for d in diffs) / sum(d.size for d in diffs)
 
-        limit = min(48, max(len(e) for e in edges) // 2)
+        max_edge = max(len(e) for e in edges)
+        # Require at least ~1.8 repetitions inside the collar so a single adjacent line of text
+        # flanked by flat paper at both collar ends cannot score lag ~ max_edge - 8 as zero error.
+        limit = min(64, max_edge // 2)
+        if limit < 2:
+            continue
         variation = max(error(i) for i in (1, 2, 3, 4))
         if variation < 3:
             continue
@@ -130,23 +458,60 @@ def _periodic_paper(tile: np.ndarray, box: tuple[int, int, int, int]) -> np.ndar
         if best is None or score / variation < best[0]:
             best = (score / variation, period, axis, lo, hi)
     if best is None:
-        return None
+        return _directional_stripe_paper(tile, box)
     _, period, axis, lo, hi = best
     rows = tile.swapaxes(0, axis)
+    orth_lo, orth_hi = (x0, x1) if axis == 0 else (y0, y1)
+    orth_len = rows.shape[1]
+    orth_out = np.ones(orth_len, dtype=bool)
+    orth_out[orth_lo:orth_hi] = False
+    has_orth_out = int(orth_out.sum()) >= 8
     model = np.empty_like(rows, dtype=np.float32)
+    phase_disagree = []
     for phase in range(period):
         indices = np.arange(phase, len(rows), period)
         above, below = indices[indices < lo][-3:], indices[indices >= hi][:3]
         if not len(above) or not len(below):
             samples = np.concatenate([above, below])
-            model[indices] = np.median(rows[samples], axis=0)
+            med_s = np.median(rows[samples], axis=0).astype(np.float32)
+            if has_orth_out:
+                ref_s = np.median(med_s[orth_out], axis=0)
+                if float(np.percentile(np.max(np.abs(med_s[orth_out] - ref_s), axis=-1), 85)) <= 12.0:
+                    bad = np.max(np.abs(med_s - ref_s), axis=-1) > 24.0
+                    med_s[bad] = ref_s
+            model[indices] = med_s
         else:
-            first, last = np.median(rows[above], axis=0), np.median(rows[below], axis=0)
+            first = np.median(rows[above], axis=0).astype(np.float32)
+            last = np.median(rows[below], axis=0).astype(np.float32)
+            if has_orth_out:
+                # Reject localized neighbor text sitting in the collar on the same band (e.g. an
+                # adjacent word to the left/right on vertical stripes) when the orthogonal collar
+                # confirms this phase has a uniform clean stripe value.
+                ref_f = np.median(first[orth_out], axis=0)
+                ref_l = np.median(last[orth_out], axis=0)
+                f_unif = float(np.percentile(np.max(np.abs(first[orth_out] - ref_f), axis=-1), 85)) <= 12.0
+                l_unif = float(np.percentile(np.max(np.abs(last[orth_out] - ref_l), axis=-1), 85)) <= 12.0
+                if f_unif and l_unif:
+                    bad_f = np.max(np.abs(first - ref_f), axis=-1) > 24.0
+                    bad_l = np.max(np.abs(last - ref_l), axis=-1) > 24.0
+                    if bad_f.any():
+                        first[bad_f] = np.where(bad_l[bad_f, None], ref_f, last[bad_f] + (ref_f - ref_l))
+                    if bad_l.any():
+                        last[bad_l] = np.where(bad_f[bad_l, None], ref_l, first[bad_l] + (ref_l - ref_f))
+            diff_fl = first - last
+            # Uniform gradient shifts cancel; localized adjacent-line text strokes produce large spread.
+            phase_disagree.append(np.max(np.abs(diff_fl - np.median(diff_fl, axis=0)), axis=-1))
             weight = np.clip((indices - np.median(above)) / (np.median(below) - np.median(above)), 0, 1)
-            model[indices] = first + (last - first) * weight[:, None, None]
+            model[indices] = first + diff_fl * (-weight[:, None, None])
+    if phase_disagree:
+        dis = np.concatenate(phase_disagree)
+        if float(np.mean(dis > 24.0)) > 0.12:
+            return _directional_stripe_paper(tile, box)
     model = model.swapaxes(0, axis)
     residual = np.abs(model[y0:y1, x0:x1] - tile[y0:y1, x0:x1]).max(axis=2)
-    return model if np.mean(residual <= 7) >= .4 else None
+    if np.mean(residual <= 7) >= .4:
+        return model
+    return _directional_stripe_paper(tile, box)
 
 
 def _rule_tracks(ink: np.ndarray) -> Iterator[tuple[np.ndarray, np.ndarray, float, int]]:
@@ -228,6 +593,10 @@ def _restore_rules(a: np.ndarray, paper: np.ndarray, ink: np.ndarray,
     """Preserve clean rule samples and repair overprinted columns from the rule's profile."""
     h, w = ink.shape
     for centers_x, centers_y, width, step in _rule_tracks(ink):
+        thickness = max(1.0, width - 2.0)
+        # Reject thick bold glyph crossbars (e.g. Hangul ㅠ/ㅜ or display E/H bars).
+        if thickness > max(8.0, 0.12 * text_height):
+            continue
         slope, offset = np.polyfit(centers_x, centers_y, 1)
         if abs(slope) > 0.04:
             continue
@@ -285,15 +654,21 @@ def _restore_rules(a: np.ndarray, paper: np.ndarray, ink: np.ndarray,
             a, b = np.searchsorted(gaps, [yy + 1, yy + 2])
             return a == b and gaps[b] - gaps[a - 1] - 1 >= 1.5 * text_height
 
+        min_slender = max(min(w, _MIN_RULE_RUN), int(round(12.0 * thickness)))
+        ext_margin = max(6, int(round(0.20 * text_height)))
         for first, last in edges.reshape(-1, 2):
-            extends = xs[first] < selection[0] - 2 or xs[last - 1] >= selection[1] + 2
+            seg_len = last - first
+            extends = (
+                (selection[0] > 0 and xs[first] <= max(0, selection[0] - ext_margin))
+                or (selection[1] < w and xs[last - 1] >= min(w - 1, selection[1] + ext_margin))
+            )
             # A page-wide line or a side of an enclosing table can terminate
             # inside the selection. Check for transverse rules at both ends.
             full_rule = xs[first] == 0 and xs[last - 1] == w - 1
-            frame = (last - first >= .85 * (selection[1] - selection[0]) and
+            frame = (seg_len >= .85 * (selection[1] - selection[0]) and
                      meets_crossbar(first) and meets_crossbar(last - 1))
-            if last - first < min(w, _MIN_RULE_RUN) or (not (extends or full_rule or frame)
-                                                      and last - first < 1.5 * text_height):
+            if seg_len < min_slender or (not (extends or full_rule or frame)
+                                         and seg_len < 1.5 * text_height):
                 supported[first:last] = False
         clean = supported & ~(ink[ys, xs] & (rows == ys) & wings).any(axis=0)
         if clean.sum() < 3:
@@ -339,19 +714,21 @@ def erase_patch(pixels: np.ndarray, region: tuple[int, int, int, int], *, protec
     out = pixels[y0:max(y0, y1), x0:max(x0, x1)].copy()
     if not out.size:
         return out
-    left, top = max(0, x0 - 64), max(0, y0 - 64)
-    tile = pixels[top:y1 + 64, left:x1 + 64]
+    rw, rh = x1 - x0, y1 - y0
+    pad = max(64, min(144, max(rw, rh) // 4))
+    left, top = max(0, x0 - pad), max(0, y0 - pad)
+    tile = pixels[top:y1 + pad, left:x1 + pad]
     if inverted:
         tile = 255 - tile
     gray = tile[..., 0]
     binary = np.all((gray == 0) | (gray == 255)) and (tile.shape[2] == 1 or np.all(tile == gray[..., None]))
-    box = (x0-left, y0-top, x1-left, y1-top)
+    box = (x0 - left, y0 - top, x1 - left, y1 - top)
     pattern = _periodic_paper(tile, box)
     if pattern is not None:
         a = tile.astype(np.float32)
         paper = pattern
         ink = np.max(np.abs(a - paper), axis=2) > 6
-        mask = _box_sum(ink, 1) > 0
+        mask = _box_sum(ink, 2) > 0
         result = paper.copy()
     elif binary:
         a = tile
@@ -362,10 +739,16 @@ def erase_patch(pixels: np.ndarray, region: tuple[int, int, int, int], *, protec
         result = np.full_like(tile, background)
     else:
         a = tile.astype(np.float32)
-        paper, ink, mask = _paper_and_ink(a)
+        paper, ink, mask, is_photo = _paper_and_ink(a, box)
         if not mask.any():
             return out
-        result = _paper_grain(a, paper, mask, np.random.default_rng(seed))
+        if is_photo:
+            result = paper.copy()
+        else:
+            # Retain scan/JPEG grain on noisy paper; on noiseless digital artwork keep smooth paper.
+            diffs_clean = [np.abs(np.diff(a, axis=i)).reshape(-1, a.shape[2]) for i in (0, 1) if a.shape[i] > 1]
+            sigma_est = float(np.max(np.median(np.concatenate(diffs_clean), axis=0)) / 0.954) if diffs_clean else 0.0
+            result = _paper_grain(a, paper, mask, np.random.default_rng(seed)) if sigma_est >= 0.8 else paper.copy()
     if protect_lines and ink.any():
         strength = np.full(ink.shape, -1, np.float32)
         # The short dimension also handles a vertical selection. A straight stroke

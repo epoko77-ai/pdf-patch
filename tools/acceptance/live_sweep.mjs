@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { supervised, trackChildren } from './live_watchdog.mjs';
-import { choose, here, python, reason, root } from './browser.mjs';
+import { choose, here, observeScanEdit, python, reason, root } from './browser.mjs';
 
 const live = 'https://epoko77-ai.github.io/pdf-patch/';
 const stall = 15000;
@@ -31,7 +31,7 @@ from pdf_patch.fill import is_scanned
 from pdf_patch.geometry import page_box, placements
 sys.path.insert(0, sys.argv[1])
 from layout_oracle import paragraph_rows
-from pdf_oracle import allowed_box, native_glyph_ink, pixels, raster, replacement_in_order
+from pdf_oracle import allowed_box, compare_fidelity, native_glyph_ink, pixels, raster, replacement_in_order
 from sweep_oracle import replacement
 
 def center(r):
@@ -429,15 +429,27 @@ def verify(src, dest, target):
                 box, outer = pdf.Rect(target["rect"]), pdf.Rect(target["allowed"])
                 unrot = outer * old.derotation_matrix
                 anchor = box * old.derotation_matrix
+                reference = anchor
                 scan = target["route"].startswith("scan_") and not target.get("native_blank")
+                optical = None
+                source_label = target["old"]
+                if scan and target["route"] == inspector.SCAN_WITH_TEXT_LAYER:
+                    optical = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
+                               for w in ui._word_targets(old, True, True) if w["text"]]
+                    matches = [pdf.Rect(w[:4]) for w in optical if w[4] == source_label and
+                               pdf.Rect(w[:4]).intersects(anchor)]
+                    if matches:
+                        reference = min(matches, key=lambda r: abs(center(r)-center(anchor)))
                 if scan and target["action"] in ("single", "long"):
                     # Compute the source line's bounded suffix shift before
                     # consulting the output. Some codecs have no reflow route.
                     try:
-                        selected = pdf.Rect(target.get("hover", box)) * old.derotation_matrix
+                        selected = reference
                         shift = reflow.plan_scan_line_shift(old, selected, target["value"], use_ocr=False)
                         if shift.ok:
                             unrot |= pdf.Rect(shift.affected_rect_unrot)
+                            if shift.slanted_layer is not None:
+                                reference = pdf.Rect(shift.rect)
                     except (ValueError, RuntimeError, NotImplementedError) as exc:
                         stats["scan_plan_note"] = str(exc)
                 allowed = allowed_box(old, unrot, placements(old) if scan else [])
@@ -453,9 +465,12 @@ def verify(src, dest, target):
                 rows = reading_rows(saved_words)
                 physical = [w for row in rows for w in row]
                 value = target["value"]
+                fidelity_words = []
+                blank_at = None
                 if target["route"] == inspector.NATIVE_TEXT and not replacement_in_order(old, new, target["old"], value):
                     errors.append("full page extraction order differs after native replacement")
                 if target["action"] == "paragraph":
+                    fidelity_words = physical
                     # Check both stream order and physical word order. A hidden
                     # search layer over a garbled or overlapping paragraph fails.
                     for label, words in [("extraction", saved_words), ("layout", physical)]:
@@ -488,6 +503,22 @@ def verify(src, dest, target):
                         positioned = [w for w in ui._native_words(pg) if center(pdf.Rect(w[:4])) in unrot]
                         return occurrences(positioned, value, anchor)
                     found = matches(new, saved_words)
+                    fidelity_words = found[0] if found else []
+                    if target["action"] == "blank":
+                        blank_at = target["at"]
+                        if scan:
+                            optical = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
+                                       for w in ui._word_targets(old, True, True) if w["text"]]
+                        candidates = optical or old.get_text("words") or (ocr.page_words(old) if scan else [])
+                        if candidates:
+                            point = pdf.Point(blank_at) * old.derotation_matrix
+                            def distance(word):
+                                r = pdf.Rect(word[:4])
+                                return 4*(point.y-center(r).y)**2 + max(0, r.x0-point.x, point.x-r.x1)**2
+                            closest = min(candidates, key=distance)
+                            reference, source_label = pdf.Rect(closest[:4]), closest[4]
+                        else:
+                            errors.append("no source type reference for blank insertion")
                     if not found or matches(old, source_words):
                         errors.append("replacement not newly readable at the click")
                     elif not any(readable_ink(new, after, group, target["route"] == inspector.NATIVE_TEXT or target.get("native_blank"), stats)
@@ -496,6 +527,16 @@ def verify(src, dest, target):
                     if target["old"] and any(w[4] == target["old"] and
                             center(pdf.Rect(w[:4])) in anchor for w in saved_words):
                         errors.append("old word still present at the click")
+                scan_edit = None
+                if scan and blank_at is None:
+                    scan_edit = target.get("scan_edit")
+                    if scan_edit is None:
+                        run = ui._hidden_run(inspector.text_spans(old), reference, target["old"], old.rotation_matrix)
+                        scan_edit = dict(rect=list(reference*old.rotation_matrix), value=value,
+                                         layer_rect=run[1] if run else None)
+                stats["fidelity"], failures = compare_fidelity(old, new, reference, fidelity_words,
+                    scan=scan, original_text=source_label, blank_at=blank_at, scan_edit=scan_edit, reference_words=optical)
+                errors.extend(failures)
             count = int(changed.sum())
             if count:
                 errors.append(f"page {i+1}: {count} changed pixels outside permitted area")
@@ -526,9 +567,10 @@ def owner_target(src):
 print(json.dumps({"plan": plan, "verify": verify, "owner": owner_target}[sys.argv[2]](**request), ensure_ascii=True))
 `;
 
-export function pdfProbe(op, request) {
+export function pdfProbe(op, request, edition) {
   const proc = spawnSync(python, ['-BIc', probe, here, op], {
     cwd: root, input: JSON.stringify(request), encoding: 'utf8', timeout: 300000, maxBuffer: 8 << 20,
+    env: edition === 'web' ? { ...process.env, PDF_PATCH_FONT_DIRS: path.join(root, 'src/pdf_patch/assets/fonts') } : process.env,
   });
   if (proc.error) throw proc.error;
   if (proc.status !== 0) throw Error((proc.stderr || proc.stdout || 'PDF probe ' + proc.signal).trim());
@@ -881,8 +923,14 @@ async function trial(page, url, src, target, dest, row) {
   assert.equal(await input.inputValue(), target.value, 'typed text did not reach editor');
   setStage(row, 'apply');
   const previous = await page.evaluate(screen, { stage: 'apply', number: target.page, filename });
+  const scanWord = target.route.startsWith('scan_') && target.action !== 'blank';
+  const observedEdit = scanWord && await observeScanEdit(page);
   await page.keyboard.press(target.action === 'paragraph' ? 'Meta+Enter' : 'Enter');
   await waitUI(page, 'apply', target, filename, null, previous.message);
+  if (scanWord) {
+    target.scan_edit = await observedEdit();
+    assert.equal(target.scan_edit.value, target.value);
+  }
   setStage(row, 'download');
   const download = {};
   page.once('download', file => { download.file = file; });
@@ -960,7 +1008,7 @@ Default: Chromium headless at ${live}
 Results: out/live-sweep/<timestamp>/{report.json,summary.md} and up to three failure WebMs.`;
 
 async function selectFiles(pattern, limit) {
-  const patterns = pattern && /[\\/]/.test(pattern) ? [pattern] : ['corpus/raw/*/*', 'out/realtest/*', 'out/design-corpus/*.pdf'];
+  const patterns = pattern && /[\\/]/.test(pattern) ? [pattern] : ['corpus/raw/*/*', 'out/realtest/*', 'out/design-corpus/**/*.pdf'];
   const files = new Set();
   for (const glob of patterns) {
     for await (const name of fs.glob(glob, { cwd: root })) {
@@ -985,11 +1033,11 @@ async function runAction(job) {
     // desktop upload copies here even when a crashed child cannot clean up.
     Object.assign(process.env, { TMPDIR: scratch, TMP: scratch, TEMP: scratch });
     const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
-    browser = await chromium.launch({ headless: true,
+    browser = await chromium.launch({ headless: true, ...(process.env.PW_CHANNEL ? { channel: process.env.PW_CHANNEL } : {}),
       args: pipe ? ['--single-process', '--in-process-gpu', '--disable-gpu'] : [] });
     row.browser = browser.version();
     context = await browser.newContext({ viewport, locale: 'ko-KR', acceptDownloads: true,
-      serviceWorkers: webDir ? 'block' : 'allow', recordVideo: { dir: scratch, size: viewport } });
+      serviceWorkers: webDir ? 'block' : 'allow', ...(process.env.PW_NO_VIDEO ? {} : { recordVideo: { dir: scratch, size: viewport } }) });
     context.setDefaultTimeout(stall);
     if (edition === 'web' && webDir) await routeSite(context, url, webDir);
     page = await context.newPage();
@@ -1006,10 +1054,10 @@ async function runAction(job) {
     setStage(row, 'page close');
     await page.close();
     setStage(row, 'PDF oracle');
-    row.pdf = pdfProbe('verify', { src, dest, target });
+    row.pdf = pdfProbe('verify', { src, dest, target }, edition);
     if (row.pdf.errors.length) throw Error(row.pdf.errors.join('; '));
     row.status = 'PASS';
-    row.reason = 'Readable replacement, localized pixels, original prefix and one appended revision';
+    row.reason = 'Readable replacement, measured ink fidelity, localized pixels and one appended revision';
   } catch (error) {
     const uneditable = (target.outline && error.reason === 'outlines') ||
       (target.no_modify && error.reason === 'err.sec_perm_no_modify') ||
@@ -1045,7 +1093,7 @@ async function runAction(job) {
 
 // A staged web release can be served from disk in environments without TCP.
 // Its real UI, dedicated workers, WASM and model bytes all run in Chromium.
-async function routeSite(context, url, directory) {
+export async function routeSite(context, url, directory) {
   const mime = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
     '.css': 'text/css', '.json': 'application/json', '.wasm': 'application/wasm', '.webp': 'image/webp' };
   await context.route('**/*', async route => {

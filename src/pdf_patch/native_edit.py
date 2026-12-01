@@ -56,6 +56,7 @@ class _Font:
     length: int
     desc: mupdf.PdfFontDesc
     identity_gid: bool
+    has_unicode_cmap: bool | None = None
 
     @classmethod
     def load(cls, page: pymupdf.Page, info: tuple) -> _Font:
@@ -131,6 +132,8 @@ class _Font:
 
     def codes(self, text: str, observed: list[tuple[int, int]]) -> dict[str, int]:
         """Reverse the effective ToUnicode CMap; subset CMaps can list empty glyphs."""
+        from .reflow import _unicode_glyph
+
         wanted = set(map(ord, text))
         found = {}
         fd = self.desc.m_internal
@@ -141,7 +144,7 @@ class _Font:
             if cid < 0:
                 return
             gid = self.desc.pdf_font_cid_to_gid(cid)
-            if gid <= 0 and self.kind != "Type3":
+            if (gid <= 0 and self.kind != "Type3") or not _unicode_glyph(self, u, code):
                 return
             if not self.length:
                 try:
@@ -265,6 +268,11 @@ def _operators(page, data: bytes, scope=None):
                 stream.fz_read_byte()
             with _resource_stack(page, scope) as resources:
                 mupdf.pdf_load_inline_image(pdf, resources, image_dict, stream)
+            # ASCIIHex / ASCII85 decoders can stop after the final sample,
+            # leaving the optional end-of-data marker ahead of the EI token.
+            eod = re.match(rb"[\x00\t\n\f\r ]*(?:~>|>)", data[stream.fz_tell():stream.fz_tell()+32])
+            if eod:
+                stream.fz_seek(eod.end(), 1)
             if mupdf.pdf_lex(stream, lex) != mupdf.PDF_TOK_KEYWORD or lex.m_internal.scratch != "EI":
                 raise ValueError("invalid inline image terminator")
         else:
@@ -414,9 +422,10 @@ def _local_resources(page: pymupdf.Page) -> None:
     pdfpage.obj().pdf_dict_puts("Resources", resources)
 
 
-def _limits(page, old, neighbours, baseline, em):
+def _limits(page, old, neighbours, baseline, em, frame=pymupdf.Identity):
     """Find usable space on the baseline, including whitespace outside the selection."""
-    left, right = page.rect.x0, page.rect.x1
+    bounds = page.rect * frame
+    left, right = bounds.x0, bounds.x1
 
     def boundary(x):
         nonlocal left, right
@@ -437,12 +446,14 @@ def _limits(page, old, neighbours, baseline, em):
     for path in page.get_drawings():
         for item in path["items"]:
             if item[0] == "l":
-                a, b = item[1:3]
+                a, b = item[1] * frame, item[2] * frame
                 if abs(a.x - b.x) < .1 and min(a.y, b.y) <= baseline <= max(a.y, b.y):
                     boundary(a.x)
-            elif item[0] == "re" and item[1].y0 <= baseline <= item[1].y1:
-                boundary(item[1].x0)
-                boundary(item[1].x1)
+            elif item[0] == "re":
+                r = item[1] * frame
+                if r.y0 <= baseline <= r.y1:
+                    boundary(r.x0)
+                    boundary(r.x1)
     return left, right
 
 
@@ -590,6 +601,8 @@ def _fallback(pg, family, font_class, samples, missing):
 
 
 def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
+    from .reflow import _unicode_glyph
+
     # The same replacement can use both source codes and an installed subset.
     requests = defaultdict(list)
     for i, letter in zip(indices, text):
@@ -602,7 +615,7 @@ def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
         unique = "".join(dict.fromkeys(letters))
         # The indexed source operands are direct evidence even with a partial ToUnicode.
         known = {chr(c[0]): g.code for (c, _), g in zip(picked, glyphs)
-                 if g.font.xref == font.xref and c[1] > 0}
+                 if g.font.xref == font.xref and c[1] > 0 and _unicode_glyph(font, c[0], g.code)}
         codes = {ch: known[ch] for ch in unique if ch in known}
         codes.update(font.codes("".join(ch for ch in unique if ch not in codes), observed))
         if len(codes) < len(unique) and font.identity_gid and not font.desc.m_internal.to_unicode:
@@ -616,7 +629,19 @@ def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
         if font.kind == "substitute":
             codes.clear()  # The broken PDF font cannot be used for new text.
         mapping = {ch: _Letter(font, code, family) for ch, code in codes.items()}
-        missing = [ch for ch in unique if ch not in codes]
+        # Chrome distributes one printed word across several Type 3 subsets.
+        # Reuse an already printed matching syllable at the same size and paint.
+        # A fallback calibrated only on the first syllable stretches short
+        # syllables to its full height and moves their optical baseline.
+        if font.kind == "Type3":
+            style = next(s for (_, s), g in zip(picked, glyphs) if g.font.name == name)
+            for (char, other), glyph in zip(picked, glyphs):
+                ch = chr(char[0])
+                if (ch in unique and ch not in mapping and glyph.font.kind == "Type3"
+                        and all(style[k] == other[k] for k in ("size", "flags", "color", "dir", "opacity", "type"))
+                        and _unicode_glyph(glyph.font, char[0], glyph.code)):
+                    mapping[ch] = _Letter(glyph.font, glyph.code, glyph.font.family)
+        missing = [ch for ch in unique if ch not in mapping]
         if missing:
             samples = {chr(c[0]): g.code for (c, _), g in zip(picked, glyphs)
                        if g.font.name == name and not chr(c[0]).isspace()}
@@ -626,7 +651,8 @@ def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
     return chosen
 
 
-def _layout(picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto, *, fit_slot=False):
+def _layout(picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto, *,
+            fit_slot=False, uniform=False):
     same_length = len(text) == len(picked)
     # Keep original tracking / TJ adjustments, including manual Hancom positioning.
     tracking = [picked[i + 1][0][2][0] - c[2][0] - g.font.width(g.code) * s["size"] / 1000
@@ -666,13 +692,16 @@ def _layout(picked, glyphs, indices, text, old, primary, chosen, left, right, al
     factor = room / width if width > room else 1.
     squeeze = max(.85, factor)
     smaller = max(.92, factor / squeeze)
-    if fit_slot:
-        # A poster label can be bounded on all four sides by artwork. Share
-        # the reduction between tracking width and type size on its baseline.
-        squeeze = max(.7, factor)
-        smaller = min(1., factor / squeeze)
-        if smaller < .55:
+    if uniform:
+        squeeze, smaller = 1., factor
+        if smaller < .8:
+            raise ValueError("paragraph does not fit at 80% of its original size")
+    elif fit_slot:
+        # A poster label can be bounded on all four sides by artwork.
+        # Preserve its cap height when fitting into the original word slot.
+        if factor < .7 * .55:
             raise ValueError("replacement would be too small for the display label")
+        squeeze, smaller = factor, 1.
     width *= squeeze * smaller
     x = anchor - {"left": 0, "right": width, "center": width / 2}[align]
     if auto and align == "right":
@@ -708,7 +737,9 @@ def _paints(spans, char, style, mode):
 
 
 def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
-                        positions, x, squeeze, smaller, rotation) -> bytes:
+                        positions, x, squeeze, smaller, rotation, frame) -> bytes:
+    from .reflow import _glyph_box
+
     factor = smaller * squeeze
     unit = math.hypot(pg.transformation_matrix.a, pg.transformation_matrix.b)
     inv = ~pg.transformation_matrix
@@ -717,6 +748,20 @@ def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
     last = None
     run = []
     baseline = next_x = 0.
+    stem = 0.
+    body_height = 1.
+    if squeeze < .7:
+        source = glyphs[0].font
+        examples = {chr(c[0]): g.code for (c, _), g in zip(picked, glyphs)
+                    if g.font.name == source.name and chr(c[0]).isalnum()}
+        samples = _source_ink(source, dict(list(examples.items())[:12]))
+        widths = [m.vertical for m in samples.values() if m.vertical]
+        if widths:
+            # A horizontal fit narrows uprights but preserves crossbars.
+            # Uprights lose their full share of the squeeze. Crossbars
+            # keep their thickness. Balance their contributions to the stroke.
+            stem = median(widths) * (1-squeeze) * 2/3
+            body_height = median(m.bottom-m.top for m in samples.values())
     for i, offset, letter in zip(indices, positions, text):
         c, style = picked[i]
         glyph = glyphs[i]
@@ -725,19 +770,23 @@ def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
         code = font.encoded(target.code).hex()
         mode = int(glyph.state.render)
         fill, stroke = _paints(spans, c, style, mode)
-        em = c[3][3] - c[3][1]
-        size = em * smaller / unit * fit.y
-        scale = style["size"] / em * squeeze * 100 * fit.x / fit.y
+        em = _glyph_box(c, frame).height
+        vertical = fit.y * (1 - stem/body_height)
+        size = em * smaller / unit * vertical
+        scale = style["size"] / em * squeeze * 100 * fit.x / vertical
         ctm = glyph.state.ctm or pymupdf.Identity
         line_width = glyph.state.line_width * math.hypot(ctm.a, ctm.b)
         line_join = int(glyph.state.line_join)
-        if fit.stroke and mode in (0, 2):
-            line_width = (line_width if mode == 2 else 0.) + fit.stroke * em * smaller / unit
+        if (fit.stroke or stem) and mode in (0, 2):
+            line_width = (line_width if mode == 2 else 0.) + (fit.stroke + stem) * em * smaller / unit
             line_join = 1
             mode = 2
         key = (font.name, size, scale, mode, fill["color"], stroke["color"],
                fill["opacity"], stroke["opacity"], line_width, line_join)
-        pos = pymupdf.Point(x + offset * factor, c[2][1] + fit.down * em * smaller) * inv
+        baseline_read = (pymupdf.Point(c[2]) * frame).y
+        inset = stem * em * (.5 - offset / positions[-1]) if stem and positions[-1] > 0 else 0.
+        pos = pymupdf.Point(x + offset * factor + inset,
+                            baseline_read + (fit.down-stem/2) * em * smaller) * ~frame * inv
         if run and (key != last or pos.y != baseline):
             stream.append("[" + " ".join(run) + "] TJ")
             run.clear()
@@ -753,8 +802,9 @@ def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
             stream.append(f"q {' '.join(paint)} BT {_pdf_name(font.name)} {_number(size)} Tf "
                           f"0 Tc 0 Tw 0 Ts {mode} Tr {_number(scale)} Tz")
             last = key
-        matrix = f"1 0 0 1 {_number(pos.x)} {_number(pos.y)} Tm"
-        if rotation == 180:
+        ux, uy = style["dir"]
+        matrix = f"{_number(ux)} {_number(-uy)} {_number(uy)} {_number(ux)} {_number(pos.x)} {_number(pos.y)} Tm"
+        if rotation == 180 and ux == 1.:
             # PDFium sorts individual Tj objects backwards on an upside-down
             # page. Keep one text object per run and retain its exact tracking.
             units = size * scale / 100000.
@@ -946,12 +996,13 @@ def _redact_selection(pg, picked, spans):
     _local_resources(pg)
 
 
-def _write_fallback(pg, picked, old, text, align, insert):
+def _write_fallback(pg, picked, old, text, align, insert, *, uniform=False):
     char, style = max(picked, key=lambda item: item[1]["size"])
     direction = pymupdf.Point(style["dir"])
     start = pymupdf.Point(picked[0][0][2])
     family = fields.fix_mojibake(style["font"])
     size = style["size"]
+    scale = 1.
     chain = fonts.resolve(family, fields.font_class(family)) if text else None
     if text:
         stripped = _InkProof(pg)
@@ -959,6 +1010,8 @@ def _write_fallback(pg, picked, old, text, align, insert):
         advances = [face.text_length(run.text, fontsize=size * run.scale) for run, face in runs]
         width = abs(direction.x) * old.width + abs(direction.y) * old.height
         scale = min(1., width / max(sum(advances), .001))
+        if uniform and scale < .8:
+            raise ValueError("paragraph does not fit at 80% of its original size")
         if align == "auto":
             align = "right" if re.fullmatch(r"[\d,.\-]+", text) else "left"
         offset = (width - sum(advances) * scale) * {"left": 0, "right": 1, "center": .5}[align]
@@ -966,7 +1019,7 @@ def _write_fallback(pg, picked, old, text, align, insert):
         crop = pg.cropbox
         pivot.y += crop.y0 - (pg.mediabox.height - crop.y1)
         angle = math.degrees(math.atan2(-direction.y, direction.x))
-        transform = pymupdf.Matrix(scale, 1) * pymupdf.Matrix(angle)
+        transform = pymupdf.Matrix(scale, scale if uniform else 1.) * pymupdf.Matrix(angle)
         writer = pymupdf.TextWriter(pg.rect)
         pen = pivot
         for (run, face), advance in zip(runs, advances):
@@ -980,7 +1033,8 @@ def _write_fallback(pg, picked, old, text, align, insert):
         stripped.verify(pg, [(text, old)])
     return {"page": pg.number + 1, "strategy": "installed", "font": Path(chain.primary).name if chain else "",
             "font_exact": bool(chain and chain.exact), "removed": len(picked), "overflow": False,
-            "align": align, "size": size, "extra_width_pt": 0.}
+            "align": align, "size": size * (scale if uniform else 1.), "extra_width_pt": 0.,
+            **({"font_scale": scale, "scale_x": 1.} if uniform else {})}
 
 
 def _strip_run(pg, rect, picked, marker):
@@ -1041,7 +1095,7 @@ def _replacement_writer(pg, marker, leaf, scope):
     return insert
 
 
-def _edit(doc, number, rect, text, align, *, slot_width=None):
+def _edit(doc, number, rect, text, align, *, slot_width=None, uniform=False):
     if not 1 <= number <= len(doc):
         raise ValueError("page number outside document")
     pg = doc[number - 1]
@@ -1049,6 +1103,13 @@ def _edit(doc, number, rect, text, align, *, slot_width=None):
     # Both extraction and caller coordinates are unrotated, including on cropped pages.
     pg.set_rotation(0)
     picked, neighbours, spans = _selection(pg, rect)
+    clip = pg.rect
+    if slot_width is not None:
+        from .reflow import _paint_clips
+        scissors = _paint_clips(pg, pg.get_bboxlog())
+        for seq in {s["seqno"] for _, s in picked}:
+            if seq in scissors:
+                clip &= scissors[seq]
     old = pymupdf.Rect(picked[0][0][3])
     for char, _ in picked:
         old |= char[3]
@@ -1078,8 +1139,8 @@ def _edit(doc, number, rect, text, align, *, slot_width=None):
         from . import reflow
         insert = reflow._redacted_writer(pg, reflow._prefix_length(spans, picked)) if text else None
     _local_resources(pg)
-    if glyphs is None or picked[0][1]["dir"] != (1., 0.):
-        report = _write_fallback(pg, picked, old, text, align, insert)
+    if glyphs is None:
+        report = _write_fallback(pg, picked, old, text, align, insert, uniform=uniform)
         pg.set_rotation(rotation)
         provenance.write_log(doc, [provenance.log_entry(page=number, rect=rect, mode="edit-native")])
         return report
@@ -1097,20 +1158,34 @@ def _edit(doc, number, rect, text, align, *, slot_width=None):
             indices[-suffix:] = range(len(picked) - suffix, len(picked))
 
     chosen = _replacement_fonts(pg, picked, glyphs, indices, text, spans)
+    from .reflow import _reading_frame, _glyph_box, _union
     char, style = picked[primary_index]
-    base = char[2][1]
-    em = char[3][3] - char[3][1]
-    left, right = _limits(pg, old, neighbours, base, em)
+    _, frame, inverse, _ = _reading_frame(pg, style["dir"])
+    layout_chars = [(c[:2] + (tuple(pymupdf.Point(c[2]) * frame),), s) for c, s in picked]
+    layout_box = _union(_glyph_box(c, frame) for c, _ in picked)
+    base = layout_chars[primary_index][0][2][1]
+    em = _glyph_box(char, frame).height
+    left, right = _limits(pg, layout_box, [b * frame for b in neighbours], base, em, frame)
     if slot_width is not None:
-        left = max(left, old.x0)
-        right = min(right, old.x0 + slot_width)
+        left = max(left, layout_box.x0)
+        right = min(right, layout_box.x0 + slot_width)
+        # Intersect both edges of the glyph band with the page-space clip.
+        # Rotating the clip's bounding box would add space outside its corners.
+        for y in (layout_box.y0, layout_box.y1):
+            origin = pymupdf.Point(0, y) * inverse
+            for start, step, low, high in ((origin.x, inverse.a, clip.x0, clip.x1),
+                                           (origin.y, inverse.b, clip.y0, clip.y1)):
+                if abs(step) > 1e-6:
+                    x0, x1 = sorted(((low - start) / step, (high - start) / step))
+                    left, right = max(left, x0), min(right, x1)
     auto = align == "auto"
     if auto:
         align = "right" if re.fullmatch(r"[\d,.\-]+", text) else "left"
     positions, x, squeeze, smaller, extra_width = _layout(
-        picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto, fit_slot=slot_width is not None)
+        layout_chars, glyphs, indices, text, layout_box, primary, chosen, left, right, align, auto,
+        fit_slot=slot_width is not None, uniform=uniform)
     stream = _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
-                                 positions, x, squeeze, smaller, rotation)
+                                 positions, x, squeeze, smaller, rotation, frame)
     stripped = _InkProof(pg) if text.strip() else None
     insert(stream)
     if stripped is not None:
@@ -1118,7 +1193,7 @@ def _edit(doc, number, rect, text, align, *, slot_width=None):
             stripped.verify(pg, [(text, pg.rect)])
         except EditNotApplied:
             insert(b"")
-            report = _write_fallback(pg, picked, old, text, align, insert)
+            report = _write_fallback(pg, picked, old, text, align, insert, uniform=uniform)
             pg.set_rotation(rotation)
             provenance.write_log(doc, [provenance.log_entry(page=number, rect=rect, mode="edit-native")])
             return report
@@ -1130,9 +1205,10 @@ def _edit(doc, number, rect, text, align, *, slot_width=None):
             "font_exact": all(target.exact for target in chosen.values()), "resource": main.font.name,
             "resources": list(dict.fromkeys(t.font.name for t in chosen.values())), "align": align,
             "size": em * smaller, "scale": style["size"] / em * squeeze * 100,
-            "origin": [x, base], "removed": len(glyphs),
+            "origin": list(pymupdf.Point(x, base) * inverse), "removed": len(glyphs),
             "overflow": extra_width > 0., "extra_width_pt": extra_width,
-            **({"affected_rect": list(rect | pymupdf.Rect(left, old.y0, right, old.y1))} if slot_width is not None else {})}
+            **({"font_scale": smaller, "scale_x": 1.} if uniform else {}),
+            **({"affected_rect": list(rect | (pymupdf.Rect(left, layout_box.y0, right, layout_box.y1) * inverse))} if slot_width is not None else {})}
 
 
 class EditNotApplied(ValueError):
@@ -1328,25 +1404,10 @@ def verify_edit(before, page, rect, text, *, allow_identity=False, refresh_image
 
 
 def edit_display_paragraph(page: pymupdf.Page, rect, text: str) -> dict:
-    """Retypeset a poster paragraph within its original column and bottom edge."""
+    """Flow a display text box within the slide's painted panel and active clip."""
     from . import reflow
 
-    frames, ordered = reflow._page_paragraphs(page)
-    hit = pymupdf.Rect(rect)
-    if not ordered:
-        raise ValueError("no editable paragraph")
-    block, to_page = max(ordered, key=lambda pair: abs(hit & (pair[0].box * pair[1])) /
-                         abs(hit | (pair[0].box * pair[1])))
-    if not hit.intersects(block.box * to_page):
-        raise ValueError("paragraph no longer at selection")
-    for blocks, direction, forward, inverse, size, vertical, horizontal in frames:
-        if any(b is block for b in blocks):
-            # Pass the lower edge as a layout boundary, like a horizontal table
-            # rule. It constrains the planner without painting anything in the PDF.
-            edge = (block.box.y1, block.box.x0, block.box.x1)
-            frame = (blocks, direction, forward, inverse, size, vertical, [*horizontal, edge])
-            return reflow._apply_block_edits(page, [frame], {id(block): text}, "auto", "paragraph")
-    raise ValueError("paragraph no longer at selection")
+    return reflow.edit_blocks_document(page.parent, page.number + 1, rect, text, scope="paragraph")
 
 
 def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
@@ -1368,13 +1429,17 @@ def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *,
         picked, _, _ = _selection(pg, rect)
         allow_identity = new_text == "".join(chr(c[0]) for c, _ in picked)
     slot_width = rect.width if fit_selection else None
-    if reflow and new_text.strip() and inspector.has_backdrop(pg, rect):
+    from .reflow import _presentation_export
+    if reflow and new_text.strip() and (_presentation_export(pg) or inspector.has_backdrop(pg, rect)):
         # A poster's title and captions are independently positioned. Growing
         # a word must not move adjacent display type through the artwork.
         try:
             picked, _, _ = _selection(pg, rect)
             if not fit_selection:
-                slot_width = rect.width * max(1., len(new_text) / len(picked))
+                from .reflow import _reading_frame, _glyph_box, _union
+                frame = _reading_frame(pg, picked[0][1]["dir"])[1]
+                width = _union(_glyph_box(c, frame) for c, _ in picked).width
+                slot_width = width * max(1., len(new_text) / len(picked))
             reflow = False
         except ValueError:
             pass  # a multi-baseline selection still belongs to the reflow engine
@@ -1383,8 +1448,10 @@ def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *,
         report = _reflow.edit_native_document(doc, page, rect, new_text, align=align, within_block=True)
         report["changed"] = _reflow.verify_reflow(before, pg, report, new_text, allow_identity=allow_identity)
         return report
+    uniform = fit_selection and (_presentation_export(pg) or
+                                 pg.rect.width > pg.rect.height and inspector.has_backdrop(pg, rect))
     try:
-        report = _edit(doc, page, rect, new_text, align, slot_width=slot_width)
+        report = _edit(doc, page, rect, new_text, align, slot_width=slot_width, uniform=uniform)
     finally:
         if pg.rotation != rotation:
             pg.set_rotation(rotation)

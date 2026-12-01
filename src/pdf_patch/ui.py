@@ -150,7 +150,7 @@ def _remove_quietly(path: str | None) -> None:
 
 def _parse_pdf(
     path: str | None, data: bytes | None = None, *, eager_ocr: bool = False,
-    progress: Callable[[int, int], None] | None = None,
+    progress: Callable[[int, int], None] | None = None, deferred: set[int] | None = None,
 ) -> tuple:
     """Open `path` (or in-memory `data`), verify it is an unencrypted PDF with >=1 page, and detect fields.
 
@@ -169,6 +169,7 @@ def _parse_pdf(
             raise UIError(tr("err.noPages"))
         pages = doc.page_count
         sizes, rotations, scanned, image_only, fields = [], [], [], [], []
+        embedded = policy.read_from_xmp(policy.read_catalog_xmp(doc))
         if progress:
             progress(0, pages)
         for page in doc:
@@ -181,7 +182,9 @@ def _parse_pdf(
                 image_without_text = not page.get_text("words")
                 if image_without_text:
                     image_only.append(p + 1)
-            if eager_ocr and image_without_text:
+            if deferred is not None and p and not embedded and not eager_ocr:
+                deferred.add(p + 1)
+            elif eager_ocr and image_without_text:
                 try:
                     fields.extend(detect_fields(doc, p, ocr=True))
                 except TypeError as exc:
@@ -194,7 +197,6 @@ def _parse_pdf(
                 progress(p + 1, pages)
         if eager_ocr:
             image_only = []
-        embedded = policy.read_from_xmp(policy.read_catalog_xmp(doc))
         if embedded:
             for rule in embedded.fields:
                 if rule.page > pages or (page_box(doc[rule.page - 1]) & rule.rect).is_empty:
@@ -278,6 +280,11 @@ def _format_value(kind: str, value: str) -> str:
         raise UIError(tr("ui.badFormat")) from None
 
 
+def _detect_page_fields(src: str, page: int) -> list[Field]:
+    with pymupdf.open(src) as doc:
+        return detect_fields(doc, page - 1)
+
+
 def _recognize_labels(src: str, page: int, fields: list[Field]) -> dict[str, str]:
     """Read names in a separate process. Use displayed coordinates for row/left/right tests."""
     if not fields:
@@ -330,19 +337,22 @@ def _style_override(style: dict, field: Field, scanned: list[int]) -> dict:
     return out
 
 
-def _ink_words(page: pymupdf.Page) -> list[tuple]:
+def _ink_words(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> list[tuple]:
     """Locate printed runs in displayed pixels without recognizing the page."""
     import cv2
     import numpy as np
 
     scale = min(3, 2400 / max(page.rect.width, page.rect.height))
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, alpha=False)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, alpha=False, clip=clip)
+    if not pix.width or not pix.height:
+        return []
     gray = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width)
     if np.median(gray[::8, ::8]) < 110:
         gray = 255 - gray
     ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                 cv2.THRESH_BINARY_INV, 31, 18)
-    for kernel in ((max(25, pix.width // 18), 1), (1, max(25, pix.height // 18))):
+    for kernel in ((max(25, int(page.rect.width * scale / 18)), 1),
+                   (1, max(25, int(page.rect.height * scale / 18)))):
         rules = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones(kernel[::-1], np.uint8))
         ink = cv2.subtract(ink, rules)
     # First join strokes into characters. Then use the local character height
@@ -353,7 +363,8 @@ def _ink_words(page: pymupdf.Page) -> list[tuple]:
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
         if 1.2 * scale <= h <= 72 * scale and w >= 1 and w < pix.width * .8:
-            chars.append(pymupdf.Rect(x / scale, y / scale, (x + w) / scale, (y + h) / scale))
+            chars.append(pymupdf.Rect((pix.x+x) / scale, (pix.y+y) / scale,
+                                     (pix.x+x+w) / scale, (pix.y+y+h) / scale))
     rows = []
     for box in sorted(chars, key=lambda r: (r.y0 + r.y1, r.x0)):
         cy = (box.y0 + box.y1) / 2
@@ -379,6 +390,20 @@ def _ink_words(page: pymupdf.Page) -> list[tuple]:
                 disp = (run + (-pad, -pad, pad, pad)) & page.rect
                 words.append((*disp, None, line, 0, n))
     return words
+
+
+def _slanted_ink_word(page: pymupdf.Page, word: applicant._SlantedWord) -> tuple | None:
+    """Find the horizontal print through the first glyph of a tilted OCR token."""
+    rotation = page.rotation_matrix
+    first = word.first * rotation
+    search = first + (-first.width, -.35 * first.height, first.width * len(word.text), .15 * first.height)
+    # A decorative mark higher up can join two words in whole-page segmentation.
+    for run in _ink_words(page, search & page.rect):
+        box = pymupdf.Rect(run[:4])
+        native = box * page.derotation_matrix
+        if word.matches_print(native, rotation) and box.width > first.width and box.x1 < search.x1 - 1:
+            return (*native, word.text, *run[5:])
+    return None
 
 
 def _hidden_run(spans: list, box: pymupdf.Rect, token: str, rotation: pymupdf.Matrix):
@@ -490,7 +515,8 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
         box = pymupdf.Rect(word[:4]) * rotation
         return sum(c in box for c in centers) >= 2
 
-    coarse = hidden and any(needs_word_boxes(w) for w in layer)
+    slanted = list(applicant.slanted_hidden_words(hidden, rotation))
+    coarse = bool(slanted) or (hidden and any(needs_word_boxes(w) for w in layer))
     observed = []
     if coarse and allow_ocr:
         try:
@@ -502,6 +528,9 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
         # Offline installations without recognition models can still use the
         # ink geometry to address characters that are already in the PDF.
         observed = [(*(pymupdf.Rect(w[:4]) * page.derotation_matrix), "", *w[5:]) for w in ink]
+        for word in slanted:
+            if run := _slanted_ink_word(page, word):
+                observed.insert(0, run)
     targets = []
 
     def add(rect, value, line, layer_rect=None, *, native=False):
@@ -523,7 +552,8 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
 
     for w in observed:
         rect = pymupdf.Rect(w[:4])
-        match = _hidden_run(hidden, rect, w[4], rotation)
+        full = next((word for word in slanted if word.text == w[4] and word.matches_print(rect, rotation)), None)
+        match = (full.text, list(full.layer)) if full else _hidden_run(hidden, rect, w[4], rotation)
         if match:
             add(rect * rotation, match[0], f"ocr-{w[5]}-{w[6]}", match[1])
         elif w[4]:
@@ -656,6 +686,8 @@ class Session:
         self.batch_sheet: _BatchSheet | None = None
         self.ocr = bool(ocr)
         self.allow_ocr = allow_ocr
+        self._defer_fields = defer_ocr
+        self.pending_pages: set[int] = set()
         self._eager_ocr = allow_ocr and ocr and not defer_ocr
         # Desktop UIs use the default executor. The browser supplies its own and warms models in JS.
         self._preload_ocr = allow_ocr and defer_ocr and ocr_executor is None
@@ -664,6 +696,7 @@ class Session:
         self._ocr_pool = ocr_executor
         self.analysis_progress = analysis_progress
         self._ocr_jobs: dict[int, Future] = {}
+        self._field_jobs: dict[int, Future] = {}
         self._word_target_cache: OrderedDict[tuple, list[dict]] = OrderedDict()
         self.max_upload_bytes = int(max_upload_bytes)
         self.tmpdir = tempfile.mkdtemp(prefix="pdfpatch-")
@@ -738,7 +771,9 @@ class Session:
             _remove_quietly(old_src)
 
     def _load_local(self, src: str, out: str) -> None:
-        pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(src, eager_ocr=self._eager_ocr)
+        deferred = set()
+        pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(
+            src, eager_ocr=self._eager_ocr, deferred=deferred if self._defer_fields else None)
         audit = verify.verify(src) if embedded else None
         with self.lock:
             old_src, old_preview, old_uploaded = self.src, self.preview, self.uploaded
@@ -750,6 +785,7 @@ class Session:
             self.sizes = sizes
             self.rotations = rotations
             self._reset_edits(fields, scanned, image_only, embedded, groups, audit)
+            self.pending_pages = deferred
             self.preview = src
             self.version = 0
             self.doc_id += 1
@@ -770,8 +806,10 @@ class Session:
             self._upload_seq += 1
             tmp_src = os.path.join(self.tmpdir, f"upload-{self._upload_seq}.pdf")
 
+        deferred = set()
         pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(
-            None, data=data, eager_ocr=self._eager_ocr, progress=self.analysis_progress)
+            None, data=data, eager_ocr=self._eager_ocr, progress=self.analysis_progress,
+            deferred=deferred if self._defer_fields else None)
         try:
             with open(tmp_src, "wb") as fh:
                 fh.write(data)
@@ -791,6 +829,7 @@ class Session:
             self.sizes = sizes
             self.rotations = rotations
             self._reset_edits(fields, scanned, image_only, embedded, groups, audit)
+            self.pending_pages = deferred
             self.preview = tmp_src
             self.version = 0
             self.doc_id += 1
@@ -825,6 +864,7 @@ class Session:
             "out": self.out,
             "ocr": self.ocr,
             "ocr_pages": self.ocr_pages,
+            "pending_pages": sorted(self.pending_pages),
             "allow_ocr": self.allow_ocr,
             "fields": [self._ui_field(f) for f in self.fields],
             "values": dict(self.values),
@@ -840,19 +880,73 @@ class Session:
         with self.lock:
             return self._info_unlocked()
 
+    def _executor(self) -> Executor:
+        if self._ocr_pool is None:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            self._ocr_pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+        return self._ocr_pool
+
+    def _merge_fields(self, page: int, found: list[Field]) -> None:
+        if page not in self.pending_pages:
+            return
+        # Undo and redo can return to any earlier user edit. Source fields
+        # discovered after a checkpoint also belong to that checkpoint.
+        for fields in [self.detected, self.fields, *(c.state[0] for c in self._past + self._future)]:
+            fields.extend(found)
+            fields.sort(key=lambda f: f.page)
+        self.pending_pages.remove(page)
+
+    def analyze_page(self, doc_id: int, page: int) -> dict:
+        """Analyze a source page without holding the desktop editing lock."""
+        with self.lock:
+            if doc_id != self.doc_id:
+                raise UIError(tr("err.stale"))
+            self._page_number(page)
+            if page not in self.pending_pages:
+                return self._info_unlocked()
+            if page not in self._field_jobs:
+                self._field_jobs[page] = self._executor().submit(_detect_page_fields, self.src, page)
+            job = self._field_jobs[page]
+        try:
+            found = job.result()
+        except Exception:
+            with self.lock:
+                if self._field_jobs.get(page) is job:
+                    self._field_jobs.pop(page)
+                if doc_id != self.doc_id:
+                    raise UIError(tr("err.stale")) from None
+            raise
+        with self.lock:
+            if doc_id != self.doc_id:
+                raise UIError(tr("err.stale"))
+            self._field_jobs.pop(page, None)
+            self._merge_fields(page, found)
+            return self._info_unlocked()
+
+    def _analyze_all_fields(self) -> None:
+        for page in sorted(self.pending_pages):
+            self._finish_fields(page)
+
+    def _finish_fields(self, page: int) -> None:
+        job = self._field_jobs.get(page)
+        self._merge_fields(page, job.result() if job else _detect_page_fields(self.src, page))
+
     def recognize_labels(self, doc_id: int, page: int) -> dict:
         """Share one OCR job per source page across requests, reloads and undo/redo."""
         with self.lock:
             if self.doc_id != doc_id or page not in self.ocr_pages:
                 raise UIError(tr("err.ocr"))
+            pending = page in self.pending_pages
+        if pending:
+            self.analyze_page(doc_id, page)
+        with self.lock:
+            if self.doc_id != doc_id:
+                raise UIError(tr("err.stale"))
             if page not in self._ocr_jobs:
-                if self._ocr_pool is None:
-                    import multiprocessing
-                    from concurrent.futures import ProcessPoolExecutor
-
-                    self._ocr_pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
                 fields = [f for f in self.detected if f.page == page and not f.label]
-                self._ocr_jobs[page] = self._ocr_pool.submit(_recognize_labels, self.src, page, fields)
+                self._ocr_jobs[page] = self._executor().submit(_recognize_labels, self.src, page, fields)
             job = self._ocr_jobs[page]
         try:
             return {"doc_id": doc_id, "labels": job.result()}
@@ -866,6 +960,10 @@ class Session:
         for job in self._ocr_jobs.values():
             job.cancel()
         self._ocr_jobs.clear()
+        for job in self._field_jobs.values():
+            job.cancel()
+        self._field_jobs.clear()
+        self.pending_pages.clear()
         self._word_target_cache.clear()
         self.ocr_pages = []
         self.image_only = set(image_only)
@@ -1011,9 +1109,18 @@ class Session:
         del self._past[:-100]
         self._future.clear()
 
+    def _prepare_field(self, fid: str, *, aliases: bool = False) -> None:
+        if self.pending_pages and isinstance(fid, str):
+            match = re.fullmatch(r"p(\d{1,9})-f\d+", fid)
+            if match and (page := int(match[1])) in self.pending_pages:
+                self._finish_fields(page)
+            elif not match and aliases and not any(f.id == fid for f in self.fields):
+                self._analyze_all_fields()
+
     def _field(self, fid: str) -> Field:
         if self.src is None:
             raise UIError(tr("err.noDoc"))
+        self._prepare_field(fid)
         for f in self.fields:
             if f.id == fid:
                 return f
@@ -1085,14 +1192,16 @@ class Session:
 
     def set_value(self, fid: str, value: str, erase: bool = False, override: dict | None = None) -> dict:
         with self.lock:
+            self._prepare_field(fid, aliases=True)
             with self._edit():
                 self._set_entry(fid, value, erase, override)
             return self._info_unlocked() | {"report": self.report}
 
     def set_style(self, fid: str, override: dict) -> dict:
         with self.lock:
+            field = self._editable(fid)
             with self._edit():
-                self._set_override(self._editable(fid), override)
+                self._set_override(field, override)
             return self._info_unlocked() | {"report": self.report}
 
     def history(self, redo: bool) -> dict:
@@ -1121,9 +1230,10 @@ class Session:
 
     def delete_field(self, fid: str) -> dict:
         with self.lock:
+            self._allow_design()
+            field = self._field(fid)
             with self._edit():
-                self._allow_design()
-                self.fields.remove(self._field(fid))
+                self.fields.remove(field)
                 self.ops = [op for op in self.ops if op[0] != fid]
                 self.marks = {op: rec for op, rec in self.marks.items() if op[0] != fid}
                 self.private.discard(fid)
@@ -1185,6 +1295,7 @@ class Session:
     def preview_entry(self, fid: str, value: str, erase: bool, override: dict) -> bytes:
         """Render the draft page without changing the session, export or undo stacks."""
         with self.lock:
+            self._prepare_field(fid, aliases=True)
             state = self._snapshot()
             try:
                 field = self._set_entry(fid, value, erase, override)
@@ -1271,7 +1382,11 @@ class Session:
         box = self._box(page, rect, displayed=True)
         with pymupdf.open(self.preview) as doc:
             pg = doc[page-1]
-            if page in self.backdrop_pages:
+            crop = pg.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=box, colorspace=pymupdf.csGRAY)
+            pixels = np.frombuffer(crop.samples_mv, np.uint8)
+            if not pixels.size:
+                return False
+            if page in self.backdrop_pages or np.percentile(pixels, 90) < 96:
                 # A native poster can also include raster lettering. Compare a
                 # missed click with the local palette on its surrounding collar.
                 halo = (box + (-12, -12, 12, 12)) & pg.rect
@@ -1284,10 +1399,10 @@ class Session:
                     return False
                 lo, hi = np.percentile(rgb[ring], (12, 88), axis=0)
                 samples = rgb[~ring]
-                return bool(np.any((samples < lo-25) | (samples > hi+25), axis=1).sum() >= 3)
-            crop = pg.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=box, colorspace=pymupdf.csGRAY)
-            pixels = np.frombuffer(crop.samples_mv, np.uint8)
-            return bool(pixels.size and (pixels < max(36., np.percentile(pixels, 90)-28)).sum() >= 3)
+                local_contrast = np.abs(np.median(samples, axis=0)-np.median(rgb[ring], axis=0))
+                return bool(local_contrast.max() > 25 or
+                            np.any((samples < lo-25) | (samples > hi+25), axis=1).sum() >= 3)
+            return bool((pixels < max(36., np.percentile(pixels, 90)-28)).sum() >= 3)
 
     def read_region(self, page: int, rect: list) -> list[dict]:
         box = self._box(page, rect, displayed=True)
@@ -1328,6 +1443,13 @@ class Session:
                 def distance(r):
                     return max(r.x0-pt.x, pt.x-r.x1, 0)**2 + 4*((r.y0+r.y1)/2-pt.y)**2
                 near = min(runs, key=distance) if runs else pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
+                if runs and pg.get_text("words") and applicant._flat_dark_scan(pg, probe * inv, printed=False):
+                    # A light separator can join several words into one optical
+                    # contour. Isolate the nearest word when this actually happens.
+                    boxes = [pymupdf.Rect(w["rect"]) for w in self.word_targets(page) if w["text"]]
+                    inside = [box for box in boxes if (box.tl+box.br)/2 in near]
+                    if len(inside) > 1:
+                        near = min(inside, key=distance)
                 height = min(72., max(6., near.height))
                 box = pymupdf.Rect(pt.x, pt.y-height/2, pt.x+1, pt.y+height/2) & pg.rect
                 bounds = self._box(page, body["rect"], displayed=True) if "rect" in body else None
@@ -1475,6 +1597,7 @@ class Session:
 
     def recipe(self) -> dict:
         with self.lock:
+            self._analyze_all_fields()
             marks = {}
             for (fid, _), rec in self.marks.items():
                 marks.setdefault(fid, []).append(rec)
@@ -1534,6 +1657,7 @@ class Session:
             digest = self._source_hash()
             if recipe.get("sha256", digest) != digest:
                 raise UIError(tr("err.recipeSource"))
+            self._analyze_all_fields()
             with self._edit():
                 detected = {f.id: f for f in self.detected}
                 restored = {}
@@ -1654,6 +1778,7 @@ class Session:
         return self.info()
 
     def match_profile(self) -> dict:
+        self._analyze_all_fields()
         labels = {}
         for job in self._ocr_jobs.values():
             if job.done() and not job.cancelled() and job.exception() is None:
@@ -1663,8 +1788,9 @@ class Session:
         return profile.match_profile(targets)
 
     def apply_profile(self, ids: list) -> dict:
+        matched = self.match_profile()
         with self._edit():
-            for fid, value in self.match_profile().items():
+            for fid, value in matched.items():
                 if fid in ids:
                     self._set_entry(fid, value, False, None)
                     self.private.add(fid)
@@ -1980,6 +2106,7 @@ class _BatchSheet:
     """Session-owned, replayable row stream with at most three preview records in memory."""
 
     def __init__(self, session: Session, source: BinaryIO, ext: str):
+        session._analyze_all_fields()
         self.session = session
         self.id = secrets.token_hex(12)
         self.version = session.version
@@ -2695,6 +2822,8 @@ def make_handler(session: Session, token: str, port: int):
                 return self._json({"error": tr("err.object")}, 400)
 
             try:
+                if u.path == "/api/analyze-page":
+                    return self._json(session.analyze_page(body["doc_id"], body["page"]))
                 if u.path == "/api/ocr":
                     return self._json(session.recognize_labels(body["doc_id"], body["page"]))
                 with session.lock:

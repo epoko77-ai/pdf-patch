@@ -48,6 +48,20 @@ The runner prints the path to `summary.md`. Its rows link to videos, with one co
 
 Items 16 and 17 read the coordinator's two original PDFs from `--real-fixtures DIR` (default `../realtest` alongside `--fixtures`). For all three use `--items 16,17,18 --web URL`.
 
+### Rendered ink fidelity
+
+The checklist and live sweep measure each replacement word against the selected source print and nearby words on the same line. Paragraph and page edits also retain their independent checks for extraction order, visible glyphs, layout and exterior pixels. Blank insertions use the nearest printed exemplar. A completely blank field page has no source typography to compare.
+
+| Measurement | Native text | Scans |
+| --- | ---: | ---: |
+| Painted body height | ±5% | ±8% |
+| Stroke diameter | ±20% | ±20% |
+| Ink colour, CIEDE2000 | <12 | <12 |
+| Visual baseline offset, relative to source ink height | ≤8% | ≤8% |
+| Detected old-ink samples outside the new glyphs | 0 | 0 |
+
+The results include per-word measurements and identifiable individual glyph failures. PDFium renders native replacement objects in isolation. For scans the verifier replays the submitted selection twice against the pristine source, varying only the glyph paint to recover its coverage before encoding. It renders that stencil using the original image matrix and interpolation setting. On JPEGs a further reference render measures the codec contribution. Source stroke classification distinguishes JPEG ringing from the old lettering. On textured paper the detectable contrast depends on the measured background variation. A missing or unrenderable stencil fails verification.
+
 The manual fixture directory is supplied only to this runner. To exercise the PDF checker from a clean checkout, its regression controls generate temporary documents.
 
 ```sh
