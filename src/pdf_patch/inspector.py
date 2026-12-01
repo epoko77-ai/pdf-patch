@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field, replace
+from itertools import groupby
 
 import numpy as np
 import pymupdf
@@ -122,23 +123,77 @@ def image_meta(doc: pymupdf.Document, page: pymupdf.Page, p: Placement) -> Image
 def text_spans(page: pymupdf.Page, bboxlog: list | None = None) -> list[Span]:
     bboxlog = page.get_bboxlog() if bboxlog is None else bboxlog
     covers = [(i, pymupdf.Rect(r)) for i, (t, r) in enumerate(bboxlog) if t in COVERING_IMAGE_EVENTS]
+    trace = page.get_texttrace()
+    masked = {}
+    mask_pixels = {}
+    if covers and any(s["type"] != 3 and s["seqno"] < covers[-1][0] for s in trace):
+        images = placements(page)
+        for index, (seqno, bounds) in enumerate(covers):
+            candidates = [images[index]] if len(images) == len(covers) else [p for p in images if p.bbox == bounds]
+            if len(candidates) != 1:
+                masked[seqno] = None
+                continue
+            p = candidates[0]
+            if not p.xref:
+                continue
+            soft, value = _key(page.parent, p.xref, "SMask")
+            if soft == "xref":
+                masked[seqno] = (p, int(value.split()[0]))
+            elif soft != "null" or _key(page.parent, p.xref, "Mask")[0] != "null":
+                masked[seqno] = None
+
+    def opaque(seqno, box):
+        # Only a fully opaque footprint hides the underlying glyph. A
+        # colour-key mask of unknown coverage cannot establish occlusion.
+        if seqno not in masked:
+            return True
+        if masked[seqno] is None:
+            return False
+        pl, xref = masked[seqno]
+        if xref not in mask_pixels:
+            try:
+                mask = pymupdf.Pixmap(page.parent, xref)
+                mask_pixels[xref] = (np.frombuffer(mask.samples, np.uint8).reshape(mask.height, mask.width)
+                                     if mask.n == 1 else None)
+            except (RuntimeError, ValueError):
+                mask_pixels[xref] = None
+        samples = mask_pixels[xref]
+        if samples is None:
+            return False
+        h, w = samples.shape
+        r = replace(pl, width=w, height=h).pixel_rect_for(box)
+        roi = samples[r.y0:r.y1, r.x0:r.x1]
+        return bool(roi.size and np.all(roi == 255))
     # MuPDF reports Type3-font text (Hancom PDFs: fonts "T1".."T4") as type 3 because the glyph
     # procedures paint the shapes as paths; that text is visible, not an OCR layer.
     type3 = {n for f in page.get_fonts(full=True) if f[2] == "Type3" for n in (f[3], f[4]) if n}
     out = []
-    for s in page.get_texttrace():
+    for s in trace:
         bbox = pymupdf.Rect(s["bbox"])
-        text = "".join(chr(c[0]) for c in s["chars"] if c[0] > 0)
+        chars = tuple((chr(c[0]), c[2], c[3]) for c in s["chars"] if c[0] > 0)
+        later = [(i, r) for i, r in covers if i > s["seqno"] and r.intersects(bbox)]
+        def covered(box):
+            return any(r.contains(box) and opaque(i, box) for i, r in later)
         if s["type"] == 3 and s.get("font", "") not in type3:
             vis = "invisible"
         elif s.get("opacity", 1.0) == 0:
             vis = "transparent"
-        elif any(i > s["seqno"] and r.contains(bbox) for i, r in covers):
+        elif covered(bbox):
             vis = "under_image"
         else:
             vis = "visible"
-        out.append(Span(text=text, bbox=tuple(bbox), visibility=vis, font=s.get("font", ""), size=s.get("size", 0.0), seqno=s["seqno"],
-                        chars=tuple((chr(c[0]), c[2], c[3]) for c in s["chars"] if c[0] > 0)))
+        groups = [(vis, chars)]
+        if later and vis == "visible" and chars:
+            groups = [(kind, tuple(run)) for kind, run in groupby(
+                chars, key=lambda c: "under_image" if covered(pymupdf.Rect(c[2])) else "visible")]
+        for kind, run in groups:
+            bounds = bbox
+            if len(groups) > 1:
+                bounds = pymupdf.Rect()
+                for _, _, box in run:
+                    bounds |= box
+            out.append(Span(text="".join(c for c, _, _ in run), bbox=tuple(bounds), visibility=kind,
+                            font=s.get("font", ""), size=s.get("size", 0.0), seqno=s["seqno"], chars=run))
     return out
 
 
@@ -150,6 +205,40 @@ def _overlap_frac(a: pymupdf.Rect, b: pymupdf.Rect) -> float:
     return abs(inter.width * inter.height) / area
 
 
+def outline_boxes(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    """Find rows of adjacent, similarly sized filled contours on a textless page."""
+    page_rect = page_box(page)
+    images = [(i, pymupdf.Rect(box)) for i, (op, box) in enumerate(page.get_bboxlog())
+              if op in COVERING_IMAGE_EVENTS]
+    boxes = sorted((path["rect"] for path in page.get_drawings()
+                    if path["type"] in ("f", "fs") and len(path["items"]) >= 4
+                    and 0 < path["rect"].width <= 2 * path["rect"].height
+                    and not path["rect"].contains(page_rect)
+                    and not any(i > path["seqno"] and r.contains(path["rect"]) for i, r in images)), key=lambda r: r.x0)
+    letters = set()
+    for i, left in enumerate(boxes):
+        for j in range(i + 1, len(boxes)):
+            right = boxes[j]
+            if right.x0 - left.x1 > left.height:
+                break
+            if (right.x0 >= left.x1 - .1 * left.width and .5 * left.height <= right.height <= 2 * left.height
+                    and abs(left.y1 - right.y1) < .35 * max(left.height, right.height)):
+                letters.update((i, j))
+    return [boxes[i] for i in sorted(letters)]
+
+
+def has_backdrop(page: pymupdf.Page, rect) -> bool:
+    """A page-sized painted background lies behind the selected native text."""
+    box = page_box(page)
+    for op, bounds in page.get_bboxlog():
+        r = pymupdf.Rect(bounds)
+        if op in ("fill-text", "stroke-text") and r.intersects(rect):
+            return False
+        if op in ("fill-image", "fill-shade", "fill-path") and r.contains(rect) and abs(r & box) >= .85 * abs(box):
+            return True
+    return False
+
+
 def classify_region(doc: pymupdf.Document, page: pymupdf.Page, rect, *, spans=None, plc=None, bboxlog=None) -> RegionInfo:
     rect = pymupdf.Rect(rect)
     bboxlog = page.get_bboxlog() if bboxlog is None else bboxlog
@@ -158,6 +247,8 @@ def classify_region(doc: pymupdf.Document, page: pymupdf.Page, rect, *, spans=No
     # Rawdict carries the word extractor's glyph geometry. Use trace origins
     # to associate each glyph with the paint operation which controls visibility.
     raw_boxes = None
+    crop = page_box(page)
+    whole_page = rect.contains(crop)
     inside = []
     for span in spans:
         bounds = pymupdf.Rect(span.bbox)
@@ -171,10 +262,18 @@ def classify_region(doc: pymupdf.Document, page: pymupdf.Page, rect, *, spans=No
             blocks = page.get_text("rawdict", flags=flags)["blocks"]
             raw_boxes = {(ch["c"], ch["origin"]): ch["bbox"] for b in blocks
                          for line in b.get("lines", []) for s in line["spans"] for ch in s["chars"]}
-        selected = "".join(c for c, origin, box in span.chars
-                           if _overlap_frac(pymupdf.Rect(raw_boxes.get((c, origin), box)), rect) > .3)
-        if selected.strip():
-            inside.append(replace(span, text=selected))
+        selected = []
+        for c, origin, box in span.chars:
+            glyph = pymupdf.Rect(raw_boxes.get((c, origin), box))
+            # Cropped printouts may retain an entire URL or footer off the
+            # sheet. Its clipped descenders do not make the raster page native.
+            if whole_page and (glyph.tl + glyph.br)/2 not in crop:
+                continue
+            if (_overlap_frac(glyph, rect) > .3 or
+                    (span.visibility == "visible" and glyph.intersects(rect) and pymupdf.Rect(box).intersects(rect))):
+                selected.append(c)
+        if "".join(selected).strip():
+            inside.append(replace(span, text="".join(selected)))
     visible = [s for s in inside if s.visibility == "visible" and s.text.strip()]
     hidden = [s for s in inside if s.visibility != "visible" and s.text.strip()]
     imgs = [p for p in plc if pymupdf.Rect(p.bbox).intersects(rect)]
@@ -204,6 +303,10 @@ def classify_region(doc: pymupdf.Document, page: pymupdf.Page, rect, *, spans=No
         route = NATIVE_TEXT
         if imgs:
             notes.append("visible text drawn over an image")
+    elif scan_metas and n_paths and not whole_page and not hidden and any(
+            b.contains((rect.tl + rect.br) / 2) and abs(rect) <= 2 * abs(b) for b in outline_boxes(page)):
+        route = VECTOR_OUTLINES
+        notes.append("visible vector lettering over an image")
     elif scan_metas:
         route = SCAN_WITH_TEXT_LAYER if hidden else SCAN_IMAGE_ONLY
         if len(scan_metas) > 1:
@@ -248,6 +351,8 @@ def _coverage_union(rects: list[pymupdf.Rect], page_rect: pymupdf.Rect, n: int =
 
 def page_kind(n_visible_chars: int, n_hidden_chars: int, coverage: float, n_big_images: int, has_mask: bool) -> str:
     scanned = coverage >= 0.85
+    if scanned and n_visible_chars and not n_hidden_chars:
+        return "mixed"
     if scanned and (n_big_images >= 2 and has_mask):
         base = "mrc"
     elif scanned:

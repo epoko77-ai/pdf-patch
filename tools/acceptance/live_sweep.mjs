@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -51,7 +52,7 @@ def paper(pg):
     pix = pg.get_pixmap(colorspace=pdf.csGRAY)
     return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
 
-def blank_site(pg, image, words, classify):
+def blank_site(pg, image, words, classify, native=False):
     # Examine the actual paper where the typed phrase would land, including the
     # click. A white sheet margin outside the scan is not a scan insertion site.
     occupied = [pdf.Rect(w[:4]) * pg.rotation_matrix for w in words]
@@ -75,8 +76,11 @@ def blank_site(pg, image, words, classify):
     for group, source in ((patches, "blank paper"), (toned, "toned blank paper"), (dark, "dark blank paper")):
         for _, x, y, box in sorted(group, key=lambda item: -item[0]):
             route = classify(pdf.Rect(x-2, y-2, x+2, y+2))
-            if route.startswith("scan_"):
-                return site(pg, box, route, source, "", pdf.Point(x, y))
+            if route.startswith("scan_") or native and route != inspector.NATIVE_TEXT:
+                target = site(pg, box, route, source, "", pdf.Point(x, y))
+                if native:
+                    target["native_blank"] = True
+                return target
 
 def crop_words(pg, at):
     crop = pdf.Rect(at.x-100, at.y-65, at.x+100, at.y+65) & pg.rect
@@ -176,8 +180,9 @@ def page_plan(pg):
                                          spans=spans, plc=plc, bboxlog=log).route
     route = classify(pg.rect)
     scan = route.startswith("scan_") or is_scanned(pg)
-    image = paper(pg) if scan else None
-    layer = pg.get_text("words")
+    native = route == inspector.NATIVE_TEXT and not scan and inspector.has_backdrop(pg, page_box(pg))
+    image = paper(pg) if scan or native else None
+    layer = [w for w in pg.get_text("words") if center(pdf.Rect(w[:4]) * pg.rotation_matrix) in pg.rect]
     actions, notes = {}, []
     source = "offline OCR" if scan and not layer else "PDF words"
     words = layer
@@ -259,7 +264,7 @@ def page_plan(pg):
         w = valid[0]
         r = pdf.Rect(w[:4]) * pg.rotation_matrix
         word_route = classify(r)
-        at = layer_click(pg, w, layer, image) if scan and source == "PDF words" else regional_at
+        at = layer_click(pg, w, layer, image) if image is not None and source == "PDF words" else regional_at
         actions["single"] = site(pg, r, word_route, source, w[4], at)
         # A native word may reflow in its original paragraph. A longer scan
         # word may occupy the following word-width on the same baseline.
@@ -272,9 +277,9 @@ def page_plan(pg):
             outer |= pdf.Rect(r.x0, r.y0, min(pg.rect.x1, r.x1+r.width), r.y1)
         actions["long"] = site(pg, r, word_route, source, w[4], at, outer & pg.rect)
     no_blank = False
-    if scan:
+    if scan or native:
         try:
-            blank = blank_site(pg, image, words, classify)
+            blank = blank_site(pg, image, words, classify, native)
             if blank:
                 actions["blank"] = blank
             elif scan_textless and image.shape[0] >= 22 and image.shape[1] >= 69:
@@ -286,9 +291,15 @@ def page_plan(pg):
                 no_blank = not image.any() or bool(variance.min() > 64**2)
         except Exception as exc:
             notes.append("blank planner: " + str(exc))
+    if route == inspector.VECTOR_OUTLINES and not spans and not plc:
+        boxes = inspector.outline_boxes(pg)
+        if boxes:
+            rect = boxes[0] * pg.rotation_matrix
+            for action in ("single", "long"):
+                actions[action] = dict(**site(pg, rect, route, "vector contour", ""), outline=True)
     if not valid:
         notes.append("no usable " + source + " on page " + str(pg.number+1))
-    return dict(page=pg.number+1, route=route, scan=scan, actions=actions, notes=notes, no_blank=no_blank,
+    return dict(page=pg.number+1, route=route, scan=scan, backdrop=native, actions=actions, notes=notes, no_blank=no_blank,
                 no_text=(scan_textless or (not layer and not spans and not scan
                          and all(op in ("fill-path", "stroke-path") for op, _ in log)))
                         and not list(pg.annots() or ()) and not list(pg.widgets() or ()))
@@ -296,6 +307,8 @@ def page_plan(pg):
 def plan(src):
     with pdf.open(src) as doc:
         pages = []
+        no_modify = (not doc.needs_pass and doc.xref_get_key(-1, "Encrypt")[0] != "null"
+                     and not (doc.permissions & pdf.PDF_PERM_MODIFY))
         for i in range(min(2, len(doc))):
             if doc.needs_pass:
                 pages.append(dict(page=i+1, route="encrypted", scan=False, actions={}, notes=["password required"]))
@@ -309,7 +322,7 @@ def plan(src):
     variants = ["single", "long"]
     if any(p["route"] == inspector.NATIVE_TEXT for p in pages):
         variants.append("paragraph")
-    if any(p["scan"] for p in pages):
+    if any(p["scan"] or p.get("backdrop") for p in pages):
         variants.append("blank")
     actions = []
     for variant in variants:
@@ -337,6 +350,9 @@ def plan(src):
                 continue
             actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
                                 unavailable="No " + variant + " target on the first two pages"))
+    if no_modify:
+        for action in actions:
+            action["no_modify"] = True
     return dict(pages=[{k:v for k,v in p.items() if k != "actions"} for p in pages], actions=actions)
 
 def local_words(pg, area):
@@ -395,7 +411,7 @@ def verify(src, dest, target):
                 box, outer = pdf.Rect(target["rect"]), pdf.Rect(target["allowed"])
                 unrot = outer * old.derotation_matrix
                 anchor = box * old.derotation_matrix
-                scan = target["route"].startswith("scan_")
+                scan = target["route"].startswith("scan_") and not target.get("native_blank")
                 if scan and target["action"] in ("single", "long"):
                     # Compute the source line's bounded suffix shift before
                     # consulting the output. Some codecs have no reflow route.
@@ -456,7 +472,7 @@ def verify(src, dest, target):
                     found = matches(new, saved_words)
                     if not found or matches(old, source_words):
                         errors.append("replacement not newly readable at the click")
-                    elif not any(readable_ink(new, after, group, target["route"] == inspector.NATIVE_TEXT, stats)
+                    elif not any(readable_ink(new, after, group, target["route"] == inspector.NATIVE_TEXT or target.get("native_blank"), stats)
                                  for group in found):
                         errors.append("searchable replacement has no matching visible ink")
                     if target["old"] and any(w[4] == target["old"] and
@@ -468,11 +484,28 @@ def verify(src, dest, target):
             if exterior_text(old, allowed) != exterior_text(new, allowed):
                 errors.append(f"page {i+1}: text changed outside permitted area")
             stats["outside_px"] += count
+            if target.get("owner_poster"):
+                images = old.get_images(full=True)
+                if not images or images != new.get_images(full=True) or any(
+                        a.xref_stream_raw(im[0]) != b.xref_stream_raw(im[0]) for im in images):
+                    errors.append("poster background image changed")
+                colors = [{s["color"] for s in pg.get_texttrace() if s["type"] == 0
+                           and pdf.Rect(s["bbox"]).intersects(anchor)} for pg in (old, new)]
+                if colors[0] != colors[1]:
+                    errors.append("headline paint changed")
     return dict(**stats, errors=errors)
 
 pdf.TOOLS.mupdf_display_errors(False)
 request = json.load(sys.stdin)
-print(json.dumps((plan if sys.argv[2] == "plan" else verify)(**request), ensure_ascii=True))
+def owner_target(src):
+    with pdf.open(src) as doc:
+        pg = doc[0]
+        word, = [w for w in pg.get_text("words") if w[4] == "개인정보"]
+        r = pdf.Rect(word[:4])
+        return dict(**site(pg, r, inspector.NATIVE_TEXT, "PDF words", word[4]), action="single",
+                    value="보안정보", owner_poster=True)
+
+print(json.dumps({"plan": plan, "verify": verify, "owner": owner_target}[sys.argv[2]](**request), ensure_ascii=True))
 `;
 
 export function pdfProbe(op, request) {
@@ -489,6 +522,90 @@ function bounded(promise, ms, message) {
   return Promise.race([promise, new Promise((_, reject) => {
     timer = setTimeout(() => reject(Error(message)), ms);
   })]).finally(() => clearTimeout(timer));
+}
+
+// Exercise the same page, picker, keys, download and HTTP handler in VMs that
+// prohibit TCP listeners. Only the transport differs from --desktop.
+export async function pipeDesktop(page) {
+  const handler = String.raw`
+import base64, json, os, runpy, sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Lock
+from pdf_patch import ui
+# Native libraries also write diagnostics directly to fd 1.
+protocol = os.fdopen(os.dup(1), "w", encoding="utf-8")
+os.dup2(2, 1)
+shim = runpy.run_path(str(Path("tests/test_ui_upload.py")))
+session = ui.Session(defer_ocr=True)
+handler = ui.make_handler(session, shim["TOKEN"], shim["PORT"])
+writer = Lock()
+def dispatch(q):
+    try:
+        status, headers, data = shim["_dispatch"](handler, q["method"], q["path"],
+            headers=q["headers"], body=base64.b64decode(q["body"]))
+        reply = dict(status=status, headers=headers, body=base64.b64encode(data).decode())
+    except Exception as exc:
+        reply = dict(error=str(exc))
+    with writer:
+        print(json.dumps([q["id"], reply]), file=protocol, flush=True)
+try:
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for line in sys.stdin:
+            pool.submit(dispatch, json.loads(line))
+finally:
+    session.close()
+`;
+  const child = spawn(python, ['-BIu', '-c', handler], {cwd: root});
+  const exited = once(child, 'exit');
+  const pending = new Map();
+  let nextId = 0;
+  let diagnostic = '';
+  child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-2048); });
+  child.stdin.on('error', () => {}); // close rejects all outstanding requests
+  const lines = createInterface({input: child.stdout});
+  lines.on('line', line => {
+    const [id, reply] = JSON.parse(line);
+    pending.get(id)?.resolve(reply);
+    pending.delete(id);
+  });
+  child.once('close', () => {
+    for (const request of pending.values()) request.reject(Error(diagnostic || 'desktop handler closed'));
+    pending.clear();
+  });
+  const origin = 'http://127.0.0.1:18765';
+  await page.route(origin + '/**', async route => {
+    const req = route.request();
+    const {pathname, search} = new URL(req.url());
+    try {
+      const packet = {id: ++nextId, method: req.method(), path: pathname + search, headers: await req.allHeaders(),
+        body: (req.postDataBuffer() || Buffer.alloc(0)).toString('base64')};
+      const reply = await new Promise((resolve, reject) => {
+        if (child.exitCode !== null || child.signalCode) return reject(Error(diagnostic));
+        pending.set(packet.id, {resolve, reject});
+        child.stdin.write(JSON.stringify(packet) + '\n');
+      });
+      if (reply.error) throw Error(reply.error);
+      await route.fulfill({...reply, body: Buffer.from(reply.body, 'base64')});
+    } catch (error) {
+      if (!page.isClosed()) {
+        console.error('Desktop handler:', reason(error));
+        await route.abort().catch(() => {});
+      }
+    }
+  });
+  return {url: origin + '/?t=test-secret-token', async stop() {
+    child.stdin.end();
+    try { await bounded(exited, 3000, 'desktop handler teardown'); }
+    catch {
+      child.kill('SIGKILL');
+      await bounded(exited, 3000, 'desktop handler did not terminate');
+    } finally {
+      // A finishing OCR worker can still hold its inherited diagnostic pipe.
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+  }};
 }
 
 async function desktopServer() {
@@ -549,11 +666,13 @@ function screen({ stage, number, filename }) {
   const locales = message ? Object.values(JSON.parse(el('catalogs')?.textContent || '{}')) : [];
   const recognized = locales.some(dict => [...reasonKeys, ...Object.keys(dict).filter(k => k.startsWith('err.sec_'))]
     .some(k => dict[k] && dict[k].split(/\{\w+\}/u).every(part => message.includes(part))));
+  const securityReason = ['err.password', 'err.sec_needs_pass', 'err.sec_perm_no_modify'].find(
+    key => locales.some(dict => dict[key] && message.includes(dict[key])));
   const unrelated = locales.some(dict => dict['ui.ocrFailed'] && message.includes(dict['ui.ocrFailed']));
   const meter = el('load-progress');
   const inline = img?.parentNode.querySelector('.printed-ocr-progress');
   const bar = inline?.querySelector('progress');
-  return { ready, message: unrelated ? '' : message, recognized, undo: !el('undo')?.disabled,
+  return { ready, message: unrelated ? '' : message, recognized, securityReason, undo: !el('undo')?.disabled,
     responseMs: performance.getEntriesByName('sweep-click-response')[0]?.duration,
     inlineProgress: shown(inline) ? [bar?.value, bar?.max, inline.textContent.trim()].join('/') : '',
     progress: shown(meter) ? [meter.value, meter.max, el('load-caption')?.dataset.i18n].join('/') : '',
@@ -562,7 +681,9 @@ function screen({ stage, number, filename }) {
     wrongPage: !!document.querySelector('.printed-entry') && !input };
 }
 
-class Refusal extends Error {}
+class Refusal extends Error {
+  constructor(message, reason) { super(message); this.reason = reason; }
+}
 
 // Playwright's keyboard and evaluation calls can wait on a wedged renderer.
 // Probe its event loop from Node even between the explicit UI state waits.
@@ -602,7 +723,7 @@ async function waitUI(page, stage, target, filename, download, previousMessage =
     if (result.message && result.message !== previousMessage &&
         !(stage === 'prefill' && result.ready && target.source === 'offline OCR')) {
       if (result.recognized && !(stage === 'apply' && result.undo))
-        throw new Refusal(result.message);
+        throw new Refusal(result.message, result.securityReason);
       throw Error(result.message);
     }
     if (stage === 'prefill' && (result.field || result.wrongPage)) throw Error('click opened another editor');
@@ -632,6 +753,20 @@ async function trial(page, url, src, target, dest, row) {
   row.stage = 'prefill';
   const b = await sheet.boundingBox();
   const [x, y] = target.at.map((pt, i) => pt * [b.width, b.height][i] / target.size[i]);
+  if (target.owner_poster) {
+    await sheet.evaluate((el, size) => el.addEventListener('click', e => {
+      const box = el.getBoundingClientRect();
+      if (e.isTrusted) el.dataset.posterClick = JSON.stringify([
+        (e.clientX-box.left)*size[0]/box.width, (e.clientY-box.top)*size[1]/box.height]);
+    }, {capture:true, once:true}), target.size);
+  }
+  if (target.outline) {
+    await sheet.click({ position: {x, y} });
+    await page.locator('#status').filter({hasText: /vector outlines|벡터 윤곽선/u}).waitFor({timeout: stall});
+    assert.equal(await sheet.locator('.printed-entry').count(), 0);
+    assert.ok(await page.locator('#undo').isDisabled());
+    throw new Refusal('Lettering consists of vector outlines', 'outlines');
+  }
   if (target.route.startsWith('scan_') && target.action !== 'blank') {
     await sheet.hover({ position: { x, y } });
     const hover = sheet.locator('.word-hover');
@@ -673,6 +808,18 @@ async function trial(page, url, src, target, dest, row) {
   assert.equal(seen.editorKind, target.action === 'paragraph' ? 'TEXTAREA' : 'INPUT', 'wrong editor scope');
   const blank = ['빈 곳에 입력', '새 글 입력', 'Type here', 'Add text'].includes(seen.label);
   assert.equal(blank, target.action === 'blank', 'blank/printed hit-test mismatch');
+  if (target.owner_poster) {
+    const click = JSON.parse(await sheet.getAttribute('data-poster-click'));
+    const editor = await input.evaluate((el, [w, h]) => {
+      const p = el.closest('.page').getBoundingClientRect(), r = el.getBoundingClientRect();
+      return [(r.left-p.left)*w/p.width,(r.top-p.top)*h/p.height,
+        (r.right-p.left)*w/p.width,(r.bottom-p.top)*h/p.height];
+    }, target.size);
+    for (const box of [target.rect, editor]) {
+      assert.ok(box[0] <= click[0] && click[0] <= box[2] && box[1] <= click[1] && click[1] <= box[3],
+        'headline click ' + JSON.stringify(click) + ' outside ' + JSON.stringify(box));
+    }
+  }
   if (blank) {
     // Blank inputs are sized to the neighbouring print. Measure the offered
     // writing area before typing while the source document is still pristine.
@@ -727,6 +874,23 @@ function countRows(rows) {
   return counts;
 }
 
+export async function stripedPoster(j) {
+  const src = path.join(j.directory, '19-breach-striped.pdf');
+  const fixture = spawnSync(python, ['-BI', path.join(here, 'fixtures/make_design.py'), '--owner-only', j.directory],
+    { encoding: 'utf8' });
+  assert.equal(fixture.status, 0, fixture.stderr);
+  const target = pdfProbe('owner', { src });
+  const dest = path.join(j.directory, 'headline.pdf');
+  const row = {};
+  await j.step('Click 개인정보 on the striped poster and save 보안정보', () =>
+    trial(j.page, j.page.url(), src, target, dest, row));
+  await j.step('Check headline paint, neighbours and original background image', () => {
+    const result = pdfProbe('verify', { src, dest, target });
+    j.result.observations.push({ ...row, pdf: result });
+    assert.deepEqual(result.errors, []);
+  });
+}
+
 async function writeReport(directory, report) {
   report.totals = countRows(report.results);
   report.byRoute = {};
@@ -759,12 +923,13 @@ async function writeReport(directory, report) {
 const help = `node tools/acceptance/live_sweep.mjs [--web URL] [--desktop] [--limit N] [--docs 'glob'] [--dry-run]
 Default: Chromium headless at ${live}
 --desktop alone runs pdf-patch ui. Supply --web URL --desktop for both editions.
+--desktop-pipe runs the desktop HTTP handler over a local pipe with single-process Chromium.
 --docs matches a filename in the default corpus or a path glob relative to the checkout.
 --limit caps the sorted document list. --dry-run prints target plans without starting Chromium.
 Results: out/live-sweep/<timestamp>/{report.json,summary.md} and up to three failure WebMs.`;
 
 async function selectFiles(pattern, limit) {
-  const patterns = pattern && /[\\/]/.test(pattern) ? [pattern] : ['corpus/raw/*/*', 'out/realtest/*'];
+  const patterns = pattern && /[\\/]/.test(pattern) ? [pattern] : ['corpus/raw/*/*', 'out/realtest/*', 'out/design-corpus/*.pdf'];
   const files = new Set();
   for (const glob of patterns) {
     for await (const name of fs.glob(glob, { cwd: root })) {
@@ -780,6 +945,7 @@ async function selectFiles(pattern, limit) {
 
 async function main() {
   const { values } = parseArgs({ options: { web: { type: 'string' }, desktop: { type: 'boolean' },
+    'desktop-pipe': { type: 'boolean' },
     limit: { type: 'string' }, docs: { type: 'string' }, 'dry-run': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' } } });
   if (values.help) { console.log(help); return; }
@@ -787,18 +953,20 @@ async function main() {
   assert.ok(values.limit === undefined || Number.isSafeInteger(limit) && limit > 0, '--limit must be a positive integer');
   const url = values.web ?? live;
   assert.ok(['http:', 'https:'].includes(new URL(url).protocol), '--web requires an HTTP(S) URL');
-  const editions = values.desktop ? (values.web ? ['web', 'desktop'] : ['desktop']) : ['web'];
+  const editions = values.desktop || values['desktop-pipe'] ? (values.web ? ['web', 'desktop'] : ['desktop']) : ['web'];
   const documents = await selectFiles(values.docs, limit);
   const report = { started: new Date().toISOString(), web: editions.includes('web') ? url : null,
     editions, documents, plans: {}, results: [] };
-  const directory = path.join(root, 'out/live-sweep', report.started.replace(/:/g, '-'));
+  if (values['desktop-pipe']) report.desktopTransport = 'HTTP handler over stdio';
+  const directory = path.join(root, 'out/live-sweep', report.started.replace(/:/g, '-') + '-' + process.pid);
   const scratch = path.join(directory, 'working');
   let browser, context, setupError, failures = 0;
   if (!values['dry-run']) {
     await fs.mkdir(scratch, { recursive: true });
     try {
       const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
-      browser = await chromium.launch({ headless: true });
+      browser = await chromium.launch({ headless: true,
+        args: values['desktop-pipe'] ? ['--single-process', '--in-process-gpu', '--disable-gpu'] : [] });
       context = await browser.newContext({ viewport, locale: 'ko-KR', acceptDownloads: true,
         recordVideo: { dir: scratch, size: viewport } });
       context.setDefaultTimeout(stall);
@@ -832,32 +1000,36 @@ async function main() {
           let page, video, server;
           try {
             if (setupError) throw Error(setupError);
-            if (edition === 'desktop') server = await desktopServer();
-            page = await context.newPage();
+            page = await bounded(context.newPage(), stall, 'browser did not open a fresh page');
+            if (edition === 'desktop') server = values['desktop-pipe'] ? await pipeDesktop(page) : await desktopServer();
             page.on('pageerror', error => { row.pageError = reason(error); });
             video = page.video();
             await responsive(page, () => trial(page, server?.url ?? url, src, target, dest, row));
             row.stage = 'PDF oracle';
-            await page.close();
+            await bounded(page.close(), stall, 'browser did not close the downloaded page');
             row.pdf = pdfProbe('verify', { src, dest, target });
             if (row.pdf.errors.length) throw Error(row.pdf.errors.join('; '));
             row.status = 'PASS';
             row.reason = 'Readable replacement, localized pixels, original prefix and one appended revision';
           } catch (error) {
-            row.status = error instanceof Refusal ? 'EXPLAINED' : 'FAIL';
+            const uneditable = (target.outline && error.reason === 'outlines') ||
+              (target.no_modify && error.reason === 'err.sec_perm_no_modify') ||
+              (target.route === 'encrypted' && ['err.password', 'err.sec_needs_pass'].includes(error.reason));
+            row.status = error instanceof Refusal && uneditable ? 'EXPLAINED' : 'FAIL';
             row.reason = row.stage + ' — ' + reason(error);
           } finally {
             try {
-              if (page && !page.isClosed()) await page.close();
+              if (page && !page.isClosed()) await bounded(page.close(), stall, 'browser page teardown stalled');
               if (video && row.status === 'FAIL' && failures < 3) {
                 const filename = 'failure-' + (failures + 1) + '.webm';
-                await video.saveAs(path.join(directory, filename));
+                await bounded(video.saveAs(path.join(directory, filename)), stall, 'video save stalled');
                 assert.ok((await fs.stat(path.join(directory, filename))).size, 'empty recording');
                 row.video = filename;
               }
-              await video?.delete();
+              if (video) await bounded(video.delete(), stall, 'video teardown stalled');
             } catch (error) { row.reason += ' · recording: ' + reason(error); row.status = 'FAIL'; }
-            await server?.stop();
+            try { await server?.stop(); }
+            catch (error) { row.reason += ' · teardown: ' + reason(error); row.status = 'FAIL'; }
             await fs.rm(dest, { force: true });
           }
           if (row.status === 'FAIL') failures++;
@@ -877,7 +1049,7 @@ async function main() {
     report.finished = new Date().toISOString();
     await writeReport(directory, report);
     console.log(path.join(directory, 'summary.md'));
-    process.exitCode = failures || report.totals.EXPLAINED ? 1 : 0;
+    process.exitCode = failures ? 1 : 0;
   }
 }
 

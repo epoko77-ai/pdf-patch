@@ -43,12 +43,13 @@ class Element extends EventTarget {
   getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 600 }; }
 }
 
-function paper(post, changed = () => {}, busy = () => false, action = work => work()) {
+function paper(post, changed = () => {}, busy = () => false, action = work => work(), pageInfo = {}) {
   globalThis.document = { body: new Element('body'), createElement: tag => new Element(tag),
     getElementById: () => null };
   const messages = [];
   const app = createPageEditor({
-    state: () => ({ mode: 1, busy: busy(), info: { doc_id: 1, version: 0, sizes: [[400, 600]], scanned_pages: [1] } }),
+    state: () => ({ mode: 1, busy: busy(), info: { doc_id: 1, version: 0, sizes: [[400, 600]],
+      scanned_pages: [1], ...pageInfo } }),
     t: key => key, status: (msg, error) => messages.push([msg, error]), post, changed,
     lang: () => 'ko', transport: () => null, commitEditor: () => app.commit(), action,
   }, scan);
@@ -301,4 +302,33 @@ test('textless cover insertion falls back to fixed edit-text when blank returns 
   assert.ok(names.includes('blank') && names.includes('edit-text'));
   assert.equal(names.indexOf('edit-text'), names.indexOf('blank') + 1);
   app.close();
+});
+
+test('a native headline over a raster backdrop opens at the clicked word', async () => {
+  const calls = [];
+  const { sheet, click } = paper(async route => {
+    calls.push(route);
+    assert.equal(route, 'words');
+    return { words: [{ rect: [32, 120, 152, 148], line: 'text-1', text: '개인정보' }] };
+  }, undefined, undefined, undefined, { scanned_pages: [], backdrop_pages: [1] });
+  click(92, 134);
+  await delay(350);
+  const input = sheet.querySelector('.printed-entry');
+  assert.equal(input.value, '개인정보');
+  assert.equal(input.getAttribute('aria-label'), 'ui.printedText');
+  assert.equal(parseFloat(input.style.left), 8);
+  assert.equal(parseFloat(input.style.top), 20);
+  assert.deepEqual(calls, ['words']);
+});
+
+test('clicking vector outlines explains why the lettering cannot be edited', async () => {
+  for (const scanned_pages of [[], [1]]) {
+    const { sheet, click, messages } = paper(async () => ({
+      words: [{ rect: [30, 65, 80, 96], line: 'outline', text: null, outline: true }],
+    }), undefined, undefined, undefined, { scanned_pages });
+    click(52, 80);
+    await delay(350);
+    assert.equal(sheet.querySelector('.printed-entry'), null);
+    assert.ok(messages.some(([msg]) => msg.includes('벡터 윤곽선')));
+  }
 });

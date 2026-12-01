@@ -355,39 +355,22 @@ def _assign_lines(chars: list[_CharBox]) -> list[_CharBox]:
     ]
 
 
-def _text_layer_chars(page: pymupdf.Page, bboxlog: list) -> list[_CharBox]:
+def _text_layer_chars(page: pymupdf.Page, spans: list[inspector.Span]) -> list[_CharBox]:
     """Extract hidden/OCR character boxes from the page's PDF text layer."""
-    covers = [(i, pymupdf.Rect(r)) for i, (t, r) in enumerate(bboxlog) if t in inspector.COVERING_IMAGE_EVENTS]
-    type3 = {n for f in page.get_fonts(full=True) if f[2] == "Type3" for n in (f[3], f[4]) if n}
     rot = page.rotation_matrix
     out: list[_CharBox] = []
     span_id = 0
-    for sp in page.get_texttrace():
-        sbbox = pymupdf.Rect(sp["bbox"])
-        if sp["type"] == 3 and sp.get("font", "") not in type3:
-            hidden = True
-        elif sp.get("opacity", 1.0) == 0:
-            hidden = True
-        elif any(i > sp["seqno"] and r.contains(sbbox) for i, r in covers):
-            hidden = True
-        else:
-            hidden = False
-        if not hidden:
+    for sp in spans:
+        if sp.visibility == "visible":
             continue
-
-        raw_chars = sp.get("chars") or ()
         span_entries: list[tuple[str, pymupdf.Rect, pymupdf.Point]] = []
-        for c in raw_chars:
-            uc = c[0]
-            if uc <= 0:
-                continue
-            ch = chr(uc)
+        for ch, origin, box in sp.chars:
             if ch.isspace():
                 continue
-            r_disp = rect_to_displayed(page, pymupdf.Rect(c[3]))
+            r_disp = rect_to_displayed(page, pymupdf.Rect(box))
             if r_disp.is_empty or r_disp.width <= 0 or r_disp.height <= 0:
                 continue
-            o_disp = pymupdf.Point(c[2]) * rot
+            o_disp = pymupdf.Point(origin) * rot
             span_entries.append((ch, r_disp, o_disp))
         if not span_entries:
             continue
@@ -500,14 +483,46 @@ def _ocr_chars(page: pymupdf.Page, *, dpi: int = 200) -> list[_CharBox]:
 # ------------------------------------------------------------------ ink segmentation & matting
 def _estimate_paper(crop: np.ndarray, cmyk: bool) -> np.ndarray:
     flat = crop.reshape(-1, crop.shape[2]).astype(np.float32)
-    pct = 10.0 if cmyk else 90.0
-    return np.percentile(flat, pct, axis=0).astype(np.float32)
+    light = np.percentile(flat, 10 if cmyk else 90, axis=0).astype(np.float32)
+    # The perimeter is less likely to be dominated by a bold letter. On
+    # coloured stock retain the measured RGB instead of whitening each channel.
+    rim = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+    color = np.median(rim, axis=0)
+    if np.max(np.abs(light - color)) > 20 or (color.max() > 110 if cmyk else color.min() < 145):
+        return color.astype(np.float32)
+    return light
+
+
+def _set_scan_polarity(uimg: _UprightImage, box) -> None:
+    """Composite white ink on dark bilevel stock before the original 1-bit encoder."""
+    if uimg.bilevel and not (uimg.is_mask or uimg.inverted_mask):
+        coords = uimg.disp_to_upright(box)
+        w, h = uimg.upright_size()
+        x0, y0, x1, y1 = (int(np.clip(v, 0, end)) for v, end in zip(coords, (w, h, w, h)))
+        if x1 > x0 and y1 > y0 and _estimate_paper(uimg.crop_upright(x0, y0, x1, y1), False)[0] < 128:
+            uimg.bilevel = False
+
+
+def needs_local_scan_edit(page: pymupdf.Page, rect) -> bool:
+    """Keep shifts off native neighbours and textured or reverse-contrast backgrounds."""
+    if any(s.visibility == "visible" and s.text.strip() for s in inspector.text_spans(page)):
+        return True
+    box = rect_to_displayed(page, pymupdf.Rect(rect)) & page.rect
+    if box.is_empty:
+        return False
+    scale = min(2., 256 / max(box.width, box.height))
+    pix = page.get_pixmap(clip=box, matrix=pymupdf.Matrix(scale, scale), alpha=False)
+    crop = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+    if not crop.size:
+        return False
+    paper = _estimate_paper(crop, False)
+    light = np.percentile(crop.reshape(-1, 3), 95, axis=0)
+    return bool(paper.min() < 145 or np.any(light > paper + 25))
 
 
 def _ink_darkness(crop: np.ndarray, paper: np.ndarray, cmyk: bool) -> np.ndarray:
-    a = crop.astype(np.float32)
-    diff = (a - paper[None, None, :]) if cmyk else (paper[None, None, :] - a)
-    return np.max(np.maximum(diff, 0.0), axis=2)
+    """Measure ink contrast in the source channels for either print polarity."""
+    return np.max(np.abs(crop.astype(np.float32) - paper), axis=2)
 
 
 def _segment_glyph(uimg: _UprightImage, cb: _CharBox) -> _SegmentedGlyph | None:
@@ -981,13 +996,36 @@ def _composite_glyph(
     ink = glyph.ink_color if glyph.ink_color is not None else fallback_ink
     a3 = a[..., None]
     lerp = sub * (1.0 - a3) + ink[None, None, :] * a3
-    if cmyk:
+    if cmyk and bool(np.all(ink >= dst_paper - 15.0)):
         sub[...] = np.maximum(sub, lerp)
-    elif bool(np.all(ink <= dst_paper + 15.0)):
+    elif not cmyk and bool(np.all(ink <= dst_paper + 15.0)):
         # Dark ink on bright paper: never lighten darker underlying table rules.
         sub[...] = np.minimum(sub, lerp)
     else:
         sub[...] = lerp
+
+
+def _contrast_mrc_foreground(doc, page, parent_xref, placement, rect, dirty_images):
+    """Retain the foreground colour when visible against the local MRC background."""
+    pr = overlay.inward_pixels(placement, rect)
+    if pr.is_empty():
+        return
+    foreground = overlay.decode_pixels(doc, parent_xref)
+    crop = foreground[pr.y0:pr.y1, pr.x0:pr.x1]
+    channels = foreground.shape[2]
+    clip = rect_to_displayed(page, rect) & page.rect
+    pix = page.get_pixmap(clip=clip, colorspace=pymupdf.csGRAY)
+    if not pix.width or not pix.height:
+        return
+    paper = np.median(np.frombuffer(pix.samples_mv, np.uint8))
+    ink = 255. - crop[..., 3] if channels == 4 else crop.mean(axis=2)
+    if abs(np.median(ink) - paper) >= 48:
+        return
+    level = 235 if paper < 128 else 30
+    color = [0, 0, 0, 255 - level] if channels == 4 else [level] * channels
+    quad = overlay.inward_mask(placement, rect, pr)
+    np.copyto(crop, np.array(color, np.uint8), where=True if quad is None else quad[..., None])
+    dirty_images[parent_xref] = (foreground, False)
 
 
 def _erase_mrc_backgrounds(
@@ -1267,6 +1305,10 @@ def _nearest_printed_line_metrics(
         if uimg.bilevel
         else (np.array([0.0, 0.0, 0.0, 220.0], np.float32) if cmyk else np.full(n_ch, 32.0, np.float32))
     )
+    lightness = (255 - np.mean(dst_paper[:3])) * (1 - dst_paper[3] / 255) if cmyk else np.mean(dst_paper)
+    reverse = not uimg.bilevel and lightness < 115
+    if reverse:
+        default_ink.fill(0. if cmyk else 235.)
     default_cap = min(11.0 * uimg.sy, max(6.0 * uimg.sy, 0.55 * (cy1 - cy0)))
     fclass = font_class or "sans"
 
@@ -1290,6 +1332,8 @@ def _nearest_printed_line_metrics(
     gray = (255 - small[..., 3]) if n_ch == 4 else (
         cv2.cvtColor(small, cv2.COLOR_RGB2GRAY) if n_ch == 3 else small[..., 0]
     )
+    if reverse:
+        gray = 255 - gray
     if uimg.bilevel:
         ink_s = (gray < 128).astype(np.uint8) * 255
     else:
@@ -1452,6 +1496,8 @@ def _nearest_printed_line_metrics(
     cap_h_px = max(5.0 * uimg.sy, min(30.0 * uimg.sy, cap_h_px))
     cjk_h_px = cap_h_px / _CJK_TO_CAP
     ink_col = reg_ink if reg_ink is not None else default_ink
+    if reverse and np.max(np.abs(ink_col - dst_paper)) < 45:
+        ink_col = default_ink
     return cap_h_px, cjk_h_px, ink_col, dst_paper, fclass
 
 
@@ -2019,21 +2065,11 @@ def _type_blank_in_region(
         dirty_images[target_p.xref] = (target_uimg.raw, target_uimg.is_mask)
 
     if parent_xref is not None and placed_lines:
-        fg_full = overlay.decode_pixels(doc, parent_xref)
         paint_rect = pymupdf.Rect(placed_lines[0][1])
         for _, lr in placed_lines[1:]:
             paint_rect |= lr
         paint_rect = (paint_rect + (-1.0, -1.0, 1.0, 1.0)) & rect
-        fpr = overlay.inward_pixels(top_p, paint_rect)
-        if not fpr.is_empty():
-            fg_sub = fg_full[fpr.y0:fpr.y1, fpr.x0:fpr.x1]
-            fg_n = fg_sub.shape[2]
-            luma = (255.0 - fg_sub[..., 3]) if fg_n == 4 else fg_sub.mean(axis=2)
-            if float(np.percentile(luma, 50)) > 155.0:
-                color = [0, 0, 0, 225] if fg_n == 4 else [30] * fg_n
-                quad = overlay.inward_mask(top_p, paint_rect, fpr)
-                np.copyto(fg_sub, np.array(color, np.uint8), where=True if quad is None else quad[..., None])
-                dirty_images[parent_xref] = (fg_full, False)
+        _contrast_mrc_foreground(doc, page, parent_xref, top_p, paint_rect, dirty_images)
 
     log = provenance.log_entry(page=page_number, rect=rect, mode=MODE_NAME)
     log["selections"] = [rect]
@@ -2120,6 +2156,7 @@ def _edit_printed_doc(
     # Ephemeral per-edit decoded image map (discarded when this function exits; never persisted).
     uimg_by_xref: dict[int, _UprightImage] = {}
     target_uimg = _build_upright_image(doc, page, target_p, is_mask=is_mask, inverted_mask=inverted_mask)
+    _set_scan_polarity(target_uimg, rect_to_displayed(page, rect))
     uimg_by_xref[target_p.xref] = target_uimg
 
     def _uimg_for_point_disp(pt_disp: pymupdf.Point) -> _UprightImage | None:
@@ -2194,7 +2231,7 @@ def _edit_printed_doc(
         )
 
     # 1. Discover character boxes on the current page (text layer first, else optional local OCR).
-    page_chars = _text_layer_chars(page, bboxlog)
+    page_chars = _text_layer_chars(page, spans)
     if page_chars:
         text_source = "text_layer"
     elif use_ocr:
@@ -2941,19 +2978,8 @@ def _edit_printed_doc(
         if mask_kind is not None and bgs:
             _erase_mrc_backgrounds(doc, page, target_p, rect, pr, cleared, bgs, seed, dirty_images)
 
-    # Ensure foreground image carrying an SMask/Mask is dark enough under newly pasted glyphs.
     if parent_xref is not None and any(g.alpha is not None for g in plans):
-        fg_full = overlay.decode_pixels(doc, parent_xref)
-        fpr = overlay.inward_pixels(top_p, eff_rect)
-        if not fpr.is_empty():
-            fg_sub = fg_full[fpr.y0:fpr.y1, fpr.x0:fpr.x1]
-            fg_n = fg_sub.shape[2]
-            luma = (255.0 - fg_sub[..., 3]) if fg_n == 4 else fg_sub.mean(axis=2)
-            if float(np.percentile(luma, 50)) > 155.0:
-                color = [0, 0, 0, 225] if fg_n == 4 else [30] * fg_n
-                quad = overlay.inward_mask(top_p, eff_rect, fpr)
-                np.copyto(fg_sub, np.array(color, np.uint8), where=True if quad is None else quad[..., None])
-                dirty_images[parent_xref] = (fg_full, False)
+        _contrast_mrc_foreground(doc, page, parent_xref, top_p, eff_rect, dirty_images)
 
     # 6. Re-encode modified page image(s) in place (cloning per page if shared;
     #    isolating unstaged JPX streams so untouched exterior pixels never drift).
@@ -3085,6 +3111,8 @@ def edit_printed_document(
     if not 1 <= page <= len(doc):
         raise ValueError("page number outside document")
     pg = doc[page - 1]
+    if reflow and needs_local_scan_edit(pg, r):
+        reflow, enforce_room = False, True
     before = pg.get_displaylist()
     rotation = pg.rotation
     display = rect_to_displayed(pg, r)
@@ -3218,6 +3246,7 @@ def type_blank_scan_document(
         raise ValueError("no embedded image XObject under selected region")
     top_p, target_p, parent_xref, _, inverted_mask, is_mask, _ = _resolve_scan_placement(doc, imgs)
     target_uimg = _build_upright_image(doc, pg, target_p, is_mask=is_mask, inverted_mask=inverted_mask)
+    _set_scan_polarity(target_uimg, rect_to_displayed(pg, r))
     rx0_f, ry0_f, rx1_f, ry1_f = target_uimg.disp_to_upright(rect_to_displayed(pg, overlay.raster_selection(target_p, r)))
     img_w, img_h = target_uimg.upright_size()
     if target_uimg.axis_aligned:

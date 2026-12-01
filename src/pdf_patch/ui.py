@@ -338,6 +338,8 @@ def _ink_words(page: pymupdf.Page) -> list[tuple]:
     scale = min(3, 2400 / max(page.rect.width, page.rect.height))
     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, alpha=False)
     gray = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width)
+    if np.median(gray[::8, ::8]) < 110:
+        gray = 255 - gray
     ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                 cv2.THRESH_BINARY_INV, 31, 18)
     for kernel in ((max(25, pix.width // 18), 1), (1, max(25, pix.height // 18))):
@@ -468,8 +470,18 @@ def _native_words(page: pymupdf.Page, layer: list[tuple] | None = None) -> Itera
 def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[dict]:
     rotation = page.rotation_matrix
     layer = page.get_text("words")
+    outlines = []
+    if not layer:
+        # On an outlined slide there are no word boxes. Keep its character
+        # paths clickable so a click explains the limitation instead of typing
+        # over their ink. Full-page fills and rectangular panels are not text.
+        outlines = [{"rect": list(box * rotation), "text": None, "line": "outline", "outline": True}
+                    for box in inspector.outline_boxes(page)]
+        if not scanned:
+            return outlines
     spans = inspector.text_spans(page) if scanned else []
     hidden = [s for s in spans if s.visibility != "visible"]
+    visible = [s for s in spans if s.visibility == "visible"]
     ink = _ink_words(page) if scanned else []
     centers = [pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) for w in ink]
     def needs_word_boxes(word):
@@ -492,11 +504,13 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
         observed = [(*(pymupdf.Rect(w[:4]) * page.derotation_matrix), "", *w[5:]) for w in ink]
     targets = []
 
-    def add(rect, value, line, layer_rect=None):
+    def add(rect, value, line, layer_rect=None, *, native=False):
         rect = pymupdf.Rect(rect) & page.rect
         if rect.is_empty:
             return
         item = {"rect": list(rect), "text": value, "line": line, "layer_rect": layer_rect}
+        if native:
+            item["native"] = True
         if value and (not value.isprintable() or "\ufffd" in value):
             item["text"] = None
             # Routing an unreadable glyph only needs its paint visibility. A
@@ -519,15 +533,19 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
     for w in layer if hidden else _native_words(page, layer):
         rect = pymupdf.Rect(w[:4])
         disp = rect * rotation
+        native = not scanned or w[4] in "".join(
+            c for s in visible if rect.intersects(s.bbox) for c, _, b in s.chars
+            if rect.contains((pymupdf.Rect(b).tl + pymupdf.Rect(b).br) / 2))
         # Prefer optical subdivisions of an unspaced PDF line. When OCR
         # instead joins multiple source words, keep each clickable PDF word.
-        if observed and any(t["text"] and t["text"] in w[4] and t["layer_rect"]
+        if not native and observed and any(t["text"] and t["text"] in w[4] and t["layer_rect"]
                             and (pymupdf.Rect(t["rect"]).tl + pymupdf.Rect(t["rect"]).br)/2 in disp
                             for t in optical):
             continue
-        match = _hidden_run(hidden, rect, w[4], rotation) if hidden else None
-        add(disp, w[4], f"text-{w[5]}-{w[6]}", match[1] if match else None)
+        match = _hidden_run(hidden, rect, w[4], rotation) if hidden and not native else None
+        add(disp, w[4], f"text-{w[5]}-{w[6]}", match[1] if match else None, native=native)
     targets.extend(optical)
+    targets.extend(outlines)
     if scanned:
         # Image-only pages may already have hidden words from earlier edits.
         # Keep the rest of the page interactive as well.
@@ -676,6 +694,7 @@ class Session:
         self.groups: dict[str, str] = {}
         self.prefilled: set[str] = set()
         self.printed_scans: set[int] = set()
+        self.backdrop_pages: set[int] = set()
         self.edits: dict[str, applicant.TextEdit] = {}
         self.marks: dict[tuple[str, str], dict] = {}
         self.ops: list[tuple[str, str]] = []  # (field ID, entry/seal/signature) in paint order
@@ -811,6 +830,7 @@ class Session:
             "values": dict(self.values),
             "erase": sorted(self.erase),
             "scanned_pages": sorted(self.printed_scans),
+            "backdrop_pages": sorted(self.backdrop_pages),
             "overrides": self.overrides.copy(),
             "can_undo": bool(self._past),
             "can_redo": bool(self._future),
@@ -872,6 +892,7 @@ class Session:
         self.detected = fields.copy()
         self.fields, self.scanned = fields, scanned
         self.printed_scans = set(scanned)
+        self.backdrop_pages = set()
         with pymupdf.open(self.src) as doc:
             for pg in doc:
                 if pg.number + 1 in self.printed_scans or not pg.get_images():
@@ -879,9 +900,11 @@ class Session:
                 info = inspector.classify_region(doc, pg, page_box(pg))
                 image = info.top_image
                 if info.route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER) or (
-                    image and not image.imagemask and image.page_coverage >= inspector.MIN_SCAN_IMAGE_COVERAGE
+                    image and not image.imagemask and inspector.MIN_SCAN_IMAGE_COVERAGE <= image.page_coverage < .85
                 ):
                     self.printed_scans.add(pg.number + 1)
+                elif info.route == inspector.NATIVE_TEXT and image and image.page_coverage >= .85:
+                    self.backdrop_pages.add(pg.number + 1)
         self.values, self.erase, self.overrides = {}, set(), {}
         for item in self._past + self._future:
             item.discard()
@@ -1248,6 +1271,20 @@ class Session:
         box = self._box(page, rect, displayed=True)
         with pymupdf.open(self.preview) as doc:
             pg = doc[page-1]
+            if page in self.backdrop_pages:
+                # A native poster can also include raster lettering. Compare a
+                # missed click with the local palette on its surrounding collar.
+                halo = (box + (-12, -12, 12, 12)) & pg.rect
+                pix = pg.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=halo, alpha=False)
+                rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+                inner = (box * pymupdf.Matrix(2, 2)).irect & pix.irect
+                ring = np.ones(rgb.shape[:2], bool)
+                ring[inner.y0-pix.y:inner.y1-pix.y, inner.x0-pix.x:inner.x1-pix.x] = False
+                if not ring.any() or ring.all():
+                    return False
+                lo, hi = np.percentile(rgb[ring], (12, 88), axis=0)
+                samples = rgb[~ring]
+                return bool(np.any((samples < lo-25) | (samples > hi+25), axis=1).sum() >= 3)
             crop = pg.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=box, colorspace=pymupdf.csGRAY)
             pixels = np.frombuffer(crop.samples_mv, np.uint8)
             return bool(pixels.size and (pixels < max(36., np.percentile(pixels, 90)-28)).sum() >= 3)
@@ -1279,7 +1316,11 @@ class Session:
             inv = pg.derotation_matrix
             probe = pymupdf.Rect(pt.x-1, pt.y-1, pt.x+1, pt.y+1) & pg.rect
             route = inspector.classify_region(doc, pg, probe * inv).route
-            if route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
+            if route == inspector.NATIVE_TEXT:
+                raise UIError(tr("ui.editSelection"))
+            if route == inspector.VECTOR_OUTLINES and any(box.contains(pt * inv) for box in inspector.outline_boxes(pg)):
+                raise UIError(tr("ui.editSelection"))
+            if page in self.printed_scans and route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
                 runs = [pymupdf.Rect(r[:4]) for r in _ink_words(pg)]
                 # Logo and illustration contours can be hundreds of points tall.
                 # Match the body text height offered by the blank-paper editor.
@@ -1297,6 +1338,14 @@ class Session:
                                          blank_bounds=list(bounds * inv) if bounds is not None else None)
             else:
                 field = infer_style_at(doc, page - 1, pt * inv, f"p{page}-u{self._free_seq+1:02d}")
+                if "rect" in body and inspector.has_backdrop(pg, probe * inv):
+                    bounds = self._box(page, body["rect"], displayed=True)
+                    if not bounds.contains(pt):
+                        raise UIError(tr("err.inside"))
+                    field.rect = list(bounds * inv)
+                    size = min(field.style.get("size_pt") or 10., bounds.height * .75)
+                    field.style.update(size_pt=size, align="left",
+                                       baseline_offset=bounds.height / 2 + .35 * size)
                 edit = None
         with self._edit(edit):
             if edit:

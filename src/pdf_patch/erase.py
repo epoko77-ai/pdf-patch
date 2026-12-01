@@ -105,6 +105,50 @@ def _paper_grain(a: np.ndarray, paper: np.ndarray, mask: np.ndarray,
     return result
 
 
+def _periodic_paper(tile: np.ndarray, box: tuple[int, int, int, int]) -> np.ndarray | None:
+    """Continue a repeating printed background from its phase on both sides of the word."""
+    x0, y0, x1, y1 = box
+    best = None
+    for axis, lo, hi in ((0, y0, y1), (1, x0, x1)):
+        rows = tile.swapaxes(0, axis)
+        edges = [r[:, ::max(1, rows.shape[1] // 96)].astype(np.int16)
+                 for r in (rows[:lo], rows[hi:]) if len(r) >= 8]
+        if not edges:
+            continue
+        def error(lag):
+            diffs = [np.abs(e[lag:] - e[:-lag]).max(axis=2) for e in edges if len(e) >= lag + 4]
+            return sum(np.minimum(d, 64).sum() for d in diffs) / sum(d.size for d in diffs)
+
+        limit = min(48, max(len(e) for e in edges) // 2)
+        variation = max(error(i) for i in (1, 2, 3, 4))
+        if variation < 3:
+            continue
+        scores = [(error(i), i) for i in range(2, limit + 1)]
+        score, period = min(scores)
+        if score > min(5, .22 * variation):
+            continue
+        if best is None or score / variation < best[0]:
+            best = (score / variation, period, axis, lo, hi)
+    if best is None:
+        return None
+    _, period, axis, lo, hi = best
+    rows = tile.swapaxes(0, axis)
+    model = np.empty_like(rows, dtype=np.float32)
+    for phase in range(period):
+        indices = np.arange(phase, len(rows), period)
+        above, below = indices[indices < lo][-3:], indices[indices >= hi][:3]
+        if not len(above) or not len(below):
+            samples = np.concatenate([above, below])
+            model[indices] = np.median(rows[samples], axis=0)
+        else:
+            first, last = np.median(rows[above], axis=0), np.median(rows[below], axis=0)
+            weight = np.clip((indices - np.median(above)) / (np.median(below) - np.median(above)), 0, 1)
+            model[indices] = first + (last - first) * weight[:, None, None]
+    model = model.swapaxes(0, axis)
+    residual = np.abs(model[y0:y1, x0:x1] - tile[y0:y1, x0:x1]).max(axis=2)
+    return model if np.mean(residual <= 7) >= .4 else None
+
+
 def _rule_tracks(ink: np.ndarray) -> Iterator[tuple[np.ndarray, np.ndarray, float, int]]:
     """Track sustained horizontal runs across strips. A one-pixel collar admits skew."""
     w = ink.shape[1]
@@ -301,12 +345,21 @@ def erase_patch(pixels: np.ndarray, region: tuple[int, int, int, int], *, protec
         tile = 255 - tile
     gray = tile[..., 0]
     binary = np.all((gray == 0) | (gray == 255)) and (tile.shape[2] == 1 or np.all(tile == gray[..., None]))
-    if binary:
+    box = (x0-left, y0-top, x1-left, y1-top)
+    pattern = _periodic_paper(tile, box)
+    if pattern is not None:
+        a = tile.astype(np.float32)
+        paper = pattern
+        ink = np.max(np.abs(a - paper), axis=2) > 6
+        mask = _box_sum(ink, 1) > 0
+        result = paper.copy()
+    elif binary:
         a = tile
-        ink = gray == 0
+        background = 255 if np.count_nonzero(gray) >= gray.size / 2 else 0
+        ink = gray != background
         mask = ink
-        paper = np.broadcast_to(np.float32(255), tile.shape)
-        result = np.full_like(tile, 255)
+        paper = np.broadcast_to(np.float32(background), tile.shape)
+        result = np.full_like(tile, background)
     else:
         a = tile.astype(np.float32)
         paper, ink, mask = _paper_and_ink(a)

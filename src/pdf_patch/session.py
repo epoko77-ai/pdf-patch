@@ -14,7 +14,7 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
-from . import clone_edit, fill, native_edit, overlay, reflow, policy, stamp, verify, pdfsec
+from . import clone_edit, fill, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec
 from .fields import Field
 from .geometry import PixelRect, placements
 
@@ -339,11 +339,11 @@ def _stage_jpx(doc: pymupdf.Document, ops: list[Entry | Mark | TextEdit]) -> lis
     targets = {}
     for op in ops:
         if isinstance(op, Entry):
-            targets.setdefault(op.field.page, []).append((op.field.rect, False))
+            targets.setdefault(op.field.page, []).append((op.field.rect, "entry"))
         elif isinstance(op, Mark):
-            targets.setdefault(op.page, []).append((op.rect, False))
+            targets.setdefault(op.page, []).append((op.rect, "mark"))
         elif isinstance(op, TextEdit) and op.kind in ("edit_printed", "type_scan"):
-            targets.setdefault(op.page, []).append((op.rect, True))
+            targets.setdefault(op.page, []).append((op.rect, "scan"))
     writes = []
     for number, selections in targets.items():
         page = doc[number - 1]
@@ -353,7 +353,10 @@ def _stage_jpx(doc: pymupdf.Document, ops: list[Entry | Mark | TextEdit]) -> lis
         drawn = placements(page)
         staged = set()
         staged_owners = set()
-        for rect, scan_edit in selections:
+        for rect, kind in selections:
+            if kind == "entry" and not fill.is_scanned(page, rect):
+                continue
+            scan_edit = kind == "scan"
             box = pymupdf.Rect(rect)
             hits = [p for p in reversed(drawn) if p.bbox.intersects(box)]
             if not scan_edit:
@@ -442,8 +445,23 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                         log.clear()
                     for op in group:
                         if op.scope in ("paragraph", "page") and op.kind == "edit_text":
-                            result = reflow.edit_blocks_document(doc, op.page, op.rect, op.value,
-                                                                 scope=op.scope, fit=op.fit)
+                            pg = doc[op.page - 1]
+                            if op.scope == "paragraph" and op.fit == "auto" and inspector.has_backdrop(pg, op.rect):
+                                result = native_edit.edit_display_paragraph(pg, op.rect, op.value)
+                            else:
+                                result = reflow.edit_blocks_document(doc, op.page, op.rect, op.value,
+                                                                     scope=op.scope, fit=op.fit)
+                            if (result.get("status") == "no_room" and op.scope == "paragraph"
+                                    and op.fit == "auto" and op.value.strip() and "\n" not in op.value):
+                                # A one-line caption or footer can fit on its own baseline
+                                # even when the block planner cannot add another row.
+                                try:
+                                    result = native_edit.edit_text_document(doc, op.page, op.rect, op.value,
+                                                                            align="left", fit_selection=True)
+                                except ValueError:
+                                    # apply() discards the staged PDF on a refused edit.
+                                    raise NoRoom(result["suggestion"], extra_height_pt=result.get("extra_height_pt", 0.),
+                                                 extra_width_pt=result.get("extra_width_pt", 0.))
                         elif op.kind == "edit_text":
                             result = native_edit.edit_text_document(doc, op.page, op.rect, op.value,
                                                                     reflow=op.scope == "word")
@@ -453,28 +471,33 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                                                                blank_sample=op.sample_rect, blank_bounds=op.blank_bounds)
                             if not plan.ok:
                                 raise NoRoom(plan.suggestion, extra_width_pt=plan.overflow_pt)
-                            before = page.get_displaylist()
-                            result = reflow.apply_scan_line_shift(doc, plan)
-                            reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
+                            if inspector.classify_region(doc, page, plan.affected_rect_unrot).route == inspector.NATIVE_TEXT:
+                                raise ValueError("blank insertion would cover visible native text")
+                            result = None
+                            if (op.blank_bounds and clone_edit.needs_local_scan_edit(page, op.rect)
+                                    and inspector.classify_region(doc, page, op.blank_bounds).route == inspector.SCAN_IMAGE_ONLY):
+                                result = clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value)
+                            if result is None or result.get("status") == "no_room":
+                                before = page.get_displaylist()
+                                result = reflow.apply_scan_line_shift(doc, plan)
+                                reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
                         elif op.kind == "edit_printed":
                             page = doc[op.page-1]
                             edit_rect = op.rect
                             box = pymupdf.Rect(edit_rect) * page.rotation_matrix
                             with _normalized_legacy_texttrace(page):
                                 if op.scope == "word" and op.layer_rect is not None and box.width >= box.height:
-                                    # This selection identifies a substring of an OCR show.
-                                    # Preserve its reading order along with the neighbouring ink.
-                                    before = page.get_displaylist()
-                                    result = reflow.edit_scan_document(doc, op.page, edit_rect, op.value, use_ocr=False,
-                                                                       layer_rect=op.layer_rect, min_scale_x=.8)
-                                    if result.get("status") == "no_room":
-                                        # Line shift refused at 80% scale: fit strictly inside edit_rect
-                                        # via clone_edit's extended spacing/condense/size chain.
-                                        result = clone_edit.edit_printed_document(
-                                            doc, op.page, edit_rect, op.value, ocr=False, layer_rect=op.layer_rect,
-                                            reflow=False, enforce_room=True)
-                                    else:
-                                        reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
+                                    # The optical word and the hidden text strip have distinct
+                                    # bounds. Preserve the neighbouring print whenever it fits.
+                                    result = clone_edit.edit_printed_document(
+                                        doc, op.page, edit_rect, op.value, ocr=False, layer_rect=op.layer_rect,
+                                        enforce_room=True)
+                                    if result.get("status") == "no_room" and not clone_edit.needs_local_scan_edit(page, edit_rect):
+                                        before = page.get_displaylist()
+                                        result = reflow.edit_scan_document(doc, op.page, edit_rect, op.value, use_ocr=False,
+                                                                           layer_rect=op.layer_rect, min_scale_x=.8)
+                                        if result.get("status") != "no_room":
+                                            reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
                                 else:
                                     result = clone_edit.edit_printed_document(
                                         doc, op.page, edit_rect, op.value, ocr=False, layer_rect=op.layer_rect,

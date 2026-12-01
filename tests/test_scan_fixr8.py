@@ -80,9 +80,9 @@ def _make_mrc_jpx_pdf(
         bg_xref = overlay.new_stream_object(
             doc,
             f"<< /Type/XObject /Subtype/Image /Width {bg_img.width} /Height {bg_img.height} "
-            "/ColorSpace/DeviceRGB /BitsPerComponent 8 /Filter/JPXDecode >>",
+            "/ColorSpace/DeviceRGB /BitsPerComponent 8 >>",
             bg_buf.getvalue(),
-            compress=False,
+            filter="/JPXDecode",
         )
         mask_xref = overlay.new_stream_object(
             doc,
@@ -94,9 +94,9 @@ def _make_mrc_jpx_pdf(
         fg_xref = overlay.new_stream_object(
             doc,
             f"<< /Type/XObject /Subtype/Image /Width {fg_img.width} /Height {fg_img.height} "
-            f"/ColorSpace/DeviceRGB /BitsPerComponent 8 /Filter/JPXDecode /Mask {mask_xref} 0 R >>",
+            f"/ColorSpace/DeviceRGB /BitsPerComponent 8 /Mask {mask_xref} 0 R >>",
             fg_buf.getvalue(),
-            compress=False,
+            filter="/JPXDecode",
         )
         for _ in range(pages):
             pg = doc.new_page(width=page_w, height=page_h)

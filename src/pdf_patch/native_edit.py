@@ -22,7 +22,7 @@ from fontTools import subset
 from fontTools.ttLib import TTFont, TTLibError
 from pymupdf import mupdf
 
-from . import fields, fonts, overlay, provenance, pdfsec
+from . import fields, fonts, inspector, overlay, provenance, pdfsec
 
 
 def _number(value: float) -> str:
@@ -185,7 +185,13 @@ class _Font:
 def _selection(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[list, list, list]:
     spans = page.get_texttrace()
     type3 = {name for f in page.get_fonts(full=True) if f[2] == "Type3" for name in (f[3], f[4])}
-    paints = page.get_bboxlog() if type3 else []
+    paints = page.get_bboxlog()
+    last_cover = max((i for i, (op, _) in enumerate(paints)
+                      if op in inspector.COVERING_IMAGE_EVENTS), default=-1)
+    covered = set()
+    if any(s["seqno"] < last_cover and s["type"] != 3 for s in spans):
+        covered = {(s.seqno, ord(c), origin) for s in inspector.text_spans(page, paints)
+                   if s.visibility == "under_image" for c, origin, _ in s.chars}
     picked, neighbours = [], []
     seen = set()
     for span in spans:
@@ -200,6 +206,8 @@ def _selection(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[list, list, list
                     not pymupdf.Rect(paints[i][1]).intersects(span["bbox"])):
                 continue
         for char in span["chars"]:
+            if (span["seqno"], char[0], char[2]) in covered:
+                continue
             key = (span["font"], char)
             box = pymupdf.Rect(char[3])
             if (box.tl + box.br) * .5 not in rect:
@@ -618,7 +626,7 @@ def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
     return chosen
 
 
-def _layout(picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto):
+def _layout(picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto, *, fit_slot=False):
     same_length = len(text) == len(picked)
     # Keep original tracking / TJ adjustments, including manual Hancom positioning.
     tracking = [picked[i + 1][0][2][0] - c[2][0] - g.font.width(g.code) * s["size"] / 1000
@@ -658,6 +666,13 @@ def _layout(picked, glyphs, indices, text, old, primary, chosen, left, right, al
     factor = room / width if width > room else 1.
     squeeze = max(.85, factor)
     smaller = max(.92, factor / squeeze)
+    if fit_slot:
+        # A poster label can be bounded on all four sides by artwork. Share
+        # the reduction between tracking width and type size on its baseline.
+        squeeze = max(.7, factor)
+        smaller = min(1., factor / squeeze)
+        if smaller < .55:
+            raise ValueError("replacement would be too small for the display label")
     width *= squeeze * smaller
     x = anchor - {"left": 0, "right": width, "center": width / 2}[align]
     if auto and align == "right":
@@ -1026,7 +1041,7 @@ def _replacement_writer(pg, marker, leaf, scope):
     return insert
 
 
-def _edit(doc, number, rect, text, align):
+def _edit(doc, number, rect, text, align, *, slot_width=None):
     if not 1 <= number <= len(doc):
         raise ValueError("page number outside document")
     pg = doc[number - 1]
@@ -1086,11 +1101,14 @@ def _edit(doc, number, rect, text, align):
     base = char[2][1]
     em = char[3][3] - char[3][1]
     left, right = _limits(pg, old, neighbours, base, em)
+    if slot_width is not None:
+        left = max(left, old.x0)
+        right = min(right, old.x0 + slot_width)
     auto = align == "auto"
     if auto:
         align = "right" if re.fullmatch(r"[\d,.\-]+", text) else "left"
     positions, x, squeeze, smaller, extra_width = _layout(
-        picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto)
+        picked, glyphs, indices, text, old, primary, chosen, left, right, align, auto, fit_slot=slot_width is not None)
     stream = _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
                                  positions, x, squeeze, smaller, rotation)
     stripped = _InkProof(pg) if text.strip() else None
@@ -1113,7 +1131,8 @@ def _edit(doc, number, rect, text, align):
             "resources": list(dict.fromkeys(t.font.name for t in chosen.values())), "align": align,
             "size": em * smaller, "scale": style["size"] / em * squeeze * 100,
             "origin": [x, base], "removed": len(glyphs),
-            "overflow": extra_width > 0., "extra_width_pt": extra_width}
+            "overflow": extra_width > 0., "extra_width_pt": extra_width,
+            **({"affected_rect": list(rect | pymupdf.Rect(left, old.y0, right, old.y1))} if slot_width is not None else {})}
 
 
 class EditNotApplied(ValueError):
@@ -1308,8 +1327,30 @@ def verify_edit(before, page, rect, text, *, allow_identity=False, refresh_image
     return True
 
 
+def edit_display_paragraph(page: pymupdf.Page, rect, text: str) -> dict:
+    """Retypeset a poster paragraph within its original column and bottom edge."""
+    from . import reflow
+
+    frames, ordered = reflow._page_paragraphs(page)
+    hit = pymupdf.Rect(rect)
+    if not ordered:
+        raise ValueError("no editable paragraph")
+    block, to_page = max(ordered, key=lambda pair: abs(hit & (pair[0].box * pair[1])) /
+                         abs(hit | (pair[0].box * pair[1])))
+    if not hit.intersects(block.box * to_page):
+        raise ValueError("paragraph no longer at selection")
+    for blocks, direction, forward, inverse, size, vertical, horizontal in frames:
+        if any(b is block for b in blocks):
+            # Pass the lower edge as a layout boundary, like a horizontal table
+            # rule. It constrains the planner without painting anything in the PDF.
+            edge = (block.box.y1, block.box.x0, block.box.x1)
+            frame = (blocks, direction, forward, inverse, size, vertical, [*horizontal, edge])
+            return reflow._apply_block_edits(page, [frame], {id(block): text}, "auto", "paragraph")
+    raise ValueError("paragraph no longer at selection")
+
+
 def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
-                       allow_identity: bool = False, reflow: bool = False) -> dict:
+                       allow_identity: bool = False, reflow: bool = False, fit_selection: bool = False) -> dict:
     """Edit one horizontal run on the current revision and append its provenance."""
     rect = pymupdf.Rect(rect)
     if rect.is_empty or rect.is_infinite or not all(map(math.isfinite, rect)):
@@ -1326,13 +1367,24 @@ def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *,
     if allow_identity:
         picked, _, _ = _selection(pg, rect)
         allow_identity = new_text == "".join(chr(c[0]) for c, _ in picked)
+    slot_width = rect.width if fit_selection else None
+    if reflow and new_text.strip() and inspector.has_backdrop(pg, rect):
+        # A poster's title and captions are independently positioned. Growing
+        # a word must not move adjacent display type through the artwork.
+        try:
+            picked, _, _ = _selection(pg, rect)
+            if not fit_selection:
+                slot_width = rect.width * max(1., len(new_text) / len(picked))
+            reflow = False
+        except ValueError:
+            pass  # a multi-baseline selection still belongs to the reflow engine
     if reflow:
         from . import reflow as _reflow
         report = _reflow.edit_native_document(doc, page, rect, new_text, align=align, within_block=True)
         report["changed"] = _reflow.verify_reflow(before, pg, report, new_text, allow_identity=allow_identity)
         return report
     try:
-        report = _edit(doc, page, rect, new_text, align)
+        report = _edit(doc, page, rect, new_text, align, slot_width=slot_width)
     finally:
         if pg.rotation != rotation:
             pg.set_rotation(rotation)

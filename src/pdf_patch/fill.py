@@ -19,7 +19,7 @@ import numpy as np
 import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
-from . import fonts, overlay, provenance, pdfsec
+from . import fonts, inspector, overlay, provenance, pdfsec
 from .fields import Field, detect_fields
 from .geometry import (
     Placement,
@@ -35,7 +35,8 @@ from .geometry import (
 CHECK_VALUES = {"v", "x", "o", "1", "y", "yes", "true", "✓", "✔", "체크", "예"}
 
 
-def is_scanned(page: pymupdf.Page) -> bool:
+def is_scanned(page: pymupdf.Page, rect=None) -> bool:
+    """Choose the fill medium. A page image can also be a native design's backdrop."""
     pr = page_box(page)
     area = abs(pr)
     if area <= 0:
@@ -46,6 +47,12 @@ def is_scanned(page: pymupdf.Page) -> bool:
         return False
     if sum(abs(r) for r in rects) < 0.85 * area:
         return False
+    spans = inspector.text_spans(page)
+    if any(s.visibility == "visible" and s.text.strip() for s in spans):
+        if rect is not None and inspector.classify_region(page.parent, page, rect, spans=spans).route == inspector.NATIVE_TEXT:
+            return False
+        if all(s.visibility == "visible" for s in spans if s.text.strip()):
+            return False
     if len(rects) == 1:
         return True
     # Union coverage on a 100x100 grid so stacked small images aren't mistaken for a full-page scan.
@@ -739,7 +746,7 @@ def _paint_entries(doc: pymupdf.Document, entries: list[_Entry], erase_ids: set[
         if f.page not in page_faces:
             page_faces[f.page] = {path: fonts.subset_font(path, "".join(cs)) for path, cs in glyphs.pop(f.page).items()}
         line = _Line(entry.runs, page_faces[f.page])
-        if is_scanned(page):
+        if is_scanned(page, f.rect):
             if f.page not in page_images:
                 page_images[f.page] = placements(page)
             res = write_raster(doc, page, f, text, line, caches.setdefault(f.page, {}),

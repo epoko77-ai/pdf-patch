@@ -392,6 +392,7 @@ export function createScan({
   stallTimeoutMs = STALL_TIMEOUT_MS,
   maxWaitMs = MAX_OCR_WAIT_MS,
   blankCopy = null,
+  outlineCopy = () => t("ui.editSelection"),
 }) {
   let draft = null;
   let pendingClick = null;
@@ -600,9 +601,14 @@ export function createScan({
     let missed = !resolvedSelected.length;
 
     if (!missed && needsInkVerification(first, scan, end)) {
+      // Segmented image contours often include an empty edge next to a
+      // decorative border. Ink farther inside that contour is not at the click.
+      const [l, t, r, b] = first.rect;
+      const coarseEdge = first.text === null && b-t > 36 &&
+        Math.min(at[0]-l, r-at[0], at[1]-t, b-at[1]) < INK_CHECK_RADIUS_PT;
+      const radius = coarseEdge ? MISS_CHECK_RADIUS_PT : INK_CHECK_RADIUS_PT;
       const probe = clipRect([
-        at[0] - INK_CHECK_RADIUS_PT, at[1] - INK_CHECK_RADIUS_PT,
-        at[0] + INK_CHECK_RADIUS_PT, at[1] + INK_CHECK_RADIUS_PT,
+        at[0] - radius, at[1] - radius, at[0] + radius, at[1] + radius,
       ], size);
       const { ink } = await post("hit", { page, rect: probe });
       if (!ink) {
@@ -892,6 +898,8 @@ export function createScan({
     }
 
     function wordTier(w) {
+      if (w.native) return -2;
+      if (w.outline) return -1;
       const line = String(w?.line || "");
       if (line.startsWith("text-")) return 0;
       if (w?.text !== null && w?.text !== undefined) return 1;
@@ -1006,7 +1014,12 @@ export function createScan({
       }
       if (!enabled()) return;
       const first = at && hit(at);
-      const scan = state().info.scanned_pages.includes(page) &&
+      if (first?.outline) {
+        close();
+        status(outlineCopy());
+        return;
+      }
+      const scan = !first?.native && state().info.scanned_pages.includes(page) &&
         (!first || !!first.layer_rect || String(first.line || "").startsWith("ocr-") || (first.text === null && !first.native));
       const lastWord = end && hit(end);
       if (!scan && first && end && (lastWord ? lastWord.line !== first.line :

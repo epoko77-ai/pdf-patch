@@ -1,5 +1,11 @@
 // Pointer coordinates and all overlays use the displayed page, in PDF points.
-export function createPrinted({ state, post, t, action, commitEditor, openField, changed, status }) {
+function outlineMessage(lang) {
+  return (lang?.() || document.documentElement?.lang || "ko").startsWith("ko")
+    ? "글자가 벡터 윤곽선으로 저장되어 수정할 수 없습니다. 다른 글자나 빈 곳을 선택하세요."
+    : "This lettering is drawn as vector outlines. Choose another word or a blank area.";
+}
+
+export function createPrinted({ state, post, t, action, commitEditor, openField, changed, status, lang, blankEditor }) {
   let draft = null, pendingClick = null;
   const pageEditors = new Map();
 
@@ -157,7 +163,14 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       if (scope !== "page") await targets();
       if (!enabled()) return;
       const first = at && hit(at);
-      const scan = state().info.scanned_pages.includes(page) && (!first || !!first.layer_rect || (first.text === null && !first.native));
+      if (first?.outline) {
+        close();
+        status(outlineMessage(lang));
+        return;
+      }
+      const info = state().info;
+      const scan = !first?.native && (info.scanned_pages.includes(page) || info.backdrop_pages?.includes(page)) &&
+        (!first || !!first.layer_rect || first.text === null);
       const lastWord = end && hit(end);
       if (!scan && first && end && (lastWord ? lastWord.line !== first.line :
           end[1] < first.rect[1] || end[1] > first.rect[3])) scope = "paragraph";
@@ -181,9 +194,10 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
         const ink = scan && (end || (await post("hit", { page,
           rect: clipped([at[0]-2, at[1]-2, at[0]+2, at[1]+2]) })).ink);
         if (!ink) {
+          hover.hidden = true;
+          if (blankEditor) return blankEditor(sheet, page, at, words, size);
           const nearby = words.reduce((best, w) => !best || distance(w.rect, at) < distance(best.rect, at) ? w : best, null);
           const h = Math.min(36, Math.max(8, nearby ? nearby.rect[3]-nearby.rect[1] : 13));
-          hover.hidden = true;
           return openBlank(sheet, page, at, [at[0], Math.max(0, at[1]-h*.65), Math.min(size[0], at[0]+220),
             Math.min(size[1], at[1]+h*.65)], size, t("ui.blankText"), t("ui.printedKeys"));
         } else {
@@ -356,13 +370,16 @@ export function createPageEditor(opts, { createScan, blankRect }) {
         "No text found here. Type to add text at this spot.",
     };
   }
-  const base = createPrinted({ ...opts, action: paperAction });
   const scan = createScan({
     ...opts,
     action: paperAction,
     post: scanPost,
     status: scanStatus,
+    outlineCopy: () => outlineMessage(opts.lang),
     blankCopy: kind => (kind === "coarse-ocr" ? unrecognizedCopy() : null),
+  });
+  const base = createPrinted({ ...opts, action: paperAction,
+    blankEditor: (sheet, page, at, words, size) => scan.openBlank(sheet, page, at, blankRect(at, words, size), size),
   });
   const editor = scan.wrap(base);
 

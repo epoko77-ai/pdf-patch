@@ -6,6 +6,7 @@ import { wholeParagraph, wholePage, scanLine } from './layout_items.mjs';
 import { blankTyping } from './blank_item.mjs';
 import { chromeParagraph, switchAfterEdit } from './hand_items.mjs';
 import { firstVisitAfterDeploy } from './release_item.mjs';
+import { stripedPoster } from './live_sweep.mjs';
 
 async function editTitle(j, number) {
   await j.step('Open ' + filenames[number], () => j.open(number));
@@ -430,4 +431,5 @@ export const items = [
   ['Replace both Chrome paragraph lines with Command+Enter', chromeParagraph],
   ['Open a second PDF after a paragraph edit within 10 seconds', switchAfterEdit],
   ['First visit to a new browser release', firstVisitAfterDeploy, 'web'],
+  ['Edit the white Korean headline on the striped BREACH poster', stripedPoster],
 ];
