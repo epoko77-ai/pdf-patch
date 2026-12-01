@@ -332,3 +332,127 @@ test('clicking vector outlines explains why the lettering cannot be edited', asy
     assert.ok(messages.some(([msg]) => msg.includes('벡터 윤곽선')));
   }
 });
+
+test('flat scanned paper accepts typing before the first page-word request finishes', async () => {
+  const words = deferred(), saved = deferred(), routes = [];
+  const { app, sheet, click, key } = paper(async (route, body) => {
+    routes.push(route);
+    if (route === 'words?prefetch=1&hover=1') return words.promise;
+    assert.equal(route, 'blank');
+    assert.deepEqual([body.x, body.y, body.value], [163, 12, 'Test 42']);
+    return {};
+  }, saved.resolve);
+  const img = new Element('img');
+  Object.assign(img, { complete: true, naturalWidth: 800, naturalHeight: 1200 });
+  sheet.append(img);
+  const create = document.createElement;
+  document.createElement = tag => tag !== 'canvas' ? create(tag) : {
+    getContext: () => ({ drawImage() {}, getImageData(x, y, w, h) {
+      const data = new Uint8ClampedArray(4*w*h);
+      for (let i = 0; i < w*h; i++) data.set([164 + i%2, 201, 207, 255], i*4);
+      return { data };
+    } }),
+  };
+  sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 163, clientY: 12, buttons: 0 }));
+  click(163, 12);
+  await delay(0);
+  const input = sheet.querySelector('.printed-entry');
+  assert.equal(input, document.activeElement);
+  assert.equal(input.getAttribute('aria-label'), 'ui.blankText');
+  input.value = 'Test 42';
+  words.resolve({ words: [] });
+  await delay(310);
+  assert.equal(sheet.querySelector('.printed-entry'), input);
+  key('Enter');
+  await saved.promise;
+  assert.deepEqual(routes, ['words?prefetch=1&hover=1', 'blank']);
+  app.close();
+});
+
+test('desktop reuses the outstanding page read when the user clicks a hovered word', async () => {
+  const response = deferred(), routes = [];
+  const { app, sheet, click } = paper(async route => {
+    routes.push(route);
+    return response.promise;
+  });
+  sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 104, clientY: 98, buttons: 0 }));
+  click(104, 98);
+  await delay(310);
+  assert.deepEqual(routes, ['words?prefetch=1&hover=1']);
+  response.resolve({ words: [{ rect: [82, 90, 122, 105], text: 'word', line: 'text-1' }] });
+  await delay(0);
+  assert.equal(sheet.querySelector('.printed-entry').value, 'word');
+  app.close();
+});
+
+test('regional OCR keeps a highlighted word rectangle when all four edges match', async () => {
+  const saved = deferred(), rect = [80, 90, 130, 105];
+  const { app, sheet, click, key } = paper(async (route, body) => {
+    if (route === 'words') return { words: [{ text: null, rect, line: 'ink-1' }] };
+    if (route === 'hit') return { ink: true };
+    if (route === 'read-region') return { words: [{ text: 'under', rect: [80.2, 89.6, 130.1, 104.9] }] };
+    assert.equal(route, 'edit-text');
+    assert.deepEqual(body.rect, rect);
+    return {};
+  }, saved.resolve);
+  const hover = sheet.querySelector('.word-hover');
+  hover.hidden = false;
+  hover.getBoundingClientRect = () => ({ left: 80, top: 90, right: 130, bottom: 105 });
+  click(105, 97);
+  await delay(320);
+  const input = sheet.querySelector('.printed-entry');
+  assert.equal(input.value, 'under');
+  input.value = 'Xnderunder';
+  key('Enter');
+  await saved.promise;
+  app.close();
+});
+
+test('use the full printed word when OCR reads only its upper half and a neighbour confirms the baseline', async () => {
+  const saved = deferred(), first = [42, 71, 73, 89], second = [79, 71, 111, 89];
+  const { app, sheet, click, key } = paper(async (route, body) => {
+    if (route === 'words') return { words: [first, second].map(rect => ({ rect, text: null, line: 'ink-0' })) };
+    if (route === 'hit') return { ink: true };
+    if (route === 'read-region') return { words: [
+      { text: '접수', rect: [43, 73, 71, 81] }, { text: '서류', rect: [81, 73, 110, 88] },
+    ] };
+    assert.equal(route, 'edit-text');
+    assert.deepEqual(body.rect, first);
+    return {};
+  }, saved.resolve);
+  click(57, 80);
+  await delay(320);
+  const input = sheet.querySelector('.printed-entry');
+  assert.equal(input.value, '접수');
+  input.value = '접수신청서';
+  key('Enter');
+  await saved.promise;
+  app.close();
+});
+
+test('a connected ink run spanning two words keeps only the corroborated token', async () => {
+  let reads = 0;
+  const saved = deferred();
+  const { app, sheet, click, key } = paper(async (route, body) => {
+    if (route === 'words') return { words: [{ text: null, rect: [35, 90, 130, 110], line: 'ink-1' }] };
+    if (route === 'hit') return { ink: true };
+    if (route === 'read-region') {
+      ++reads;
+      return { words: reads === 1 ? [
+        { text: 'First', rect: [37, 92, 65, 108] }, { text: 'Last', rect: [82, 92, 129, 109] },
+      ] : [{ text: 'Last', rect: [84, 91, 126, 108] }] };
+    }
+    assert.equal(route, 'edit-text');
+    assert.deepEqual(body.rect, [84, 92, 126, 108]);
+    return {};
+  }, saved.resolve);
+  click(101, 100);
+  await delay(320);
+  const input = sheet.querySelector('.printed-entry');
+  assert.equal(input.value, 'Last');
+  input.value = 'Middle';
+  key('Enter');
+  await saved.promise;
+  assert.equal(reads, 2);
+  app.close();
+});

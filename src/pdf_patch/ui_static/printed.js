@@ -360,8 +360,52 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
 
 // Keep feedback at the paper click while an editor waits for words, a hit test,
 // or a previous edit. Only the regional reader can confirm an empty OCR result.
-export function createPageEditor(opts, { createScan, blankRect }) {
-  let click = null, opening = null;
+export function createPageEditor(opts, { createScan, blankRect, needsInkVerification }) {
+  let click = null, opening = null, paperPress = null;
+  // Word lists can arrive before the click, or after a slow desktop OCR job.
+  // Share their geometry with the instant paper hit-test for this revision.
+  let wordRevision;
+  const pageWords = new Map();
+  const desktopReads = new Map();
+  const revision = () => opts.state().info.doc_id + "/" + opts.state().info.version;
+  function paperAt(sheet, at, size) {
+    const img = sheet.querySelector("img");
+    if (!img?.complete || !img.naturalWidth || !img.naturalHeight) return false;
+    const sx = img.naturalWidth / size[0], sy = img.naturalHeight / size[1];
+    const x = Math.max(0, Math.floor((at[0]-1)*sx)), y = Math.max(0, Math.floor((at[1]-5)*sy));
+    const w = Math.min(img.naturalWidth, Math.ceil((at[0]+25)*sx)) - x;
+    const h = Math.min(img.naturalHeight, Math.ceil((at[1]+5)*sy)) - y;
+    if (w <= 0 || h <= 0) return false;
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return false;
+    try {
+      ctx.drawImage(img, x, y, w, h, 0, 0, w, h);
+      const { data } = ctx.getImageData(0, 0, w, h);
+      // Check the click and the start of the writing line. Paper can be
+      // shaded or mottled. Sharp edges and strokes still need a word lookup.
+      const channels = Array.from({ length: 3 }, () => new Uint8Array(w*h));
+      let edges = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i+3] !== 255) return false;
+        let edge = false;
+        for (let c = 0; c < 3; c++) {
+          const v = data[i+c];
+          channels[c][i/4] = v;
+          if ((i % (4*w) && Math.abs(v-data[i+c-4]) > 24) ||
+              (i >= 4*w && Math.abs(v-data[i+c-4*w]) > 24)) edge = true;
+        }
+        if (edge && ++edges > Math.max(2, w*h*.015)) return false;
+      }
+      const tail = Math.floor(w*h*.01);
+      return channels.every(samples => {
+        samples.sort();
+        return samples[samples.length-1-tail] - samples[tail] <= 56;
+      });
+    } catch { return false; }
+  }
   function unrecognizedCopy() {
     const korean = String(opts.lang?.() || "ko").toLowerCase().startsWith("ko");
     return {
@@ -378,7 +422,7 @@ export function createPageEditor(opts, { createScan, blankRect }) {
     outlineCopy: () => outlineMessage(opts.lang),
     blankCopy: kind => (kind === "coarse-ocr" ? unrecognizedCopy() : null),
   });
-  const base = createPrinted({ ...opts, action: paperAction,
+  const base = createPrinted({ ...opts, action: paperAction, post: scanPost,
     blankEditor: (sheet, page, at, words, size) => scan.openBlank(sheet, page, at, blankRect(at, words, size), size),
   });
   const editor = scan.wrap(base);
@@ -400,6 +444,29 @@ export function createPageEditor(opts, { createScan, blankRect }) {
   }
 
   async function scanPost(route, body) {
+    if (route.split("?")[0] === "words") {
+      // A pointer press speculatively promotes full-page OCR to the foreground.
+      // On clear paper the click needs no words and the ensuing save takes priority.
+      // A subsequent drag or word edit can still issue its ordinary foreground read.
+      if (route === "words" && body.page === paperPress)
+        throw new DOMException("Paper press needs no word prefetch", "AbortError");
+      const expected = revision();
+      // Desktop serves hover, background and foreground requests with the same
+      // handler. Share its in-flight read. The web worker schedules each priority.
+      const key = expected + "/" + body.page;
+      let read = opts.transport?.() ? opts.post(route, body) : desktopReads.get(key);
+      if (!read) {
+        read = opts.post(route, body).finally(() => desktopReads.delete(key));
+        desktopReads.set(key, read);
+      }
+      const result = await read;
+      if (expected === revision() && !result.stale && Array.isArray(result.words)) {
+        if (wordRevision !== expected) pageWords.clear();
+        wordRevision = expected;
+        pageWords.set(body.page, result.words);
+      }
+      return result;
+    }
     if (route === "hit" && opening) {
       const origin = opening;
       if (origin.pending) origin.pending.hidden = false;
@@ -412,19 +479,57 @@ export function createPageEditor(opts, { createScan, blankRect }) {
     const input = origin?.sheet.querySelector(".printed-entry");
     let result = await opts.post(route, body);
     const active = () => origin && click === origin && origin.page === body.page && input?.isConnected && !input.value;
-    if (active() && input.readOnly && !origin.drag && !origin.whole && !result.words.length && opts.state().info.allow_ocr !== false) {
-      // A large context crop can hide a short word on a scanned cover.
-      // Retry once around the pointer. A stray border glyph is insufficient.
+    if (active() && input.readOnly && !origin.drag && !origin.whole && opts.state().info.allow_ocr !== false) {
       const [x, y] = origin.at, [l, top, r, b] = body.rect;
+      const contains = ([l,t,r,b], x, y) => l <= x && x <= r && t <= y && y <= b;
+      const hit = result.words.find(w => contains(w.rect, x, y));
+      // A strike-through can join several words in the highlighted ink run.
+      // Corroborate the clicked token's edges in a second, smaller crop.
+      const cached = wordRevision === revision() ? pageWords.get(body.page) || [] : [];
+      const ink = cached.find(w => w.text === null && !w.outline && contains(w.rect, x, y));
+      const run = origin.hover || ink?.rect;
+      const joined = hit && run && result.words.some(w => w !== hit &&
+        contains(run, (w.rect[0]+w.rect[2])/2, (w.rect[1]+w.rect[3])/2));
       const rect = [Math.max(l, x-60), Math.max(top, y-32), Math.min(r, x+60), Math.min(b, y+32)];
-      if (rect.some((v, i) => v !== body.rect[i])) {
+      if ((!result.words.length || joined) && rect.some((v, i) => v !== body.rect[i])) {
         const retry = await opts.post(route, { ...body, rect });
-        const words = retry.words.filter(w => w.rect[0] <= x && x <= w.rect[2] && w.rect[1] <= y && y <= w.rect[3] &&
+        const words = retry.words.filter(w => contains(w.rect, x, y) &&
           (w.text.match(/[\p{L}\p{N}]/gu)?.length || 0) >= 2);
-        result = { ...result, words };
+        if (joined) {
+          const same = words.find(w => w.text === hit.text);
+          if (same) {
+            const common = hit.rect.map((v,i) => i < 2 ? Math.max(v, same.rect[i]) : Math.min(v, same.rect[i]));
+            result = { ...result, words: [{ ...hit, rect: common }] };
+          }
+        } else result = { ...result, words };
+      } else if (hit && ink && !joined) {
+        // OCR can recognize a word from only its upper half. Confirm the ink
+        // baseline against another recognized word on that same printed line.
+        const [left, top, right, bottom] = ink.rect, [x0, y0, x1, y1] = hit.rect;
+        const height = bottom-top;
+        const upperHalf = x0 >= left && x1 <= right && y0 >= top && y1 <= bottom &&
+          x1-x0 > .8*(right-left) && y1-y0 < .62*height && bottom-y1 > .25*height;
+        const sameBaseline = w => {
+          if (w === hit || Math.abs(w.rect[3]-bottom) >= .15*height) return false;
+          const cx = (w.rect[0]+w.rect[2])/2, cy = (w.rect[1]+w.rect[3])/2;
+          return cached.some(other => other !== ink && other.line === ink.line && contains(other.rect, cx, cy));
+        };
+        if (upperHalf && result.words.some(sameBaseline)) {
+          result = { ...result, words: result.words.map(w => w === hit ? { ...w, rect: ink.rect } : w) };
+        }
       }
     }
-    if (active()) origin.read = input;
+    if (active()) {
+      origin.read = input;
+      const hover = origin.hover;
+      if (hover && !origin.drag && !origin.whole) {
+        // Regional OCR refines coarse ink boxes. When it recognizes the very
+        // same word within one PDF point, keep the bounds the user clicked.
+        const tolerance = Math.min(1, (hover[2]-hover[0])*.12, (hover[3]-hover[1])*.12);
+        result = { ...result, words: result.words.map(w => w.rect.every((v,i) => Math.abs(v-hover[i]) <= tolerance)
+          ? { ...w, rect: hover } : w) };
+      }
+    }
     return result;
   }
 
@@ -449,8 +554,17 @@ export function createPageEditor(opts, { createScan, blankRect }) {
   function bind(sheet, page) {
     const size = opts.state().info.sizes[page - 1];
     let down;
-    sheet.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; }, true);
+    sheet.addEventListener("pointerdown", e => {
+      down = [e.clientX, e.clientY];
+      paperPress = null;
+      if (e.button !== 0 || (e.target !== sheet && e.target.tagName !== "IMG") ||
+          !opts.state().info.scanned_pages.includes(page)) return;
+      const b = sheet.getBoundingClientRect();
+      const at = [(e.clientX-b.left)*size[0]/b.width, (e.clientY-b.top)*size[1]/b.height];
+      if (paperAt(sheet, at, size)) paperPress = page;
+    }, true);
     sheet.addEventListener("click", e => {
+      paperPress = null;
       if (e.target !== sheet && e.target.tagName !== "IMG" && !e.target.closest(".field-target")) return;
       click?.pending?.remove();
       click = null;
@@ -458,6 +572,24 @@ export function createPageEditor(opts, { createScan, blankRect }) {
       if (!editor.dirty()) editor.close();
       const b = sheet.getBoundingClientRect();
       const at = [(e.clientX-b.left)*size[0]/b.width, (e.clientY-b.top)*size[1]/b.height];
+      const drag = down && Math.hypot((e.clientX-down[0])*size[0]/b.width, (e.clientY-down[1])*size[1]/b.height) > 2;
+      const words = wordRevision === revision() ? pageWords.get(page) || [] : [];
+      const info = opts.state().info;
+      const hasScan = info.scanned_pages.includes(page) || info.backdrop_pages?.includes(page);
+      if (e.detail === 1 && !drag && !opts.state().busy && !e.target.closest(".field-target") &&
+          hasScan && !words.some(word => {
+            const [l,t,r,b] = word.rect;
+            return l <= at[0] && at[0] <= r && t <= at[1] && at[1] <= b &&
+              (word.outline || !needsInkVerification(word, true, null));
+          }) &&
+          paperAt(sheet, at, size)) {
+        e.stopImmediatePropagation();
+        opts.action(async () => {
+          await opts.commitEditor();
+          if (sheet.isConnected) scan.openBlank(sheet, page, at, blankRect(at, words, size), size);
+        });
+        return;
+      }
       const pending = document.createElement("div");
       pending.className = "paper-pending";
       pending.setAttribute("role", "status");
@@ -474,8 +606,15 @@ export function createPageEditor(opts, { createScan, blankRect }) {
       sheet.append(pending);
       pending.style.left = Math.max(0, Math.min(e.clientX-b.left, b.width-pending.offsetWidth)) + "px";
       pending.style.top = Math.max(0, Math.min(e.clientY-b.top-10, b.height-pending.offsetHeight)) + "px";
-      click = { sheet, page, size, at, pending, whole: e.detail >= 2,
-        drag: down && Math.hypot((e.clientX-down[0])*size[0]/b.width, (e.clientY-down[1])*size[1]/b.height) > 2 };
+      const highlight = sheet.querySelector(".word-hover");
+      let hover;
+      if (highlight && !highlight.hidden) {
+        const r = highlight.getBoundingClientRect();
+        if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom)
+          hover = [(r.left-b.left)*size[0]/b.width, (r.top-b.top)*size[1]/b.height,
+            (r.right-b.left)*size[0]/b.width, (r.bottom-b.top)*size[1]/b.height];
+      }
+      click = { sheet, page, size, at, pending, whole: e.detail >= 2, drag, hover };
       if (opts.state().busy) {
         // Closing the previous editor cancels its pending gesture timer. Deliver
         // this gesture after the write finishes so it survives that close.
@@ -493,6 +632,7 @@ export function createPageEditor(opts, { createScan, blankRect }) {
       }
     }, true);
     editor.bind(sheet, page);
+    sheet.addEventListener("pointerdown", () => { paperPress = null; });
   }
   function close() {
     if (!opening && !(click?.waiting && opts.state().busy)) {

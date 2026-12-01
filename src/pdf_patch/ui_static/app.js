@@ -38,12 +38,12 @@ function setImage(img, path) {
   else img.src = path;
 }
 
-// Blob-backed images need a worker render before the browser has a URL to
-// lazy-load. Queue only nearby pages so the next upload can start promptly.
+// Both transports render page previews on demand. Keep offscreen pages out
+// of the render queue so a paper click can get its word and ink results.
 let previewObserver;
 const pendingImages = new WeakMap();
 function setPageImage(img, path, defer) {
-  if (!defer || !window.pdfPatchTransport || typeof IntersectionObserver === "undefined") {
+  if (!defer || typeof IntersectionObserver === "undefined") {
     setImage(img, path);
     return;
   }

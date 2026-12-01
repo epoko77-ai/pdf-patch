@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { supervised, trackChildren } from './live_watchdog.mjs';
 import { choose, here, python, reason, root } from './browser.mjs';
 
 const live = 'https://epoko77-ai.github.io/pdf-patch/';
@@ -87,16 +88,29 @@ def crop_words(pg, at):
     return ui._region_words(pg, crop)
 
 def layer_click(pg, word, layer, image):
-    # Overlapping hidden OCR boxes can put the center of one word on another.
-    # Keep the source word and its bounds. Click ink exclusive to that word.
+    # A slanted or overlapping hidden OCR box can put its center on bare paper
+    # or on another word. Keep the planned word and its original oracle bounds.
     box = pdf.Rect(word[:4]) * pg.rotation_matrix
     at = center(box)
     others = [pdf.Rect(w[:4]) * pg.rotation_matrix for w in layer if w is not word]
-    if not any(at in other for other in others):
-        return at
     bounds = (box & pg.rect).irect
     patch = image[bounds.y0:bounds.y1, bounds.x0:bounds.x1]
-    yy, xx = np.nonzero(patch < np.percentile(patch, 90) - 24)
+    if not patch.size:
+        return at
+    ink = patch < np.percentile(patch, 90) - 24
+    cx, cy = int(at.x)-bounds.x0, int(at.y)-bounds.y0
+    if not any(at in other for other in others):
+        if ink[max(0, cy-3):cy+4, max(0, cx-3):cx+4].any() or not ink.any():
+            return at
+        diagonal = any(min(map(abs, span["dir"])) > .15 and
+                       at in pdf.Rect(span["bbox"]) * pg.rotation_matrix for span in pg.get_texttrace())
+        if not diagonal:
+            return at
+        for observed in crop_words(pg, at):
+            point = center(pdf.Rect(observed["rect"]))
+            if observed["text"] == word[4] and point in box and not any(point in other for other in others):
+                return point
+    yy, xx = np.nonzero(ink)
     x, y = xx + bounds.x0 + .5, yy + bounds.y0 + .5
     safe = (x >= box.x0+1) & (x <= box.x1-1) & (y >= box.y0+1) & (y <= box.y1-1)
     for other in others:
@@ -171,7 +185,7 @@ def paragraph_space(pg, box, rows):
         region.y1 = min(region.y1, math.ceil(region.y0)+int(occupied[0]))
     return box | (region * pg.rotation_matrix)
 
-def page_plan(pg):
+def page_plan(pg, words_only=False):
     log = pg.get_bboxlog()
     spans = inspector.text_spans(pg, log)
     plc = placements(pg)
@@ -277,7 +291,7 @@ def page_plan(pg):
             outer |= pdf.Rect(r.x0, r.y0, min(pg.rect.x1, r.x1+r.width), r.y1)
         actions["long"] = site(pg, r, word_route, source, w[4], at, outer & pg.rect)
     no_blank = False
-    if scan or native:
+    if (scan or native) and not words_only:
         try:
             blank = blank_site(pg, image, words, classify, native)
             if blank:
@@ -309,31 +323,34 @@ def plan(src):
         pages = []
         no_modify = (not doc.needs_pass and doc.xref_get_key(-1, "Encrypt")[0] != "null"
                      and not (doc.permissions & pdf.PDF_PERM_MODIFY))
-        for i in range(min(2, len(doc))):
+        for i in range(min(5, len(doc))):
+            if i >= 2 and sum("single" in p["actions"] and not p["actions"]["single"].get("outline")
+                              for p in pages) >= 2:
+                break
             if doc.needs_pass:
                 pages.append(dict(page=i+1, route="encrypted", scan=False, actions={}, notes=["password required"]))
                 break
             try:
-                pages.append(page_plan(doc[i]))
+                pages.append(page_plan(doc[i], words_only=i >= 2))
             except Exception as exc:
                 pages.append(dict(page=i+1, route="unknown", scan=False, actions={}, notes=[str(exc)]))
     if not pages:
         raise ValueError("PDF has no pages")
     variants = ["single", "long"]
-    if any(p["route"] == inspector.NATIVE_TEXT for p in pages):
+    if any(p["route"] == inspector.NATIVE_TEXT for p in pages[:2]):
         variants.append("paragraph")
-    if any(p["scan"] or p.get("backdrop") for p in pages):
+    if any(p["scan"] or p.get("backdrop") for p in pages[:2]):
         variants.append("blank")
     actions = []
     for variant in variants:
-        # Spread the two word probes across the first two pages when possible.
-        order = pages[::-1] if variant == "long" else pages
+        searched = pages if variant in ("single", "long") else pages[:2]
+        order = searched[::-1] if variant == "long" else searched
         candidates = [p["actions"][variant] for p in order if variant in p["actions"]]
         if candidates:
             if variant == "paragraph":
                 candidates.sort(key=lambda target: target["source_rows"] == 1)
             elif variant in ("single", "long"):
-                candidates.sort(key=lambda target: target["source"] == "regional OCR in UI")
+                candidates.sort(key=lambda target: (bool(target.get("outline")), target["source"] == "regional OCR in UI"))
             elif variant == "blank":
                 shades = ["blank paper", "toned blank paper", "dark blank paper"]
                 candidates.sort(key=lambda target: shades.index(target["source"]))
@@ -341,15 +358,16 @@ def plan(src):
             value = None if target["source"] == "regional OCR in UI" else replacement(target["old"], variant)
             actions.append(dict(action=variant, value=value, **target))
         else:
-            applicable = next((p for p in pages if variant == "blank" and p["scan"] or
-                               variant == "paragraph" and p["route"] == inspector.NATIVE_TEXT), pages[0])
-            if all(p.get("no_text") and (variant != "blank" or not p["scan"] or p["no_blank"]) for p in pages):
+            applicable = next((p for p in searched if variant == "blank" and p["scan"] or
+                               variant == "paragraph" and p["route"] == inspector.NATIVE_TEXT), searched[0])
+            scope = f"source pages 1–{searched[-1]['page']}"
+            if all(p.get("no_text") and (variant != "blank" or not p["scan"] or p["no_blank"]) for p in searched):
                 actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
                                     notApplicable=("No blank writing site on the textless source pages" if variant == "blank"
-                                                   else "No editable text on the first two source pages")))
+                                                   else "No editable text on " + scope)))
                 continue
             actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
-                                unavailable="No " + variant + " target on the first two pages"))
+                                unavailable="No " + variant + " target on " + scope))
     if no_modify:
         for action in actions:
             action["no_modify"] = True
@@ -562,14 +580,14 @@ finally:
   let nextId = 0;
   let diagnostic = '';
   child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-2048); });
-  child.stdin.on('error', () => {}); // close rejects all outstanding requests
+  child.stdin.on('error', () => {}); // exit rejects all outstanding requests
   const lines = createInterface({input: child.stdout});
   lines.on('line', line => {
     const [id, reply] = JSON.parse(line);
     pending.get(id)?.resolve(reply);
     pending.delete(id);
   });
-  child.once('close', () => {
+  child.once('exit', () => {
     for (const request of pending.values()) request.reject(Error(diagnostic || 'desktop handler closed'));
     pending.clear();
   });
@@ -594,7 +612,7 @@ finally:
       }
     }
   });
-  return {url: origin + '/?t=test-secret-token', async stop() {
+  return {url: origin + '/?t=test-secret-token', exited, async stop() {
     child.stdin.end();
     try { await bounded(exited, 3000, 'desktop handler teardown'); }
     catch {
@@ -611,7 +629,9 @@ finally:
 async function desktopServer() {
   const child = spawn(python, ['-BIu', '-m', 'pdf_patch.cli', 'ui', '--no-browser'], { cwd: root });
   let stdout = '', stderr = '';
-  const closed = once(child, 'close');
+  // A helper can outlive the CLI and retain the inherited diagnostic pipe.
+  // Waiting for 'close' even after SIGKILL used to block the entire sweep.
+  const closed = once(child, 'exit');
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-1000); });
   const ready = new Promise(resolve => child.stdout.on('data', chunk => {
     stdout = (stdout + chunk).slice(-4096);
@@ -619,17 +639,19 @@ async function desktopServer() {
     if (url) resolve(url[0]);
   }));
   const stop = async () => {
-    if (child.pid && child.exitCode === null && !child.signalCode) {
-      child.kill('SIGINT'); // Let the CLI close its temporary editing session.
-      try { await bounded(closed, 3000, 'desktop teardown timed out'); }
-      catch { child.kill('SIGKILL'); await closed; }
-    }
+    try {
+      if (child.pid && child.exitCode === null && !child.signalCode) {
+        child.kill('SIGINT'); // Let the CLI close its temporary editing session.
+        try { await bounded(closed, 3000, 'desktop teardown timed out'); }
+        catch { child.kill('SIGKILL'); await bounded(closed, 3000, 'desktop server did not terminate'); }
+      }
+    } finally { child.stdout.destroy(); child.stderr.destroy(); }
   };
   try {
     const url = await bounded(Promise.race([ready, closed.then(() => {
       throw Error('desktop server exited: ' + stderr);
     })]), stall, 'desktop startup timed out');
-    return { url, stop };
+    return { url, stop, exited: closed };
   } catch (error) { await stop(); throw error; }
 }
 
@@ -710,7 +732,8 @@ async function waitUI(page, stage, target, filename, download, previousMessage =
   let firstResponse = stage === 'prefill' ? start + 1000 : Infinity;
   while (true) {
     const remaining = Math.min(firstResponse, until) - performance.now();
-    const timeout = firstResponse < until ? 'no visible editor or progress within 1 s of click' :
+    const timeout = firstResponse < until ? (target.action === 'blank' ? 'no editable blank input within 1 s of click' :
+      'no visible editor or progress within 1 s of click') :
       'no UI response/progress for 15 s (' + stage + ')';
     if (remaining <= 0) throw Error(timeout);
     const result = await bounded(page.evaluate(screen, { stage, number: target.page, filename }), remaining, timeout);
@@ -738,19 +761,25 @@ async function waitUI(page, stage, target, filename, download, previousMessage =
   }
 }
 
+function setStage(row, stage) {
+  row.stage = stage;
+  if (process.argv[2] === '--worker') process.send({ stage });
+}
+
 async function trial(page, url, src, target, dest, row) {
   const filename = path.basename(src);
-  row.stage = 'open';
+  setStage(row, 'open');
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: stall });
   await choose(page, '#open-pdf', src);
   await waitUI(page, 'open', target, filename);
-  if (target.unavailable) { row.stage = 'target selection'; throw Error(target.unavailable); }
+  if (target.unavailable) { setStage(row, 'target selection'); throw Error(target.unavailable); }
   const coach = page.locator('#dismiss-coach');
   if (await coach.isVisible()) await coach.click();
   const sheet = page.locator('.page[data-p="' + target.page + '"]');
+  setStage(row, 'image');
   await sheet.scrollIntoViewIfNeeded();
   await waitUI(page, 'image', target, filename);
-  row.stage = 'prefill';
+  setStage(row, 'prefill');
   const b = await sheet.boundingBox();
   const [x, y] = target.at.map((pt, i) => pt * [b.width, b.height][i] / target.size[i]);
   if (target.owner_poster) {
@@ -785,12 +814,13 @@ async function trial(page, url, src, target, dest, row) {
   }
   // Observe the paint following the actual paper gesture, including any time
   // spent in the click handler before Playwright's click promise returns.
-  await sheet.evaluate(el => window.addEventListener('click', function observe(e) {
+  await sheet.evaluate((el, blank) => window.addEventListener('click', function observe(e) {
     if (!e.isTrusted || !el.contains(e.target)) return;
     window.removeEventListener('click', observe, true);
     const start = e.timeStamp;
     function painted() {
-      const visible = Array.from(el.querySelectorAll('.printed-entry, .paper-pending, #entry')).some(node => {
+      const selector = blank ? 'input.printed-entry:not([readonly])' : '.printed-entry, .paper-pending, #entry';
+      const visible = Array.from(el.querySelectorAll(selector)).some(node => {
         const b = node.getBoundingClientRect();
         return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
           b.width > 0 && b.height > 0 && b.right > 0 && b.left < innerWidth && b.bottom > 0 && b.top < innerHeight;
@@ -799,7 +829,7 @@ async function trial(page, url, src, target, dest, row) {
       else if (performance.now()-start < 1000) requestAnimationFrame(painted);
     }
     requestAnimationFrame(painted);
-  }, true));
+  }, true), target.action === 'blank');
   await sheet.click({ position: { x, y }, clickCount: target.action === 'paragraph' ? 3 : 1 });
   const seen = await waitUI(page, 'prefill', target, filename);
   row.responseMs = Math.round(seen.responseMs);
@@ -849,11 +879,11 @@ async function trial(page, url, src, target, dest, row) {
   await page.keyboard.press('ControlOrMeta+a');
   await page.keyboard.insertText(target.value);
   assert.equal(await input.inputValue(), target.value, 'typed text did not reach editor');
-  row.stage = 'apply';
+  setStage(row, 'apply');
   const previous = await page.evaluate(screen, { stage: 'apply', number: target.page, filename });
   await page.keyboard.press(target.action === 'paragraph' ? 'Meta+Enter' : 'Enter');
   await waitUI(page, 'apply', target, filename, null, previous.message);
-  row.stage = 'download';
+  setStage(row, 'download');
   const download = {};
   page.once('download', file => { download.file = file; });
   await page.locator('#download').click();
@@ -920,8 +950,9 @@ async function writeReport(directory, report) {
   }
 }
 
-const help = `node tools/acceptance/live_sweep.mjs [--web URL] [--desktop] [--limit N] [--docs 'glob'] [--dry-run]
+const help = `node tools/acceptance/live_sweep.mjs [--web URL | --web-dir DIR] [--desktop | --desktop-pipe] [--limit N] [--docs 'glob'] [--dry-run]
 Default: Chromium headless at ${live}
+--web-dir DIR tests a staged web release from disk using the browser's temporary-storage mode.
 --desktop alone runs pdf-patch ui. Supply --web URL --desktop for both editions.
 --desktop-pipe runs the desktop HTTP handler over a local pipe with single-process Chromium.
 --docs matches a filename in the default corpus or a path glob relative to the checkout.
@@ -943,41 +974,142 @@ async function selectFiles(pattern, limit) {
   return [...files].sort().slice(0, limit);
 }
 
+async function runAction(job) {
+  const { edition, src, target, directory, scratch, videoName, pipe, url, webDir } = job;
+  const row = { stage: 'startup', status: 'FAIL', reason: '', video: null };
+  const dest = path.join(scratch, 'download.pdf');
+  let browser, context, page, video, server;
+  try {
+    await fs.mkdir(scratch, { recursive: true });
+    // This is an isolated action process. Its parent can remove profiles and
+    // desktop upload copies here even when a crashed child cannot clean up.
+    Object.assign(process.env, { TMPDIR: scratch, TMP: scratch, TEMP: scratch });
+    const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+    browser = await chromium.launch({ headless: true,
+      args: pipe ? ['--single-process', '--in-process-gpu', '--disable-gpu'] : [] });
+    row.browser = browser.version();
+    context = await browser.newContext({ viewport, locale: 'ko-KR', acceptDownloads: true,
+      serviceWorkers: webDir ? 'block' : 'allow', recordVideo: { dir: scratch, size: viewport } });
+    context.setDefaultTimeout(stall);
+    if (edition === 'web' && webDir) await routeSite(context, url, webDir);
+    page = await context.newPage();
+    page.on('pageerror', error => { row.pageError = reason(error); });
+    video = page.video();
+    if (edition === 'desktop') server = pipe ? await pipeDesktop(page) : await desktopServer();
+    const closed = new Promise((_, reject) => {
+      page.once('crash', () => reject(Error('Chromium renderer crashed')));
+      page.once('close', () => reject(Error('page closed during action')));
+      browser.once('disconnected', () => reject(Error('Chromium disconnected during action')));
+      server?.exited.then(([code, signal]) => reject(Error('desktop server exited (' + (signal ?? code) + ')')), reject);
+    });
+    await Promise.race([closed, responsive(page, () => trial(page, server?.url ?? url, src, target, dest, row))]);
+    setStage(row, 'page close');
+    await page.close();
+    setStage(row, 'PDF oracle');
+    row.pdf = pdfProbe('verify', { src, dest, target });
+    if (row.pdf.errors.length) throw Error(row.pdf.errors.join('; '));
+    row.status = 'PASS';
+    row.reason = 'Readable replacement, localized pixels, original prefix and one appended revision';
+  } catch (error) {
+    const uneditable = (target.outline && error.reason === 'outlines') ||
+      (target.no_modify && error.reason === 'err.sec_perm_no_modify') ||
+      (target.route === 'encrypted' && ['err.password', 'err.sec_needs_pass'].includes(error.reason));
+    row.status = error instanceof Refusal && uneditable ? 'EXPLAINED' : 'FAIL';
+    row.reason = row.stage + ' — ' + reason(error);
+  } finally {
+    const stage = row.stage;
+    async function cleanup(name, work) {
+      setStage(row, name);
+      try { await work(); }
+      catch (error) {
+        row.reason += ' · ' + name + ': ' + reason(error);
+        row.status = 'FAIL';
+      }
+    }
+    await cleanup('page and video teardown', async () => {
+      if (page && !page.isClosed()) await page.close();
+      if (video && row.status === 'FAIL' && videoName) {
+        await video.saveAs(path.join(directory, videoName));
+        assert.ok((await fs.stat(path.join(directory, videoName))).size, 'empty recording');
+        row.video = videoName;
+      }
+      if (video) await video.delete();
+    });
+    await cleanup('desktop server teardown', () => server?.stop());
+    await cleanup('context teardown', () => context?.close());
+    await cleanup('browser teardown', () => browser?.close());
+    row.stage = stage;
+  }
+  return row;
+}
+
+// A staged web release can be served from disk in environments without TCP.
+// Its real UI, dedicated workers, WASM and model bytes all run in Chromium.
+async function routeSite(context, url, directory) {
+  const mime = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
+    '.css': 'text/css', '.json': 'application/json', '.wasm': 'application/wasm', '.webp': 'image/webp' };
+  await context.route('**/*', async route => {
+    const req = new URL(route.request().url());
+    const filename = path.resolve(directory, '.' + decodeURIComponent(req.pathname === '/' ? '/index.html' : req.pathname));
+    if (req.origin !== new URL(url).origin || !filename.startsWith(directory + path.sep)) return route.abort();
+    try { await route.fulfill({ path: filename, contentType: mime[path.extname(filename)] || 'application/octet-stream' }); }
+    catch { await route.abort().catch(() => {}); }
+  });
+}
+
 async function main() {
   const { values } = parseArgs({ options: { web: { type: 'string' }, desktop: { type: 'boolean' },
-    'desktop-pipe': { type: 'boolean' },
+    'desktop-pipe': { type: 'boolean' }, 'web-dir': { type: 'string' },
     limit: { type: 'string' }, docs: { type: 'string' }, 'dry-run': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' } } });
   if (values.help) { console.log(help); return; }
   const limit = values.limit === undefined ? Infinity : Number(values.limit);
   assert.ok(values.limit === undefined || Number.isSafeInteger(limit) && limit > 0, '--limit must be a positive integer');
-  const url = values.web ?? live;
+  assert.ok(!(values.web && values['web-dir']), 'Choose --web or --web-dir');
+  const webDir = values['web-dir'] && path.resolve(values['web-dir']);
+  const url = values.web ?? (webDir ? 'https://pdf-patch.test/' : live);
   assert.ok(['http:', 'https:'].includes(new URL(url).protocol), '--web requires an HTTP(S) URL');
-  const editions = values.desktop || values['desktop-pipe'] ? (values.web ? ['web', 'desktop'] : ['desktop']) : ['web'];
-  const documents = await selectFiles(values.docs, limit);
-  const report = { started: new Date().toISOString(), web: editions.includes('web') ? url : null,
-    editions, documents, plans: {}, results: [] };
-  if (values['desktop-pipe']) report.desktopTransport = 'HTTP handler over stdio';
-  const directory = path.join(root, 'out/live-sweep', report.started.replace(/:/g, '-') + '-' + process.pid);
-  const scratch = path.join(directory, 'working');
-  let browser, context, setupError, failures = 0;
-  if (!values['dry-run']) {
-    await fs.mkdir(scratch, { recursive: true });
-    try {
-      const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
-      browser = await chromium.launch({ headless: true,
-        args: values['desktop-pipe'] ? ['--single-process', '--in-process-gpu', '--disable-gpu'] : [] });
-      context = await browser.newContext({ viewport, locale: 'ko-KR', acceptDownloads: true,
-        recordVideo: { dir: scratch, size: viewport } });
-      context.setDefaultTimeout(stall);
-      report.browser = browser.version();
-    } catch (error) { setupError = reason(error); }
+  const editions = values.desktop || values['desktop-pipe'] ? (values.web || webDir ? ['web', 'desktop'] : ['desktop']) : ['web'];
+  let failures = 0, active, lastProgress = performance.now(), stage = 'setup';
+  let activeDoc, action;
+  const progress = next => { lastProgress = performance.now(); stage = next; };
+  const watchdog = setInterval(() => {
+    if (performance.now() - lastProgress < 200000) return;
+    console.error('Global progress watchdog: hang at', stage, activeDoc, action || '');
+    active?.kill();
+    process.exit(1); // Last completed action is already in the atomic checkpoint.
+  }, 1000);
+  const interrupt = signal => {
+    active?.kill();
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.once('SIGINT', interrupt);
+  process.once('SIGTERM', interrupt);
+  async function run(job, onStage = progress) {
+    active = supervised(new URL(import.meta.url), job, onStage);
+    try { return await active.done; }
+    finally { active = null; }
   }
   try {
+    if (webDir) await fs.access(path.join(webDir, 'index.html'));
+    const documents = await selectFiles(values.docs, limit);
+    const report = { started: new Date().toISOString(), web: editions.includes('web') ? url : null,
+      editions, documents, plans: {}, results: [] };
+    if (values['desktop-pipe']) report.desktopTransport = 'HTTP handler over stdio';
+    const directory = path.join(root, 'out/live-sweep', report.started.replace(/:/g, '-') + '-' + process.pid);
+    const scratch = path.join(directory, 'working');
+    if (!values['dry-run']) {
+      await fs.mkdir(scratch, { recursive: true });
+      if (webDir) report.webDirectory = webDir;
+      await writeReport(directory, report);
+    }
     for (const doc of documents) {
       const src = path.join(root, doc);
       let plan;
-      try { plan = pdfProbe('plan', { src }); }
+      activeDoc = doc;
+      action = '';
+      progress('source planner');
+      try { plan = await run({ op: 'plan', src }); }
       catch (e) {
         plan = { pages: [], actions: ['single', 'long'].map(action => ({
           action, page: 1, route: 'unknown', unavailable: 'source planner: ' + reason(e),
@@ -995,64 +1127,64 @@ async function main() {
             await writeReport(directory, report);
             continue;
           }
+          action = edition + ' ' + target.action;
+          progress('startup');
           const start = performance.now();
-          const dest = path.join(scratch, 'download.pdf');
-          let page, video, server;
-          try {
-            if (setupError) throw Error(setupError);
-            page = await bounded(context.newPage(), stall, 'browser did not open a fresh page');
-            if (edition === 'desktop') server = values['desktop-pipe'] ? await pipeDesktop(page) : await desktopServer();
-            page.on('pageerror', error => { row.pageError = reason(error); });
-            video = page.video();
-            await responsive(page, () => trial(page, server?.url ?? url, src, target, dest, row));
-            row.stage = 'PDF oracle';
-            await bounded(page.close(), stall, 'browser did not close the downloaded page');
-            row.pdf = pdfProbe('verify', { src, dest, target });
-            if (row.pdf.errors.length) throw Error(row.pdf.errors.join('; '));
-            row.status = 'PASS';
-            row.reason = 'Readable replacement, localized pixels, original prefix and one appended revision';
-          } catch (error) {
-            const uneditable = (target.outline && error.reason === 'outlines') ||
-              (target.no_modify && error.reason === 'err.sec_perm_no_modify') ||
-              (target.route === 'encrypted' && ['err.password', 'err.sec_needs_pass'].includes(error.reason));
-            row.status = error instanceof Refusal && uneditable ? 'EXPLAINED' : 'FAIL';
-            row.reason = row.stage + ' — ' + reason(error);
-          } finally {
-            try {
-              if (page && !page.isClosed()) await bounded(page.close(), stall, 'browser page teardown stalled');
-              if (video && row.status === 'FAIL' && failures < 3) {
-                const filename = 'failure-' + (failures + 1) + '.webm';
-                await bounded(video.saveAs(path.join(directory, filename)), stall, 'video save stalled');
-                assert.ok((await fs.stat(path.join(directory, filename))).size, 'empty recording');
-                row.video = filename;
-              }
-              if (video) await bounded(video.delete(), stall, 'video teardown stalled');
-            } catch (error) { row.reason += ' · recording: ' + reason(error); row.status = 'FAIL'; }
-            try { await server?.stop(); }
-            catch (error) { row.reason += ' · teardown: ' + reason(error); row.status = 'FAIL'; }
-            await fs.rm(dest, { force: true });
+          const stageMs = {};
+          let previous = start;
+          function measure(next) {
+            const now = performance.now();
+            stageMs[stage] = (stageMs[stage] || 0) + Math.round(now - previous);
+            previous = now;
+            progress(next);
           }
+          const working = path.join(scratch, 'action-' + (report.results.length+1));
+          try {
+            Object.assign(row, await run({ op: 'action', edition, src, target, directory, scratch: working,
+              videoName: failures < 3 ? 'failure-' + (failures+1) + '.webm' : null,
+              url, webDir, pipe: values['desktop-pipe'] }, measure));
+            if (row.browser) report.browser = row.browser;
+            delete row.browser;
+          } catch (error) {
+            row.stage = stage;
+            row.reason = reason(error);
+          }
+          measure('action checkpoint');
+          row.stageMs = stageMs;
           if (row.status === 'FAIL') failures++;
           row.ms = Math.round(performance.now() - start);
           report.results.push(row);
           await writeReport(directory, report);
+          progress('action checkpoint');
+          await fs.rm(working, { recursive: true, force: true });
           console.log(edition, doc, 'p' + target.page, target.action, row.status);
         }
       }
     }
+    if (!values['dry-run']) {
+      progress('final report');
+      report.finished = new Date().toISOString();
+      await writeReport(directory, report);
+      await fs.rm(scratch, { recursive: true, force: true });
+      console.log(path.join(directory, 'summary.md'));
+      process.exitCode = failures ? 1 : 0;
+    }
   } finally {
-    await context?.close();
-    await browser?.close();
-    if (!values['dry-run']) await fs.rm(scratch, { recursive: true, force: true });
-  }
-  if (!values['dry-run']) {
-    report.finished = new Date().toISOString();
-    await writeReport(directory, report);
-    console.log(path.join(directory, 'summary.md'));
-    process.exitCode = failures ? 1 : 0;
+    clearInterval(watchdog);
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[2] === '--worker' && process.send) {
+  trackChildren();
+  process.once('message', async job => {
+    try {
+      process.send({ stage: job.op === 'plan' ? 'source planner' : 'startup' });
+      const result = job.op === 'plan' ? pdfProbe('plan', { src: job.src }) : await runAction(job);
+      process.send({ result }, () => process.exit(0));
+    } catch (error) { console.error(reason(error)); process.exit(1); }
+  });
+} else if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   await main();
 }

@@ -151,10 +151,10 @@ def test_live_target_discovery_distinguishes_empty_pages_and_single_line(tmp_pat
         pytest.skip("Node.js unavailable")
     blank, header = tmp_path / "blank.pdf", tmp_path / "header.pdf"
     with pdf.open() as doc:
-        for _ in range(3):
+        for _ in range(6):
             doc.new_page(width=240, height=120)
         doc[0].draw_line((20, 80), (190, 80))
-        doc[2].insert_text((20, 50), "Outside sample")
+        doc[5].insert_text((20, 50), "Outside sample")
         doc.save(blank)
         doc[1].insert_text((20, 50), "Document identification")
         doc.save(header)
