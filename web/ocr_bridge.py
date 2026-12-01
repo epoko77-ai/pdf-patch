@@ -30,6 +30,16 @@ class OCRPreempted(BaseException):
     """Raised when background page OCR yields to an interactive worker request."""
 
 
+def _is_background() -> bool:
+    fn = getattr(_js, "ocr_is_background", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def _should_preempt() -> bool:
     fn = getattr(_js, "ocr_should_preempt", None)
     if callable(fn):
@@ -38,6 +48,16 @@ def _should_preempt() -> bool:
         except Exception:  # noqa: BLE001
             return False
     return False
+
+
+async def _yield_turn() -> None:
+    """Yield one macrotask turn so worker onmessage can enqueue interactive requests."""
+    fn = getattr(_js, "yield_worker_turn", None)
+    if callable(fn):
+        try:
+            await fn()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _emit_progress(stage: str, done: int = 0, total: int = 0) -> None:
@@ -219,8 +239,10 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         _CACHE.move_to_end(key)
         return list(_CACHE[key])
 
-    if not region and _should_preempt():
-        raise OCRPreempted("preempted before detection")
+    if not region:
+        await _yield_turn()
+        if _should_preempt():
+            raise OCRPreempted("preempted before detection")
 
     partial = _PARTIAL_CACHE.pop(key, None) if (key is not None and not region) else None
     if partial is not None:
@@ -240,6 +262,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         scale = min(dpi / 72, max_render / max(page.rect.width, page.rect.height, 1))
         if region:
             scale = max(scale, min(dpi / 72, 1.5))
+        if region or not _is_background():
             _emit_progress("detect", 0, 1)
         img, left, top = ocr._page_image(page, scale)
         height, width = img.shape[:2]
@@ -313,19 +336,23 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         if region and not boxes:
             # The user already located the word. Tiny standalone words can miss the
             # detector threshold but still form a valid single-line recognizer input.
-            # Guard against solid dark backgrounds (e.g. black book covers) and localize
-            # to the central ink cluster so unrelated margin ink cannot bloat the box.
+            # Guard against solid dark backgrounds (e.g. black book covers), strip synthetic
+            # white crop padding around toned covers, and localize to the central ink cluster.
             gray = cv2.cvtColor(img[pad:height-pad if pad else height], cv2.COLOR_BGR2GRAY)
-            paper = float(np.percentile(gray, 90)) if gray.size else 0.0
+            ix0, iy0, ix1, iy1 = ocr._strip_white_pad_bounds(gray) if gray.size else (0, 0, 0, 0)
+            interior = gray[iy0:iy1, ix0:ix1] if gray.size else gray
+            paper = float(np.percentile(interior, 90)) if interior.size else 0.0
             if paper >= 110.0:
-                dark = gray < min(210.0, paper - 24.0)
+                dark = interior < min(210.0, paper - 24.0)
                 if float(dark.mean()) < 0.75:
                     bbox = ocr._central_ink_bbox(dark)
                     if bbox is not None:
-                        x0, y0, x1, y1 = bbox
-                        y0, y1 = max(0, y0 + pad), min(height - 1, y1 + pad)
-                        x1 = min(width - 1, x1)
-                        boxes = [np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])]
+                        bx0, by0, bx1, by1 = bbox
+                        ih, iw = interior.shape[:2]
+                        if not ((bx1 - bx0) >= int(0.85 * iw) and (by1 - by0) >= int(0.85 * ih)):
+                            x0, x1 = max(0, bx0 + ix0), min(width - 1, bx1 + ix0)
+                            y0, y1 = max(0, by0 + iy0 + pad), min(height - 1, by1 + iy0 + pad)
+                            boxes = [np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])]
         crops = [_crop(img, q) for q in boxes]
         order = sorted(range(len(boxes)), key=lambda i: crops[i].shape[1] / crops[i].shape[0])
         texts = [("", [], None, 0, 0)] * len(boxes)
@@ -334,18 +361,20 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
     batch_size = 6 if region else 4
     rec_max_w = _REGION_MAX_REC_W if region else 2048
     for start in range(start_at, len(order), batch_size):
-        if not region and _should_preempt():
-            if key is not None:
-                _PARTIAL_CACHE[key] = {
-                    "img": img, "left": left, "top": top, "pad": pad, "scale": scale,
-                    "boxes": boxes, "crops": crops, "order": order, "texts": texts,
-                    "next_start": start,
-                }
-                _PARTIAL_CACHE.move_to_end(key)
-                while len(_PARTIAL_CACHE) > _PARTIAL_MAX:
-                    _PARTIAL_CACHE.popitem(last=False)
-            raise OCRPreempted("preempted during recognition")
-        if region:
+        if not region:
+            await _yield_turn()
+            if _should_preempt():
+                if key is not None:
+                    _PARTIAL_CACHE[key] = {
+                        "img": img, "left": left, "top": top, "pad": pad, "scale": scale,
+                        "boxes": boxes, "crops": crops, "order": order, "texts": texts,
+                        "next_start": start,
+                    }
+                    _PARTIAL_CACHE.move_to_end(key)
+                    while len(_PARTIAL_CACHE) > _PARTIAL_MAX:
+                        _PARTIAL_CACHE.popitem(last=False)
+                raise OCRPreempted("preempted during recognition")
+        if region or not _is_background():
             _emit_progress("recognize", start, len(order))
         indices = order[start:start + batch_size]
         widths = [48 * crops[i].shape[1] / crops[i].shape[0] for i in indices]
@@ -373,7 +402,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
                 texts[i] = (line[0], line[1], None, 0, 0)
             else:
                 texts[i] = (str(line), [], None, 0, 0)
-    if region:
+    if region or not _is_background():
         _emit_progress("ready", len(order), len(order))
     rows = sorted(zip(boxes, texts), key=lambda pair: (
         round((pair[0][:, 1].mean() + top - pad) / max(6, .08 * scale * 72)), pair[0][:, 0].min()))

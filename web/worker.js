@@ -113,18 +113,53 @@ const highQueue = [];
 const lowQueue = [];
 let running = false;
 let activeRequest;
+let activeData = null;
 let activeIsBackground = false;
+let activePrefetchSuperseded = false;
 let docEpoch = 0;
 let editEpoch = 0;
 self.report_pdf_progress = (done, total) => {
   self.postMessage({ id: activeRequest, analysis: { done, total } });
 };
-self.ocr_should_preempt = () => activeIsBackground && highQueue.length > 0;
+self.ocr_is_background = () => activeIsBackground;
+self.ocr_should_preempt = () => activeIsBackground && (highQueue.length > 0 || activePrefetchSuperseded);
+self.yield_worker_turn = () => new Promise(resolve => setTimeout(resolve, 0));
 
 function isWordsPrefetch(data) {
   if (data.op !== 'request' || typeof data.path !== 'string') return false;
   const [route, query = ''] = data.path.split('?');
   return route === '/api/words' && /(?:^|&)prefetch=1(?:&|$)/.test(query);
+}
+
+function isHoverPrefetch(data) {
+  if (!isWordsPrefetch(data)) return false;
+  const query = data.path.split('?')[1] || '';
+  return /(?:^|&)hover=1(?:&|$)/.test(query);
+}
+
+function requestPageNumber(data) {
+  if (!data?.bytes) return null;
+  try {
+    const view = data.bytes instanceof Uint8Array ? data.bytes : new Uint8Array(data.bytes);
+    const parsed = JSON.parse(new TextDecoder().decode(view));
+    return typeof parsed?.page === 'number' ? parsed.page : null;
+  } catch {
+    return null;
+  }
+}
+
+function prioritizeHoverPrefetch(hoverReq) {
+  const hoverPage = requestPageNumber(hoverReq);
+  if (hoverPage === null) return;
+  for (let i = lowQueue.length - 1; i >= 0; i--) {
+    if (isWordsPrefetch(lowQueue[i])) {
+      const [stale] = lowQueue.splice(i, 1);
+      replyStalePrefetch(stale);
+    }
+  }
+  if (activeIsBackground && activeData && isWordsPrefetch(activeData) && requestPageNumber(activeData) !== hoverPage) {
+    activePrefetchSuperseded = true;
+  }
 }
 
 function isBackgroundRequest(data) {
@@ -185,7 +220,9 @@ async function pumpQueue() {
       const startEpoch = docEpoch;
       const startEditEpoch = editEpoch;
       activeRequest = data.id;
+      activeData = data;
       activeIsBackground = !fromHigh;
+      activePrefetchSuperseded = false;
       try {
         const result = await handle(data);
         if (fromHigh && isMutatingRequest(data) && result.status >= 200 && result.status < 300) {
@@ -196,10 +233,10 @@ async function pumpQueue() {
       } catch (e) {
         if (!fromHigh && /OCRPreempted/i.test(String(e?.message ?? e))) {
           // An interactive request arrived during background page OCR: pause this
-          // background job immediately (or drop it if a new document or edit superseded it).
+          // background job immediately (or drop it if a new document, edit, or hover superseded it).
           if (startEpoch !== docEpoch) {
             replyStale(data);
-          } else if (isWordsPrefetch(data) && startEditEpoch !== editEpoch) {
+          } else if (isWordsPrefetch(data) && (startEditEpoch !== editEpoch || activePrefetchSuperseded)) {
             replyStalePrefetch(data);
           } else {
             lowQueue.unshift(data);
@@ -221,11 +258,15 @@ async function pumpQueue() {
           self.postMessage({ id: data.id, error: String(e.message ?? e) });
         }
       } finally {
+        activeData = null;
         activeIsBackground = false;
+        activePrefetchSuperseded = false;
       }
     }
   } finally {
+    activeData = null;
     activeIsBackground = false;
+    activePrefetchSuperseded = false;
     running = false;
   }
 }
@@ -254,7 +295,10 @@ self.onmessage = ({ data }) => {
     editEpoch = 0;
     dropStaleBackground();
   }
-  if (isBackgroundRequest(data)) lowQueue.push(data);
+  if (isHoverPrefetch(data)) {
+    prioritizeHoverPrefetch(data);
+    lowQueue.unshift(data);
+  } else if (isBackgroundRequest(data)) lowQueue.push(data);
   else highQueue.push(data);
   pumpQueue();
 };

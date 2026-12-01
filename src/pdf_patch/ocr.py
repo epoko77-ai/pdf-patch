@@ -596,7 +596,11 @@ def _split_line_words(
                 h_col_has_ink = ink_h.any(axis=0)
                 h_strip_x0 = hx0
 
-    def _horizontal_gap_is_blank(prev_b: tuple[float, float, float, float], cur_b: tuple[float, float, float, float]) -> bool:
+    def _horizontal_gap_is_blank(
+        prev_b: tuple[float, float, float, float],
+        cur_b: tuple[float, float, float, float],
+        min_frac: float = 0.30,
+    ) -> bool:
         if h_col_has_ink is None:
             return True
         c0 = max(0, int(np.floor(0.5 * (prev_b[0] + prev_b[2]))) - h_strip_x0)
@@ -611,7 +615,7 @@ def _split_line_words(
                     best = cur
             else:
                 cur = 0
-        return best >= max(6, int(round(0.30 * h_glyph_h)))
+        return best >= max(5 if min_frac < 0.25 else 6, int(round(min_frac * h_glyph_h)))
 
     ascii_split_at: set[int] = set()
     if horizontal and len(nonspace) >= 2:
@@ -622,6 +626,14 @@ def _split_line_words(
                 and ord(nonspace[k]) < 128
                 and box_gap >= 0.34 * lh
             )
+            is_bullet_sep = (
+                h_col_has_ink is not None
+                and (nonspace[k - 1] in "•·・" or nonspace[k] in "•·・")
+            )
+            bullet_ascii = is_bullet_sep and (
+                (nonspace[k] in "•·・" and ord(nonspace[k - 1]) < 128)
+                or (nonspace[k - 1] in "•·・" and ord(nonspace[k]) < 128)
+            )
             is_punct_gap = (
                 h_col_has_ink is not None
                 and nonspace[k - 1] in ".,;:"
@@ -629,6 +641,10 @@ def _split_line_words(
                 and box_gap >= 0.28 * lh
             )
             if (is_ascii_gap or is_punct_gap) and _horizontal_gap_is_blank(aligned_boxes[k - 1], aligned_boxes[k]):
+                ascii_split_at.add(k)
+            elif is_bullet_sep and _horizontal_gap_is_blank(
+                aligned_boxes[k - 1], aligned_boxes[k], min_frac=0.16 if bullet_ascii else 0.26
+            ):
                 ascii_split_at.add(k)
 
     def flush() -> None:
@@ -850,9 +866,13 @@ def _refine_word_boxes_to_ink(
             edge_gap = max(t0 - a1, a0 - t1, 0.0)
             # Attach close broken edge strokes (e.g. a split trailing letter leg) or a
             # dropped contiguous vertical CJK/Hangul syllable inside the midpoint guard.
+            # On horizontal lines, scale edge reach by actual glyph height (not bloated
+            # detector height) so full neighboring glyphs outside the CTC box never attach.
+            edge_ref = min(thick_ref, b1 - b0) if horizontal else thick_ref
             near_edge = (
-                dist <= 0.25 * thick_ref
-                and alen <= 0.45 * thick_ref
+                edge_gap <= 0.25 * edge_ref
+                and dist <= 0.40 * edge_ref
+                and alen <= 0.45 * edge_ref
                 and (b1 - b0) >= 0.25 * thick_ref
             )
             near_vert_syllable = (
@@ -1353,6 +1373,30 @@ def _central_ink_bbox(ink: np.ndarray) -> tuple[int, int, int, int] | None:
     return max(0, sx0 - 2), max(0, sy0 - 2), min(w, sx1 + 2), min(h, sy1 + 2)
 
 
+def _strip_white_pad_bounds(gray: np.ndarray) -> tuple[int, int, int, int]:
+    """Return interior content bounds `(x0, y0, x1, y1)`, stripping synthetic white padding around toned crops."""
+    h, w = gray.shape[:2]
+    if h < 20 or w < 20:
+        return 0, 0, w, h
+    non_pad = gray < 248
+    ys = np.flatnonzero(non_pad.any(axis=1))
+    xs = np.flatnonzero(non_pad.any(axis=0))
+    if not ys.size or not xs.size:
+        return 0, 0, w, h
+    rx0, ry0, rx1, ry1 = int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1
+    padded_sides = int(rx0 >= 4) + int(w - rx1 >= 4) + int(ry0 >= 4) + int(h - ry1 >= 4)
+    if padded_sides < 2 or (rx1 - rx0) < 16 or (ry1 - ry0) < 16:
+        return 0, 0, w, h
+    sub = gray[ry0:ry1, rx0:rx1]
+    perim = np.concatenate([sub[0, :], sub[-1, :], sub[:, 0], sub[:, -1]])
+    # Only strip when a filled non-white crop border sits inside uniform white padding
+    # (never strip ordinary white paper around isolated dark letters).
+    if float(np.mean(perim < 245)) < 0.60:
+        return 0, 0, w, h
+    inset = 2 if min(rx1 - rx0, ry1 - ry0) >= 24 else 0
+    return rx0 + inset, ry0 + inset, rx1 - inset, ry1 - inset
+
+
 def _single_line_fallback(engine: Any, img_bgr: np.ndarray) -> tuple[list[Any], list[str], list[Any]] | None:
     """Recover an isolated word missed by DBNet in a small crop with clear ink-on-paper contrast."""
     import cv2
@@ -1360,17 +1404,25 @@ def _single_line_fallback(engine: Any, img_bgr: np.ndarray) -> tuple[list[Any], 
     if img_bgr is None or not img_bgr.size:
         return None
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
-    paper = float(np.percentile(gray, 90))
+    ix0, iy0, ix1, iy1 = _strip_white_pad_bounds(gray)
+    interior = gray[iy0:iy1, ix0:ix1]
+    if not interior.size:
+        return None
+    paper = float(np.percentile(interior, 90))
     if paper < 110.0:
         # Solid dark background / cover (e.g. black book binding): never invent text.
         return None
-    ink = gray < min(210.0, paper - 28.0)
+    ink = interior < min(210.0, paper - 28.0)
     if ink.mean() > 0.75:
         return None
     bbox = _central_ink_bbox(ink)
     if bbox is None:
         return None
-    x0, y0, x1, y1 = bbox
+    bx0, by0, bx1, by1 = bbox
+    ih, iw = interior.shape[:2]
+    if (bx1 - bx0) >= int(0.85 * iw) and (by1 - by0) >= int(0.85 * ih):
+        return None
+    x0, y0, x1, y1 = bx0 + ix0, by0 + iy0, bx1 + ix0, by1 + iy0
     sub = img_bgr[y0:y1, x0:x1]
     if sub.shape[0] >= int(1.5 * sub.shape[1]):
         sub_rec = np.ascontiguousarray(np.rot90(sub))
@@ -1415,6 +1467,7 @@ def _recognize_array(
     img: np.ndarray,
     *,
     allow_single_line: bool = False,
+    single_line_only: bool = False,
 ) -> tuple[Any, list[Any] | None, list[str] | None, list[Any] | None]:
     """Run the cached ONNX engine under `_INFERENCE_LOCK` while keeping sessions warm."""
     with _INFERENCE_LOCK:
@@ -1422,6 +1475,11 @@ def _recognize_array(
         if engine is None or not img.size:
             return None, None, None, None
         try:
+            if single_line_only:
+                fb = _single_line_fallback(engine, img)
+                if fb is not None:
+                    return None, fb[0], fb[1], fb[2]
+                return None, None, None, None
             _ensure_det_enabled(engine)
             res = engine(img)
             txts = getattr(res, "txts", None) if res is not None else None
@@ -1523,7 +1581,7 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
     max_side = REGION_MAX_SIDE_PX if is_small_crop else _MAX_RENDER_SIDE
     scale = min(float(dpi) / 72.0, max_side / max_dim_pt)
     img, left, top = _page_image(page, scale)
-    _, boxes, txts, word_results = _recognize_array(img, allow_single_line=is_small_crop)
+    _, boxes, txts, word_results = _recognize_array(img, allow_single_line=False)
     if boxes is None or txts is None:
         words: list[tuple] = []
     else:
@@ -1532,9 +1590,9 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
             scale=scale, offset_x_px=float(left), offset_y_px=float(top),
         )
 
-    # Spaced vertical CJK columns can miss DBNet at high crop zoom (3x) yet detect cleanly at
-    # full-page scale (~1.8x). When a small crop has no word near its center on light paper,
-    # run one fast lower-scale pass and merge any newly detected central words.
+    # Large handwritten covers and spaced vertical CJK columns can miss DBNet at high crop
+    # zoom (3x) yet detect cleanly at lower scale (~1.6x). Try the fast lower-scale DBNet pass
+    # BEFORE falling back to single-line recognition (matching web/ocr_bridge.py).
     if is_small_crop and max_dim_pt >= 60.0 and img.size:
         import cv2
 
@@ -1545,7 +1603,9 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
         )
         if not has_center:
             gray_chk = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-            if float(np.percentile(gray_chk, 90)) >= 110.0:
+            ix0, iy0, ix1, iy1 = _strip_white_pad_bounds(gray_chk)
+            interior_chk = gray_chk[iy0:iy1, ix0:ix1]
+            if interior_chk.size and float(np.percentile(interior_chk, 90)) >= 110.0:
                 low_scale = min(scale * 0.60, 370.0 / max_dim_pt)
                 if low_scale < scale - 0.15 and low_scale >= 1.0:
                     img_lo, left_lo, top_lo = _page_image(page, low_scale)
@@ -1564,6 +1624,14 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
                             words.append((*wl[:5], next_line, 0, 0))
                             existing.append(rl)
                             next_line += 1
+
+    if is_small_crop and not words and img.size:
+        _, fb_boxes, fb_txts, fb_wr = _recognize_array(img, single_line_only=True)
+        if fb_boxes is not None and fb_txts is not None:
+            words = _extract_words_from_detections(
+                page, img, fb_boxes, fb_txts, fb_wr,
+                scale=scale, offset_x_px=float(left), offset_y_px=float(top),
+            )
 
     if key is not None:
         with _LOCK:

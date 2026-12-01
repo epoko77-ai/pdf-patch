@@ -520,12 +520,13 @@ def test_session_stages_masked_mrc_jpx_for_blank_and_printed_edits(tmp_path: Pat
         assert b[0].search_for("Test 42")
 
 
-# ------------------------------------------------------------------ 3. session.py hidden-word alignment + no_room fallback
+# ------------------------------------------------------------------ 3. session.py printed-ink targeting + no_room fallback
 def test_session_aligns_hidden_word_and_falls_back_on_tight_cell(tmp_path: Path):
-    """When `edit_printed` receives a vertically-offset OCR rect for a whole single hidden PDF word,
-    `session.py` aligns to the PDF word box, and if `reflow.edit_scan_document` refuses at 80% scale
-    it falls back cleanly to `clone_edit`'s condense/size chain inside the box (while extreme strings
-    still raise `session.NoRoom`)."""
+    """When `edit_printed` receives an optical ink rect offset from a hidden PDF word box,
+    `session.py` edits at the printed ink rect (keeping the hidden layer in sync via `layer_rect`)
+    so misaligned hidden boxes never spill onto neighboring ink, and if `reflow.edit_scan_document`
+    refuses at 80% scale it falls back cleanly to `clone_edit`'s condense/size chain inside the box
+    (while extreme strings still raise `session.NoRoom`)."""
     src = tmp_path / "tight_scan.pdf"
     canvas = Image.new("RGB", (640, 300), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
@@ -545,11 +546,8 @@ def test_session_aligns_hidden_word_and_falls_back_on_tight_cell(tmp_path: Path)
         pdf_rect = list(w[:4])
         layer_rect = [pdf_rect[0] + 2.0, (pdf_rect[1] + pdf_rect[3]) / 2 - 0.25, pdf_rect[2] - 2.0, (pdf_rect[1] + pdf_rect[3]) / 2 + 0.25]
 
-    # Pass an OCR rect shifted vertically by +2 pt relative to pdf_rect.
+    # Pass an OCR ink rect shifted slightly relative to pdf_rect.
     ocr_rect = [pdf_rect[0] + 0.2, pdf_rect[1] + 2.0, pdf_rect[2] + 0.2, pdf_rect[3] - 1.0]
-    with pymupdf.open(src) as doc:
-        aligned = sess_mod._align_hidden_word_rect(doc[0], ocr_rect, layer_rect)
-        assert [round(x, 2) for x in aligned] == [round(x, 2) for x in pdf_rect]
 
     # 2x longer replacement inside tight table column: reflow refuses at 80%, clone_edit fallback fits cleanly!
     dst = tmp_path / "tight_out.pdf"
@@ -559,10 +557,11 @@ def test_session_aligns_hidden_word_and_falls_back_on_tight_cell(tmp_path: Path)
     assert rep[0].get("size_scale") is not None and rep[0].get("overflow") is False
     with pymupdf.open(src) as a, pymupdf.open(dst) as b:
         assert b[0].search_for("X858908589")
+        assert [w[4] for w in b[0].get_text("words")] == ["X858908589"]
         pa = np.frombuffer(a[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False).samples, np.uint8).reshape(300, 640, 3)
         pb = np.frombuffer(b[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False).samples, np.uint8).reshape(300, 640, 3)
         diff = np.any(pa != pb, axis=2)
-        r2 = (pymupdf.Rect(pdf_rect) * pymupdf.Matrix(2, 2)).irect
+        r2 = (pymupdf.Rect(ocr_rect) * pymupdf.Matrix(2, 2)).irect
         assert diff[r2.y0:r2.y1, r2.x0:r2.x1].any()
         diff[max(0, r2.y0 - 2):r2.y1 + 2, max(0, r2.x0 - 2):r2.x1 + 2] = False
         assert int(diff.sum()) == 0

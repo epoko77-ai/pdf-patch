@@ -288,17 +288,18 @@ export function pickRecognizedWord(found, at, initialRect, { whole = false, end 
   // letter or vertical CJK syllable.
   const iw = initialRect[2] - initialRect[0];
   const ih = initialRect[3] - initialRect[1];
-  if (iw > 0 && ih > 0 && iw <= 150 && ih <= 60) {
+  if (iw > 0 && ih > 0 && iw <= 150 && ih <= 120) {
     const bw = pickedRect[2] - pickedRect[0];
     const bh = pickedRect[3] - pickedRect[1];
     const isVerticalMulti = bh > 1.3 * Math.max(1, bw) && best.text.length >= 2;
-    const crossBlowup = isVerticalMulti
+    const crossBlowup = ih <= 60 && (isVerticalMulti
       ? bw > Math.max(iw * 2.0, iw + 14)
-      : bh > Math.max(ih * 2.0, ih + 14);
+      : bh > Math.max(ih * 2.0, ih + 14));
     const singleCharBlowup = best.text.length <= 1 && (
       bw > Math.max(iw * 2.5, iw + 24) || bh > Math.max(ih * 2.5, ih + 24)
     );
-    if (bw * bh > 3.5 * iw * ih && (crossBlowup || singleCharBlowup)) {
+    const areaBlowup = singleCharBlowup ? (bw * bh > 2.0 * iw * ih) : (bw * bh > 3.5 * iw * ih);
+    if (areaBlowup && (crossBlowup || singleCharBlowup)) {
       const clamped = [
         Math.max(pickedRect[0], initialRect[0] - 1),
         Math.max(pickedRect[1], initialRect[1] - 1),
@@ -812,36 +813,53 @@ export function createScan({
     hover.className = "word-hover";
     hover.hidden = true;
     sheet.append(hover);
-    let key, request, prefetchRequest, wordsLoaded = false, words = [], start, last, dragging = false;
+    let key, request, prefetchRequest, prefetchWasHover = false, wordsLoaded = false, words = [], start, last, dragging = false;
+    let hoverTimer = null, hoverInFlight = false, hoverRegionRect = null, hoverRegionWords = [];
     const enabled = () => state().mode === 1 && !state().info.issued &&
       !document.body.classList.contains("draw-mode") && sheet.isConnected;
     const revision = () => state().info.doc_id + "/" + state().info.version;
 
-    function targets({ prefetch = false } = {}) {
+    function cancelHoverProbe() {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+
+    function targets({ prefetch = false, hover: isHover = false } = {}) {
       if (key !== revision()) {
         key = revision();
         words = [];
         wordsLoaded = false;
         request = null;
         prefetchRequest = null;
+        prefetchWasHover = false;
+        hoverRegionRect = null;
+        hoverRegionWords = [];
+        cancelHoverProbe();
       }
       if (wordsLoaded) return Promise.resolve();
       const expected = key;
       if (prefetch) {
         if (request) return request;
-        if (prefetchRequest) return prefetchRequest;
-        const req = post("words?prefetch=1", { page }).then(r => {
+        if (prefetchRequest && (!isHover || prefetchWasHover)) return prefetchRequest;
+        const route = isHover ? "words?prefetch=1&hover=1" : "words?prefetch=1";
+        prefetchWasHover = !!isHover;
+        const req = post(route, { page }).then(r => {
           if (expected === revision() && !r?.stale && Array.isArray(r?.words)) {
             words = r.words;
             wordsLoaded = true;
+            cancelHoverProbe();
             if (last) highlight(last);
           } else if (expected === key && prefetchRequest === req) {
             prefetchRequest = null;
+            prefetchWasHover = false;
             if (request === req) request = null;
           }
         }).catch(error => {
           if (expected === key) {
-            if (prefetchRequest === req) prefetchRequest = null;
+            if (prefetchRequest === req) {
+              prefetchRequest = null;
+              prefetchWasHover = false;
+            }
             if (request === req) request = null;
           }
           // Background prefetch superseded by a user edit or doc switch is benign.
@@ -856,6 +874,7 @@ export function createScan({
           if (expected === revision()) {
             words = r.words;
             wordsLoaded = true;
+            cancelHoverProbe();
             if (last) highlight(last);
           }
         }).catch(error => {
@@ -1175,29 +1194,80 @@ export function createScan({
       }
     }
 
+    function highlightFromList(list, p) {
+      let best = null;
+      let bestArea = Infinity;
+      let bestDist = Infinity;
+      for (const w of list || []) {
+        if (!w?.rect || w.rect.length !== 4) continue;
+        const [x, y, r, b] = w.rect;
+        if (p[0] < x || p[0] > r || p[1] < y || p[1] > b) continue;
+        const area = Math.max(0, r - x) * Math.max(0, b - y);
+        const dist = Math.hypot((x + r) / 2 - p[0], (y + b) / 2 - p[1]);
+        if (area < bestArea - 1 || (Math.abs(area - bestArea) <= 1 && dist < bestDist)) {
+          best = w;
+          bestArea = area;
+          bestDist = dist;
+        }
+      }
+      hover.hidden = !best || !enabled();
+      if (!hover.hidden) position(hover, best.rect, size);
+    }
+
+    function scheduleRegionalHover(p, rev) {
+      if (!getTransport() || state().info?.allow_ocr === false || wordsLoaded || dragging || !enabled()) return;
+      if (hoverRegionRect && p[0] >= hoverRegionRect[0] + 10 && p[0] <= hoverRegionRect[2] - 10 &&
+          p[1] >= hoverRegionRect[1] + 10 && p[1] <= hoverRegionRect[3] - 10) {
+        highlightFromList(hoverRegionWords, p);
+        return;
+      }
+      cancelHoverProbe();
+      hoverTimer = setTimeout(() => {
+        hoverTimer = null;
+        if (wordsLoaded || hoverInFlight || !last || rev !== revision() || dragging || !enabled()) return;
+        const probeAt = [...last];
+        const crop = clipRect([
+          probeAt[0] - MIN_READ_HALF_W, probeAt[1] - MIN_READ_HALF_H,
+          probeAt[0] + MIN_READ_HALF_W, probeAt[1] + MIN_READ_HALF_H,
+        ], size);
+        hoverInFlight = true;
+        post("read-region", { page, rect: crop }).then(r => {
+          if (rev !== revision() || wordsLoaded) return;
+          hoverRegionRect = crop;
+          hoverRegionWords = Array.isArray(r?.words) ? r.words : [];
+          if (last && enabled() && !dragging) highlightFromList(hoverRegionWords, last);
+        }).catch(() => {}).finally(() => {
+          hoverInFlight = false;
+        });
+      }, 350);
+    }
+
     sheet.addEventListener("pointermove", e => {
-      if (!enabled() || !interactive(e.target)) { hover.hidden = true; return; }
+      if (!enabled() || !interactive(e.target)) { cancelHoverProbe(); hover.hidden = true; return; }
       last = point(e);
       if (start && e.buttons && Math.hypot(last[0] - start[0], last[1] - start[1]) > 2) dragging = true;
       if (key !== revision() || !wordsLoaded) {
         const rev = revision();
-        targets({ prefetch: true })
+        targets({ prefetch: true, hover: true })
           .then(() => { if (last && rev === revision()) highlight(last); })
           .catch(err => {
             if (rev === revision() && err?.code !== "edit_stale") status(err.message, true);
           });
+        scheduleRegionalHover(last, rev);
       } else highlight(last);
     });
-    sheet.addEventListener("pointerleave", () => { last = null; hover.hidden = true; });
+    sheet.addEventListener("pointerleave", () => { cancelHoverProbe(); last = null; hover.hidden = true; });
     sheet.addEventListener("pointerdown", e => {
       if (!enabled() || e.button !== 0 || !interactive(e.target)) return;
+      cancelHoverProbe();
       start = point(e);
       dragging = false;
       targets().catch(() => {});
     });
-    sheet.addEventListener("pointercancel", () => { start = null; dragging = false; });
+    sheet.addEventListener("pointercancel", () => { cancelHoverProbe(); start = null; dragging = false; });
     sheet.addEventListener("click", e => {
       if (!enabled() || !e.detail || !interactive(e.target)) return;
+      cancelHoverProbe();
       const at = start || point(e), end = dragging ? point(e) : null, whole = e.detail >= 2;
       const field = e.target.closest(".field-target");
       start = null;

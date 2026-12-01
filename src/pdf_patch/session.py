@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import groupby
 import math
 from pathlib import Path
 import tempfile
+import threading
 
 import numpy as np
 import pymupdf
@@ -15,6 +17,170 @@ from PIL import Image
 from . import clone_edit, fill, native_edit, overlay, reflow, policy, stamp, verify, pdfsec
 from .fields import Field
 from .geometry import PixelRect, placements
+
+
+def _has_legacy_tz_texttrace_bug() -> bool:
+    """True on MuPDF < 1.28 where get_texttrace() scales vertical char boxes by Tz."""
+    try:
+        parts = tuple(int(p) for p in str(pymupdf.version[1]).split(".")[:2])
+        return len(parts) >= 2 and parts < (1, 28)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return False
+
+
+_MUPDF_LEGACY_TZ_BBOX = _has_legacy_tz_texttrace_bug()
+_TEXTTRACE_LOCK = threading.RLock()
+_TEXTTRACE_TARGETS: dict[tuple[int, int], int] = {}
+_TEXTTRACE_ORIG = None
+
+
+def _fix_tz_texttrace_spans(
+    spans: list[dict],
+    rawdict: dict,
+    derot: pymupdf.Matrix | None = None,
+) -> list[dict]:
+    """Undo MuPDF < 1.28's Tz vertical inflation on hidden (type 3) texttrace spans.
+
+    In MuPDF 1.27, ``get_texttrace()`` sets ``span['size']`` to ``s_y * (Tz / 100)``
+    and scales char height by that value, while ``get_text('rawdict')`` reports
+    ``sqrt(s_x * s_y)``. Therefore ``s_y / s_x = (raw_size / trace_size) ** 2``.
+    Rescaling each char bbox perpendicular to ``dir`` around its exact ``origin``
+    restores MuPDF 1.28's true vertical bounds without modifying stream parsing.
+    """
+    if not spans or not rawdict:
+        return spans
+    mat = derot if derot is not None else pymupdf.Identity
+    by_font_pos: dict[tuple[int, float, float, str], float] = {}
+    by_pos: dict[tuple[int, float, float], float] = {}
+    for block in rawdict.get("blocks", ()):
+        for line in block.get("lines", ()):
+            for sp in line.get("spans", ()):
+                rsize = float(sp.get("size") or 0.0)
+                if rsize <= 0.0:
+                    continue
+                font = str(sp.get("font") or "")
+                for ch in sp.get("chars", ()):
+                    c = ch.get("c")
+                    org = ch.get("origin")
+                    if not c or not org:
+                        continue
+                    pt = pymupdf.Point(org) * mat
+                    u = ord(c[0])
+                    ox, oy = round(pt.x, 1), round(pt.y, 1)
+                    by_font_pos.setdefault((u, ox, oy, font), rsize)
+                    by_pos.setdefault((u, ox, oy), rsize)
+
+    if not by_pos:
+        return spans
+
+    fixed: list[dict] = []
+    for sp in spans:
+        if sp.get("type") != 3 or not sp.get("chars"):
+            fixed.append(sp)
+            continue
+        tsize = float(sp.get("size") or 0.0)
+        if tsize <= 0.0:
+            fixed.append(sp)
+            continue
+        dx, dy = sp.get("dir", (1.0, 0.0))
+        horiz = abs(dx) > 0.99
+        vert = abs(dy) > 0.99
+        if not horiz and not vert:
+            fixed.append(sp)
+            continue
+        font = str(sp.get("font") or "")
+        changed = False
+        new_chars = []
+        ux0 = uy0 = float("inf")
+        ux1 = uy1 = float("-inf")
+        for item in sp["chars"]:
+            u, gid, org, rc = item
+            ox, oy = float(org[0]), float(org[1])
+            x0, y0, x1, y1 = float(rc[0]), float(rc[1]), float(rc[2]), float(rc[3])
+            rsize = by_font_pos.get((u, round(ox, 1), round(oy, 1), font))
+            if rsize is None:
+                rsize = by_pos.get((u, round(ox, 1), round(oy, 1)))
+            if rsize is not None and rsize > 0.0:
+                ratio = (rsize / tsize) ** 2
+                if abs(ratio - 1.0) > 0.05 and 0.02 <= ratio <= 20.0:
+                    if horiz:
+                        ny0 = oy + (y0 - oy) * ratio
+                        ny1 = oy + (y1 - oy) * ratio
+                        y0, y1 = (ny0, ny1) if ny0 <= ny1 else (ny1, ny0)
+                    else:
+                        nx0 = ox + (x0 - ox) * ratio
+                        nx1 = ox + (x1 - ox) * ratio
+                        x0, x1 = (nx0, nx1) if nx0 <= nx1 else (nx1, nx0)
+                    changed = True
+            nrc = (x0, y0, x1, y1)
+            new_chars.append((u, gid, org, nrc))
+            if x0 < ux0:
+                ux0 = x0
+            if y0 < uy0:
+                uy0 = y0
+            if x1 > ux1:
+                ux1 = x1
+            if y1 > uy1:
+                uy1 = y1
+        if changed:
+            nsp = dict(sp)
+            nsp["chars"] = tuple(new_chars)
+            nsp["bbox"] = (ux0, uy0, ux1, uy1)
+            fixed.append(nsp)
+        else:
+            fixed.append(sp)
+    return fixed
+
+
+@contextmanager
+def _normalized_legacy_texttrace(page: pymupdf.Page):
+    """Normalize MuPDF < 1.28 Tz-inflated hidden texttrace boxes for ``page`` only."""
+    if not _MUPDF_LEGACY_TZ_BBOX:
+        yield
+        return
+    global _TEXTTRACE_ORIG
+    key = (id(page.parent), int(page.number))
+    cache: dict[tuple, dict] = {}
+    in_rawdict = False
+
+    def _wrapped(self: pymupdf.Page, *args, **kwargs):
+        nonlocal in_rawdict
+        orig = _TEXTTRACE_ORIG
+        spans = orig(self, *args, **kwargs)
+        if in_rawdict or (id(self.parent), int(self.number)) not in _TEXTTRACE_TARGETS:
+            return spans
+        if not any(s.get("type") == 3 for s in spans):
+            return spans
+        sig = (tuple(self.get_contents()), len(self.read_contents()), int(self.rotation))
+        rawdict = cache.get(sig)
+        if rawdict is None:
+            in_rawdict = True
+            try:
+                flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+                rawdict = self.get_text("rawdict", flags=flags)
+            finally:
+                in_rawdict = False
+            cache.clear()
+            cache[sig] = rawdict
+        return _fix_tz_texttrace_spans(spans, rawdict, self.derotation_matrix)
+
+    with _TEXTTRACE_LOCK:
+        _TEXTTRACE_TARGETS[key] = _TEXTTRACE_TARGETS.get(key, 0) + 1
+        if _TEXTTRACE_ORIG is None:
+            _TEXTTRACE_ORIG = pymupdf.Page.get_texttrace
+            pymupdf.Page.get_texttrace = _wrapped
+    try:
+        yield
+    finally:
+        with _TEXTTRACE_LOCK:
+            rem = _TEXTTRACE_TARGETS.get(key, 1) - 1
+            if rem <= 0:
+                _TEXTTRACE_TARGETS.pop(key, None)
+            else:
+                _TEXTTRACE_TARGETS[key] = rem
+            if not _TEXTTRACE_TARGETS and _TEXTTRACE_ORIG is not None:
+                pymupdf.Page.get_texttrace = _TEXTTRACE_ORIG
+                _TEXTTRACE_ORIG = None
 
 
 @dataclass
@@ -233,40 +399,6 @@ def _record_jpx_write(doc: pymupdf.Document, writes: list[_JpxWrite]) -> None:
             write.mask_regions.update(overlay.changed_region(write.mask_work, doc=doc))
 
 
-def _align_hidden_word_rect(
-    page: pymupdf.Page, rect: list[float], layer_rect: list[float] | None
-) -> list[float]:
-    """Snap a single-word scan selection to its exact matching PDF hidden-layer word box.
-
-    Prevents 1-3 pt vertical discrepancies between full-page OCR boxes and the PDF's own
-    hidden-layer word box from planning a different suffix-shift band on the scan line,
-    while leaving true sub-word optical slices of coarse multi-word PDF lines untouched.
-    """
-    if layer_rect is None:
-        return rect
-    r = pymupdf.Rect(rect)
-    lr = pymupdf.Rect(layer_rect)
-    if r.is_empty or lr.is_empty:
-        return rect
-    center = (lr.tl + lr.br) / 2
-    best: tuple[float, pymupdf.Rect] | None = None
-    for w in page.get_text("words"):
-        wr = pymupdf.Rect(w[:4])
-        if wr.is_empty or not wr.contains(center):
-            continue
-        ov_x = max(0.0, min(r.x1, wr.x1) - max(r.x0, wr.x0))
-        union_x = max(r.x1, wr.x1) - min(r.x0, wr.x0)
-        h_iou = ov_x / max(union_x, 1e-6)
-        if (
-            h_iou >= 0.75
-            and abs(r.y0 - wr.y0) <= max(4.0, 0.5 * wr.height)
-            and abs(r.y1 - wr.y1) <= max(4.0, 0.5 * wr.height)
-        ):
-            if best is None or h_iou > best[0]:
-                best = (h_iou, wr)
-    return list(best[1]) if best is not None else rect
-
-
 def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) -> list[dict]:
     """Replay active operations in paint order and publish one complete revision."""
     src, dst = Path(src), Path(dst)
@@ -326,30 +458,27 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                             reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
                         elif op.kind == "edit_printed":
                             page = doc[op.page-1]
-                            edit_rect = (
-                                _align_hidden_word_rect(page, op.rect, op.layer_rect)
-                                if op.scope == "word" and op.layer_rect is not None
-                                else op.rect
-                            )
+                            edit_rect = op.rect
                             box = pymupdf.Rect(edit_rect) * page.rotation_matrix
-                            if op.scope == "word" and op.layer_rect is not None and box.width >= box.height:
-                                # This selection identifies a substring of an OCR show.
-                                # Preserve its reading order along with the neighbouring ink.
-                                before = page.get_displaylist()
-                                result = reflow.edit_scan_document(doc, op.page, edit_rect, op.value, use_ocr=False,
-                                                                   layer_rect=op.layer_rect, min_scale_x=.8)
-                                if result.get("status") == "no_room":
-                                    # Line shift refused at 80% scale: fit strictly inside edit_rect
-                                    # via clone_edit's extended spacing/condense/size chain.
+                            with _normalized_legacy_texttrace(page):
+                                if op.scope == "word" and op.layer_rect is not None and box.width >= box.height:
+                                    # This selection identifies a substring of an OCR show.
+                                    # Preserve its reading order along with the neighbouring ink.
+                                    before = page.get_displaylist()
+                                    result = reflow.edit_scan_document(doc, op.page, edit_rect, op.value, use_ocr=False,
+                                                                       layer_rect=op.layer_rect, min_scale_x=.8)
+                                    if result.get("status") == "no_room":
+                                        # Line shift refused at 80% scale: fit strictly inside edit_rect
+                                        # via clone_edit's extended spacing/condense/size chain.
+                                        result = clone_edit.edit_printed_document(
+                                            doc, op.page, edit_rect, op.value, ocr=False, layer_rect=op.layer_rect,
+                                            reflow=False, enforce_room=True)
+                                    else:
+                                        reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
+                                else:
                                     result = clone_edit.edit_printed_document(
                                         doc, op.page, edit_rect, op.value, ocr=False, layer_rect=op.layer_rect,
-                                        reflow=False, enforce_room=True)
-                                else:
-                                    reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
-                            else:
-                                result = clone_edit.edit_printed_document(
-                                    doc, op.page, edit_rect, op.value, ocr=False, layer_rect=op.layer_rect,
-                                    reflow=op.scope == "word")
+                                        reflow=op.scope == "word")
                         else:
                             raise ValueError("unknown text edit")
                         if result.get("status") == "no_room":
