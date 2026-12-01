@@ -31,6 +31,7 @@ from pdf_patch.fill import is_scanned
 from pdf_patch.geometry import page_box, placements
 sys.path.insert(0, sys.argv[1])
 from layout_oracle import paragraph_rows
+from fidelity import blank_reference, stationary_hidden_swap
 from pdf_oracle import allowed_box, compare_fidelity, native_glyph_ink, pixels, raster, replacement_in_order
 from sweep_oracle import replacement
 
@@ -185,7 +186,7 @@ def paragraph_space(pg, box, rows):
         region.y1 = min(region.y1, math.ceil(region.y0)+int(occupied[0]))
     return box | (region * pg.rotation_matrix)
 
-def page_plan(pg, words_only=False):
+def page_plan(pg, words_only=False, target_word=None):
     log = pg.get_bboxlog()
     spans = inspector.text_spans(pg, log)
     plc = placements(pg)
@@ -273,6 +274,14 @@ def page_plan(pg, words_only=False):
                                             paragraph_space(pg, box, 1))
                 actions["paragraph"]["source_rows"] = 1
                 break
+    if target_word is not None:
+        valid = [w for w in valid if w[4] == target_word]
+        if not valid and scan and layer:
+            # Tracked lettering may extract as one PDF word per character.
+            # Pick the complete word from the pristine optical/layer geometry.
+            valid = [(*(pdf.Rect(w["rect"])*pg.derotation_matrix), w["text"])
+                     for w in ui._word_targets(pg, True, True) if w["text"] == target_word]
+            source = "source optical word"
     if valid:
         # Prefer an ordinary word over a footer or a single punctuation glyph.
         w = valid[0]
@@ -318,20 +327,26 @@ def page_plan(pg, words_only=False):
                          and all(op in ("fill-path", "stroke-path") for op, _ in log)))
                         and not list(pg.annots() or ()) and not list(pg.widgets() or ()))
 
-def plan(src):
+def plan(src, target_word=None, page=None):
     with pdf.open(src) as doc:
         pages = []
         no_modify = (not doc.needs_pass and doc.xref_get_key(-1, "Encrypt")[0] != "null"
                      and not (doc.permissions & pdf.PDF_PERM_MODIFY))
-        for i in range(min(5, len(doc))):
-            if i >= 2 and sum("single" in p["actions"] and not p["actions"]["single"].get("outline")
+        if page is not None and not 1 <= page <= len(doc):
+            raise ValueError(f"Requested page {page} outside 1–{len(doc)}")
+        indices = [page-1] if page is not None else range(len(doc) if target_word else min(5, len(doc)))
+        for i in indices:
+            if not target_word and page is None and i >= 2 and sum("single" in p["actions"] and not p["actions"]["single"].get("outline")
                               for p in pages) >= 2:
                 break
             if doc.needs_pass:
                 pages.append(dict(page=i+1, route="encrypted", scan=False, actions={}, notes=["password required"]))
                 break
             try:
-                pages.append(page_plan(doc[i], words_only=i >= 2))
+                pages.append(page_plan(doc[i], words_only=target_word is not None or page is None and i >= 2,
+                                       target_word=target_word))
+                if target_word and pages[-1]["actions"].get("single", {}).get("old") == target_word:
+                    break
             except Exception as exc:
                 pages.append(dict(page=i+1, route="unknown", scan=False, actions={}, notes=[str(exc)]))
     if not pages:
@@ -341,11 +356,15 @@ def plan(src):
         variants.append("paragraph")
     if any(p["scan"] or p.get("backdrop") for p in pages[:2]):
         variants.append("blank")
+    if target_word is not None:
+        variants = ["single"]
     actions = []
     for variant in variants:
         searched = pages if variant in ("single", "long") else pages[:2]
         order = searched[::-1] if variant == "long" else searched
         candidates = [p["actions"][variant] for p in order if variant in p["actions"]]
+        if target_word is not None:
+            candidates = [c for c in candidates if c["old"] == target_word]
         if candidates:
             if variant == "paragraph":
                 candidates.sort(key=lambda target: target["source_rows"] == 1)
@@ -355,12 +374,18 @@ def plan(src):
                 shades = ["blank paper", "toned blank paper", "dark blank paper"]
                 candidates.sort(key=lambda target: shades.index(target["source"]))
             target = candidates[0]
-            value = None if target["source"] == "regional OCR in UI" else replacement(target["old"], variant)
+            value = None if target["source"] == "regional OCR in UI" and not target_word else replacement(target["old"], variant)
+            if target_word:
+                target["forced_word"] = True
             actions.append(dict(action=variant, value=value, **target))
         else:
             applicable = next((p for p in searched if variant == "blank" and p["scan"] or
                                variant == "paragraph" and p["route"] == inspector.NATIVE_TEXT), searched[0])
-            scope = f"source pages 1–{searched[-1]['page']}"
+            scope = f"source pages {searched[0]['page']}–{searched[-1]['page']}"
+            if target_word is not None:
+                actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
+                                    unavailable=f"Word {target_word!r} not found on {scope}"))
+                continue
             if all(p.get("no_text") and (variant != "blank" or not p["scan"] or p["no_blank"]) for p in searched):
                 actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
                                     notApplicable=("No blank writing site on the textless source pages" if variant == "blank"
@@ -406,7 +431,7 @@ def exterior_text(pg, allowed=None):
                   for ch, _, (x, y), rect in span["chars"] if not (0 <= ch <= 0x10ffff and chr(ch).isspace())
                   and (allowed is None or center(pdf.Rect(rect)) not in allowed))
 
-def verify(src, dest, target):
+def verify(src, dest, target, crops=None):
     errors = []
     with pdf.open(src) as a, pdf.open(dest) as b:
         prefix = Path(dest).read_bytes().startswith(Path(src).read_bytes())
@@ -419,11 +444,6 @@ def verify(src, dest, target):
         for i in range(min(len(a), len(b))):
             old, new = a[i], b[i]
             stats["pages_checked"] += 1
-            if old.rect != new.rect or old.rotation != new.rotation or old.cropbox != new.cropbox:
-                errors.append(f"page {i+1} geometry changed")
-                continue
-            before, after = raster(old), raster(new)
-            changed = np.any(before != after, axis=2)
             allowed = None
             if i+1 == target["page"]:
                 box, outer = pdf.Rect(target["rect"]), pdf.Rect(target["allowed"])
@@ -454,6 +474,15 @@ def verify(src, dest, target):
                         stats["scan_plan_note"] = str(exc)
                 allowed = allowed_box(old, unrot, placements(old) if scan else [])
                 stats["allowed_display_pt"] = list(allowed * old.rotation_matrix)
+                if crops:
+                    for pg, filename in zip((old, new), crops, strict=True):
+                        pg.get_pixmap(dpi=200, clip=pdf.Rect(stats["allowed_display_pt"])).save(filename)
+            if old.rect != new.rect or old.rotation != new.rotation or old.cropbox != new.cropbox:
+                errors.append(f"page {i+1} geometry changed")
+                continue
+            before, after = raster(old), raster(new)
+            changed = np.any(before != after, axis=2)
+            if allowed is not None:
                 roi = pixels(box, changed.shape)
                 # A perceptible change in the selected area, plus bit-exact exterior.
                 contrast = np.abs(before[roi].astype(np.int16) - after[roi])
@@ -510,13 +539,10 @@ def verify(src, dest, target):
                             optical = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
                                        for w in ui._word_targets(old, True, True) if w["text"]]
                         candidates = optical or old.get_text("words") or (ocr.page_words(old) if scan else [])
-                        if candidates:
-                            point = pdf.Point(blank_at) * old.derotation_matrix
-                            def distance(word):
-                                r = pdf.Rect(word[:4])
-                                return 4*(point.y-center(r).y)**2 + max(0, r.x0-point.x, point.x-r.x1)**2
-                            closest = min(candidates, key=distance)
+                        closest = blank_reference(candidates, blank_at, old.rotation_matrix)
+                        if closest:
                             reference, source_label = pdf.Rect(closest[:4]), closest[4]
+                            stats["blank_reference"] = dict(text=source_label, rect=list(reference * old.rotation_matrix))
                         else:
                             errors.append("no source type reference for blank insertion")
                     if not found or matches(old, source_words):
@@ -541,7 +567,14 @@ def verify(src, dest, target):
             if count:
                 errors.append(f"page {i+1}: {count} changed pixels outside permitted area")
             if exterior_text(old, allowed) != exterior_text(new, allowed):
-                errors.append(f"page {i+1}: text changed outside permitted area")
+                # A displaced OCR glyph can sit outside its printed pixels.
+                # Account for its exact identity at the old location, without
+                # enlarging the pixel mask or exempting neighbouring glyphs.
+                if (allowed is not None and scan and target["action"] == "single" and len(fidelity_words) == 1
+                        and stationary_hidden_swap(old, new, reference, source_label, fidelity_words[0])):
+                    stats["hidden_text_check"] = "exact word swap with every other glyph stationary"
+                else:
+                    errors.append(f"page {i+1}: text changed outside permitted area")
             stats["outside_px"] += count
             if target.get("owner_poster"):
                 images = old.get_images(full=True)
@@ -907,7 +940,9 @@ async function trial(page, url, src, target, dest, row) {
   const normalize = s => s.replace(/\s+/gu, ' ').trim();
   // Regional and full-page OCR can disagree. When the source OCR recognized
   // the word, type its planned correction even if the UI requests manual input.
-  if (target.source === 'regional OCR in UI') {
+  if (target.forced_word) {
+    assert.equal(seen.value, target.old, 'prefill differs from requested word');
+  } else if (target.source === 'regional OCR in UI') {
     assert.ok(seen.value.trim() && !/\s/u.test(seen.value), 'regional OCR did not read a word');
     const chars = Array.from(seen.value);
     const korean = /[가-힣]/u.test(seen.value);
@@ -928,7 +963,7 @@ async function trial(page, url, src, target, dest, row) {
   await page.keyboard.press(target.action === 'paragraph' ? 'Meta+Enter' : 'Enter');
   await waitUI(page, 'apply', target, filename, null, previous.message);
   if (scanWord) {
-    target.scan_edit = await observedEdit();
+    row.scanEdit = target.scan_edit = await observedEdit();
     assert.equal(target.scan_edit.value, target.value);
   }
   setStage(row, 'download');
@@ -986,10 +1021,18 @@ async function writeReport(directory, report) {
     for (const [route, n] of Object.entries(routes))
       lines.push('| ' + [ed, route, n.PASS, n.EXPLAINED, n.FAIL, n['N/A']].join(' | ') + ' |');
   }
-  lines.push('', '| Edition | Document | Page | Route | Action | Outcome | Reason |', '|---|---|---:|---|---|---|---|');
+  const artifacts = report.keepPdfs ? ' Evidence |' : '';
+  lines.push('', '| Edition | Document | Page | Route | Action | Outcome | Reason |' + artifacts,
+    '|---|---|---:|---|---|---|---|' + (report.keepPdfs ? '---|' : ''));
   for (const r of report.results) {
     const status = r.video ? '[' + r.status + '](' + r.video + ')' : r.status;
-    lines.push('| ' + [r.edition, r.document, r.page, r.route, r.action, status, r.reason].map(escape).join(' | ') + ' |');
+    const cells = [r.edition, r.document, r.page, r.route, r.action, status, r.reason];
+    if (report.keepPdfs) {
+      const links = r.download ? ['[PDF](' + r.download + ')'] : [];
+      r.crops?.forEach((file, i) => links.push('[' + ['before', 'after'][i] + '](' + file + ')'));
+      cells.push(links.join(' · '));
+    }
+    lines.push('| ' + cells.map(escape).join(' | ') + ' |');
   }
   for (const [file, contents] of [['report.json', JSON.stringify(report, null, 2)], ['summary.md', lines.join('\n')]]) {
     const dest = path.join(directory, file);
@@ -1005,6 +1048,8 @@ Default: Chromium headless at ${live}
 --desktop-pipe runs the desktop HTTP handler over a local pipe with single-process Chromium.
 --docs matches a filename in the default corpus or a path glob relative to the checkout.
 --limit caps the sorted document list. --dry-run prints target plans without starting Chromium.
+--target WORD runs just the single-word correction on an exact source word. --page N selects a 1-based page.
+--keep-pdfs retains each download and 200-dpi before/after PNGs of its permitted area in the run directory.
 Results: out/live-sweep/<timestamp>/{report.json,summary.md} and up to three failure WebMs.`;
 
 async function selectFiles(pattern, limit) {
@@ -1025,10 +1070,14 @@ async function selectFiles(pattern, limit) {
 async function runAction(job) {
   const { edition, src, target, directory, scratch, videoName, pipe, url, webDir } = job;
   const row = { stage: 'startup', status: 'FAIL', reason: '', video: null };
-  const dest = path.join(scratch, 'download.pdf');
+  const dest = job.artifact ? path.join(directory, job.artifact + '.pdf') : path.join(scratch, 'download.pdf');
   let browser, context, page, video, server;
   try {
     await fs.mkdir(scratch, { recursive: true });
+    if (target.unavailable && !target.no_modify && target.route !== 'encrypted') {
+      setStage(row, 'target selection');
+      throw Error(target.unavailable);
+    }
     // This is an isolated action process. Its parent can remove profiles and
     // desktop upload copies here even when a crashed child cannot clean up.
     Object.assign(process.env, { TMPDIR: scratch, TMP: scratch, TEMP: scratch });
@@ -1051,10 +1100,11 @@ async function runAction(job) {
       server?.exited.then(([code, signal]) => reject(Error('desktop server exited (' + (signal ?? code) + ')')), reject);
     });
     await Promise.race([closed, responsive(page, () => trial(page, server?.url ?? url, src, target, dest, row))]);
-    setStage(row, 'page close');
-    await page.close();
     setStage(row, 'PDF oracle');
-    row.pdf = pdfProbe('verify', { src, dest, target }, edition);
+    const crops = job.artifact && ['before', 'after'].map(side => job.artifact + '-' + side + '.png');
+    if (job.artifact) row.download = path.basename(dest);
+    row.pdf = pdfProbe('verify', { src, dest, target, crops: crops?.map(name => path.join(directory, name)) }, edition);
+    if (crops) row.crops = crops;
     if (row.pdf.errors.length) throw Error(row.pdf.errors.join('; '));
     row.status = 'PASS';
     row.reason = 'Readable replacement, measured ink fidelity, localized pixels and one appended revision';
@@ -1108,10 +1158,14 @@ export async function routeSite(context, url, directory) {
 async function main() {
   const { values } = parseArgs({ options: { web: { type: 'string' }, desktop: { type: 'boolean' },
     'desktop-pipe': { type: 'boolean' }, 'web-dir': { type: 'string' },
+    target: { type: 'string' }, page: { type: 'string' }, 'keep-pdfs': { type: 'boolean' },
     limit: { type: 'string' }, docs: { type: 'string' }, 'dry-run': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' } } });
   if (values.help) { console.log(help); return; }
   const limit = values.limit === undefined ? Infinity : Number(values.limit);
+  const page = values.page === undefined ? undefined : Number(values.page);
+  assert.ok(page === undefined || Number.isSafeInteger(page) && page > 0, '--page must be a positive integer');
+  assert.ok(values.target === undefined || /^\S+$/u.test(values.target), '--target requires one word');
   assert.ok(values.limit === undefined || Number.isSafeInteger(limit) && limit > 0, '--limit must be a positive integer');
   assert.ok(!(values.web && values['web-dir']), 'Choose --web or --web-dir');
   const webDir = values['web-dir'] && path.resolve(values['web-dir']);
@@ -1143,6 +1197,7 @@ async function main() {
     const documents = await selectFiles(values.docs, limit);
     const report = { started: new Date().toISOString(), web: editions.includes('web') ? url : null,
       editions, documents, plans: {}, results: [] };
+    if (values['keep-pdfs']) report.keepPdfs = true;
     if (values['desktop-pipe']) report.desktopTransport = 'HTTP handler over stdio';
     const directory = path.join(root, 'out/live-sweep', report.started.replace(/:/g, '-') + '-' + process.pid);
     const scratch = path.join(directory, 'working');
@@ -1157,13 +1212,17 @@ async function main() {
       activeDoc = doc;
       action = '';
       progress('source planner');
-      try { plan = await run({ op: 'plan', src }); }
+      try { plan = await run({ op: 'plan', src, target_word: values.target, page }); }
       catch (e) {
-        plan = { pages: [], actions: ['single', 'long'].map(action => ({
-          action, page: 1, route: 'unknown', unavailable: 'source planner: ' + reason(e),
+        plan = { pages: [], actions: (values.target ? ['single'] : ['single', 'long']).map(action => ({
+          action, page: page ?? 1, route: 'unknown', unavailable: 'source planner: ' + reason(e),
         })) };
       }
-      if (values['dry-run']) { console.log(JSON.stringify({ document: doc, ...plan })); continue; }
+      if (values['dry-run']) {
+        console.log(JSON.stringify({ document: doc, ...plan }));
+        if ((values.target || page) && plan.actions.some(a => a.unavailable)) process.exitCode = 1;
+        continue;
+      }
       report.plans[doc] = plan;
       for (const edition of editions) {
         for (const planned of plan.actions) {
@@ -1189,6 +1248,7 @@ async function main() {
           const working = path.join(scratch, 'action-' + (report.results.length+1));
           try {
             Object.assign(row, await run({ op: 'action', edition, src, target, directory, scratch: working,
+              artifact: values['keep-pdfs'] ? (report.results.length+1) + '-' + edition + '-' + target.action : undefined,
               videoName: failures < 3 ? 'failure-' + (failures+1) + '.webm' : null,
               url, webDir, pipe: values['desktop-pipe'] }, measure));
             if (row.browser) report.browser = row.browser;
@@ -1229,7 +1289,7 @@ if (process.argv[2] === '--worker' && process.send) {
   process.once('message', async job => {
     try {
       process.send({ stage: job.op === 'plan' ? 'source planner' : 'startup' });
-      const result = job.op === 'plan' ? pdfProbe('plan', { src: job.src }) : await runAction(job);
+      const result = job.op === 'plan' ? pdfProbe('plan', { src: job.src, target_word: job.target_word, page: job.page }) : await runAction(job);
       process.send({ result }, () => process.exit(0));
     } catch (error) { console.error(reason(error)); process.exit(1); }
   });

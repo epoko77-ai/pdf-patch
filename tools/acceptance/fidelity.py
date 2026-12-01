@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 import pymupdf as pdf
 from PIL import Image, ImageDraw, ImageFont
-from pdf_patch import fields, fonts
+from pdf_patch import fields, fonts, inspector, ui
 
 if __package__:
     from .native_stencil import residual_pixels
@@ -53,6 +53,67 @@ def delta_e2000(rgb1, rgb2) -> float:
 
 def _words(page, box):
     return [w for w in page.get_text("words") if (pdf.Point(w[:2])+pdf.Point(w[2:4]))/2 in box]
+
+
+def blank_reference(words, at, rotation=pdf.Identity):
+    """Find a body-sized printed line in the click's column, in displayed space."""
+    candidates = [(pdf.Rect(w[:4]) * rotation, w) for w in words if w[4].strip()]
+    # The blank writer samples horizontal body print in this height range.
+    # A display title spanning several columns is not a body-line exemplar.
+    candidates = [(r, w) for r, w in candidates if 4 <= r.height <= 36 and r.width >= .25*r.height]
+    lines = []
+    for box, word in sorted(candidates, key=lambda pair: pair[0].x0):
+        cy = (box.y0+box.y1)/2
+        for extent, members in lines:
+            h = min(extent.height, box.height)
+            if abs((extent.y0+extent.y1)/2-cy) <= .4*h and box.x0-extent.x1 <= 2*h:
+                extent.include_rect(box)
+                members.append((box, word))
+                break
+        else:
+            lines.append((pdf.Rect(box), [(box, word)]))
+    if not lines:
+        return None
+    def dx(r):
+        return max(r.x0-at[0], at[0]-r.x1, 0.)
+    def distance(r):
+        return dx(r)**2 + 4*((r.y0+r.y1)/2-at[1])**2
+    def same_column(r):
+        # Blank space immediately following a line is a continuation of
+        # that line, including when the paragraph below extends farther right.
+        return dx(r) <= r.height or (dx(r) <= 3*r.height and abs((r.y0+r.y1)/2-at[1]) <= r.height)
+    column = [line for line in lines if same_column(line[0])]
+    _, members = min(column or lines, key=lambda line: distance(line[0]))
+    return min(members, key=lambda pair: distance(pair[0]))[1]
+
+
+def stationary_hidden_swap(before, after, source, original, output):
+    """Prove that *only* the named hidden glyphs changed on the entire page."""
+    def remaining(page, spans, box, token):
+        selected = set()
+        text = []
+        for span in spans:
+            if span.visibility == "visible":
+                continue
+            for ch, origin, bounds in span.chars:
+                r = pdf.Rect(bounds)
+                if not ch.isspace() and (r.tl+r.br)/2 in box:
+                    selected.add((span.seqno, ord(ch), origin, bounds))
+                    text.append(ch)
+        if "".join(text) != token:
+            return None
+        # Use the raw trace for the comparison. An unmapped adjacent glyph
+        # still has an identity and a position even if extraction omits it.
+        return [(span["font"], span["type"], glyph) for span in page.get_texttrace() for glyph in span["chars"]
+                if not (0 <= glyph[0] <= 0x10ffff and chr(glyph[0]).isspace())
+                and (span["seqno"], glyph[0], glyph[2], glyph[3]) not in selected]
+
+    spans = inspector.text_spans(before)
+    run = ui._hidden_run([s for s in spans if s.visibility != "visible"], source, original, before.rotation_matrix)
+    if not run:
+        return False
+    old = remaining(before, spans, pdf.Rect(run[1]), original)
+    return old is not None and old == remaining(after, inspector.text_spans(after), pdf.Rect(output[:4]), output[4])
 
 
 def _knockout(page, stack):

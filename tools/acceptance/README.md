@@ -50,7 +50,14 @@ Items 16 and 17 read the coordinator's two original PDFs from `--real-fixtures D
 
 ### Rendered ink fidelity
 
-The checklist and live sweep measure each replacement word against the selected source print and nearby words on the same line. Paragraph and page edits also retain their independent checks for extraction order, visible glyphs, layout and exterior pixels. Blank insertions use the nearest printed exemplar. A completely blank field page has no source typography to compare.
+To repeat a single correction on a known word, pass its exact spelling and 1-based page to the live sweep. The run fails if the word is missing or the click prefills a different word. With `--keep-pdfs`, each completed download has links in the summary to the PDF and two 200-dpi PNGs showing the permitted edit area before and after. These files are retained for failed PDF checks as well.
+
+```sh
+PW_CHANNEL=chrome PW_NO_VIDEO=1 node tools/acceptance/live_sweep.mjs --desktop-pipe \
+  --docs 'out/design-corpus/ppt/breach-image-ocr*.pdf' --target ROUND --page 1 --keep-pdfs
+```
+
+The checklist and live sweep measure each replacement word against the selected source print and nearby words on the same line. Paragraph and page edits also retain their independent checks for extraction order, visible glyphs, layout and exterior pixels. The live sweep records the body-text exemplar selected in the blank click's column, including its text and displayed rectangle. A completely blank field page has no source typography to compare.
 
 | Measurement | Native text | Scans |
 | --- | ---: | ---: |

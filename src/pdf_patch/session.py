@@ -230,11 +230,52 @@ def slanted_hidden_words(spans: list[inspector.Span], rotation: pymupdf.Matrix) 
                 yield _SlantedWord("".join(c[0] for c in chars), centers, layer, boxes[0])
 
 
+def _hidden_strip_chars(page: pymupdf.Page, band: pymupdf.Rect) -> list[str]:
+    """Read the same glyph centres as the hidden-layer writer."""
+    chars = []
+    middle = (band.y0+band.y1)/2
+    for span in inspector.text_spans(page):
+        if span.visibility == "visible" or not band.intersects(span.bbox):
+            continue
+        for ch, _, bounds in span.chars:
+            r = pymupdf.Rect(bounds)
+            center = (r.tl+r.br)/2
+            crosses = band.height <= 1 and band.x0 <= center.x <= band.x1 and r.y0 <= middle <= r.y1
+            if not ch.isspace() and (center in band or crosses):
+                chars.append(ch)
+    return chars
+
+
+def _aligned_strip(page: pymupdf.Page, rect: pymupdf.Rect, token: str) -> list[float]:
+    """Return the reinserted word's traced centres in this renderer."""
+    for span in inspector.text_spans(page):
+        if span.visibility != "visible" and span.text == token:
+            boxes = [pymupdf.Rect(c[2]) for c in span.chars]
+            local = _centers_box(tuple((b.tl+b.br)/2 for b in boxes))
+            if rect.contains(local):
+                return list(local)
+    raise ValueError("realigned hidden word does not fit the printed selection")
+
+
 def _align_hidden_word(page: pymupdf.Page, rect: pymupdf.Rect, layer_rect):
     """Put a displaced source word on its printed baseline before raster editing."""
     if layer_rect is None:
         return None
     band = pymupdf.Rect(layer_rect)
+    display = rect * page.rotation_matrix
+    strip = band * page.rotation_matrix
+    if strip.height <= 1 and strip.width > 1 and not display.contains(strip):
+        # A horizontal OCR line can be a character out of register. In that
+        # case the clone lookup would take the preceding letter's bitmap for
+        # each successive letter. Re-anchor only the selected hidden run.
+        pad = min(12., display.height * .55)
+        if not (display + (-pad, -pad, pad, pad)).contains(strip):
+            return layer_rect
+        chars = _hidden_strip_chars(page, band)
+        if len(chars) >= 2:
+            token = "".join(chars)
+            reflow._replace_hidden_run(page, [band], [(token, rect)])
+            return _aligned_strip(page, rect, token)
     if band.height <= 1 or band.width <= 1:
         return layer_rect
     for word in slanted_hidden_words(inspector.text_spans(page), page.rotation_matrix):
@@ -271,14 +312,7 @@ def _align_hidden_word(page: pymupdf.Page, rect: pymupdf.Rect, layer_rect):
             # Set defaults inside the slot's q/Q, leaving subsequent shows intact.
             content = slot.splice(data, edits, b"BT 0 Tc 0 Tw 100 Tz 0 Ts ET\n" + added)
             page.set_contents(overlay.new_stream_object(doc, "<<>>", content, compress=True))
-        # Use actual traced centres with either engine's font metrics.
-        for span in inspector.text_spans(page):
-            if span.visibility != "visible" and span.text == word.text:
-                boxes = [pymupdf.Rect(c[2]) for c in span.chars]
-                local = _centers_box(tuple((b.tl + b.br) / 2 for b in boxes))
-                if rect.contains(local):
-                    return list(local)
-        raise ValueError("realigned hidden word does not fit the printed selection")
+        return _aligned_strip(page, rect, word.text)
     return layer_rect
 
 
@@ -526,6 +560,12 @@ def _calibrated_scan_word(page: pymupdf.Page, op: TextEdit, layer_rect) -> dict 
     local = clone_edit.needs_local_scan_edit(page, op.rect)
     if not local and images[0][8] != "DCTDecode":
         return None
+    if local and layer_rect is not None:
+        original = _hidden_strip_chars(page, pymupdf.Rect(layer_rect))
+        if len(original) == len(op.value) and any(a == b for a, b in zip(original, op.value)):
+            # For an in-word correction clone the surviving glyphs. A full
+            # line repaint loses their stroke weight and letter spacing.
+            return None
     try:
         plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False, layer_rect=layer_rect)
     except (ValueError, RuntimeError, NotImplementedError):

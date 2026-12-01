@@ -3594,6 +3594,14 @@ def _detect_directional_ray(
     valid = [s for s in strips if s.shape[0] >= 4 and s.shape[1] >= 12]
     if not valid:
         return None
+    # A genuine striped background varies broadly across the gutter; a flat panel with a
+    # localized tall glyph intruding into one edge has p90 - p10 near zero.
+    if max(
+        float(np.max(np.percentile(s.reshape(-1, s.shape[2]), 90, axis=0)
+                     - np.percentile(s.reshape(-1, s.shape[2]), 10, axis=0)))
+        for s in valid
+    ) < 6.0:
+        return None
 
     def _shift_err(dx: int, dy: int) -> float | None:
         num = 0.0
@@ -3630,6 +3638,109 @@ def _detect_directional_ray(
     return (best[1], best[2]) if best is not None else None
 
 
+def _sanitize_gutter_rows(
+    top_row: np.ndarray | None,
+    bot_row: np.ndarray | None,
+    *,
+    anchor_bg: np.ndarray | None,
+    has_v_stripes: bool,
+    has_diag_ray: bool,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Remove localized tall-element intrusion (e.g. an oversized page number extending
+    above ``band_y0`` or below ``band_y1``) from gutter background profiles while keeping
+    flat panels, smooth gradients, and periodic stripes intact.
+    """
+    t_out = top_row.copy() if top_row is not None else None
+    b_out = bot_row.copy() if bot_row is not None else None
+    if t_out is None and b_out is None:
+        return t_out, b_out
+    sw = t_out.shape[0] if t_out is not None else b_out.shape[0]
+    if sw < 4:
+        return t_out, b_out
+
+    # 1. Cross-gutter disagreement repair (works for flat, H/V/diag gradients, and vertical stripes):
+    #    a tall element on the same baseline sticks into top_row (or bot_row) while the opposite
+    #    gutter stays clean background.
+    if t_out is not None and b_out is not None and not has_diag_ray:
+        diff_tb = t_out - b_out
+        exp_diff = np.median(diff_tb, axis=0)
+        disagree = np.max(np.abs(diff_tb - exp_diff[None, :]), axis=1) > 24.0
+        if disagree.any() and (~disagree).sum() >= max(4, sw // 10):
+            t_clean = t_out[~disagree]
+            b_clean = b_out[~disagree]
+            if has_v_stripes:
+                t_lo, t_hi = np.percentile(t_clean, 5, axis=0), np.percentile(t_clean, 95, axis=0)
+                b_lo, b_hi = np.percentile(b_clean, 5, axis=0), np.percentile(b_clean, 95, axis=0)
+                t_err = np.max(np.maximum(0.0, np.maximum(t_lo[None, :] - t_out, t_out - t_hi[None, :])), axis=1)
+                b_err = np.max(np.maximum(0.0, np.maximum(b_lo[None, :] - b_out, b_out - b_hi[None, :])), axis=1)
+            else:
+                t_med = np.median(t_clean, axis=0)
+                b_med = np.median(b_clean, axis=0)
+                t_err = np.max(np.abs(t_out - t_med[None, :]), axis=1)
+                b_err = np.max(np.abs(b_out - b_med[None, :]), axis=1)
+            fix_t = disagree & (t_err > b_err)
+            fix_b = disagree & (b_err >= t_err)
+            if fix_t.any():
+                t_out[fix_t] = np.clip(b_out[fix_t] + exp_diff[None, :], 0.0, 255.0)
+            if fix_b.any():
+                b_out[fix_b] = np.clip(t_out[fix_b] - exp_diff[None, :], 0.0, 255.0)
+
+    # 2. Single-row / both-row outlier repair for flat panels and smooth gradients (handles
+    #    vertically centered tall elements or footers near the bottom edge with only top_row).
+    if not has_v_stripes and not has_diag_ray:
+        def _clean_1d(row: np.ndarray) -> np.ndarray:
+            n_col = row.shape[0]
+            head_med = np.median(row[:min(12, n_col)], axis=0)
+            if anchor_bg is not None and float(np.max(np.abs(head_med - anchor_bg))) <= 24.0:
+                cur = head_med.astype(np.float32).copy()
+            elif anchor_bg is not None:
+                cur = anchor_bg.astype(np.float32).copy()
+            else:
+                cur = head_med.astype(np.float32).copy()
+            clean = np.zeros(n_col, dtype=bool)
+            for ci in range(n_col):
+                if float(np.max(np.abs(row[ci] - cur))) <= 20.0:
+                    clean[ci] = True
+                    cur = 0.85 * cur + 0.15 * row[ci]
+            n_clean = int(clean.sum())
+            if n_clean == n_col or n_clean < max(6, int(0.18 * n_col)):
+                return row
+            xs_all = np.arange(n_col, dtype=np.float64)
+            xs_c = xs_all[clean]
+            # Fit 1D linear trend per channel on clean columns.
+            xm = float(xs_c.mean())
+            dx = xs_c - xm
+            denom = float(np.dot(dx, dx))
+            pred = np.empty_like(row, dtype=np.float32)
+            for ch_i in range(row.shape[1]):
+                yc = row[clean, ch_i].astype(np.float64)
+                ym = float(yc.mean())
+                slope = float(np.dot(dx, yc - ym)) / denom if denom > 1e-6 else 0.0
+                pred[:, ch_i] = np.clip(ym + slope * (xs_all - xm), 0.0, 255.0).astype(np.float32)
+            inlier_err = np.max(np.abs(row[clean] - pred[clean]), axis=1)
+            if float(np.percentile(inlier_err, 90)) <= 12.0:
+                bad = np.max(np.abs(row - pred), axis=1) > 22.0
+                if bad.any():
+                    out = row.copy()
+                    out[bad] = pred[bad]
+                    return out
+            # Non-linear gentle background: interpolate linearly across outlier gaps from clean neighbors.
+            out = row.copy()
+            idx_c = np.flatnonzero(clean)
+            for ch_i in range(row.shape[1]):
+                out[~clean, ch_i] = np.interp(
+                    xs_all[~clean], idx_c.astype(np.float64), row[idx_c, ch_i].astype(np.float64)
+                ).astype(np.float32)
+            return out
+
+        if t_out is not None:
+            t_out = _clean_1d(t_out)
+        if b_out is not None:
+            b_out = _clean_1d(b_out)
+
+    return t_out, b_out
+
+
 def _scan_line_right_layout(
     uimg: _UprightImage,
     page: pymupdf.Page,
@@ -3644,16 +3755,21 @@ def _scan_line_right_layout(
     target_contrast: float = 0.0,
     pre_erased_patch: np.ndarray | None = None,
     max_right_disp: float | None = None,
+    target_em_px: float | None = None,
+    target_full_h_px: float | None = None,
 ) -> _RightLineLayout:
     """Inspect the local background and same-line ink to the right of ``ux1``.
 
     Free space is any region whose pixels match the local background model (flat dark
     panels, light paper, diagonal/horizontal/vertical stripes, or gradients) with no
     ink, stopping at vector/pixel vertical rules, strong panel edges, contrast collapse,
-    non-text graphics, column gutters, or the page margin.
+    non-text graphics, separate non-run elements (different size, different colour, or
+    large gap, keeping >= 0.6 em safe gap), or the page margin.
     """
     img_w, img_h = uimg.upright_size()
     line_h = max(8, uy1 - uy0)
+    em_px = max(float(line_h), float(target_em_px or 0.0))
+    ref_full_h = max(float(target_full_h_px or 0.0), float(line_h) - 2.0, 6.0)
     rect_disp = uimg.upright_to_disp_rect(ux0, uy0, ux1, uy1)
     margin_right_disp = max(rect_disp.x1, float(page.rect.width) - PAGE_MARGIN_PT)
     if max_right_disp is not None:
@@ -3661,15 +3777,19 @@ def _scan_line_right_layout(
     margin_x_px, _, _, _ = uimg.disp_to_upright(
         pymupdf.Rect(margin_right_disp, rect_disp.y0, margin_right_disp, rect_disp.y1)
     )
-    limit_x = min(img_w - 1, max(ux1, int(math.floor(margin_x_px))))
+    margin_limit_x = min(img_w - 1, max(ux1, int(math.floor(margin_x_px))))
+    limit_x = margin_limit_x
     rule_pad = max(3, int(round(0.16 * line_h)))
     min_gain = max(3, int(round(0.10 * line_h)))
     word_gap = max(4, int(round(0.32 * line_h)))
+    safe_gap = max(word_gap, int(math.ceil(0.60 * em_px)) + 2)
     ymid = 0.5 * (uy0 + uy1)
     ref_ink_x1 = ux1 if orig_ink_x1 is None else min(ux1, orig_ink_x1)
 
     if limit_x <= ux1 + 2:
         return _RightLineLayout(ux1, ux1, (), uy0, uy1, word_gap)
+
+    hard_barrier_hit = False
 
     # 1. Stop at vector vertical rules if present.
     try:
@@ -3682,7 +3802,10 @@ def _scan_line_right_layout(
             if r_d.width <= 3.0 and r_d.height >= 1.2 * rect_disp.height:
                 px0, py0, _, py1 = uimg.disp_to_upright(r_d)
                 if py0 - 2 <= ymid <= py1 + 2 and px0 >= ux1 - 1:
-                    limit_x = min(limit_x, max(ux1, int(round(px0)) - rule_pad))
+                    cand = max(ux1, int(round(px0)) - rule_pad)
+                    if cand < limit_x:
+                        limit_x = cand
+                        hard_barrier_hit = True
     except Exception:  # noqa: BLE001
         pass
 
@@ -3723,7 +3846,10 @@ def _scan_line_right_layout(
                 above = col_ink[:max(1, mid_rel - line_h // 2)].mean() if mid_rel > line_h // 2 else 1.0
                 below = col_ink[min(len(col_ink) - 1, mid_rel + line_h // 2):].mean()
                 if above >= 0.55 and below >= 0.55:
-                    limit_x = min(limit_x, max(ux1, ux1 + int(c_rel) - rule_pad))
+                    cand = max(ux1, ux1 + int(c_rel) - rule_pad)
+                    if cand < limit_x:
+                        limit_x = cand
+                        hard_barrier_hit = True
                     break
 
     if limit_x <= ux1 + 2:
@@ -3799,13 +3925,17 @@ def _scan_line_right_layout(
                     run_len += 1
                     if run_len >= 8:
                         edge_c = ci - run_len + 1
-                        limit_x = min(limit_x, max(ux1, ux1 + edge_c - rule_pad))
+                        cand = max(ux1, ux1 + edge_c - rule_pad)
+                        if cand < limit_x:
+                            limit_x = cand
+                            hard_barrier_hit = True
                         break
                 else:
                     run_len = 0
         elif bg_col is not None and sw >= 16:
             # Sliding left vs right vs far-right background means catch sharp & soft panel edges
-            # while ignoring smooth gradients (small local step) and periodic stripes (averages out).
+            # while ignoring smooth gradients (small local step), periodic stripes (averages out),
+            # and tall single-side glyphs (e.g. a big page number sticking into g_top while g_bot stays flat).
             win = max(10, min(24, line_h // 2))
             far_win = max(24, 2 * win)
             bg_pad = np.pad(bg_col, ((win + 1, far_win + 1), (0, 0)), mode="edge")
@@ -3818,50 +3948,103 @@ def _scan_line_right_layout(
             far_mag = np.max(np.abs(far_m - left_m), axis=1)
             panel_thresh = max(45.0, v_stripe_amp + 25.0) if has_v_stripes else 45.0
             cand_edges = np.flatnonzero((step_mag >= panel_thresh) & (far_mag >= panel_thresh - 5.0))
+            both_gutters = g_top.shape[0] >= 2 and g_bot.shape[0] >= 2
+            top_med_pe = np.median(g_top, axis=0) if both_gutters else None
+            bot_med_pe = np.median(g_bot, axis=0) if both_gutters else None
             if cand_edges.size:
                 for ce in cand_edges:
                     e_i = int(ce)
+                    l_a = max(0, e_i - win)
                     r_a = min(sw, e_i + 2)
                     r_b = min(sw, e_i + win + 2)
                     if r_b <= r_a:
                         continue
+                    # A true panel edge shifts BOTH top and bottom gutters (when both exist),
+                    # whereas a tall glyph on the shared baseline only shifts one gutter.
+                    if top_med_pe is not None and bot_med_pe is not None and e_i > l_a:
+                        t_step = float(np.max(np.abs(
+                            np.median(top_med_pe[r_a:r_b], axis=0) - np.median(top_med_pe[l_a:e_i], axis=0)
+                        )))
+                        b_step = float(np.max(np.abs(
+                            np.median(bot_med_pe[r_a:r_b], axis=0) - np.median(bot_med_pe[l_a:e_i], axis=0)
+                        )))
+                        if min(t_step, b_step) < 0.65 * panel_thresh:
+                            continue
                     lm = left_m[e_i].astype(np.float32)
-                    # Confirm the shift also spans the text band itself (not a gutter-only graphic).
-                    band_shift = np.max(np.abs(sf_check[:, r_a:r_b] - lm[None, None, :]), axis=2)
-                    if float((band_shift >= 30.0).mean()) >= 0.65:
-                        # Refine to first transition column before `e_i`.
+                    # Confirm the shift spans the text band smoothly across the far window
+                    # (solid panel/sidebar, not a tall glyph like "02" with hollow counters and gaps).
+                    r_far = min(sw, e_i + far_win)
+                    band_win = sf_check[:, r_a:r_far]
+                    band_shift = np.max(np.abs(band_win - lm[None, None, :]), axis=2)
+                    col_vstd_pe = band_win.std(axis=0).max(axis=1)
+                    if float((band_shift >= 30.0).mean()) >= 0.70 and float((col_vstd_pe <= 28.0).mean()) >= 0.72:
+                        # Refine to first transition column before `e_i` (checking both gutter and band).
                         e_ref = e_i
                         for back in range(max(0, e_i - win), e_i + 1):
                             if float(np.max(np.abs(bg_col[back] - lm))) >= 18.0:
                                 e_ref = back
                                 break
-                        limit_x = min(limit_x, max(ux1, ux1 + e_ref - rule_pad))
+                        cand = max(ux1, ux1 + e_ref - rule_pad)
+                        if cand < limit_x:
+                            limit_x = cand
+                            hard_barrier_hit = True
                         break
 
-            # Contrast-loss guard on gradients / tinted panels: stop if target ink loses readability.
+            # Contrast-loss guard on gradients / tinted panels: use sanitized gutter rows so a tall
+            # white element (e.g. "02") averaged with a dark panel never fakes low contrast for grey text.
             if target_ink_color is not None and target_contrast >= 60.0 and limit_x > ux1 + 2:
                 sw_cur = limit_x - ux1
+                c_top = np.median(g_top[-min(3, g_top.shape[0]):, :sw_cur], axis=0) if g_top.shape[0] else None
+                c_bot = np.median(g_bot[:min(3, g_bot.shape[0]), :sw_cur], axis=0) if g_bot.shape[0] else None
+                c_top_s, c_bot_s = _sanitize_gutter_rows(
+                    c_top, c_bot, anchor_bg=t_bg, has_v_stripes=has_v_stripes, has_diag_ray=False,
+                )
+                if c_top_s is not None and c_bot_s is not None:
+                    c_bg = 0.5 * (c_top_s + c_bot_s)
+                elif c_top_s is not None:
+                    c_bg = c_top_s
+                elif c_bot_s is not None:
+                    c_bg = c_bot_s
+                else:
+                    c_bg = right_m[:sw_cur].astype(np.float32)
                 ink_f = target_ink_color.astype(np.float32)
-                col_c = np.max(np.abs(right_m[:sw_cur].astype(np.float32) - ink_f[None, :]), axis=1)
+                col_c = np.max(np.abs(c_bg - ink_f[None, :]), axis=1)
                 min_c = max(48.0, 0.32 * target_contrast)
                 low_c = np.flatnonzero(col_c < min_c)
                 if low_c.size:
-                    limit_x = min(limit_x, max(ux1, ux1 + int(low_c[0]) - rule_pad))
+                    cand = max(ux1, ux1 + int(low_c[0]) - rule_pad)
+                    if cand < limit_x:
+                        limit_x = cand
+                        hard_barrier_hit = True
 
     if limit_x <= ux1 + 2:
         return _RightLineLayout(ux1, ux1, (), band_y0, band_y1, word_gap)
 
-    # 4. Detect real same-line ink inside [band_y0:band_y1, ux1:limit_x] against the local background model.
-    strip = uimg.crop_upright(ux1, band_y0, limit_x, band_y1)
+    # Scan slightly past the right page margin (when no harder barrier intervened) so an
+    # unshiftable element sitting at the page edge (e.g. a page number "02") still enforces
+    # a >= 0.6 em safe gap before its left edge.
+    scan_limit_x = (
+        limit_x
+        if hard_barrier_hit or max_right_disp is not None
+        else min(img_w - 1, limit_x + safe_gap + int(round(2.5 * em_px)))
+    )
+
+    # 4. Detect real same-line ink inside [band_y0:band_y1, ux1:scan_limit_x] against the local background model.
+    strip = uimg.crop_upright(ux1, band_y0, scan_limit_x, band_y1)
     sh, sw, n_ch = strip.shape
+    sf = strip.astype(np.float32)
+    dev = np.zeros((sh, sw), dtype=np.float32)
+    bg_noise = 0.0
+    thr_ink = 24.0
+    san_top_row: np.ndarray | None = None
+    san_bot_row: np.ndarray | None = None
     if uimg.bilevel:
         ink = strip[..., 0] < 128
     else:
-        sf = strip.astype(np.float32)
-        # Re-slice clean gutters to the updated limit_x (and pad horizontally for diagonal ray lookups).
+        # Re-slice clean gutters to scan_limit_x (and pad horizontally for diagonal ray lookups).
         ray_pad = min(img_w, max(16, int(math.ceil(2.1 * sh)) + 4))
         gx0 = max(0, ux1 - ray_pad)
-        gx1 = min(img_w, limit_x + ray_pad)
+        gx1 = min(img_w, scan_limit_x + ray_pad)
         off_l = ux1 - gx0
         g_top_p, _, _ = _extract_clean_gutter_rows(uimg, gx0, band_y0, gx1, -1, gutter_pad, target_contrast)
         g_bot_p, _, _ = _extract_clean_gutter_rows(uimg, gx0, band_y1, gx1, +1, gutter_pad, target_contrast)
@@ -3869,12 +4052,32 @@ def _scan_line_right_layout(
         g_top_s = g_top_p[:, off_l:off_l + sw] if g_top_p.shape[0] else g_top_p
         g_bot_s = g_bot_p[:, off_l:off_l + sw] if g_bot_p.shape[0] else g_bot_p
 
-        # Model 1: Vertical linear interpolation between clean top & bottom gutters.
-        # Exact for flat dark/light panels, H/V/diagonal gradients, and vertical stripes.
+        ray = _detect_directional_ray([g_top_p, g_bot_p])
+
+        # Model 1: Vertical linear interpolation between sanitized top & bottom gutters.
+        # Exact for flat dark/light panels, H/V/diagonal gradients, and vertical stripes,
+        # while preventing tall right-hand elements from disguising themselves as background.
         has_t = g_top_s.shape[0] >= 1
         has_b = g_bot_s.shape[0] >= 1
-        top_row = np.median(g_top_s[-min(3, g_top_s.shape[0]):], axis=0) if has_t else None
-        bot_row = np.median(g_bot_s[:min(3, g_bot_s.shape[0])], axis=0) if has_b else None
+        raw_top_row = np.median(g_top_s[-min(3, g_top_s.shape[0]):], axis=0) if has_t else None
+        raw_bot_row = np.median(g_bot_s[:min(3, g_bot_s.shape[0])], axis=0) if has_b else None
+        anchor_bg = (
+            target_bg.astype(np.float32)
+            if target_bg is not None
+            else (
+                np.median(pre_erased_patch.reshape(-1, n_ch), axis=0).astype(np.float32)
+                if pre_erased_patch is not None and pre_erased_patch.size
+                else None
+            )
+        )
+        top_row, bot_row = _sanitize_gutter_rows(
+            raw_top_row,
+            raw_bot_row,
+            anchor_bg=anchor_bg,
+            has_v_stripes=has_v_stripes,
+            has_diag_ray=(ray is not None),
+        )
+        san_top_row, san_bot_row = top_row, bot_row
         if top_row is not None and bot_row is not None:
             t_y = ((np.arange(sh, dtype=np.float32) + 0.5) / float(sh + 1.0))[:, None, None]
             pred_v = top_row[None, :, :] * (1.0 - t_y) + bot_row[None, :, :] * t_y
@@ -3896,7 +4099,6 @@ def _scan_line_right_layout(
                 dev = np.max(np.abs(sf - target_bg.astype(np.float32)[None, None, :]), axis=2)
 
         # Model 2: Directional diagonal stripe ray predictor (exact for diagonal stripes & striped margins).
-        ray = _detect_directional_ray([g_top_p, g_bot_p])
         if ray is not None and (g_top_p.shape[0] >= 1 or g_bot_p.shape[0] >= 1):
             dx_r, dy_r = ray
             top_pad_row = (
@@ -3964,7 +4166,6 @@ def _scan_line_right_layout(
                 dev = np.minimum(dev, dev_h)
 
         # Estimate clean background noise floor from gutters so JPEG grain never triggers ink.
-        bg_noise = 0.0
         noise_diffs = []
         for g_arr in (g_top_s, g_bot_s):
             if g_arr.shape[0] >= 2 and g_arr.shape[1] >= 4:
@@ -3981,7 +4182,76 @@ def _scan_line_right_layout(
     # Suppress thin full-span horizontal rules before CC analysis.
     ink = _suppress_window_rules(ink, float(line_h))
 
-    # 5. Extract same-line shiftable word clusters, stopping at non-text obstacles or column gutters.
+    def _cluster_true_bounds(m: list[int]) -> tuple[int, int, int, int]:
+        """Measure true connected-component bounds of ``m``, probing above ``band_y0`` and
+        below ``band_y1`` when ``m`` touches either edge (e.g. a tall page number "02"
+        sharing the baseline of a smaller footer line)."""
+        mx0, my0, mx1, my1 = m[0], m[1], m[2], m[3]
+        if my0 > band_y0 + 3 and my1 < band_y1 - 3:
+            return mx0, my0, mx1, my1
+        probe_h = max(16, int(round(1.8 * em_px)))
+        h_pad = max(6, int(round(0.5 * em_px)))
+        py0 = max(0, band_y0 - probe_h)
+        py1 = min(img_h, band_y1 + probe_h)
+        px0 = max(ux1, mx0 - h_pad)
+        px1 = min(img_w, mx1 + h_pad)
+        if py1 <= py0 + 2 or px1 <= px0 + 2:
+            return mx0, my0, mx1, my1
+        pslice = uimg.crop_upright(px0, py0, px1, py1)
+        if uimg.bilevel:
+            p_ink = pslice[..., 0] < 128
+        else:
+            pf = pslice.astype(np.float32)
+            rel_x0 = max(0, min(sw - 1, mx0 - ux1))
+            rel_x1 = max(rel_x0 + 1, min(sw, mx1 - ux1))
+            ys_abs = np.arange(py0, py1, dtype=np.float32)
+            if san_top_row is not None and san_bot_row is not None:
+                t_c = np.median(san_top_row[rel_x0:rel_x1], axis=0)
+                b_c = np.median(san_bot_row[rel_x0:rel_x1], axis=0)
+                slope_y = (b_c - t_c) / float(max(1, sh + 1))
+                bg_y = np.clip(t_c[None, :] + (ys_abs - float(band_y0 - 1))[:, None] * slope_y[None, :], 0.0, 255.0)
+            elif san_top_row is not None:
+                t_c = np.median(san_top_row[rel_x0:rel_x1], axis=0)
+                bg_y = np.broadcast_to(t_c[None, :], (py1 - py0, n_ch))
+            elif san_bot_row is not None:
+                b_c = np.median(san_bot_row[rel_x0:rel_x1], axis=0)
+                bg_y = np.broadcast_to(b_c[None, :], (py1 - py0, n_ch))
+            elif target_bg is not None:
+                bg_y = np.broadcast_to(target_bg.astype(np.float32)[None, :], (py1 - py0, n_ch))
+            else:
+                bg_y = np.broadcast_to(_estimate_paper(pslice, n_ch == 4)[None, :], (py1 - py0, n_ch))
+            p_dev = np.max(np.abs(pf - bg_y[:, None, :]), axis=2)
+            p_ink = p_dev > thr_ink
+        if not p_ink.any():
+            return mx0, my0, mx1, my1
+        pn_cc, plabels, pstats, _ = cv2.connectedComponentsWithStats(p_ink.astype(np.uint8), connectivity=8)
+        if pn_cc <= 1:
+            return mx0, my0, mx1, my1
+        sy0_r = max(0, band_y0 - py0)
+        sy1_r = min(py1 - py0, band_y1 - py0)
+        sx0_r = max(0, mx0 - px0)
+        sx1_r = min(px1 - px0, mx1 - px0)
+        if sy1_r <= sy0_r or sx1_r <= sx0_r:
+            return mx0, my0, mx1, my1
+        seed_lbls = np.unique(plabels[sy0_r:sy1_r, sx0_r:sx1_r])
+        seed_lbls = seed_lbls[seed_lbls > 0]
+        if seed_lbls.size == 0:
+            return mx0, my0, mx1, my1
+        tx0, ty0, tx1, ty1 = mx0, my0, mx1, my1
+        for lbl in seed_lbls:
+            li = int(lbl)
+            cl_p = px0 + int(pstats[li, cv2.CC_STAT_LEFT])
+            ct_p = py0 + int(pstats[li, cv2.CC_STAT_TOP])
+            cr_p = cl_p + int(pstats[li, cv2.CC_STAT_WIDTH])
+            cb_p = ct_p + int(pstats[li, cv2.CC_STAT_HEIGHT])
+            tx0 = min(tx0, cl_p)
+            ty0 = min(ty0, ct_p)
+            tx1 = max(tx1, cr_p)
+            ty1 = max(ty1, cb_p)
+        return tx0, ty0, tx1, ty1
+
+    # 5. Extract same-line shiftable word clusters, stopping at non-text obstacles or
+    #    separate non-run elements (different size, different colour, large gap, or margin).
     clusters_list: list[_RightCluster] = []
     if ink.any():
         n_cc, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
@@ -4009,7 +4279,6 @@ def _scan_line_right_layout(
                 continue
             # Check if a band-spanning CC extends way beyond the line (photo/icon/frame/vertical bar).
             if ct <= 1 and ct + ch >= sh - 1 and ch >= int(round(0.92 * sh)):
-                # Probe slightly outside band_y0/band_y1 at this x-span to check vertical continuity.
                 px_a = ux1 + cl
                 px_b = min(img_w, ux1 + cl + cw)
                 extra_above = 0
@@ -4032,19 +4301,21 @@ def _scan_line_right_layout(
             elif area >= min_punct_area:
                 minor_ccs.append((ux1 + cl, band_y0 + ct, ux1 + cl + cw, band_y0 + ct + ch, area))
 
+        cc_cap_x = scan_limit_x
         if obstacle_x is not None:
-            limit_x = min(limit_x, max(ux1, ux1 + obstacle_x - word_gap))
+            limit_x = min(limit_x, max(ux1, ux1 + obstacle_x - safe_gap))
+            cc_cap_x = min(cc_cap_x, ux1 + obstacle_x)
 
         # Keep minor CCs (punctuation, Hangul top ticks / bottom jamo bars) only when attached to or near real glyphs;
         # discard isolated scanner dust specks in the open right margin.
         kept_ccs: list[tuple[int, int, int, int]] = [
-            b for b in major_ccs if b[0] < limit_x
+            b for b in major_ccs if b[0] < cc_cap_x
         ]
         punct_reach = max(6, int(round(0.85 * line_h)))
         y_ok_lo = uy0 - int(round(0.15 * line_h))
         y_ok_hi = uy1 + int(round(0.15 * line_h))
         for mx0, my0, mx1, my1, _ in minor_ccs:
-            if mx0 >= limit_x:
+            if mx0 >= cc_cap_x:
                 continue
             overlaps_major_x = any(not (mx1 < bx0 - 2 or mx0 > bx1 + 2) for bx0, _, bx1, _ in kept_ccs)
             near_major = any(
@@ -4067,24 +4338,74 @@ def _scan_line_right_layout(
                 else:
                     merged.append([x0_c, y0_c, x1_c, y1_c])
 
-            # Column gutter separation: never shift an independent table/footer column to the right.
-            col_gutter = max(int(round(2.5 * line_h)), int(round(26.0 * uimg.sx)))
-            if merged[0][0] - ref_ink_x1 >= col_gutter:
-                limit_x = min(limit_x, max(ux1, merged[0][0] - word_gap))
-                merged = []
-            else:
-                keep_n = len(merged)
-                for idx_m in range(1, len(merged)):
-                    if merged[idx_m][0] - merged[idx_m - 1][2] >= col_gutter:
-                        limit_x = min(limit_x, max(ux1, merged[idx_m][0] - word_gap))
-                        keep_n = idx_m
-                        break
-                merged = merged[:keep_n]
+            # Classify each cluster left-to-right: stop with a >= 0.6 em safe gap before the first
+            # separate element (different size, different ink colour, large gap, or crossing limit_x).
+            col_gutter = max(int(round(1.8 * em_px)), int(round(14.0 * uimg.sx)))
+            col_l2_thr = 58.0 if bg_noise < 2.5 else 82.0
+            col_max_thr = 42.0 if bg_noise < 2.5 else 62.0
+            core_min_px = max(12, int(round(0.04 * ref_full_h * ref_full_h)))
+            same_run: list[list[int]] = []
+            prev_x1 = ref_ink_x1
+            for m in merged:
+                mx0, my0, mx1, my1 = m[0], m[1], m[2], m[3]
+                true_x0, true_y0, true_x1, true_y1 = _cluster_true_bounds(m)
+                true_h = float(true_y1 - true_y0)
+                cl_w = float(mx1 - mx0)
+                gap_px = mx0 - prev_x1
+
+                is_past_limit = (mx1 > limit_x) or (true_x1 > limit_x)
+                is_large_gap = gap_px >= col_gutter
+                is_diff_size = (
+                    (true_h > 1.32 * ref_full_h)
+                    or (
+                        true_h > 1.24 * ref_full_h
+                        and (
+                            uy0 - true_y0 > max(4.0, 0.28 * ref_full_h)
+                            or true_y1 - uy1 > max(4.0, 0.32 * ref_full_h)
+                        )
+                    )
+                    or (cl_w >= 1.6 * em_px and 0.15 * ref_full_h <= true_h < 0.42 * ref_full_h)
+                )
+                is_diff_color = False
+                if (
+                    not (is_past_limit or is_large_gap or is_diff_size)
+                    and not uimg.bilevel
+                    and target_ink_color is not None
+                    and not (cl_w < 0.55 * ref_full_h and true_h < 0.55 * ref_full_h)
+                ):
+                    ry0_s = max(0, my0 - band_y0)
+                    ry1_s = min(sh, my1 - band_y0)
+                    rx0_s = max(0, mx0 - ux1)
+                    rx1_s = min(sw, mx1 - ux1)
+                    if ry1_s > ry0_s and rx1_s > rx0_s:
+                        sub_ink = ink[ry0_s:ry1_s, rx0_s:rx1_s]
+                        if int(sub_ink.sum()) >= core_min_px:
+                            cl_ink = _sample_core_ink(
+                                sf[ry0_s:ry1_s, rx0_s:rx1_s],
+                                dev[ry0_s:ry1_s, rx0_s:rx1_s],
+                                sub_ink,
+                            )
+                            col_l2 = float(np.linalg.norm(cl_ink - target_ink_color))
+                            col_max = float(np.max(np.abs(cl_ink - target_ink_color)))
+                            if col_l2 >= col_l2_thr or col_max >= col_max_thr:
+                                is_diff_color = True
+
+                if is_past_limit or is_large_gap or is_diff_size or is_diff_color:
+                    elem_left = min(mx0, true_x0)
+                    stop_gap = (
+                        safe_gap
+                        if (same_run or is_past_limit or is_diff_size or is_diff_color)
+                        else word_gap
+                    )
+                    limit_x = min(limit_x, max(ux1, elem_left - stop_gap))
+                    break
+
+                same_run.append(m)
+                prev_x1 = mx1
 
             clusters_list = [
                 _RightCluster(x0=m[0], y0=m[1], x1=m[2], y1=m[3])
-                for m in merged
-                if m[2] <= limit_x + 2
+                for m in same_run
             ]
 
     if clusters_list:
@@ -6238,6 +6559,17 @@ def _edit_printed_doc(
                 if eff_align == "left" and anchor_left >= float(ux0):
                     anchor_origin_x = anchor_left
                     avail_w = max(1.0, float(work_ux1) - anchor_origin_x)
+                has_cjk_ctx = has_cjk_new or any(_is_cjk(cb_o.char) for _, cb_o in orig_in_rect)
+                est_em_px = max(
+                    float(uy1 - uy0),
+                    (float(target_cjk_h_px) / 0.85) if has_cjk_ctx else 0.0,
+                    float(target_cap_h_px) / 0.72,
+                )
+                est_full_h_px = max(
+                    float(target_cjk_h_px) if has_cjk_ctx else 0.0,
+                    float(target_cap_h_px),
+                    float(located.ink_y1 - located.ink_y0) if (located is not None and located.ink_y1 > located.ink_y0) else 0.0,
+                )
                 right_layout = _scan_line_right_layout(
                     target_uimg,
                     page,
@@ -6251,6 +6583,8 @@ def _edit_printed_doc(
                     target_contrast=target_contrast,
                     pre_erased_patch=pre_erased_patch,
                     max_right_disp=max_right_disp,
+                    target_em_px=est_em_px,
+                    target_full_h_px=est_full_h_px,
                 )
                 min_gain_px = max(3, int(round(0.10 * max(8, uy1 - uy0))))
                 direct_limit = right_layout.direct_free_x
@@ -6282,7 +6616,7 @@ def _edit_printed_doc(
                     # Mid-line word: push right-hand same-line clusters into free space before condensing!
                     first_nb_x0 = right_layout.clusters[0].x0
                     last_nb_x1 = right_layout.clusters[-1].x1
-                    tail_free_px = max(0, right_layout.hard_limit_x - last_nb_x1)
+                    tail_free_px = max(0, right_layout.hard_limit_x - last_nb_x1 - 2)
                     if tail_free_px > min_gain_px:
                         max_repl_right = first_nb_x0 + tail_free_px - right_layout.word_gap_px
                         max_repl_avail = float(max_repl_right) - anchor_origin_x
@@ -6414,7 +6748,7 @@ def _edit_printed_doc(
         if pending_push is not None:
             first_nb_x0 = pending_push.clusters[0].x0
             last_nb_x1 = pending_push.clusters[-1].x1
-            tail_free_px = max(0, pending_push.hard_limit_x - last_nb_x1)
+            tail_free_px = max(0, pending_push.hard_limit_x - last_nb_x1 - 2)
             needed_shift = int(math.ceil(x_cur + total_w + pending_push.word_gap_px - first_nb_x0))
             if needed_shift > 0:
                 clamped_shift = min(tail_free_px, needed_shift)
@@ -6423,7 +6757,7 @@ def _edit_printed_doc(
                 des_x1 = min(pending_push.hard_limit_x, max(orig_ux1, last_nb_x1 + clamped_shift + 2))
                 sx1, sy0, sy1, cand_rect = _expand_work_bounds(des_x1, des_y0, des_y1, pending_push.hard_limit_x)
                 # Ensure the rightmost shifted cluster fits strictly inside sx1.
-                clamped_shift = min(clamped_shift, max(0, sx1 - last_nb_x1 - 1))
+                clamped_shift = min(clamped_shift, max(0, sx1 - last_nb_x1 - 2))
                 if clamped_shift > 0:
                     moved_clusters = pending_push.clusters
                     moved_shift_px = clamped_shift
@@ -6796,7 +7130,7 @@ def _edit_printed_doc(
             for c_w in w_chars[1:]:
                 wb = wb | c_w.bbox_disp
             est_cx = 0.5 * (wb.x0 + wb.x1) + drift_dx_pt
-            if mc_disp.x0 - 6.0 <= est_cx <= mc_disp.x1 + 6.0 and wb.x0 >= orig_rect_disp.x0 - 2.0:
+            if mc_disp.x0 - 3.0 <= est_cx <= mc_disp.x1 + 3.0 and wb.x0 >= orig_rect_disp.x0 - 2.0:
                 matched_words.append((wb.x0, w_txt, wb))
         matched_words.sort(key=lambda item: item[0])
         for _, w_txt, wb in matched_words:

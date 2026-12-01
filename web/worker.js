@@ -243,7 +243,7 @@ async function pumpQueue() {
           }
           continue;
         }
-        if (data.op === 'request' && ['/api/edit-text', '/api/words', '/api/read-region'].includes(data.path.split('?')[0])) {
+        if (data.op === 'request' && ['/api/edit-text', '/api/blank', '/api/words', '/api/read-region'].includes(data.path.split('?')[0])) {
           // Native/WASM failures can escape Python's handler entirely. Preserve the
           // HTTP contract so the open input can display the failure in its language.
           const memory = /out of memory|allocation|memory access/i.test(String(e.message ?? e));

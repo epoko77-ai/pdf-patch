@@ -508,7 +508,8 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
     hidden = [s for s in spans if s.visibility != "visible"]
     visible = [s for s in spans if s.visibility == "visible"]
     ink = _ink_words(page) if scanned else []
-    centers = [pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) for w in ink]
+    ink_boxes = [pymupdf.Rect(w[:4]) for w in ink]
+    centers = [(r.tl+r.br)/2 for r in ink_boxes]
     def needs_word_boxes(word):
         if len(word[4]) >= 8:
             return True
@@ -559,6 +560,20 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
         elif w[4]:
             add(rect * rotation, w[4], f"ocr-{w[5]}-{w[6]}")
     optical = targets
+    # A tracked word can extract as a separate PDF word for every letter.
+    # Only coalesce those fragments when the word is also a single visible
+    # ink run. A coarse OCR box spanning two printed words is insufficient.
+    joined = []
+    for target in optical:
+        if not target["layer_rect"] or not target["text"] or len(target["text"]) < 2:
+            continue
+        r = pymupdf.Rect(target["rect"])
+        if any(r.intersects(box) and abs(r & box) >= .65 * max(abs(r), abs(box)) for box in ink_boxes):
+            strip = pymupdf.Rect(target["layer_rect"]) * rotation
+            if strip.height <= 1:
+                # Older MuPDF versions report a slightly different vertical
+                # centre for each horizontally scaled letter on this baseline.
+                joined.append((target["text"], strip + (0, -.18*r.height, 0, .18*r.height)))
     targets = []
     for w in layer if hidden else _native_words(page, layer):
         rect = pymupdf.Rect(w[:4])
@@ -573,6 +588,9 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
                             for t in optical):
             continue
         match = _hidden_run(hidden, rect, w[4], rotation) if hidden and not native else None
+        if match and any(w[4] != token and w[4] in token and strip.contains(pymupdf.Rect(match[1])*rotation)
+                         for token, strip in joined):
+            continue
         add(disp, w[4], f"text-{w[5]}-{w[6]}", match[1] if match else None, native=native)
     targets.extend(optical)
     targets.extend(outlines)
