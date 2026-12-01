@@ -4664,6 +4664,7 @@ class ScanShiftPlan:
     font_scale: float = 1.0
     slanted_layer: tuple[float, float, float, float] | None = None
     original_text: str = ""
+    alignment: str = "left"
 
     @property
     def ok(self) -> bool:
@@ -5184,6 +5185,7 @@ def plan_scan_line_shift(
     *,
     doc: pymupdf.Document | None = None,
     right_margin: float | None = None,
+    align: str = "auto",
     layer_rect=None,
     blank_sample=None,
     blank_bounds=None,
@@ -5236,6 +5238,8 @@ def plan_scan_line_shift(
     if info.route not in (inspector.SCAN_WITH_TEXT_LAYER, inspector.SCAN_IMAGE_ONLY):
         raise ValueError(f"selected region is not a scanned image ({info.route})")
 
+    if align not in ("auto", "center", "right", "left"):
+        raise ValueError("unknown alignment")
     layer_fit = info.route == inspector.SCAN_WITH_TEXT_LAYER and blank_sample is None and new_width_pt is None
     if min_scale_x is None:
         min_scale_x = .8 if layer_fit else MIN_HORIZONTAL_SCALE
@@ -5295,7 +5299,7 @@ def plan_scan_line_shift(
         limit_right_px = max(ux1, img_w - page_pad_px)
 
     # Measure original target ink geometry.
-    base_px, cap_h_px, cjk_h_px, ink_x0, ink_x1, _, paper = _measure_scan_target_ink(uimg, ux0, uy0, ux1, uy1)
+    base_px, cap_h_px, cjk_h_px, ink_x0, ink_x1, source_ink, paper = _measure_scan_target_ink(uimg, ux0, uy0, ux1, uy1)
     if blank_sample is None and not uimg.bilevel and len(paper) in (1, 3) and paper.max() < 96:
         ux0 = max(0, ux0 - 2)
         ux1 = min(img_w, ux1 + 2)
@@ -5362,13 +5366,59 @@ def plan_scan_line_shift(
             band_y0, band_y1 = max(band_y0, uy0-2), min(band_y1, uy1+2)
         limit_right_px = min(limit_right_px, ink_x1)
 
+    # A right-anchored run grows toward the preceding margin. Use the same
+    # background, element and gap checks as the printed-word compositor.
+    growth = None
+    directional_moves = {}
+    if (align != "left" and uimg.axis_aligned and blank_bounds is None and blank_sample is None and right_margin is None
+            and not fixed_slot and new_w_px > old_ink_w):
+        from . import clone_edit
+
+        style = dict(target_bg=paper, target_ink_color=source_ink,
+                     target_contrast=float(np.max(np.abs(source_ink-paper))),
+                     target_em_px=max(line_h, cjk_h_px/.85, cap_h_px/.72),
+                     target_full_h_px=max(cjk_h_px, cap_h_px),
+                     fixed_boxes=tuple(pymupdf.Rect(s.bbox) * page.rotation_matrix for s in spans
+                                       if s.visibility == "visible"))
+        right = clone_edit._scan_line_right_layout(uimg, page, ux0, uy0, ux1, uy1,
+                                                   orig_ink_x1=int(ink_x1), **style)
+        growth = clone_edit._aligned_growth(uimg, page, (ux0, uy0, ux1, uy1), int(ink_x0),
+                                            int(ink_x1), new_w_px, right, align, **style)
+        if growth and new_width_pt is None:
+            # The clone compositor uses the print's own advances and bearings.
+            # Measure those on the pristine page before choosing destinations.
+            metrics = clone_edit._edit_printed_doc(doc, page.number+1, r, new_text, use_ocr=use_ocr,
+                                                   font_class=font_class, layer_rect=layer_rect,
+                                                   measure_only=True)
+            right = clone_edit._scan_line_right_layout(uimg, page, *metrics["bounds"],
+                                                       orig_ink_x1=metrics["ink_right"], **style)
+            growth = clone_edit._aligned_growth(uimg, page, metrics["bounds"], metrics["ink_left"],
+                                                metrics["ink_right"], metrics["width"], right, align, **style)
+            if growth:
+                new_w_px = metrics["width"]
+                base_px, cap_h_px, cjk_h_px = metrics["baseline"], metrics["cap_height"], metrics["cjk_height"]
+                ink_x1 = metrics["ink_right"]
+                ux0, uy0, ux1, uy1 = metrics["bounds"]
+        if growth:
+            if growth.shifts:
+                band_y0 = min(band_y0, *(c.y0 for c, _ in growth.shifts))
+                band_y1 = max(band_y1, *(c.y1 for c, _ in growth.shifts))
+            directional_moves = {(c.x0, c.y0, c.x1, c.y1): dx for c, dx in growth.shifts}
+            cluster_boxes = list(directional_moves)
+            ink_x0 = growth.x0
+            limit_right_px = growth.x1
+            old_ink_w = growth.x1-growth.x0
+
     # Compute shift, free paper space, condensing scale, or no_room.
     last_ink_x1 = float(cluster_boxes[-1][2]) if cluster_boxes else float(ink_x1)
     free_right_px = max(0.0, float(limit_right_px) - last_ink_x1)
 
     available = old_ink_w + free_right_px if cluster_boxes else max(0., limit_right_px - ink_x0)
+    if growth is not None:
+        free_right_px = 0.
+        available = old_ink_w
     suffix_scale = 1.
-    if layer_fit and new_w_px * min_scale_x > available:
+    if growth is None and layer_fit and new_w_px * min_scale_x > available:
         # A right-aligned entry can expand left on the same baseline. Stop
         # at the first ink sample, even for rules and very narrow punctuation.
         left = max(0, ux0 - math.ceil(new_w_px - available) - 2)
@@ -5377,7 +5427,9 @@ def plan_scan_line_shift(
             occupied = np.flatnonzero(ink.any(axis=0))
             if occupied.size:
                 left += int(occupied[-1]) + 1
-            move = min(max(0., ux0-left-2.), new_w_px-available)
+            # Leave a quarter-em gutter beside the ink of a ruled cell.
+            pad = max(2, math.ceil(.25 * line_h)) if occupied.size and right_rule is not None else 2
+            move = min(max(0., ux0-left-pad), new_w_px-available)
             ink_x0 -= move
             old_ink_w += move
             available += move
@@ -5392,15 +5444,23 @@ def plan_scan_line_shift(
                 available += saved
     font_scale = 1.
     if layer_fit and new_w_px * min_scale_x > available:
-        for factor in (.975, .95, .925, .90):
+        sizes = (.975, .95, .925, .90)
+        if min_scale_x <= .70:
+            sizes += (.875, .85)
+        for factor in sizes:
             wanted = _measure_scan_text_px(new_text.strip(), cap_h_px*factor, cjk_h_px*factor, fclass)
-            if wanted*min_scale_x <= available or factor == .90:
+            if wanted*min_scale_x <= available or factor == sizes[-1]:
                 cap_h_px *= factor
                 cjk_h_px *= factor
                 new_w_px, font_scale = wanted, factor
                 break
 
-    if cluster_boxes:
+    if growth is not None:
+        scale_x = min(1., available / new_w_px)
+        status = "ok" if scale_x == 1 else ("condensed" if scale_x >= min_scale_x else "no_room")
+        shift_px = max(directional_moves.values(), key=abs, default=0)
+        overflow_px = max(0., min_scale_x*new_w_px-available)
+    elif cluster_boxes:
         delta_px = new_w_px - old_ink_w
         if delta_px <= free_right_px + 1e-4:
             status = "ok"
@@ -5444,8 +5504,9 @@ def plan_scan_line_shift(
         d_src = uimg.upright_to_disp_rect(bx0, by0, bx1, by1)
         u_src = rect_from_displayed(page, d_src)
         pivot = cluster_boxes[0][0]
-        dx0 = pivot + shift_int + round((bx0-pivot)*suffix_scale)
-        dx1 = max(dx0+1, pivot + shift_int + round((bx1-pivot)*suffix_scale))
+        dx = directional_moves.get((bx0, by0, bx1, by1), shift_int)
+        dx0 = pivot + dx + round((bx0-pivot)*suffix_scale)
+        dx1 = max(dx0+1, pivot + dx + round((bx1-pivot)*suffix_scale))
         d_dst = uimg.upright_to_disp_rect(dx0, by0, dx1, by1)
         u_dst = rect_from_displayed(page, d_dst)
         scan_clusters.append(
@@ -5474,7 +5535,7 @@ def plan_scan_line_shift(
 
     if hidden_words:
         row = pymupdf.Rect(layer_rect) * page.rotation_matrix if layer_rect is not None else rect_disp
-        band_disp = uimg.upright_to_disp_rect(ux0, band_y0, limit_right_px, band_y1)
+        band_disp = uimg.upright_to_disp_rect(ux0, band_y0, max(ux1, limit_right_px), band_y1)
         shift_src_x0_d = uimg.upright_to_disp_rect(cluster_boxes[0][0], band_y0, cluster_boxes[-1][2], band_y1).x0 if cluster_boxes else 0.0
         shift_src_x1_d = uimg.upright_to_disp_rect(cluster_boxes[0][0], band_y0, cluster_boxes[-1][2], band_y1).x1 if cluster_boxes else 0.0
         for htxt, hr_d, hr_u in hidden_words:
@@ -5487,8 +5548,15 @@ def plan_scan_line_shift(
             if rect_disp.x0 - 1.0 <= hcx <= rect_disp.x1 + 1.0:
                 target_hidden.append((round(hr_u.x0, 2), round(hr_u.y0, 2), round(hr_u.x1, 2), round(hr_u.y1, 2)))
             elif cluster_boxes and shift_src_x0_d - 2.0 <= hcx <= shift_src_x1_d + 2.0:
-                dst_d = pymupdf.Rect(shift_src_x0_d + shift_pt + (hr_d.x0-shift_src_x0_d)*suffix_scale,
-                                     hr_d.y0, shift_src_x0_d + shift_pt + (hr_d.x1-shift_src_x0_d)*suffix_scale,
+                dx = shift_pt
+                if growth is not None:
+                    px, _, _, _ = uimg.disp_to_upright(pymupdf.Rect(hcx, hcy, hcx, hcy))
+                    moves = [move for box, move in directional_moves.items() if box[0]-2 <= px <= box[2]+2]
+                    if not moves:
+                        continue
+                    dx = moves[0] / uimg.sx
+                dst_d = pymupdf.Rect(shift_src_x0_d + dx + (hr_d.x0-shift_src_x0_d)*suffix_scale,
+                                     hr_d.y0, shift_src_x0_d + dx + (hr_d.x1-shift_src_x0_d)*suffix_scale,
                                      hr_d.y1)
                 dst_u = rect_from_displayed(page, dst_d)
                 shifted_hidden.append(
@@ -5503,6 +5571,7 @@ def plan_scan_line_shift(
     aff_x0 = min(ux0, new_x0_px)
     aff_x1 = max(ux1, new_x1_px)
     if scan_clusters:
+        aff_x0 = min(aff_x0, *(min(c.bbox_px[0], c.dst_bbox_px[0]) for c in scan_clusters))
         aff_x1 = max(aff_x1, *(max(c.bbox_px[2], c.dst_bbox_px[2]) for c in scan_clusters))
     aff_x1 = min(img_w, aff_x1)
     aff_disp = uimg.upright_to_disp_rect(aff_x0, band_y0, aff_x1, band_y1)
@@ -5548,7 +5617,7 @@ def plan_scan_line_shift(
         scale_x=round(scale_x, 6),
         free_right_px=round(free_right_px, 2),
         free_right_pt=round(free_right_px / uimg.sx, 2),
-        right_margin_px=float(limit_right_px),
+        right_margin_px=float(right.hard_limit_x if growth else limit_right_px),
         right_bound_kind=bound_kind,
         band_y_px=(band_y0, band_y1),
         edit_box_px=(ux0, uy0, ux1, uy1),
@@ -5569,6 +5638,7 @@ def plan_scan_line_shift(
         ink_x1_px=ink_x1,
         has_hidden_layer=has_hidden,
         blank_sample=sample_px, blur_sigma=blur_sigma, font_scale=font_scale, slanted_layer=slanted_layer, original_text=original,
+        alignment=growth.align if growth else "left",
     )
 
 
@@ -5978,13 +6048,24 @@ def apply_scan_line_shift(
             source = uimg.crop_upright(ux0, band_y0, ux1, band_y1)
             repl_matte = _reuse_dark_syllables(repl_matte, alpha, source, plan, dst_ink, dst_paper)
 
+    if plan.alignment in ("right", "center") and repl_matte is not None:
+        alpha, top = repl_matte
+        width = plan.new_box_px[2] - plan.new_box_px[0]
+        if alpha.shape[1] != width:
+            method = cv2.INTER_NEAREST if uimg.bilevel else cv2.INTER_CUBIC
+            alpha = cv2.resize(alpha, (width, alpha.shape[0]), interpolation=method)
+            repl_matte = np.clip(alpha, 0., 1.), top
+
     # 3. Erase ONLY the old edit region + old cluster source regions (keep destination paper intact!).
     fringe_pad = 2 if not uimg.bilevel else 0
     erase_x0 = ux0
     erase_x1 = ux1
     if plan.clusters:
+        erase_x0 = max(0, min(erase_x0, *(c.bbox_px[0]-fringe_pad for c in plan.clusters)))
         erase_x1 = max(erase_x1, *(c.bbox_px[2] + fringe_pad for c in plan.clusters))
-    erase_x1 = min(img_w, int(plan.right_margin_px) if plan.right_margin_px > ux1 else img_w, erase_x1)
+    if plan.alignment == "left" and plan.right_margin_px > ux1:
+        erase_x1 = min(erase_x1, int(plan.right_margin_px))
+    erase_x1 = min(img_w, erase_x1)
 
     work_x0 = min(erase_x0, plan.new_box_px[0])
     work_x1 = max(erase_x1, plan.new_box_px[2])
@@ -6157,6 +6238,7 @@ def apply_scan_line_shift(
     insertions = ([(plan.new_text.strip(), pymupdf.Rect(plan.new_rect_unrot))]
                   if plan.new_text.strip() else [])
     insertions.extend((txt, pymupdf.Rect(box)) for txt, _, box in plan.shifted_hidden_words if txt.strip())
+    insertions.sort(key=lambda item: rect_to_displayed(page, item[1]).x0)
     # A tall OCR box can overlap a shorter glyph on another baseline.
     # Only centres inside the band whose pixels moved belong to this edit.
     redact_rects = [box & aff_rect for box in redact_rects if box.intersects(aff_rect)]
@@ -6176,6 +6258,7 @@ def apply_scan_line_shift(
         "clusters_shifted": len(plan.clusters),
         "hidden_words_shifted": len(plan.shifted_hidden_words),
         "font_scale": plan.font_scale,
+        "size_scale": plan.font_scale,
         "right_bound_kind": plan.right_bound_kind,
         "overflow": False,
         "extra_width_pt": 0.0,
@@ -6209,6 +6292,7 @@ def edit_scan_document(
         min_scale_x=min_scale_x,
         font_class=font_class,
         use_ocr=use_ocr,
+        align=align,
     )
     if not plan.ok:
         return {
@@ -6224,7 +6308,7 @@ def edit_scan_document(
             "clusters_shifted": 0,
         }
     rep = apply_scan_line_shift(doc, plan, font_class=font_class, layer_rect=layer_rect)
-    rep["align"] = align
+    rep["align"] = plan.alignment if align == "auto" else align
     return rep
 
 
@@ -6236,6 +6320,7 @@ def reflow_scan_line(
     new_text: str,
     *,
     font_class: str | None = None,
+    align: str = "auto",
     use_ocr: bool = True,
     min_scale_x: float = MIN_HORIZONTAL_SCALE,
 ) -> dict[str, Any]:
@@ -6248,7 +6333,7 @@ def reflow_scan_line(
         staged = os.path.join(tmp, "scan_reflow.pdf")
         with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_PRINTED) as doc:
             report = edit_scan_document(
-                doc, page, rect, new_text, use_ocr=use_ocr, font_class=font_class, min_scale_x=min_scale_x
+                doc, page, rect, new_text, use_ocr=use_ocr, font_class=font_class, min_scale_x=min_scale_x, align=align
             )
             if report.get("status") == "no_room":
                 return report

@@ -22,7 +22,7 @@ import os
 import re
 import tempfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -51,9 +51,6 @@ _HANGUL_BELOW_BASELINE = 0.08  # typical Hangul bottom drop below Latin baseline
 PAGE_MARGIN_PT = 18.0
 MIN_CONDENSE_X = 0.70
 MIN_SIZE_SCALE = 0.85
-MIN_EXTENDED_CONDENSE_X = 0.50
-MIN_EXTENDED_SIZE_SCALE = 0.65
-MIN_WIDTH_RATIO = MIN_EXTENDED_CONDENSE_X * MIN_EXTENDED_SIZE_SCALE  # 0.325 (extended condense + size floor)
 
 _PUNCT_CHARS = set(".,-·:;~'\"`")
 _DESCENDER_LATIN = set("gjpqy")
@@ -3757,6 +3754,7 @@ def _scan_line_right_layout(
     max_right_disp: float | None = None,
     target_em_px: float | None = None,
     target_full_h_px: float | None = None,
+    fixed_boxes: tuple[pymupdf.Rect, ...] = (),
 ) -> _RightLineLayout:
     """Inspect the local background and same-line ink to the right of ``ux1``.
 
@@ -3771,9 +3769,12 @@ def _scan_line_right_layout(
     em_px = max(float(line_h), float(target_em_px or 0.0))
     ref_full_h = max(float(target_full_h_px or 0.0), float(line_h) - 2.0, 6.0)
     rect_disp = uimg.upright_to_disp_rect(ux0, uy0, ux1, uy1)
-    margin_right_disp = max(rect_disp.x1, float(page.rect.width) - PAGE_MARGIN_PT)
-    if max_right_disp is not None:
-        margin_right_disp = min(margin_right_disp, max(rect_disp.x1, float(max_right_disp)))
+    if uimg.m_d2u.a < 0:  # mirrored view used to inspect preceding words
+        margin_right_disp = min(rect_disp.x0, PAGE_MARGIN_PT)
+    else:
+        margin_right_disp = max(rect_disp.x1, float(page.rect.width) - PAGE_MARGIN_PT)
+        if max_right_disp is not None:
+            margin_right_disp = min(margin_right_disp, max(rect_disp.x1, float(max_right_disp)))
     margin_x_px, _, _, _ = uimg.disp_to_upright(
         pymupdf.Rect(margin_right_disp, rect_disp.y0, margin_right_disp, rect_disp.y1)
     )
@@ -3790,6 +3791,12 @@ def _scan_line_right_layout(
         return _RightLineLayout(ux1, ux1, (), uy0, uy1, word_gap)
 
     hard_barrier_hit = False
+
+    for box in fixed_boxes:
+        x0, y0, x1, y1 = uimg.disp_to_upright(box)
+        if y0 < uy1 and uy0 < y1 and x1 > ux1:
+            limit_x = min(limit_x, max(ux1, math.floor(x0) - safe_gap))
+            hard_barrier_hit = True
 
     # 1. Stop at vector vertical rules if present.
     try:
@@ -4435,6 +4442,106 @@ def _scan_line_right_layout(
         band_y1=band_y1,
         word_gap_px=eff_gap,
     )
+
+
+@dataclass(frozen=True)
+class _AlignedGrowth:
+    """Replacement slot and the signed translation of each neighbouring cluster."""
+
+    align: str
+    x0: int
+    x1: int
+    shifts: tuple[tuple[_RightCluster, int], ...]
+
+
+def _block_alignment(page: pymupdf.Page, line: pymupdf.Rect, em: float) -> str | None:
+    """Compare nearby lines with different widths for a shared edge or midpoint."""
+    rows: list[list[pymupdf.Rect]] = []
+    for word in page.get_text("words"):
+        box = pymupdf.Rect(word[:4]) * page.rotation_matrix
+        dy = (box.y0 + box.y1 - line.y0 - line.y1) / 2
+        if .7*em < abs(dy) < 3*em and .5*em <= box.height <= 1.6*em:
+            row = next((r for r in rows if abs(r[0].y1-box.y1) < .4*em), None)
+            if row is None:
+                rows.append([box])
+            else:
+                row.append(box)
+    matches = set()
+    for row in rows:
+        runs: list[pymupdf.Rect] = []
+        for word in sorted(row, key=lambda r: r.x0):
+            if runs and word.x0-runs[-1].x1 < 1.8*em:
+                runs[-1] |= word
+            else:
+                runs.append(word)
+        for peer in runs:
+            if abs(peer.width-line.width) < 1.5*em or min(peer.x1,line.x1) <= max(peer.x0,line.x0):
+                continue
+            if abs(peer.x1-line.x1) <= .4*em:
+                matches.add("right")
+            if abs(peer.x0+peer.x1-line.x0-line.x1) <= .8*em:
+                matches.add("center")
+            if abs(peer.x0-line.x0) <= .4*em:
+                matches.add("left")
+    return matches.pop() if len(matches) == 1 else None
+
+
+def _aligned_growth(
+    uimg: _UprightImage, page: pymupdf.Page, bounds: tuple[int, int, int, int],
+    ink_left: int, ink_right: int, width: float, right: _RightLineLayout, align: str, **style,
+) -> _AlignedGrowth | None:
+    """Allocate natural-width growth around the printed run, preserving its word gaps."""
+    if uimg.upright is None or align == "left":
+        return None
+    x0, y0, x1, y1 = bounds
+    w = uimg.upright.shape[1]
+    extra = math.ceil(width) - (ink_right - ink_left)
+    if extra <= 0:
+        return None
+    mirror = replace(uimg, upright=uimg.upright[:, ::-1],
+                     m_d2u=uimg.m_d2u * pymupdf.Matrix(-1, 0, 0, 1, w, 0))
+    left = _scan_line_right_layout(mirror, page, w-x1, y0, w-x0, y1,
+                                   orig_ink_x1=w-ink_left, **style)
+
+    def room(side: _RightLineLayout, edge: int) -> int:
+        if side.clusters:
+            return max(0, side.hard_limit_x - side.clusters[-1].x1 - 2)
+        return max(0, side.direct_free_x - edge - 2)
+
+    left_room = room(left, w-ink_left)
+    right_room = room(right, ink_right)
+    line_x0 = w-left.clusters[-1].x1 if left.clusters else ink_left
+    line_x1 = right.clusters[-1].x1 if right.clusters else ink_right
+    if align == "auto":
+        # Infer the line's alignment from BOTH ends of the run, even when the
+        # click is on a middle word. A page number is an independent element.
+        line = uimg.upright_to_disp_rect(line_x0, y0, line_x1, y1)
+        lpad, rpad = line.x0, page.rect.width - line.x1
+        em = (y1-y0) / uimg.sy
+        block = _block_alignment(page, line, em)
+        if block is not None:
+            align = block
+        elif min(lpad, rpad) > 2*em and abs(lpad-rpad) <= em:
+            align = "center"
+        elif lpad > max(2*rpad, 3*em) or (
+            right_room < extra and left_room >= extra and (lpad > rpad or left_room > 2 * right_room + y1 - y0)
+        ):
+            align = "right"
+        else:
+            align = "left"
+    if left_room == 0 or (align == "left" and right_room >= extra):
+        return None
+    grow = min(extra, left_room + right_room)
+    toward_left = {"right": grow, "center": (grow+1)//2, "left": 0}[align]
+    dl = min(left_room, max(grow-right_room, toward_left))
+    dr = grow-dl
+    shifts = []
+    if dl:
+        shifts.extend((_RightCluster(w-c.x1, c.y0, w-c.x0, c.y1), -dl)
+                      for c in reversed(left.clusters))
+    if dr:
+        shifts.extend((c, dr) for c in right.clusters)
+    return _AlignedGrowth(align, ink_left-dl, ink_right+dr, tuple(shifts))
 
 
 def _free_right_limit_px(
@@ -5481,6 +5588,7 @@ def _edit_printed_doc(
     enforce_room: bool = False,
     allow_blank_wrap: bool = False,
     snap_to_ink: bool = True,
+    measure_only: bool = False,
 ) -> dict[str, Any]:
     if not 1 <= page_number <= doc.page_count:
         raise ValueError("page number outside document")
@@ -5566,7 +5674,7 @@ def _edit_printed_doc(
     )
     is_blank_target = False
     if (
-        allow_blank_wrap
+        allow_blank_wrap and not measure_only
         and new_text.strip()
         and layer_rect is None
         and not has_hidden_overlap
@@ -6230,7 +6338,7 @@ def _edit_printed_doc(
     # segmentation accounts for the entire selected word, its own letters
     # already have the right size, weight and offset from this baseline.
     selected_slots: dict[str, list[_SegmentedGlyph]] = {}
-    if dark_bg and use_located_slots and layer_rect is not None and len(new_text) > len(orig_segs):
+    if dark_bg and use_located_slots and (layer_rect is not None or measure_only) and len(new_text) > len(orig_segs):
         for cb, seg in orig_segs:
             if seg is not None:
                 selected_slots.setdefault(cb.char, []).append(seg)
@@ -6455,14 +6563,16 @@ def _edit_printed_doc(
     if eff_align == "auto":
         eff_align = "right" if (new_text.strip() and re.fullmatch(r"[\d,.\-]+", new_text.strip())) else "left"
 
+    orig_ux0 = ux0
     orig_ux1 = ux1
     work_ux1 = ux1
     work_uy0 = uy0
     work_uy1 = uy1
     eff_rect = base_eff_rect
-    expanded_right = False
+    expanded = False
+    growth: _AlignedGrowth | None = None
+    cluster_shifts: dict[_RightCluster, int] = {}
     moved_clusters: tuple[_RightCluster, ...] = ()
-    moved_shift_px = 0
     repl_clip_ux1 = work_ux1
     avail_w = float(work_ux1 - ux0)
     # Measure original ink horizontal span inside [ux0, ux1] for anchoring.
@@ -6540,12 +6650,22 @@ def _edit_printed_doc(
             sy1 = ty1
         return max(orig_ux1, sx1), sy0, sy1, cand_rect
 
-    # Compute each glyph's core-ink x placement (relative to ux0).
+    # Compute each glyph's core-ink position relative to the working canvas.
     overflow = False
     extra_width_pt = 0.0
     used_scale_x = 1.0
     used_size_scale = 1.0
     paste_positions: list[tuple[int, int]] = []  # (paste_x0_rel, paste_y0_rel)
+
+    advs = [g.advance_px for g in plans]
+    if plans and plans[-1].source != "space" and plans[-1].core_w > 0:
+        # There is no following glyph to track after the final ink edge.
+        advs[-1] = min(advs[-1], float(plans[-1].core_w) + 1.0)
+    total_w = sum(advs)
+    if measure_only:
+        return dict(width=total_w, ink_left=int(anchor_left), ink_right=int(anchor_right),
+                    bounds=(ux0, uy0, ux1, uy1), cap_height=target_cap_h_px,
+                    cjk_height=target_cjk_h_px, baseline=target_baseline_px)
 
     use_same_slots = same_slots and all(s is not None for _, s in orig_segs)
     if use_same_slots:
@@ -6571,17 +6691,10 @@ def _edit_printed_doc(
 
     if not use_same_slots:
         # Printed-line fitting order:
-        # 1) free local-background space to the right (including pushing mid-line same-line
-        #    neighbor ink right into free space, up to panel edge / rule / column / margin),
+        # 1) free background in the direction of alignment, moving same-run neighbours,
         # 2) tighter letter spacing,
         # 3) horizontal condense down to 70 %,
-        # 4) size down to 85 % with baseline kept (extended/refuse when enforce_room=True).
-        advs = [g.advance_px for g in plans]
-        if plans and plans[-1].source != "space" and plans[-1].core_w > 0:
-            # The last character has no following character, so drop trailing inter-char gap.
-            advs[-1] = min(advs[-1], float(plans[-1].core_w) + 1.0)
-        total_w = sum(advs)
-
+        # 4) size down to 85 % with baseline kept.
         def _resize_plans_preserve_peak(scale_x_eff: float, scale_y_eff: float) -> None:
             # Horizontal condensing shrinks vertical stems; gently compensate bold stems horizontally.
             h_boost = 0.0
@@ -6665,8 +6778,7 @@ def _edit_printed_doc(
         can_use_free_space = expand_right and (not stay_in_place) and (eff_align != "right" or enforce_room)
 
         if total_w > avail_w and plans:
-            # Stage 1: use free local-background space to the right FIRST (last-word expansion
-            # or mid-line push of same-line right-hand words into free space).
+            # Find run ends, hard boundaries and free paper before changing type metrics.
             if can_use_free_space:
                 if eff_align == "left" and anchor_left >= float(ux0):
                     anchor_origin_x = anchor_left
@@ -6682,26 +6794,40 @@ def _edit_printed_doc(
                     float(target_cap_h_px),
                     float(located.ink_y1 - located.ink_y0) if (located is not None and located.ink_y1 > located.ink_y0) else 0.0,
                 )
+                style = dict(target_bg=dst_paper, target_ink_color=dst_ink_color,
+                             target_contrast=target_contrast, target_em_px=est_em_px,
+                             target_full_h_px=est_full_h_px,
+                             fixed_boxes=tuple(pymupdf.Rect(s.bbox) * page.rotation_matrix for s in spans
+                                               if s.visibility == "visible"))
                 right_layout = _scan_line_right_layout(
-                    target_uimg,
-                    page,
-                    ux0,
-                    uy0,
-                    orig_ux1,
-                    uy1,
-                    orig_ink_x1=int(math.ceil(anchor_right)),
-                    target_bg=dst_paper,
-                    target_ink_color=dst_ink_color,
-                    target_contrast=target_contrast,
-                    pre_erased_patch=pre_erased_patch,
-                    max_right_disp=max_right_disp,
-                    target_em_px=est_em_px,
-                    target_full_h_px=est_full_h_px,
+                    target_uimg, page, ux0, uy0, orig_ux1, uy1,
+                    orig_ink_x1=int(anchor_right), pre_erased_patch=pre_erased_patch,
+                    max_right_disp=max_right_disp, **style,
                 )
+                if allow_push and not same_or_shorter_word:
+                    growth = _aligned_growth(target_uimg, page, (ux0, uy0, ux1, uy1),
+                                             int(anchor_left), int(anchor_right), total_w,
+                                             right_layout, align, **style)
                 min_gain_px = max(3, int(round(0.10 * max(8, uy1 - uy0))))
                 direct_limit = right_layout.direct_free_x
-                # Check if replacement fits in direct free space (no neighbor movement needed).
-                if (not right_layout.clusters) or (
+                if growth is not None:
+                    eff_align = growth.align
+                    avail_w = growth.x1 - growth.x0
+                    cluster_shifts = dict(growth.shifts)
+                    moved_clusters = tuple(cluster_shifts)
+                    # Work coordinates include moved ink and its AA fringe.
+                    # Erasure below is restricted to source coordinates.
+                    ux0 = min(orig_ux0, growth.x0, *(c.x0+min(0, dx)-2 for c, dx in growth.shifts))
+                    work_ux1 = max(orig_ux1, growth.x1, *(c.x1+max(0, dx)+2 for c, dx in growth.shifts))
+                    work_uy0 = min([uy0] + [c.y0-2 for c in moved_clusters])
+                    work_uy1 = max([uy1] + [c.y1+2 for c in moved_clusters])
+                    ux0, work_ux1 = max(0, ux0), min(img_w, work_ux1)
+                    work_uy0, work_uy1 = max(0, work_uy0), min(img_h, work_uy1)
+                    repl_clip_ux1 = growth.x1
+                    eff_rect |= rect_from_displayed(page, target_uimg.upright_to_disp_rect(
+                        ux0, work_uy0, work_ux1, work_uy1))
+                    expanded = True
+                elif (not right_layout.clusters) or (
                     direct_limit > orig_ux1 + 1
                     and int(math.ceil(anchor_origin_x + total_w)) + 2 <= direct_limit
                 ):
@@ -6714,7 +6840,7 @@ def _edit_printed_doc(
                             work_uy1 = sy1
                             repl_clip_ux1 = work_ux1
                             eff_rect = cand_rect
-                            expanded_right = True
+                            expanded = True
                             avail_w = float(work_ux1) - anchor_origin_x
                             if eff_align == "right":
                                 anchor_right = float(work_ux1) - min(4.0, 0.05 * avail_w)
@@ -6745,7 +6871,7 @@ def _edit_printed_doc(
                             work_uy1 = sy1
                             repl_clip_ux1 = work_ux1
                             eff_rect = cand_rect
-                            expanded_right = True
+                            expanded = True
                             avail_w = float(work_ux1) - anchor_origin_x
 
             if total_w > avail_w:
@@ -6754,7 +6880,7 @@ def _edit_printed_doc(
                     max(2.0, av * 0.65) if g.source == "space" else min(av, float(g.core_w) + 0.5)
                     for g, av in zip(plans, advs)
                 ]
-                if enforce_room and (pending_push is None or same_or_shorter_word):
+                if enforce_room and ((growth is None and pending_push is None) or same_or_shorter_word):
                     # Keep the existing tracking for a fixed slot. When a
                     # longer word would push its neighbours, spend the gap first.
                     min_advs = [
@@ -6770,7 +6896,12 @@ def _edit_printed_doc(
                 else:
                     raw_ratio = avail_w / max(min_tot, 1.0)
                     if enforce_room:
-                        floor_ratio = MIN_WIDTH_RATIO if min_scale_x is None else min_scale_x
+                        # Vertical selections have fixed geometry and retain their
+                        # established extended fitting range. Horizontal lines
+                        # spend both margins before reaching the 70% / 85% floors.
+                        min_width = MIN_CONDENSE_X if expand_right else .50
+                        min_size = MIN_SIZE_SCALE if expand_right else .65
+                        floor_ratio = max(min_width * min_size, min_scale_x or 0.)
                         if raw_ratio < floor_ratio - 1e-6:
                             shortfall_pt = round((min_tot * floor_ratio - avail_w) / target_uimg.sx, 2)
                             return {
@@ -6785,30 +6916,14 @@ def _edit_printed_doc(
                                 "suggestion": (
                                     f"Replacement exceeds available scan line width by {shortfall_pt:.1f} pt "
                                     f"even at {int(round(floor_ratio * 100))}% width "
-                                    f"({int(round(MIN_EXTENDED_CONDENSE_X * 100))}% condense + "
-                                    f"{int(round(MIN_EXTENDED_SIZE_SCALE * 100))}% size); "
+                                    f"({int(round(min_width * 100))}% condense + "
+                                    f"{int(round(min_size * 100))}% size); "
                                     "use a shorter replacement."
                                 ),
                             }
                         # Stage 3: horizontal condense down to 70% at full height.
-                        if raw_ratio >= MIN_CONDENSE_X:
-                            used_scale_x = min(1.0, raw_ratio)
-                            used_size_scale = 1.0
-                        elif raw_ratio >= MIN_CONDENSE_X * MIN_SIZE_SCALE:
-                            # Stage 4: size down to 85% at 70% condense, keeping baseline locked.
-                            used_scale_x = MIN_CONDENSE_X
-                            used_size_scale = max(MIN_SIZE_SCALE, min(1.0, raw_ratio / MIN_CONDENSE_X))
-                        elif raw_ratio >= MIN_CONDENSE_X * MIN_EXTENDED_SIZE_SCALE:
-                            # Stage 5a: extend size down to 65% at 70% condense, keeping baseline locked.
-                            used_scale_x = MIN_CONDENSE_X
-                            used_size_scale = max(MIN_EXTENDED_SIZE_SCALE, min(MIN_SIZE_SCALE, raw_ratio / MIN_CONDENSE_X))
-                        else:
-                            # Stage 5b: extend horizontal condense down to 50% at 65% size (baseline locked).
-                            used_size_scale = MIN_EXTENDED_SIZE_SCALE
-                            used_scale_x = max(
-                                MIN_EXTENDED_CONDENSE_X,
-                                min(MIN_CONDENSE_X, raw_ratio / MIN_EXTENDED_SIZE_SCALE),
-                            )
+                        used_size_scale = min(1., max(min_size, raw_ratio / MIN_CONDENSE_X))
+                        used_scale_x = min(1., max(min_width, raw_ratio / used_size_scale))
                         eff_scale_x = used_scale_x * used_size_scale
                         advs = [mn * eff_scale_x for mn in min_advs]
                         _resize_plans_preserve_peak(eff_scale_x, used_size_scale)
@@ -6849,12 +6964,14 @@ def _edit_printed_doc(
                         _resize_plans_preserve_peak(eff_scale_x, used_size_scale)
                         total_w = sum(advs)
 
-        if eff_align == "right":
+        if growth is not None:
+            x_cur = float(growth.x0)
+        elif eff_align == "right":
             x_cur = anchor_right - total_w
         elif eff_align == "center":
             x_cur = ux0 + 0.5 * (avail_w - total_w)
         else:
-            x_cur = anchor_origin_x if (pending_push is not None or expanded_right or stay_in_place) else anchor_left
+            x_cur = anchor_origin_x if (pending_push is not None or expanded or stay_in_place) else anchor_left
 
         # Commit mid-line cluster push using the exact final laid-out replacement width.
         if pending_push is not None:
@@ -6872,15 +6989,15 @@ def _edit_printed_doc(
                 clamped_shift = min(clamped_shift, max(0, sx1 - last_nb_x1 - 2))
                 if clamped_shift > 0:
                     moved_clusters = pending_push.clusters
-                    moved_shift_px = clamped_shift
+                    cluster_shifts = dict.fromkeys(moved_clusters, clamped_shift)
                     work_ux1 = sx1
                     work_uy0 = sy0
                     work_uy1 = sy1
                     eff_rect = cand_rect
-                    expanded_right = True
+                    expanded = True
                     repl_clip_ux1 = min(
                         work_ux1,
-                        max(orig_ux1, first_nb_x0 + moved_shift_px - max(2, pending_push.word_gap_px // 2)),
+                        max(orig_ux1, first_nb_x0 + clamped_shift - max(2, pending_push.word_gap_px // 2)),
                     )
             else:
                 # Replacement ended up fitting before first_nb_x0; expand into gap only if needed.
@@ -6894,15 +7011,14 @@ def _edit_printed_doc(
                         work_uy1 = sy1
                         repl_clip_ux1 = work_ux1
                         eff_rect = cand_rect
-                        expanded_right = True
+                        expanded = True
 
         # Keep the entire laid-out run strictly within [ux0, repl_clip_ux1] whenever it fits.
-        eff_right_box = repl_clip_ux1 if moved_shift_px > 0 else work_ux1
-        if total_w <= float(eff_right_box - ux0):
+        if total_w <= float(repl_clip_ux1 - ux0):
             if x_cur < ux0:
                 x_cur = float(ux0)
-            if x_cur + total_w > eff_right_box:
-                x_cur = float(eff_right_box) - total_w
+            if x_cur + total_w > repl_clip_ux1:
+                x_cur = float(repl_clip_ux1) - total_w
 
         for g, adv in zip(plans, advs):
             slot_cx = x_cur + 0.5 * adv
@@ -6914,7 +7030,7 @@ def _edit_printed_doc(
     # When horizontally expanded, allow small vertical gutter growth (<= 6 px) ONLY when a
     # replacement glyph's actual bitmap height exceeds (work_uy1 - work_uy0) (e.g. a descender
     # or full syllable added to a shorter word) so we never vertically squish individual glyphs.
-    if expanded_right and target_uimg.axis_aligned and target_uimg.upright is not None:
+    if expanded and target_uimg.axis_aligned and target_uimg.upright is not None:
         cur_h = max(1, work_uy1 - work_uy0)
         max_gh = max((g.alpha.shape[0] for g in plans if g.alpha is not None), default=0)
         if max_gh > cur_h:
@@ -6943,7 +7059,8 @@ def _edit_printed_doc(
 
     # A misregistered OCR baseline or source slot can put an otherwise fitting
     # digit across the edge. Fit the actual bitmap, including its antialiasing.
-    box_w_repl = max(1, (repl_clip_ux1 if moved_shift_px > 0 else work_ux1) - ux0)
+    repl_start = growth.x0 if growth else ux0
+    box_w_repl = max(1, repl_clip_ux1 - repl_start)
     box_h_work = max(1, work_uy1 - work_uy0)
     for i, (glyph, (px, py)) in enumerate(zip(plans, paste_positions)):
         if glyph.alpha is None:
@@ -6958,7 +7075,7 @@ def _edit_printed_doc(
                 new_pk = float(glyph.alpha.max())
                 if prev_pk >= 0.90 and 0.25 < new_pk < prev_pk * 0.95:
                     glyph.alpha = np.clip(glyph.alpha * (prev_pk / new_pk), 0.0, 1.0).astype(np.float32)
-        paste_positions[i] = (int(np.clip(px, 0, box_w_repl - w)), int(np.clip(py, 0, box_h_work - h)))
+        paste_positions[i] = (int(np.clip(px, repl_start-ux0, repl_clip_ux1-ux0-w)), int(np.clip(py, 0, box_h_work - h)))
 
     # 5. Erase ONLY the original selected printed region (plus old positions of shifted clusters),
     #    then composite replacement glyphs and exact re-composited shifted clusters.
@@ -6966,13 +7083,17 @@ def _edit_printed_doc(
 
     if target_uimg.axis_aligned and target_uimg.upright is not None:
         fringe_pad = 2 if not target_uimg.bilevel else 0
-        if moved_clusters and moved_shift_px > 0:
-            erase_end_x = min(work_ux1, max(orig_ux1, moved_clusters[-1].x1 + fringe_pad))
-        else:
-            erase_end_x = orig_ux1
-
+        erase_start_x = min([orig_ux0] + [c.x0-fringe_pad for c in moved_clusters])
+        erase_end_x = max([orig_ux1] + [c.x1+fringe_pad for c in moved_clusters])
+        if growth is not None and located is not None:
+            # A broad OCR box may graze the first pixel of the stationary suffix.
+            erase_start_x = min([located.erase_x0] + [c.x0-fringe_pad for c in moved_clusters])
+            erase_end_x = max([located.erase_x1] + [c.x1+fringe_pad for c in moved_clusters])
+        erase_start_x = max(ux0, erase_start_x)
+        erase_end_x = min(work_ux1, erase_end_x)
         reuse_pre = (
             pre_erased_patch is not None
+            and erase_start_x == orig_ux0
             and erase_end_x == orig_ux1
             and work_uy0 == uy0
             and work_uy1 == uy1
@@ -6980,14 +7101,14 @@ def _edit_printed_doc(
         before_roi = (
             before_roi_pre
             if (reuse_pre and before_roi_pre is not None)
-            else target_uimg.upright[work_uy0:work_uy1, ux0:erase_end_x].copy()
+            else target_uimg.upright[work_uy0:work_uy1, erase_start_x:erase_end_x].copy()
         )
         erased_patch = (
             pre_erased_patch
             if reuse_pre
             else erase.erase_patch(
                 np.ascontiguousarray(target_uimg.upright),
-                (ux0, work_uy0, erase_end_x, work_uy1),
+                (erase_start_x, work_uy0, erase_end_x, work_uy1),
                 protect_lines=True,
                 seed=seed,
             )
@@ -6996,42 +7117,44 @@ def _edit_printed_doc(
         # Single-unit fallback: when glyph segmentation failed on merged/ornate ink and
         # protect_lines left the word untouched, erase the whole word box unless a continuous
         # table rule extends beyond the selection edges.
-        if segmentation_failed and not target_uimg.bilevel and not (moved_clusters and moved_shift_px > 0):
+        if segmentation_failed and not target_uimg.bilevel and not moved_clusters:
             ink_before, _, _ = _binarize_upright_crop(before_roi, False)
             if int(ink_before.sum()) >= 8:
                 changed_ink = (np.abs(erased_patch.astype(np.int16) - before_roi.astype(np.int16)).max(axis=2) > 12) & ink_before
                 if float(changed_ink.sum()) < 0.15 * float(ink_before.sum()):
                     pad_ext = 6
                     has_outer_rule = False
-                    if ux0 >= pad_ext and erase_end_x + pad_ext <= img_w:
-                        l_ext, _, _ = _binarize_upright_crop(target_uimg.upright[work_uy0:work_uy1, ux0 - pad_ext:ux0], False)
+                    if erase_start_x >= pad_ext and erase_end_x + pad_ext <= img_w:
+                        l_ext, _, _ = _binarize_upright_crop(target_uimg.upright[work_uy0:work_uy1, erase_start_x - pad_ext:erase_start_x], False)
                         r_ext, _, _ = _binarize_upright_crop(target_uimg.upright[work_uy0:work_uy1, erase_end_x:erase_end_x + pad_ext], False)
                         if (l_ext.mean(axis=1) > 0.65).any() and (r_ext.mean(axis=1) > 0.65).any():
                             has_outer_rule = True
                     if not has_outer_rule:
                         erased_patch = erase.erase_patch(
                             np.ascontiguousarray(target_uimg.upright),
-                            (ux0, work_uy0, erase_end_x, work_uy1),
+                            (erase_start_x, work_uy0, erase_end_x, work_uy1),
                             protect_lines=False,
                             seed=seed,
                         )
 
-        # Extract exact antialiased mattes of moved right-hand clusters against the reconstructed background
-        # BEFORE overwriting the canvas.
+        # Sample the moved clusters against their original backgrounds before compositing.
         moved_mattes: list[tuple[np.ndarray, int, int, np.ndarray]] = []
-        if moved_clusters and moved_shift_px > 0:
-            moved_mattes = _extract_moved_cluster_mattes(
+        for dx in sorted(set(cluster_shifts.values())):
+            group = tuple(c for c in moved_clusters if cluster_shifts[c] == dx)
+            mattes = _extract_moved_cluster_mattes(
                 before_roi,
                 erased_patch,
-                ux0,
+                erase_start_x,
                 work_uy0,
-                moved_clusters,
+                group,
                 bilevel=target_uimg.bilevel,
                 line_h=max(8, uy1 - uy0),
             )
 
+            moved_mattes.extend((alpha, mx+dx, my, ink) for alpha, mx, my, ink in mattes)
+
         region_f = target_uimg.upright[work_uy0:work_uy1, ux0:work_ux1].astype(np.float32)
-        region_f[:, :erase_end_x - ux0] = erased_patch.astype(np.float32)
+        region_f[:, erase_start_x-ux0:erase_end_x-ux0] = erased_patch.astype(np.float32)
         cleared_upright = (before_roi[..., 0] < 128) & (erased_patch[..., 0] >= 128)
 
         for g, (px, py) in zip(plans, paste_positions):
@@ -7045,7 +7168,7 @@ def _edit_printed_doc(
             _composite_moved_cluster(
                 region_f,
                 m_alpha,
-                src_mx0 + moved_shift_px - ux0,
+                src_mx0 - ux0,
                 src_my0 - work_uy0,
                 m_ink,
                 bilevel=target_uimg.bilevel,
@@ -7060,7 +7183,7 @@ def _edit_printed_doc(
         dirty_images[target_p.xref] = (target_uimg.raw, target_uimg.is_mask)
 
         if mask_kind is not None and bgs:
-            pr = overlay.inward_pixels(target_p, eff_rect if (moved_clusters and moved_shift_px > 0) else rect)
+            pr = overlay.inward_pixels(target_p, eff_rect if moved_clusters else rect)
             # Map upright cleared mask back to raw pixel orientation for MRC background cleanup.
             raw_cleared_full = np.zeros(target_uimg.work.shape[:2], dtype=bool)
             # Mirror view transform on boolean array.
@@ -7077,9 +7200,9 @@ def _edit_printed_doc(
                     v_clr = v_clr[::-1, :]
                 if m.b < 0:
                     v_clr = v_clr[:, ::-1]
-            v_clr[work_uy0:work_uy1, ux0:erase_end_x] = cleared_upright
+            v_clr[work_uy0:work_uy1, erase_start_x:erase_end_x] = cleared_upright
             _erase_mrc_backgrounds(
-                doc, page, target_p, eff_rect if (moved_clusters and moved_shift_px > 0) else rect, pr,
+                doc, page, target_p, eff_rect if moved_clusters else rect, pr,
                 raw_cleared_full[pr.y0:pr.y1, pr.x0:pr.x1],
                 bgs, seed, dirty_images,
             )
@@ -7192,8 +7315,8 @@ def _edit_printed_doc(
             if not wr.is_empty and wr.width >= 0.5 and wr.height >= 0.5:
                 repl_insertions.append(("".join(cur_chars), wr))
 
-    insert_rect = placed_ink_rect if (ink_snapped or expanded_right) else eff_rect
-    if not (expanded_right or moved_shift_px > 0):
+    insert_rect = placed_ink_rect if (ink_snapped or expanded) else eff_rect
+    if not expanded:
         repl_insertions = [(clean_text, insert_rect)] if clean_text else []
     elif not repl_insertions and clean_text:
         repl_insertions = [(clean_text, insert_rect)]
@@ -7201,9 +7324,8 @@ def _edit_printed_doc(
     # Match and shift same-line hidden text words that moved with `moved_clusters`.
     shifted_redact_rects: list[pymupdf.Rect] = []
     shifted_insertions: list[tuple[str, pymupdf.Rect]] = []
-    if moved_clusters and moved_shift_px > 0 and page_chars:
+    if moved_clusters and page_chars:
         orig_char_ids = {idx_c for idx_c, _ in orig_in_rect}
-        shift_dx_pt = float(moved_shift_px) / target_uimg.sx
         # Estimate drift between hidden word boxes and real ink so drifted words match accurately.
         drift_dx_pt = 0.0
         drift_dy_pt = 0.0
@@ -7217,9 +7339,6 @@ def _edit_printed_doc(
             drift_dx_pt = float(ink_u_disp.x0 - o_u.x0)
             drift_dy_pt = float(ink_u_disp.y0 - o_u.y0)
 
-        mc_disp = target_uimg.upright_to_disp_rect(
-            moved_clusters[0].x0, work_uy0, moved_clusters[-1].x1, work_uy1,
-        )
         # Group same-line hidden chars by word_id.
         by_word: dict[tuple[int, int], list[_CharBox]] = {}
         for idx_c, cb in enumerate(page_chars):
@@ -7232,7 +7351,11 @@ def _edit_printed_doc(
                 continue
             by_word.setdefault((cb.line_id, cb.word_id), []).append(cb)
 
-        matched_words: list[tuple[float, str, pymupdf.Rect]] = []
+        shifted_runs = []
+        for dx in set(cluster_shifts.values()):
+            group = [c for c in moved_clusters if cluster_shifts[c] == dx]
+            shifted_runs.append((group[0].x0, group[-1].x1, dx))
+        matched_words = []
         for w_chars in by_word.values():
             w_chars.sort(key=lambda c: c.bbox_disp.x0)
             w_txt = "".join(c.char for c in w_chars).strip()
@@ -7242,10 +7365,13 @@ def _edit_printed_doc(
             for c_w in w_chars[1:]:
                 wb = wb | c_w.bbox_disp
             est_cx = 0.5 * (wb.x0 + wb.x1) + drift_dx_pt
-            if mc_disp.x0 - 3.0 <= est_cx <= mc_disp.x1 + 3.0 and wb.x0 >= orig_rect_disp.x0 - 2.0:
-                matched_words.append((wb.x0, w_txt, wb))
+            cx_px, _, _, _ = target_uimg.disp_to_upright(pymupdf.Rect(est_cx, 0, est_cx, 0))
+            for first, last, dx in shifted_runs:
+                if first - 2 <= cx_px <= last + 2:
+                    matched_words.append((wb.x0, w_txt, wb, dx / target_uimg.sx))
+                    break
         matched_words.sort(key=lambda item: item[0])
-        for _, w_txt, wb in matched_words:
+        for _, w_txt, wb, shift_dx_pt in matched_words:
             wb_unrot = rect_from_displayed(page, wb)
             ins_w = min(0.4, wb_unrot.width * 0.1, wb_unrot.height * 0.1)
             shifted_redact_rects.append(wb_unrot + (ins_w, ins_w, -ins_w, -ins_w))
@@ -7257,7 +7383,8 @@ def _edit_printed_doc(
             )
             shifted_insertions.append((w_txt, rect_from_displayed(page, new_wb_disp)))
 
-    all_insertions = repl_insertions + shifted_insertions
+    all_insertions = sorted(repl_insertions + shifted_insertions,
+                            key=lambda item: rect_to_displayed(page, item[1]).x0)
     use_sep_words = (len(all_insertions) > 1) or bool(shifted_insertions)
     if layer_rect is not None:
         # OCR word bounds describe ink. A coarse hidden line can lay out its
@@ -7314,12 +7441,13 @@ def _edit_printed_doc(
         "scale_x": round(used_scale_x, 4),
         "size_scale": round(used_size_scale, 4),
     }
-    if moved_clusters and moved_shift_px > 0:
+    if moved_clusters:
+        moved_shift_px = max(cluster_shifts.values(), key=abs)
         out_report["clusters_shifted"] = len(moved_clusters)
         out_report["shift_px"] = float(moved_shift_px)
         out_report["shift_pt"] = round(float(moved_shift_px) / target_uimg.sx, 2)
         out_report["hidden_words_shifted"] = len(shifted_insertions)
-    if expanded_right or ink_snapped or moved_shift_px > 0:
+    if expanded or ink_snapped:
         out_report["affected_rect"] = [round(float(v), 2) for v in eff_rect]
     return out_report
 
@@ -7426,8 +7554,7 @@ def edit_printed_document(
         pg.set_rotation((rotation + (270 if down else 90)) % 360)
     try:
         if vertical:
-            # Vertical columns do not reflow horizontally: keep pixel changes strictly inside `r`,
-            # applying tighter spacing -> 70% condense -> 85% size (extended floor) when reflow/enforce_room=True.
+            # A vertical column has a fixed slot in its rotated writing frame.
             eff_enforce_v = bool(reflow) if enforce_room is None else bool(enforce_room)
             report = _edit_printed_doc(
                 doc, page, r, new_text, align=align, use_ocr=ocr,
@@ -7438,8 +7565,7 @@ def edit_printed_document(
                 snap_to_ink=False,
             )
         else:
-            # Horizontal scan lines always use free local-background space first (and push
-            # mid-line same-line ink right into free space) before any spacing/condense/size.
+            # A horizontal run can grow toward the available margin on its baseline.
             eff_enforce = bool(reflow) if enforce_room is None else bool(enforce_room)
             report = _edit_printed_doc(
                 doc, page, r, new_text, align=align, use_ocr=ocr,

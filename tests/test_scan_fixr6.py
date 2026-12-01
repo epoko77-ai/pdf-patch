@@ -403,8 +403,7 @@ def test_clone_edit_minor_growth_in_place_and_blocked_neighbor_cap(tmp_path):
     assert inside1 > 30
     assert outside1 == 0
 
-    # 2a) Truly blocked neighbor: NEXTWORD right after SECRET and vertical table border
-    # immediately after NEXTWORD -> zero free space to expand or shift, stays strictly in rect.
+    # The rule immediately after NEXTWORD blocks rightward growth.
     img_tight = Image.new("RGB", (int(w_pt * scale), int(h_pt * scale)), (248, 248, 248))
     d_t = ImageDraw.Draw(img_tight)
     d_t.text((80, 100), "SECRET", fill=(20, 20, 20), font=font)
@@ -421,7 +420,12 @@ def test_clone_edit_minor_growth_in_place_and_blocked_neighbor_cap(tmp_path):
         assert rep_t.get("status") != "no_room"
         assert rep_t.get("clusters_shifted", 0) == 0
         overlay.save_incremental(doc)
-    inside_t, outside_t = _outside_changed_pixels(src_tight, dst_tight, rect, pad_pt=1.0)
+    # The suffix stays still. Only the replacement may grow left of its old slot.
+    with pymupdf.open(dst_tight) as saved:
+        placed, = [pymupdf.Rect(w[:4]) for w in saved[0].get_text("words") if w[4] == "XECRETSECRET"]
+    assert clone_edit.PAGE_MARGIN_PT <= placed.x0 < rect.x0 and placed.x1 <= rect.x1+1
+    allowed = pymupdf.Rect(placed.x0, rect.y0, rect.x1, rect.y1)
+    inside_t, outside_t = _outside_changed_pixels(src_tight, dst_tight, allowed, pad_pt=1.0)
     assert inside_t > 30
     assert outside_t == 0
     with pymupdf.open(str(dst_tight)) as doc:
@@ -438,7 +442,7 @@ def test_clone_edit_minor_growth_in_place_and_blocked_neighbor_cap(tmp_path):
     src2 = _make_scan_pdf(tmp_path / "blocked.pdf", img2, page_w=w_pt, page_h=h_pt)
     dst2 = tmp_path / "blocked_out.pdf"
     with overlay.open_copy(str(src2), str(dst2)) as doc:
-        rep2 = clone_edit.edit_printed_document(doc, 1, rect, "XECRETSECRET", ocr=False, reflow=True)
+        rep2 = clone_edit.edit_printed_document(doc, 1, rect, "XECRETSECRET", align="left", ocr=False, reflow=True)
         assert rep2.get("status") != "no_room"
         assert rep2.get("clusters_shifted", 0) >= 1
         assert rep2.get("scale_x", 0.0) >= 0.70
@@ -456,12 +460,11 @@ def test_clone_edit_minor_growth_in_place_and_blocked_neighbor_cap(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 4. Extended condense/size chain (Stage 5a / 5b down to 32.5% floor)
+# 4. Spacing, horizontal condensing and font size after using the available margin
 # ---------------------------------------------------------------------------
 
-def test_extended_condense_and_size_chain_stages_and_floor(tmp_path):
-    """Extended condense/size cascade fits Stage 5a (70% condense x 65% size) and Stage 5b
-    (50% condense x 65% size = 32.5% floor) cleanly with zero spill, and refuses below 32.5%."""
+def test_condense_and_size_chain_stages_and_floor(tmp_path):
+    """A blocked run uses its left margin, then condenses to 70% and reduces its size to 85%."""
     scale = 2.0
     w_pt, h_pt = 420.0, 140.0
     img = Image.new("RGB", (int(w_pt * scale), int(h_pt * scale)), (248, 248, 248))
@@ -483,20 +486,24 @@ def test_extended_condense_and_size_chain_stages_and_floor(tmp_path):
     )
     src = _make_scan_pdf(tmp_path / "condense.pdf", img, page_w=w_pt, page_h=h_pt)
 
-    # 13-char replacement (~38% raw ratio) -> fits cleanly via extended Stage 5a/5b (size_scale <= 0.85)!
+    # Free paper before the word brings a 13-character edit within the floors.
     dst_fit = tmp_path / "condense_fit.pdf"
     with overlay.open_copy(str(src), str(dst_fit)) as doc:
         rep_fit = clone_edit.edit_printed_document(
             doc, 1, rect, "XELLOHELLOHEL", ocr=False, reflow=True,
         )
         assert rep_fit.get("status") != "no_room"
-        assert rep_fit.get("size_scale", 1.0) <= 0.85
+        assert .85 <= rep_fit["size_scale"] <= 1. and .70 <= rep_fit["scale_x"] < 1.
         overlay.save_incremental(doc)
-    inside, outside = _outside_changed_pixels(src, dst_fit, rect, pad_pt=1.0)
+    with pymupdf.open(dst_fit) as saved:
+        placed, = [pymupdf.Rect(w[:4]) for w in saved[0].get_text("words") if w[4] == "XELLOHELLOHEL"]
+    assert clone_edit.PAGE_MARGIN_PT <= placed.x0 < rect.x0 and placed.x1 <= rect.x1+1
+    allowed = pymupdf.Rect(placed.x0, rect.y0, rect.x1, rect.y1)
+    inside, outside = _outside_changed_pixels(src, dst_fit, allowed, pad_pt=1.0)
     assert inside > 30
     assert outside == 0
 
-    # Extreme 25-char replacement (<32.5% floor) -> refuses cleanly with shortfall and zero writes.
+    # Even the combined space cannot accommodate this replacement at the floors.
     dst_nr = tmp_path / "condense_nr.pdf"
     with overlay.open_copy(str(src), str(dst_nr)) as doc:
         rep_nr = clone_edit.edit_printed_document(
@@ -504,7 +511,7 @@ def test_extended_condense_and_size_chain_stages_and_floor(tmp_path):
         )
         assert rep_nr.get("status") == "no_room"
         assert rep_nr.get("shortfall_pt", 0) > 0
-        assert "50% condense + 65% size" in rep_nr.get("suggestion", "")
+        assert "70% condense + 85% size" in rep_nr.get("suggestion", "")
 
 
 # ---------------------------------------------------------------------------

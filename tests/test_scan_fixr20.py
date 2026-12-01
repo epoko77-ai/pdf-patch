@@ -248,7 +248,7 @@ def _raster_rgb(pdf_path: Path, scale: float) -> np.ndarray:
         return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).copy()
 
 
-def _direct_clone_stencil(src_path: Path, page_num: int, rect: pymupdf.Rect, value: str, *, reflow_flag: bool = True):
+def _direct_clone_stencil(src_path: Path, page_num: int, rect: pymupdf.Rect, value: str, *, reflow_flag: bool = True, align: str = "auto"):
     """Capture source-only replacement glyph coverage for `acceptance.fidelity.compare_fidelity`."""
     with tempfile.TemporaryDirectory() as td:
         def trial(level: int):
@@ -292,7 +292,7 @@ def _direct_clone_stencil(src_path: Path, page_num: int, rect: pymupdf.Rect, val
                 overlay, "reencode_in_place", cap
             ):
                 clone_edit.edit_printed(
-                    str(src_path), str(dst), page_num, rect, value, ocr=False, reflow=reflow_flag
+                    str(src_path), str(dst), page_num, rect, value, ocr=False, reflow=reflow_flag, align=align
                 )
             assert captured
             return captured[0]
@@ -594,7 +594,7 @@ def test_mid_line_push_respects_separate_element_and_safe_gap(
     orig_r = fx["word_rects"][0][0]
     sel_r = pymupdf.Rect(orig_r.x0 + dx, orig_r.y0 + dy, orig_r.x1 + dx, orig_r.y1 + dy)
 
-    rep = clone_edit.edit_printed(str(src), str(dst), 1, sel_r, new_text, ocr=False, reflow=True)
+    rep = clone_edit.edit_printed(str(src), str(dst), 1, sel_r, new_text, ocr=False, reflow=True, align="left")
     assert rep.get("status") != "no_room", f"{case_id}: unexpected refusal {rep}"
     assert dst.read_bytes().startswith(src.read_bytes()), "incremental save byte prefix broken"
     if expect_push:
@@ -619,7 +619,7 @@ def test_mid_line_push_respects_separate_element_and_safe_gap(
             assert old_big_w[:4] == pytest.approx(new_big_w[:4], abs=0.05)
 
         if expect_full_size:
-            stencil = _direct_clone_stencil(src, 1, sel_r, new_text, reflow_flag=True)
+            stencil = _direct_clone_stencil(src, 1, sel_r, new_text, reflow_flag=True, align="left")
             out_words = [w for w in db[0].get_text("words") if w[4] == new_text]
             stats, errs = compare_fidelity(
                 da[0],
@@ -648,7 +648,7 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
         gap_pt=15.0,
     )
     dst_size = tmp_path / "size_only_out.pdf"
-    rep_size = clone_edit.edit_printed(str(fx_size["path"]), str(dst_size), 1, fx_size["word_rects"][0][0], "CPO포럼 특별회", ocr=False, reflow=True)
+    rep_size = clone_edit.edit_printed(str(fx_size["path"]), str(dst_size), 1, fx_size["word_rects"][0][0], "CPO포럼 특별회", ocr=False, reflow=True, align="left")
     assert rep_size.get("status") != "no_room"
     assert rep_size["scale_x"] >= clone_edit.MIN_CONDENSE_X
     assert rep_size["size_scale"] >= clone_edit.MIN_SIZE_SCALE
@@ -663,7 +663,7 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
         gap_pt=14.0,
     )
     dst_color = tmp_path / "color_only_out.pdf"
-    rep_color = clone_edit.edit_printed(str(fx_color["path"]), str(dst_color), 1, fx_color["word_rects"][0][0], "CPO포럼 특별회", ocr=False, reflow=True)
+    rep_color = clone_edit.edit_printed(str(fx_color["path"]), str(dst_color), 1, fx_color["word_rects"][0][0], "CPO포럼 특별회", ocr=False, reflow=True, align="left")
     assert rep_color.get("status") != "no_room"
     assert rep_color["scale_x"] >= clone_edit.MIN_CONDENSE_X
     assert rep_color["size_scale"] >= clone_edit.MIN_SIZE_SCALE
@@ -678,7 +678,7 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
         gap_pt=25.0,
     )
     dst_gap = tmp_path / "gap_only_out.pdf"
-    rep_gap = clone_edit.edit_printed(str(fx_gap["path"]), str(dst_gap), 1, fx_gap["word_rects"][0][0], "CPO포럼 특별세션", ocr=False, reflow=True)
+    rep_gap = clone_edit.edit_printed(str(fx_gap["path"]), str(dst_gap), 1, fx_gap["word_rects"][0][0], "CPO포럼 특별세션", ocr=False, reflow=True, align="left")
     assert rep_gap.get("status") != "no_room"
     assert rep_gap.get("clusters_shifted", 0) >= 5
     assert rep_gap["scale_x"] >= clone_edit.MIN_CONDENSE_X
@@ -693,7 +693,7 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
         gap_pt=6.0,
     )
     dst_tight_c = tmp_path / "tight_condense.pdf"
-    rep_tc = clone_edit.edit_printed(str(fx_tight["path"]), str(dst_tight_c), 1, fx_tight["word_rects"][0][0], "CPO포럼포럼", ocr=False, reflow=True)
+    rep_tc = clone_edit.edit_printed(str(fx_tight["path"]), str(dst_tight_c), 1, fx_tight["word_rects"][0][0], "CPO포럼포럼", ocr=False, reflow=True, align="left")
     assert rep_tc.get("status") != "no_room"
     assert not rep_tc.get("clusters_shifted"), f"Should not push when gap < 0.6 em: {rep_tc}"
     assert clone_edit.MIN_CONDENSE_X <= rep_tc["scale_x"] < 1.0
@@ -701,7 +701,7 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
     _assert_zero_element_diff_and_safe_gap(fx_tight["path"], dst_tight_c, fx_tight, min_gap_em=0.50)
 
     dst_tight_s = tmp_path / "tight_shrink.pdf"
-    rep_ts = clone_edit.edit_printed(str(fx_tight["path"]), str(dst_tight_s), 1, fx_tight["word_rects"][0][0], "CPO포럼 총회", ocr=False, reflow=True)
+    rep_ts = clone_edit.edit_printed(str(fx_tight["path"]), str(dst_tight_s), 1, fx_tight["word_rects"][0][0], "CPO포럼 총회", ocr=False, reflow=True, align="left")
     assert rep_ts.get("status") != "no_room"
     assert not rep_ts.get("clusters_shifted")
     assert rep_ts["scale_x"] == pytest.approx(clone_edit.MIN_CONDENSE_X, abs=0.01)
@@ -713,6 +713,84 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
     with pymupdf.open(str(dst_gap)) as d_out:
         assert "edit-printed" in (d_out.get_xml_metadata() or "")
         assert all(f[1] != "Type3" for f in d_out[0].get_fonts(full=True))
+
+
+@pytest.mark.parametrize("drift", [(0., 0.), (-4., -2.)])
+def test_right_footer_keeps_suffix_stationary(tmp_path, drift):
+    fx = _make_footer_slide(tmp_path / "right.pdf", drift_pt=drift, small_stroke_pt=.5)
+    box, _ = fx["word_rects"][0]
+    source = fx["path"]
+    dest = tmp_path / "edit.pdf"
+    value = "가PO포럼CPO포럼"
+    report = clone_edit.edit_printed(str(source), str(dest), 1, box + drift*2, value, ocr=False, reflow=True)
+    assert report["align"] == "right" and "clusters_shifted" not in report
+    assert report["scale_x"] == report["size_scale"] == 1
+    with pymupdf.open(source) as before, pymupdf.open(dest) as after:
+        original = before[0].get_text("words")
+        saved = after[0].get_text("words")
+        assert [w[:5] for w in original[1:]] == [w[:5] for w in saved[1:]]
+        assert saved[0][4] == value and abs(saved[0][2]-box.x1) < 1.
+        assert saved[0][0] < box.x0 - .75*box.width
+    x = round(fx["scale"] * (box.x1+1))
+    assert np.array_equal(_raster_rgb(source, fx["scale"])[:, x:], _raster_rgb(dest, fx["scale"])[:, x:])
+
+
+@pytest.mark.parametrize("alignment", ["right", "center"])
+def test_mid_run_growth_moves_prefix_on_same_baseline(tmp_path, alignment):
+    kw = {}
+    if alignment == "center":
+        # First measure the run width for this font, then center it on the sheet.
+        sample = _make_footer_slide(tmp_path / "sample.pdf", scale=2.)
+        midpoint = (sample["word_rects"][0][0].x0 + sample["word_rects"][-1][0].x1)/2
+        kw["x02_pt"] = 905. + 480. - midpoint
+    fx = _make_footer_slide(tmp_path / "source.pdf", scale=2., **kw)
+    src, dst = fx["path"], tmp_path / "saved.pdf"
+    selected, _ = fx["word_rects"][1]
+    report = clone_edit.edit_printed(str(src), str(dst), 1, selected, "146146", reflow=True, ocr=False)
+    assert report["align"] == alignment
+    assert report["scale_x"] == report["size_scale"] == 1.
+    with pymupdf.open(src) as before, pymupdf.open(dst) as after:
+        old, new = before[0].get_text("words"), after[0].get_text("words")
+        assert [w[4] for w in new] == [w[4] if w[4] != "146" else "146146" for w in old]
+        def ink_bounds(page, word):
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=pymupdf.Rect(word[:4])+(-2,-2,2,2))
+            rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+            y, x = np.where(rgb.max(axis=2) > 70)
+            return x.min()+pix.x, y.min()+pix.y, x.max()+pix.x, y.max()+pix.y
+
+        offsets = []
+        for index in (0, -2):
+            a = np.array(ink_bounds(before[0], old[index]))
+            b = np.array(ink_bounds(after[0], new[index]))
+            delta = b-a
+            assert tuple(delta) == (delta[0], 0, delta[0], 0)
+            offsets.append(delta[0])
+        assert offsets[0] < -4
+        assert offsets[1] == pytest.approx(-offsets[0] if alignment == "center" else 0, abs=1)
+        assert old[-1][:5] == new[-1][:5]
+    _assert_zero_element_diff_and_safe_gap(src, dst, fx)
+
+
+def test_scan_shift_plan_keeps_right_footer_anchor(tmp_path):
+    fx = _make_footer_slide(tmp_path / "source.pdf", scale=2.)
+    src, dst = fx["path"], tmp_path / "saved.pdf"
+    with pymupdf.open(src) as doc:
+        page = doc[0]
+        original = page.get_text("words")
+        box = original[1][:4]
+        plan = reflow.plan_scan_line_shift(page, box, "146146", use_ocr=False)
+        assert not doc.is_dirty
+        assert plan.ok and plan.alignment == "right"
+        assert plan.scale_x == plan.font_scale == 1.
+        assert [w[0] for w in plan.shifted_hidden_words] == ["CPO포럼"]
+        assert all(c.dst_bbox_px[0] < c.bbox_px[0] for c in plan.clusters)
+    reflow.reflow_scan_line(str(src), str(dst), 1, box, "146146", use_ocr=False)
+    with pymupdf.open(dst) as doc:
+        saved = doc[0].get_text("words")
+        assert [w[4] for w in saved[:2]] == ["CPO포럼", "146146"]
+        assert saved[0][0] < original[0][0] and saved[1][0] < original[1][0]
+        assert [w[:5] for w in saved[2:]] == [w[:5] for w in original[2:]]
+    _assert_zero_element_diff_and_safe_gap(src, dst, fx)
 
 
 @pytest.mark.parametrize("action", ["long", "blank"])

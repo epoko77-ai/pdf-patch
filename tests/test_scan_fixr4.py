@@ -161,7 +161,7 @@ def test_printed_cascade_stages_1_through_4_and_refusal(tmp_path: Path):
     # Stage 1: free paper to the right up to cell border (165 pt), zero condensing needed.
     dst1 = tmp_path / "stage1.pdf"
     rep1 = clone_edit.edit_printed(
-        str(src), str(dst1), 1, (40, 40, 84, 62), "CODEALPHA", ocr=False, reflow=True,
+        str(src), str(dst1), 1, (40, 40, 84, 62), "CODEALPHA", ocr=False, reflow=True, align="left",
     )
     assert rep1.get("status") != "no_room"
     assert rep1["scale_x"] == 1.0
@@ -173,7 +173,7 @@ def test_printed_cascade_stages_1_through_4_and_refusal(tmp_path: Path):
     # Stage 1 right page margin cap (page_w - 18 pt = 382 pt): must expand right, never past 382 pt!
     dst_m = tmp_path / "margin.pdf"
     rep_m = clone_edit.edit_printed(
-        str(src), str(dst_m), 1, (300, 160, 355, 182), "WORDEXTRA", ocr=False, reflow=True,
+        str(src), str(dst_m), 1, (300, 160, 355, 182), "WORDEXTRA", ocr=False, reflow=True, align="left",
     )
     assert rep_m.get("status") != "no_room"
     aff_m = pymupdf.Rect(rep_m.get("affected_rect", rep_m["rect"]))
@@ -184,7 +184,7 @@ def test_printed_cascade_stages_1_through_4_and_refusal(tmp_path: Path):
     # Stage 3 (horizontal condense down to 70%, size_scale=1.0) inside tight bordered cell [38..80].
     dst3 = tmp_path / "stage3.pdf"
     rep3 = clone_edit.edit_printed(
-        str(src), str(dst3), 1, (38, 100, 80, 122), "ITEMS", ocr=False, reflow=True,
+        str(src), str(dst3), 1, (38, 100, 80, 122), "ITEMS", ocr=False, reflow=True, align="left",
     )
     assert rep3.get("status") != "no_room"
     assert clone_edit.MIN_CONDENSE_X <= rep3["scale_x"] <= 1.0
@@ -194,7 +194,7 @@ def test_printed_cascade_stages_1_through_4_and_refusal(tmp_path: Path):
     # Stage 4 (70% condense + size down to 85% with baseline kept) inside tight bordered cell [38..80].
     dst4 = tmp_path / "stage4.pdf"
     rep4 = clone_edit.edit_printed(
-        str(src), str(dst4), 1, (38, 100, 80, 122), "ITEMSX", ocr=False, reflow=True,
+        str(src), str(dst4), 1, (38, 100, 80, 122), "ITEMSX", ocr=False, reflow=True, align="left",
     )
     assert rep4.get("status") != "no_room"
     assert rep4["scale_x"] <= 0.85
@@ -206,7 +206,7 @@ def test_printed_cascade_stages_1_through_4_and_refusal(tmp_path: Path):
     # Refusal below 60% width: must report shortfall and leave file unwritten.
     dst_ref = tmp_path / "refuse.pdf"
     rep_ref = clone_edit.edit_printed(
-        str(src), str(dst_ref), 1, (38, 100, 80, 122), "ITEMSLONGESTTEXT", ocr=False, reflow=True,
+        str(src), str(dst_ref), 1, (38, 100, 80, 122), "ITEMSLONGESTTEXT", ocr=False, reflow=True, align="left",
     )
     assert rep_ref["status"] == "no_room"
     assert rep_ref["overflow"] is True

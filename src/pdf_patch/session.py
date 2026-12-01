@@ -692,7 +692,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                                     if result.get("status") == "no_room" and not clone_edit.needs_local_scan_edit(page, edit_rect):
                                         before = page.get_displaylist()
                                         result = reflow.edit_scan_document(doc, op.page, edit_rect, op.value, use_ocr=False,
-                                                                           layer_rect=layer_rect, min_scale_x=.8)
+                                                                           layer_rect=layer_rect, min_scale_x=clone_edit.MIN_CONDENSE_X)
                                         if result.get("status") != "no_room":
                                             reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
                                 elif result is None:

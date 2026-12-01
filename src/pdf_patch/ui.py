@@ -649,6 +649,16 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
         if match and any(w[4] != token and w[4] in token and strip.contains(pymupdf.Rect(match[1])*rotation)
                          for token, strip in joined):
             continue
+        if match and not native:
+            # When OCR misreads a letter (e.g. O/0), the PDF spelling is still
+            # usable. Take the printed box if both map to the same hidden run.
+            corresponding = [t for t in optical if t["layer_rect"] == match[1]
+                             and t["text"] and len(t["text"]) == len(w[4])
+                             and sum(a != b for a, b in zip(t["text"], w[4])) == 1
+                             and abs(disp & pymupdf.Rect(t["rect"])) >= .65 * abs(disp)]
+            if len(corresponding) == 1:
+                corresponding[0]["text"] = w[4]
+                continue
         add(disp, w[4], f"text-{w[5]}-{w[6]}", match[1] if match else None, native=native)
     if hidden and not coarse and not visible:
         _register_hidden_runs(page, targets, ink_boxes)

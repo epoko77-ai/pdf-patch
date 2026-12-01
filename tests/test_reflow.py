@@ -719,10 +719,10 @@ def test_scan_cell_condense_and_no_room_no_wrapping(tmp_path):
         pg = doc[0]
         # Probe exact width so we trigger condensed (scale_x in [0.85, 1.0)) reliably.
         cond_text = "홍길동선임연구위원"  # ~9 chars (~100pt) vs ~84pt avail -> ~85-95%
-        p_cond = reflow.plan_scan_line_shift(pg, rect, cond_text, font_class="sans")
+        p_cond = reflow.plan_scan_line_shift(pg, rect, cond_text, font_class="sans", align="left")
         # If 9 chars slightly misses [0.85, 1.0) on a host font, pick exact length in [0.85, 0.99].
         for cand in ("홍길동선임연구", "홍길동선임연구원", "홍길동선임연구위원", "홍길동책임연구원님"):
-            p = reflow.plan_scan_line_shift(pg, rect, cand, font_class="sans")
+            p = reflow.plan_scan_line_shift(pg, rect, cand, font_class="sans", align="left")
             if p.status == "condensed":
                 cond_text, p_cond = cand, p
                 break
@@ -733,17 +733,17 @@ def test_scan_cell_condense_and_no_room_no_wrapping(tmp_path):
 
         # Very long text -> no_room (scans NEVER wrap!).
         huge = "대한민국행정안전부소속장학금신청인홍길동선생님"
-        p_no = reflow.plan_scan_line_shift(pg, rect, huge, font_class="sans")
+        p_no = reflow.plan_scan_line_shift(pg, rect, huge, font_class="sans", align="left")
         assert p_no.status == "no_room"
         assert not p_no.ok
         assert p_no.overflow_pt > 0.0
         assert p_no.scale_x == .8 and p_no.font_scale == .9 and "80%" in p_no.suggestion
-        stricter = reflow.plan_scan_line_shift(pg, rect, huge, font_class="sans", min_scale_x=.85)
+        stricter = reflow.plan_scan_line_shift(pg, rect, huge, font_class="sans", align="left", min_scale_x=.85)
         assert stricter.overflow_pt > p_no.overflow_pt and "85%" in stricter.suggestion
         with pytest.raises(ValueError, match="no_room"):
             reflow.apply_scan_line_shift(doc, p_no)
 
-    rep_c = reflow.reflow_scan_line(str(src), str(dst_cond), 1, rect, cond_text, font_class="sans")
+    rep_c = reflow.reflow_scan_line(str(src), str(dst_cond), 1, rect, cond_text, font_class="sans", align="left")
     assert rep_c["status"] == "condensed"
     assert dst_cond.read_bytes().startswith(src.read_bytes())
     with pymupdf.open(dst_cond) as doc_b:
@@ -752,7 +752,7 @@ def test_scan_cell_condense_and_no_room_no_wrapping(tmp_path):
         nim = pb.search_for("님")
         assert nim and nim[0].x1 < 202.0
 
-    rep_n = reflow.reflow_scan_line(str(src), str(dst_no), 1, rect, huge, font_class="sans")
+    rep_n = reflow.reflow_scan_line(str(src), str(dst_no), 1, rect, huge, font_class="sans", align="left")
     assert rep_n["status"] == "no_room"
     assert not dst_no.exists()
 

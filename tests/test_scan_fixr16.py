@@ -673,6 +673,8 @@ def test_fixr16_dark_slide_same_line_long_replacement_cascade(tmp_path: Path):
     boxed_rgb = before_rgb.copy()
     edge_x = min(W - 1, word_boxes_px[2][2] + 8)
     boxed_rgb[:, edge_x:] = (235, 235, 238)
+    # Bound both ends of the run. A right edge alone leaves the prefix free to move left.
+    boxed_rgb[:, :max(0, word_boxes_px[0][0] - 8)] = (235, 235, 238)
     with pymupdf.open(src_pdf) as d_box:
         pl_b = clone_edit.placements(d_box[0])[0]
         overlay.reencode_in_place(d_box, pl_b.xref, boxed_rgb)
