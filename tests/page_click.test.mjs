@@ -4,6 +4,12 @@ import test from 'node:test';
 import { createPageEditor } from '../src/pdf_patch/ui_static/printed.js';
 import * as scan from '../src/pdf_patch/ui_static/scan.js';
 
+test('blank draft uses the printed height in the clicked column', () => {
+  const words = [{text: 'Name', rect: [30, 60, 55, 75]}, {text: 'Date', rect: [74, 89, 90, 95]}];
+  const rect = scan.blankRect([50, 100], words, [400, 600]);
+  assert.equal(rect[3] - rect[1], 19.5);
+});
+
 function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });

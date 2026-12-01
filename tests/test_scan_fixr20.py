@@ -48,6 +48,7 @@ def _make_footer_slide(
     bg_kind: str = "dark_flat",
     small_rgb: tuple[int, int, int] = (145, 148, 154),
     big_rgb: tuple[int, int, int] = (255, 255, 255),
+    small_stroke_pt: float = 0.0,
     big_pt: float = 28.0,
     big_text: str = "02",
     gap_pt: float = 25.0,
@@ -83,6 +84,7 @@ def _make_footer_slide(
     img = Image.fromarray(bg.copy(), mode="RGB")
     draw = ImageDraw.Draw(img)
     f_small = _pil_font(int(round(12.0 * scale)), "sans")
+    small_style = {"font": f_small, "anchor": "ls", "stroke_width": round(small_stroke_pt * scale)}
     f_big = _pil_font(int(round(big_pt * scale)), "sans")
     y_base = int(round(y_base_pt * scale))
     y_big = y_base + int(round(0.32 * max(0.0, big_pt - 12.0) * scale)) if center_big else y_base
@@ -93,7 +95,7 @@ def _make_footer_slide(
     word_widths: list[tuple[int, int]] = []
     for word in footer_words:
         mm = Image.new("L", (800, 200), 0)
-        ImageDraw.Draw(mm).text((50, 150), word, anchor="ls", font=f_small, fill=255)
+        ImageDraw.Draw(mm).text((50, 150), word, fill=255, **small_style)
         _, xs = np.where(np.asarray(mm) > 16)
         word_widths.append((int(xs.min()) - 50, int(xs.max()) - int(xs.min()) + 1))
     tot_w = sum(ww for _, ww in word_widths) + sp_px * (len(footer_words) - 1)
@@ -131,9 +133,9 @@ def _make_footer_slide(
     word_rects: list[tuple[pymupdf.Rect, str]] = []
     for word, (l_off, _ww) in zip(footer_words, word_widths):
         mm = Image.new("L", (im_w, im_h), 0)
-        ImageDraw.Draw(mm).text((cur_x - l_off, y_base), word, anchor="ls", font=f_small, fill=255)
+        ImageDraw.Draw(mm).text((cur_x - l_off, y_base), word, fill=255, **small_style)
         ys, xs = np.where(np.asarray(mm) > 16)
-        draw.text((cur_x - l_off, y_base), word, anchor="ls", font=f_small, fill=small_rgb)
+        draw.text((cur_x - l_off, y_base), word, fill=small_rgb, **small_style)
         r = pymupdf.Rect(
             (float(xs.min()) - 1.5) / scale,
             (float(ys.min()) - 1.5) / scale,
@@ -711,3 +713,56 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
     with pymupdf.open(str(dst_gap)) as d_out:
         assert "edit-printed" in (d_out.get_xml_metadata() or "")
         assert all(f[1] != "Type3" for f in d_out[0].get_fonts(full=True))
+
+
+@pytest.mark.parametrize("action", ["long", "blank"])
+@pytest.mark.parametrize("drift", [(0., 0.), (-4., -2.)])
+def test_ui_bold_footer_preserves_weight_and_separate_number(tmp_path, web_editor, action, drift):
+    src = tmp_path / "footer.pdf"
+    fx = _make_footer_slide(src, small_stroke_pt=.5, drift_pt=drift)
+    _, call = web_editor
+    status, info = call("upload", src.read_bytes())
+    assert status == 200
+    request = dict(page=1, doc_id=info["doc_id"], version=info["version"])
+    status, result = call("words", request)
+    assert status == 200
+    words = result["words"]
+    target = next(w for w in words if w["text"] == "CPO포럼")
+    box, _ = fx["word_rects"][0]
+    point = [(box.x0+box.x1)/2, 530.]
+    if action == "long":
+        value = "가PO포럼CPO포럼"
+        edit = dict(**request, rect=target["rect"], layer_rect=target["layer_rect"], value=value, scope="word")
+        status, result = call("edit-text", edit)
+    else:
+        value = "Test 42"
+        edit = None
+        status, result = call("blank", dict(**request, x=point[0], y=point[1], value=value,
+                                            rect=[point[0], 521., 950., 539.]))
+    assert status == 200, result
+    status, data = call("download")
+    assert status == 200 and data.startswith(src.read_bytes())
+    dst = tmp_path / "edited.pdf"
+    dst.write_bytes(data)
+    _assert_zero_element_diff_and_safe_gap(src, dst, fx)
+    with pymupdf.open(src) as before, pymupdf.open(dst) as after:
+        old = before[0].get_text("words")
+        new = after[0].get_text("words")
+        assert [w[:4] for w in old if w[4] == "02"] == [w[:4] for w in new if w[4] == "02"]
+        saved = [w for w in new if w[4] in value.split()]
+        assert [w[4] for w in saved] == value.split()
+        if action == "long":
+            assert [w[4] for w in new] == [value if w[4] == "CPO포럼" else w[4] for w in old]
+        metrics, errors = compare_fidelity(before[0], after[0], box, saved, scan=True,
+                                           original_text=target["text"], scan_edit=edit,
+                                           blank_at=point if action == "blank" else None,
+                                           reference_words=[(*r, text) for r, text in fx["word_rects"]])
+        assert not errors, metrics
+        assert metrics["residual_old_px"] == 0
+
+
+def test_dark_blank_reference_prefers_the_printed_column():
+    # A small label in the adjacent column is closer to the click in absolute distance.
+    left = pymupdf.Rect(30, 60, 55, 75)
+    right = pymupdf.Rect(74, 89, 90, 95)
+    assert ui._blank_sample([left, right], pymupdf.Point(50, 100)) == left

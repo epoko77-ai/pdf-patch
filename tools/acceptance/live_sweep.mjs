@@ -327,7 +327,7 @@ def page_plan(pg, words_only=False, target_word=None):
                          and all(op in ("fill-path", "stroke-path") for op, _ in log)))
                         and not list(pg.annots() or ()) and not list(pg.widgets() or ()))
 
-def plan(src, target_word=None, page=None):
+def plan(src, target_word=None, page=None, action=None):
     with pdf.open(src) as doc:
         pages = []
         no_modify = (not doc.needs_pass and doc.xref_get_key(-1, "Encrypt")[0] != "null"
@@ -358,6 +358,8 @@ def plan(src, target_word=None, page=None):
         variants.append("blank")
     if target_word is not None:
         variants = ["single"]
+    if action is not None:
+        variants = [action]
     actions = []
     for variant in variants:
         searched = pages if variant in ("single", "long") else pages[:2]
@@ -1049,6 +1051,7 @@ Default: Chromium headless at ${live}
 --docs matches a filename in the default corpus or a path glob relative to the checkout.
 --limit caps the sorted document list. --dry-run prints target plans without starting Chromium.
 --target WORD runs just the single-word correction on an exact source word. --page N selects a 1-based page.
+--action long selects the longer replacement for that word. --action blank selects the paper insertion.
 --keep-pdfs retains each download and 200-dpi before/after PNGs of its permitted area in the run directory.
 Results: out/live-sweep/<timestamp>/{report.json,summary.md} and up to three failure WebMs.`;
 
@@ -1158,7 +1161,7 @@ export async function routeSite(context, url, directory) {
 async function main() {
   const { values } = parseArgs({ options: { web: { type: 'string' }, desktop: { type: 'boolean' },
     'desktop-pipe': { type: 'boolean' }, 'web-dir': { type: 'string' },
-    target: { type: 'string' }, page: { type: 'string' }, 'keep-pdfs': { type: 'boolean' },
+    target: { type: 'string' }, page: { type: 'string' }, action: { type: 'string' }, 'keep-pdfs': { type: 'boolean' },
     limit: { type: 'string' }, docs: { type: 'string' }, 'dry-run': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' } } });
   if (values.help) { console.log(help); return; }
@@ -1166,6 +1169,8 @@ async function main() {
   const page = values.page === undefined ? undefined : Number(values.page);
   assert.ok(page === undefined || Number.isSafeInteger(page) && page > 0, '--page must be a positive integer');
   assert.ok(values.target === undefined || /^\S+$/u.test(values.target), '--target requires one word');
+  assert.ok(values.action === undefined || ['single', 'long', 'blank'].includes(values.action), 'Unknown --action');
+  assert.ok(!(values.action === 'blank' && values.target), 'A blank insertion takes no --target word');
   assert.ok(values.limit === undefined || Number.isSafeInteger(limit) && limit > 0, '--limit must be a positive integer');
   assert.ok(!(values.web && values['web-dir']), 'Choose --web or --web-dir');
   const webDir = values['web-dir'] && path.resolve(values['web-dir']);
@@ -1212,15 +1217,16 @@ async function main() {
       activeDoc = doc;
       action = '';
       progress('source planner');
-      try { plan = await run({ op: 'plan', src, target_word: values.target, page }); }
+      try { plan = await run({ op: 'plan', src, target_word: values.target, page, action: values.action }); }
       catch (e) {
-        plan = { pages: [], actions: (values.target ? ['single'] : ['single', 'long']).map(action => ({
+        const actions = values.action ? [values.action] : values.target ? ['single'] : ['single', 'long'];
+        plan = { pages: [], actions: actions.map(action => ({
           action, page: page ?? 1, route: 'unknown', unavailable: 'source planner: ' + reason(e),
         })) };
       }
       if (values['dry-run']) {
         console.log(JSON.stringify({ document: doc, ...plan }));
-        if ((values.target || page) && plan.actions.some(a => a.unavailable)) process.exitCode = 1;
+        if ((values.target || values.action || page) && plan.actions.some(a => a.unavailable)) process.exitCode = 1;
         continue;
       }
       report.plans[doc] = plan;
@@ -1289,7 +1295,8 @@ if (process.argv[2] === '--worker' && process.send) {
   process.once('message', async job => {
     try {
       process.send({ stage: job.op === 'plan' ? 'source planner' : 'startup' });
-      const result = job.op === 'plan' ? pdfProbe('plan', { src: job.src, target_word: job.target_word, page: job.page }) : await runAction(job);
+      const result = job.op === 'plan' ? pdfProbe('plan', { src: job.src, target_word: job.target_word,
+        page: job.page, action: job.action }) : await runAction(job);
       process.send({ result }, () => process.exit(0));
     } catch (error) { console.error(reason(error)); process.exit(1); }
   });

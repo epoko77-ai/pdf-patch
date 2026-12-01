@@ -4,7 +4,7 @@
 
 const DEFAULT_LINE_HEIGHT = 13;
 const MIN_LINE_HEIGHT = 8;
-const MAX_LINE_HEIGHT = 28;
+const MAX_LINE_HEIGHT = 36;
 const BLANK_WIDTH_PT = 220;
 const INK_CHECK_RADIUS_PT = 6;
 const MISS_CHECK_RADIUS_PT = 2;
@@ -54,25 +54,39 @@ export function blankRect(at, words, size) {
     if (!w?.rect || w.rect.length !== 4) continue;
     const bw = w.rect[2] - w.rect[0];
     const bh = w.rect[3] - w.rect[1];
-    if (bh >= 6 && bh <= 32) {
+    if (bh >= 4 && bh <= MAX_LINE_HEIGHT) {
       plausible.push(bh);
-      if (bw >= bh * 0.45) horizontal.push(w);
+      if (bw >= bh * 0.25) horizontal.push(w);
     }
   }
   let lineH = DEFAULT_LINE_HEIGHT;
   if (horizontal.length) {
-    let best = horizontal[0];
-    let bestD = rectDistance(best.rect, at);
-    for (let i = 1; i < horizontal.length; i++) {
-      const d = rectDistance(horizontal[i].rect, at);
-      if (d < bestD - 1e-6 || (Math.abs(d - bestD) <= 1e-6 &&
-          Math.abs((horizontal[i].rect[1] + horizontal[i].rect[3]) / 2 - at[1]) <
-          Math.abs((best.rect[1] + best.rect[3]) / 2 - at[1]))) {
-        best = horizontal[i];
-        bestD = d;
+    const lines = [];
+    const readable = horizontal.filter(w => w.text);
+    const atClick = horizontal.filter(w => rectDistance(w.rect, at) === 0);
+    const candidates = atClick.length ? atClick : readable.length ? readable : horizontal;
+    for (const {rect} of candidates.sort((a, b) => a.rect[0] - b.rect[0])) {
+      const line = lines.find(({extent}) => {
+        const h = Math.min(extent[3]-extent[1], rect[3]-rect[1]);
+        return Math.abs(extent[1]+extent[3]-rect[1]-rect[3]) <= .8*h && rect[0]-extent[2] <= 2*h;
+      });
+      if (line) {
+        line.extent = bounds([line.extent, rect]);
+        line.words.push(rect);
+      } else {
+        lines.push({extent: rect, words: [rect]});
       }
     }
-    lineH = best.rect[3] - best.rect[1];
+    const dx = r => Math.max(0, r[0]-at[0], at[0]-r[2]);
+    const dy = r => Math.abs((r[1]+r[3])/2-at[1]);
+    const distance = r => dx(r)**2 + 4*dy(r)**2;
+    const column = lines.filter(({extent: r}) => {
+      const h = r[3]-r[1];
+      return dx(r) <= h || (dx(r) <= 3*h && dy(r) <= h);
+    });
+    const line = (column.length ? column : lines).reduce((a, b) => distance(a.extent) <= distance(b.extent) ? a : b);
+    const best = line.words.reduce((a, b) => distance(a) <= distance(b) ? a : b);
+    lineH = best[3] - best[1];
   } else if (plausible.length) {
     plausible.sort((a, b) => a - b);
     lineH = plausible[Math.floor(plausible.length / 2)];

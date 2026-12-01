@@ -4768,6 +4768,72 @@ def _nearest_printed_line_metrics(
     return cap_h_px, cjk_h_px, ink_col, dst_paper, fclass
 
 
+@dataclass
+class _BlankFace:
+    em: float
+    stroke_em: float
+    baseline_offset: float
+    ink: np.ndarray
+
+
+def _sample_blank_face(
+    page: pymupdf.Page, uimg: _UprightImage, sample_rect: pymupdf.Rect,
+    chain: fonts.FontChain, text: str,
+) -> _BlankFace | None:
+    """Fit a standard face to the printed word's optical height, stems and baseline."""
+    rect = pymupdf.Rect(sample_rect)
+    bounds = pymupdf.Rect(uimg.disp_to_upright(rect_to_displayed(page, rect)))
+    width, height = uimg.upright_size()
+    # OCR can stop a few samples above the descenders. Keep the horizontal
+    # word selection and allow a small vertical collar for the printed body.
+    pad = .15*bounds.height
+    region = (bounds + (0, -pad, 0, pad)).irect & pymupdf.IRect(0, 0, width, height)
+    if region.is_empty:
+        return None
+    crop = uimg.crop_upright(*region)
+    _, depth, _ = _binarize_upright_crop(crop, uimg.bilevel)
+    ink = depth[depth > 10]
+    if not ink.size:
+        return None
+    peak = float(np.percentile(ink, 95))
+    rows = np.flatnonzero((depth >= .5*peak).any(axis=1))
+    ink_height = rows[-1] + 1 - rows[0]
+    ink_color = np.median(crop[depth >= .94*peak], axis=0)
+    # The PDF word supplies script proportions. All size, position, colour
+    # and weight measurements come from the printed image, including with OCR drift.
+    words = [(pymupdf.Rect(w[:4]), w[4]) for w in page.get_text("words") if rect.intersects(w[:4])]
+    exemplar = max(words, key=lambda w: abs(w[0] & rect)/abs(w[0] | rect))[1][:32] if words else "H"
+    probe_em = 192
+    face = _load_pil_font(chain.primary, probe_em)
+    # Measure at comparable pixel resolution to the font probe. A distance
+    # transform on a three-pixel stem rounds its diameter up by a full pixel.
+    zoom = max(1., min(6., probe_em/ink_height))
+    enlarged = cv2.resize(depth, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_LINEAR)
+    source_stem = _measure_stroke_width(enlarged, peak) / zoom
+    old_h, old_bottom, old_stem, _ = _render_probe_metrics(face, exemplar)
+    probe = text[:32].strip()
+    h, bottom, stem, _ = _render_probe_metrics(face, probe)
+    if min(old_h, old_stem, h, stem) <= 0:
+        return None
+    # The same face has different stem widths and extents in Hangul and
+    # Latin. Transfer their proportions at a common em before adding weight.
+    nominal = ink_height/old_h
+    target_h = h*nominal
+    target_bottom = ink_height/2 + (bottom-old_bottom)*nominal
+    ratio = (source_stem/old_stem)*stem/target_h
+    stroke = 0.
+    while stem/h < ratio and stroke < .12*probe_em:
+        nh, nb, ns, _ = _render_probe_metrics(face, probe, stroke_width=int(stroke)+1)
+        if ns/nh >= ratio:
+            part = (ratio-stem/h) / (ns/nh-stem/h)
+            h, bottom, stroke = h+part*(nh-h), bottom+part*(nb-bottom), stroke+part
+            break
+        h, bottom, stem, stroke = nh, nb, ns, stroke+1
+    scale = target_h / h
+    offset = target_bottom - bottom*scale
+    return _BlankFace(probe_em*scale, stroke/probe_em, offset, ink_color)
+
+
 def _render_blank_line_matte(
     line_text: str,
     chain: fonts.FontChain,
@@ -4778,6 +4844,7 @@ def _render_blank_line_matte(
     bilevel: bool,
     sx: float,
     sy: float,
+    stroke_width: float = 0.,
 ) -> tuple[np.ndarray, float, float] | None:
     """Render one single wrapped line into ``(alpha, dy_top, advance_px)``."""
     if not line_text:
@@ -4806,10 +4873,12 @@ def _render_blank_line_matte(
     draw = ImageDraw.Draw(im)
     cur_x = ox
     for rtxt, pf, rw_f in run_fonts:
-        draw.text((cur_x, oy), rtxt, font=pf, fill=255, anchor="ls")
+        draw.text((cur_x, oy), rtxt, font=pf, fill=255, anchor="ls", stroke_width=int(stroke_width))
         cur_x += rw_f
 
     alpha = np.asarray(im, np.float32) / 255.0
+    if stroke_width % 1:
+        alpha = _apply_morph_weight(alpha, stroke_width % 1, bilevel=bilevel)
     if bilevel:
         alpha = (alpha >= 0.5).astype(np.float32)
     else:
@@ -5052,16 +5121,26 @@ def _type_blank_in_region(
     ux1: int,
     uy1: int,
     font_class: str | None = None,
+    sample_rect=None,
+    click_y: float | None = None,
 ) -> dict[str, Any]:
     """Type new text into a blank scan region, wrapping onto multiple lines and scaling down to 85%."""
     text = new_text.strip()
+    mode = "fill" if sample_rect is not None else MODE_NAME
     cx0, cy0, cx1, cy1 = _clear_blank_subrect(target_uimg, ux0, uy0, ux1, uy1)
     clear_w = float(max(1, cx1 - cx0))
     clear_h = float(max(1, cy1 - cy0))
-    cap_h_px, cjk_h_px, dst_ink, dst_paper, fclass = _nearest_printed_line_metrics(
-        doc, page, target_uimg, cx0, cy0, cx1, cy1, font_class=font_class,
-    )
-    chain = fonts.resolve("", fclass)
+    chain = fonts.resolve("", font_class or "sans")
+    face = _sample_blank_face(page, target_uimg, sample_rect, chain, text) if sample_rect is not None else None
+    if face:
+        cap_h_px, cjk_h_px = .72 * face.em, .86 * face.em
+        dst_ink = face.ink
+        dst_paper = _estimate_paper(target_uimg.crop_upright(cx0, cy0, cx1, cy1), target_uimg.work.shape[2] == 4)
+    else:
+        cap_h_px, cjk_h_px, dst_ink, dst_paper, fclass = _nearest_printed_line_metrics(
+            doc, page, target_uimg, cx0, cy0, cx1, cy1, font_class=font_class,
+        )
+        chain = fonts.resolve("", fclass)
     base_line_h = max(cap_h_px * 1.25, cjk_h_px * 1.15)
     has_cjk = any(_is_cjk(c) for c in text)
     n_ch = target_uimg.work.shape[2]
@@ -5074,15 +5153,19 @@ def _type_blank_in_region(
     last_shortfall_h = 0.0
     last_shortfall_w = 0.0
 
+    oversample = 3 if face else 1
     for size_scale in (1.0, 0.95, 0.90, MIN_SIZE_SCALE):
         sc_cap = cap_h_px * size_scale
         sc_cjk = cjk_h_px * size_scale
-        primary_pil = _calibrate_pil_font(
-            chain.primary, sc_cap, target_cjk_h_px=sc_cjk if has_cjk else None, sample_text=text,
-        )
+        if face:
+            primary_pil = _load_pil_font(chain.primary, round(face.em * size_scale * oversample))
+        else:
+            primary_pil = _calibrate_pil_font(
+                chain.primary, sc_cap, target_cjk_h_px=sc_cjk if has_cjk else None, sample_text=text,
+            )
         primary_size = float(getattr(primary_pil, "size", max(8, int(round(sc_cap / 0.72)))))
         pil_cache: dict[tuple[str, float], ImageFont.FreeTypeFont] = {(chain.primary, 1.0): primary_pil}
-        wrapped = _wrap_blank_lines(text, max(1.0, clear_w - 2.0), chain, primary_pil, primary_size, pil_cache)
+        wrapped = _wrap_blank_lines(text, max(1.0, clear_w - 2.0)*oversample, chain, primary_pil, primary_size, pil_cache)
         if not wrapped:
             continue
         rendered: list[tuple[str, np.ndarray, float]] = []
@@ -5091,9 +5174,15 @@ def _type_blank_in_region(
             m = _render_blank_line_matte(
                 ln, chain, primary_pil, primary_size, pil_cache,
                 bilevel=target_uimg.bilevel, sx=target_uimg.sx, sy=target_uimg.sy,
+                stroke_width=primary_size * face.stroke_em if face else 0.,
             )
             if m is not None:
                 alpha, dy_top, _ = m
+                if face:
+                    h, w = alpha.shape
+                    alpha = cv2.resize(alpha, (max(1, round(w/oversample)), max(1, round(h/oversample))),
+                                       interpolation=cv2.INTER_AREA)
+                    dy_top /= oversample
                 rendered.append((ln, alpha, dy_top))
                 max_line_w = max(max_line_w, float(alpha.shape[1]))
         if not rendered:
@@ -5215,7 +5304,7 @@ def _type_blank_in_region(
                         ln_unrot = rect_from_displayed(page, pymupdf.Rect(lx0_pt, ly0_pt, lx1_pt, ly1_pt))
                         overlay.insert_hidden_text(page, ln_unrot, ln_txt, render_mode=0, font=pm_font)
                         placed_v.append((ln_txt, ln_unrot))
-                    log = provenance.log_entry(page=page_number, rect=rect, mode=MODE_NAME)
+                    log = provenance.log_entry(page=page_number, rect=rect, mode=mode)
                     log["selections"] = [rect]
                     overlay.write_raster_log(doc, [log])
                     rect_out = [round(float(v), 2) for v in rect]
@@ -5223,7 +5312,7 @@ def _type_blank_in_region(
                         "page": page_number,
                         "rect": rect_out,
                         "affected_rect": rect_out,
-                        "mode": MODE_NAME,
+                        "mode": mode,
                         "route": info.route,
                         "encoding": "vector-margin",
                         "align": "left",
@@ -5251,7 +5340,7 @@ def _type_blank_in_region(
         return {
             "page": page_number,
             "rect": [round(float(v), 2) for v in rect],
-            "mode": MODE_NAME,
+            "mode": mode,
             "route": info.route,
             "status": "no_room",
             "overflow": True,
@@ -5273,6 +5362,8 @@ def _type_blank_in_region(
         block_top = min(float(cy1) - chosen_total_h, mid_y - anchor_lim - first_h)
     elif block_top > mid_y + anchor_lim:
         block_top = max(float(cy0), mid_y + anchor_lim)
+    if face and len(chosen_lines) == 1 and click_y is not None:
+        block_top = click_y + face.baseline_offset + chosen_lines[0][2]
     block_top = max(float(cy0), min(float(cy1) - chosen_total_h, block_top))
     base0 = block_top - chosen_lines[0][2]
 
@@ -5338,7 +5429,7 @@ def _type_blank_in_region(
         paint_rect = (paint_rect + (-1.0, -1.0, 1.0, 1.0)) & rect
         _contrast_mrc_foreground(doc, page, parent_xref, top_p, paint_rect, dirty_images)
 
-    log = provenance.log_entry(page=page_number, rect=rect, mode=MODE_NAME)
+    log = provenance.log_entry(page=page_number, rect=rect, mode=mode)
     log["selections"] = [rect]
     encoding_used = _reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log)
 
@@ -5352,7 +5443,7 @@ def _type_blank_in_region(
         "page": page_number,
         "rect": rect_out,
         "affected_rect": rect_out,
-        "mode": MODE_NAME,
+        "mode": mode,
         "route": info.route,
         "encoding": encoding_used,
         "align": "left",
@@ -6135,6 +6226,14 @@ def _edit_printed_doc(
 
     plans: list[_GlyphPlan | None] = []
     pending_fallback: list[tuple[int, str]] = []
+    # A longer word can reuse a letter more than once. When the optical
+    # segmentation accounts for the entire selected word, its own letters
+    # already have the right size, weight and offset from this baseline.
+    selected_slots: dict[str, list[_SegmentedGlyph]] = {}
+    if dark_bg and use_located_slots and layer_rect is not None and len(new_text) > len(orig_segs):
+        for cb, seg in orig_segs:
+            if seg is not None:
+                selected_slots.setdefault(cb.char, []).append(seg)
     for pos_i, ch in enumerate(new_text):
         if ch.isspace():
             plans.append(
@@ -6158,6 +6257,19 @@ def _edit_printed_doc(
             ref_pt = pymupdf.Point(rect_disp.x0 + rect_disp.width * frac, target_center.y)
         else:
             ref_pt = target_center
+
+        if ch in selected_slots:
+            ref_x = (ref_pt * target_uimg.m_d2u).x
+            seg = min(selected_slots[ch], key=lambda s: abs((s.core_x0+s.core_x1)/2-ref_x))
+            box = target_uimg.upright_to_disp_rect(seg.core_x0, seg.core_y0, seg.core_x1, seg.core_y1)
+            plans.append(_GlyphPlan(
+                char=ch, source="cloned", alpha=seg.alpha, core_left=seg.core_x0-seg.gx0,
+                core_w=seg.core_w, dy_top=seg.gy0-target_baseline_px,
+                advance_px=seg.core_w+orig_gap_px, ink_color=seg.ink_color,
+                source_bbox_unrot=list(rect_from_displayed(page, box)),
+                distance_pt=round(abs((box.tl+box.br)/2-ref_pt), 2),
+            ))
+            continue
 
         cands = by_char.get(ch, [])
         # Prefer high-confidence sources, then same-line / nearest Euclidean distance.
@@ -6638,16 +6750,16 @@ def _edit_printed_doc(
 
             if total_w > avail_w:
                 # Stage 2: tighten inter-character spacing while keeping legible glyph separation.
-                if enforce_room:
+                min_advs = [
+                    max(2.0, av * 0.65) if g.source == "space" else min(av, float(g.core_w) + 0.5)
+                    for g, av in zip(plans, advs)
+                ]
+                if enforce_room and (pending_push is None or same_or_shorter_word):
+                    # Keep the existing tracking for a fixed slot. When a
+                    # longer word would push its neighbours, spend the gap first.
                     min_advs = [
-                        max(2.0, av * 0.65)
-                        if g.source == "space"
-                        else min(av, float(g.core_w) + max(0.5, 0.70 * max(0.0, av - float(g.core_w))))
-                        for g, av in zip(plans, advs)
-                    ]
-                else:
-                    min_advs = [
-                        max(2.0, av * 0.65) if g.source == "space" else float(g.core_w) + 0.5
+                        max(2.0, av * 0.65) if g.source == "space"
+                        else min(av, g.core_w + max(0.5, 0.70 * (av - g.core_w)))
                         for g, av in zip(plans, advs)
                     ]
                 min_tot = sum(min_advs)
@@ -7357,6 +7469,8 @@ def type_blank_scan_document(
     new_text: str,
     *,
     font_class: str | None = None,
+    sample_rect=None,
+    anchor_rect=None,
 ) -> dict[str, Any]:
     """Type new text into a blank region on a scanned page, wrapping lines inside ``rect``."""
     r = pymupdf.Rect(rect)
@@ -7394,11 +7508,13 @@ def type_blank_scan_document(
         ux1, uy1 = int(math.ceil(rx1_f - 1e-6)), int(math.ceil(ry1_f - 1e-6))
     if ux1 <= ux0 or uy1 <= uy0:
         raise ValueError("selected region lies outside the scanned image")
+    anchor = target_uimg.disp_to_upright(rect_to_displayed(pg, pymupdf.Rect(anchor_rect or r)))
     report = _type_blank_in_region(
         doc, pg, page, r, new_text,
         info=info, imgs=imgs, top_p=top_p, target_p=target_p,
         target_uimg=target_uimg, parent_xref=parent_xref,
         ux0=ux0, uy0=uy0, ux1=ux1, uy1=uy1, font_class=font_class,
+        sample_rect=sample_rect, click_y=(anchor[1]+anchor[3])/2,
     )
     if report.get("status") != "no_room":
         from . import reflow as _reflow

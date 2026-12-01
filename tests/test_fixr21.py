@@ -104,6 +104,8 @@ def test_target_page_and_200dpi_crops_on_rotated_page(tmp_path, monkeypatch):
     cli = [node, str(module), "--docs", str(src), "--page", "6", "--dry-run", "--keep-pdfs", "--target"]
     [action] = json.loads(subprocess.check_output([*cli, "ROUND"]))["actions"]
     assert (action["old"], action["value"], action["page"]) == ("ROUND", "XOUND", 6)
+    [long] = json.loads(subprocess.check_output([*cli, "ROUND", "--action", "long"]))["actions"]
+    assert (long["old"], long["value"], long["page"]) == ("ROUND", "XOUNDROUND", 6)
     missing = subprocess.run([*cli, "absent"], capture_output=True, text=True)
     assert missing.returncode == 1
     assert json.loads(missing.stdout)["actions"][0]["unavailable"]

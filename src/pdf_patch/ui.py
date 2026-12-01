@@ -392,6 +392,39 @@ def _ink_words(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> list[tup
     return words
 
 
+def _blank_sample(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> pymupdf.Rect | None:
+    """Find the nearest word on a printed line in the click's column."""
+    lines: list[tuple[pymupdf.Rect, list[pymupdf.Rect]]] = []
+    for box in sorted(boxes, key=lambda r: r.x0):
+        if not (4 <= box.height <= 36 and box.width >= .25 * box.height):
+            continue
+        for line, words in lines:
+            h = min(line.height, box.height)
+            if abs((line.y0 + line.y1) - (box.y0 + box.y1)) <= .8*h and box.x0-line.x1 <= 2*h:
+                line.include_rect(box)
+                words.append(box)
+                break
+        else:
+            lines.append((pymupdf.Rect(box), [box]))
+
+    def gaps(r):
+        return max(r.x0-pt.x, pt.x-r.x1, 0.), abs((r.y0+r.y1)/2-pt.y)
+
+    def distance(r):
+        dx, dy = gaps(r)
+        return dx*dx + 4*dy*dy
+
+    column = []
+    for line, words in lines:
+        dx, dy = gaps(line)
+        if dx <= line.height or (dx <= 3*line.height and dy <= line.height):
+            column.append((line, words))
+    if lines:
+        _, words = min(column or lines, key=lambda item: distance(item[0]))
+        return min(words, key=distance)
+    return None
+
+
 def _slanted_ink_word(page: pymupdf.Page, word: applicant._SlantedWord) -> tuple | None:
     """Find the horizontal print through the first glyph of a tilted OCR token."""
     rotation = page.rotation_matrix
@@ -490,6 +523,31 @@ def _native_words(page: pymupdf.Page, layer: list[tuple] | None = None) -> Itera
                 yield from parts
                 continue
         yield word
+
+
+def _register_hidden_runs(page: pymupdf.Page, targets: list[dict], ink_boxes: list[pymupdf.Rect]) -> None:
+    """Correct a displaced layer when independent printed runs agree on its offset."""
+    words = [(t, pymupdf.Rect(t["rect"])) for t in targets if t["layer_rect"] and t["text"]]
+    matches = []
+    for ink in ink_boxes:
+        members = [(t, r) for t, r in words if (r.tl+r.br)/2 in ink]
+        if not members:
+            continue
+        extent = pymupdf.Rect(members[0][1])
+        for _, box in members[1:]:
+            extent.include_rect(box)
+        tolerance = max(2., .15*ink.height)
+        if abs(ink.width-extent.width) > tolerance or abs(ink.height-extent.height) > tolerance:
+            continue
+        delta = (ink.tl+ink.br-extent.tl-extent.br)/2
+        if (1.5 < abs(delta) <= min(12., .55*extent.height)
+                and applicant._flat_dark_scan(page, ink * page.derotation_matrix, printed=True)):
+            matches.append((delta, ink, members))
+    for delta, ink, members in matches:
+        if any(not ink.intersects(peer) and abs(offset-delta) <= 1. for offset, peer, _ in matches):
+            shift = (delta.x, delta.y, delta.x, delta.y)
+            for target, box in members:
+                target["rect"] = list((box + shift) & page.rect)
 
 
 def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[dict]:
@@ -592,6 +650,8 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
                          for token, strip in joined):
             continue
         add(disp, w[4], f"text-{w[5]}-{w[6]}", match[1] if match else None, native=native)
+    if hidden and not coarse and not visible:
+        _register_hidden_runs(page, targets, ink_boxes)
     targets.extend(optical)
     targets.extend(outlines)
     if scanned:
@@ -1454,25 +1514,27 @@ class Session:
             if route == inspector.VECTOR_OUTLINES and any(box.contains(pt * inv) for box in inspector.outline_boxes(pg)):
                 raise UIError(tr("ui.editSelection"))
             if page in self.printed_scans and route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
-                runs = [pymupdf.Rect(r[:4]) for r in _ink_words(pg)]
-                # Logo and illustration contours can be hundreds of points tall.
-                # Match the body text height offered by the blank-paper editor.
-                runs = [r for r in runs if 4 <= r.height <= 36 and r.width >= .25*r.height]
-                def distance(r):
-                    return max(r.x0-pt.x, pt.x-r.x1, 0)**2 + 4*((r.y0+r.y1)/2-pt.y)**2
-                near = min(runs, key=distance) if runs else pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
-                if runs and pg.get_text("words") and applicant._flat_dark_scan(pg, probe * inv, printed=False):
-                    # A light separator can join several words into one optical
-                    # contour. Isolate the nearest word when this actually happens.
+                boxes = []
+                dark = applicant._flat_dark_scan(pg, probe * inv, printed=False)
+                if dark and pg.get_text("words"):
                     boxes = [pymupdf.Rect(w["rect"]) for w in self.word_targets(page) if w["text"]]
-                    inside = [box for box in boxes if (box.tl+box.br)/2 in near]
-                    if len(inside) > 1:
-                        near = min(inside, key=distance)
+                if not boxes:
+                    boxes = [pymupdf.Rect(r[:4]) for r in _ink_words(pg)]
+                if dark:
+                    near = _blank_sample(boxes, pt)
+                else:
+                    runs = (r for r in boxes if 4 <= r.height <= 36 and r.width >= .25*r.height)
+                    def distance(r):
+                        return max(r.x0-pt.x, pt.x-r.x1, 0)**2 + 4*((r.y0+r.y1)/2-pt.y)**2
+                    near = min(runs, key=distance, default=None)
+                near = near or pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
                 height = min(72., max(6., near.height))
                 box = pymupdf.Rect(pt.x, pt.y-height/2, pt.x+1, pt.y+height/2) & pg.rect
                 bounds = self._box(page, body["rect"], displayed=True) if "rect" in body else None
                 if bounds is not None and not bounds.contains(pt):
                     raise UIError(tr("err.inside"))
+                if dark and bounds is None:
+                    bounds = pymupdf.Rect(pt.x, pt.y-height, w, pt.y+height) & pg.rect
                 edit = self._text_record("type_scan", page, list(box * inv), value, scope="blank",
                                          sample_rect=list((near & pg.rect) * inv),
                                          blank_bounds=list(bounds * inv) if bounds is not None else None)

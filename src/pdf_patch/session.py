@@ -562,9 +562,10 @@ def _calibrated_scan_word(page: pymupdf.Page, op: TextEdit, layer_rect) -> dict 
         return None
     if local and layer_rect is not None:
         original = _hidden_strip_chars(page, pymupdf.Rect(layer_rect))
-        if len(original) == len(op.value) and any(a == b for a, b in zip(original, op.value)):
-            # For an in-word correction clone the surviving glyphs. A full
-            # line repaint loses their stroke weight and letter spacing.
+        retained = len(op.value) == len(original) and any(a == b for a, b in zip(original, op.value))
+        if len(op.value) > len(original) or retained:
+            # Retain surviving glyphs and let the clone engine bound any
+            # suffix push against independent lettering on the same baseline.
             return None
     try:
         plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False, layer_rect=layer_rect)
@@ -581,6 +582,31 @@ def _calibrated_scan_word(page: pymupdf.Page, op: TextEdit, layer_rect) -> dict 
         return None
     before = page.get_displaylist()
     result = reflow.apply_scan_line_shift(page.parent, plan, layer_rect=layer_rect)
+    reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
+    return result
+
+
+def _type_scan(page: pymupdf.Page, op: TextEdit) -> dict:
+    """Fit blank typing to the sampled line while respecting the draft bounds."""
+    doc = page.parent
+    route = inspector.classify_region(doc, page, op.blank_bounds).route if op.blank_bounds else None
+    if (route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER) and op.sample_rect
+            and _flat_dark_scan(page, op.blank_bounds, printed=False)
+            and _flat_dark_scan(page, op.sample_rect, printed=True)):
+        return clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value,
+                                                   sample_rect=op.sample_rect, anchor_rect=op.rect)
+    plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False,
+                                       blank_sample=op.sample_rect, blank_bounds=op.blank_bounds)
+    if not plan.ok:
+        raise NoRoom(plan.suggestion, extra_width_pt=plan.overflow_pt)
+    if inspector.classify_region(doc, page, plan.affected_rect_unrot).route == inspector.NATIVE_TEXT:
+        raise ValueError("blank insertion would cover visible native text")
+    if route == inspector.SCAN_IMAGE_ONLY and clone_edit.needs_local_scan_edit(page, op.rect):
+        result = clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value)
+        if result.get("status") != "no_room":
+            return result
+    before = page.get_displaylist()
+    result = reflow.apply_scan_line_shift(doc, plan)
     reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
     return result
 
@@ -649,23 +675,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                             result = native_edit.edit_text_document(doc, op.page, op.rect, op.value,
                                                                     reflow=op.scope == "word")
                         elif op.kind == "type_scan":
-                            page = doc[op.page - 1]
-                            plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False,
-                                                               blank_sample=op.sample_rect, blank_bounds=op.blank_bounds)
-                            if not plan.ok:
-                                raise NoRoom(plan.suggestion, extra_width_pt=plan.overflow_pt)
-                            if inspector.classify_region(doc, page, plan.affected_rect_unrot).route == inspector.NATIVE_TEXT:
-                                raise ValueError("blank insertion would cover visible native text")
-                            result = None
-                            if (op.blank_bounds and clone_edit.needs_local_scan_edit(page, op.rect)
-                                    and not (_flat_dark_scan(page, op.blank_bounds, printed=False)
-                                             and _flat_dark_scan(page, op.sample_rect, printed=True))
-                                    and inspector.classify_region(doc, page, op.blank_bounds).route == inspector.SCAN_IMAGE_ONLY):
-                                result = clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value)
-                            if result is None or result.get("status") == "no_room":
-                                before = page.get_displaylist()
-                                result = reflow.apply_scan_line_shift(doc, plan)
-                                reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
+                            result = _type_scan(doc[op.page-1], op)
                         elif op.kind == "edit_printed":
                             page = doc[op.page-1]
                             edit_rect = op.rect
