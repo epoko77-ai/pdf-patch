@@ -23,15 +23,16 @@ const probe = String.raw`
 import json, math, sys
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 import cv2
 import numpy as np
 import pymupdf as pdf
-from pdf_patch import fields, inspector, ocr, reflow, ui
+from pdf_patch import fields, inspector, ocr, reflow, session, ui
 from pdf_patch.fill import is_scanned
 from pdf_patch.geometry import page_box, placements
 sys.path.insert(0, sys.argv[1])
 from layout_oracle import paragraph_rows
-from fidelity import blank_reference, stationary_hidden_swap
+from fidelity import blank_reference, cover_typing, stationary_hidden_swap
 from pdf_oracle import allowed_box, compare_fidelity, native_glyph_ink, pixels, raster, replacement_in_order
 from sweep_oracle import replacement
 
@@ -433,6 +434,22 @@ def exterior_text(pg, allowed=None):
                   for ch, _, (x, y), rect in span["chars"] if not (0 <= ch <= 0x10ffff and chr(ch).isspace())
                   and (allowed is None or center(pdf.Rect(rect)) not in allowed))
 
+def scan_layout(old: pdf.Page, edit: dict, selected: pdf.Rect) -> tuple[pdf.Rect, np.ndarray, list]:
+    """Replay the submitted word on the pristine input, before examining the download."""
+    rect = pdf.Rect(edit["rect"]) * old.derotation_matrix
+    op = session.TextEdit(old.number+1, list(rect), edit["value"], "edit_printed",
+                          edit.get("layer_rect"), "word", edit.get("fit", "auto"))
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "layout.pdf"
+        report, = session.apply(old.parent.name, path, [op])
+        area = pdf.Rect(report.get("affected_rect") or report["rect"])
+        if (area.is_empty or not area.intersects(rect)
+                or not (page_box(old) + (-.01,-.01,.01,.01)).contains(area)):
+            raise ValueError("invalid scan layout extent")
+        with pdf.open(path) as replay:
+            page = replay[old.number]
+            return area, raster(page), exterior_text(page, selected)
+
 def verify(src, dest, target, crops=None):
     errors = []
     with pdf.open(src) as a, pdf.open(dest) as b:
@@ -454,6 +471,8 @@ def verify(src, dest, target, crops=None):
                 reference = anchor
                 scan = target["route"].startswith("scan_") and not target.get("native_blank")
                 optical = None
+                layout = None
+                scan_edit = target.get("scan_edit")
                 source_label = target["old"]
                 if scan and target["route"] == inspector.SCAN_WITH_TEXT_LAYER:
                     optical = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
@@ -463,17 +482,33 @@ def verify(src, dest, target, crops=None):
                     if matches:
                         reference = min(matches, key=lambda r: abs(center(r)-center(anchor)))
                 if scan and target["action"] in ("single", "long"):
-                    # Compute the source line's bounded suffix shift before
-                    # consulting the output. Some codecs have no reflow route.
+                    if scan_edit is None:
+                        run = ui._hidden_run(inspector.text_spans(old), reference, target["old"], old.rotation_matrix)
+                        scan_edit = dict(rect=list(reference*old.rotation_matrix), value=target["value"],
+                                         layer_rect=run[1] if run else None)
                     try:
                         selected = reference
                         shift = reflow.plan_scan_line_shift(old, selected, target["value"], use_ocr=False)
                         if shift.ok:
-                            unrot |= pdf.Rect(shift.affected_rect_unrot)
+                            if target["action"] == "single":
+                                unrot |= pdf.Rect(shift.affected_rect_unrot)
                             if shift.slanted_layer is not None:
                                 reference = pdf.Rect(shift.rect)
                     except (ValueError, RuntimeError, NotImplementedError) as exc:
                         stats["scan_plan_note"] = str(exc)
+                    if target["action"] == "long":
+                        # The clone path can grow left and shift a bounded group
+                        # of neighbors. A font advance from the reflow planner
+                        # is not the geometry executed for this gesture.
+                        fixed = allowed_box(old, unrot, placements(old))
+                        try:
+                            area, expected, neighbors = scan_layout(old, scan_edit, fixed)
+                        except (ValueError, RuntimeError, NotImplementedError) as exc:
+                            errors.append(f"cannot establish source line layout: {exc}")
+                        else:
+                            layout = fixed, expected, neighbors
+                            unrot |= area
+                            stats["scan_layout_rect"] = list(area)
                 allowed = allowed_box(old, unrot, placements(old) if scan else [])
                 stats["allowed_display_pt"] = list(allowed * old.rotation_matrix)
                 if crops:
@@ -491,6 +526,17 @@ def verify(src, dest, target, crops=None):
                 stats["inside_px"] = int(np.any(contrast > 16, axis=2).sum())
                 if stats["inside_px"] < 4:
                     errors.append("no visible edit at the target")
+                if layout is not None:
+                    fixed, expected, neighbors = layout
+                    wing = np.zeros_like(changed)
+                    wing[pixels(allowed * old.rotation_matrix, changed.shape)] = True
+                    wing[pixels(fixed * old.rotation_matrix, changed.shape)] = False
+                    mismatch = int(np.any(expected[wing] != after[wing], axis=1).sum())
+                    stats["scan_layout_mismatch_px"] = mismatch
+                    if mismatch:
+                        errors.append(f"{mismatch} pixels differ from the source line layout outside the selection")
+                    if exterior_text(new, fixed) != neighbors:
+                        errors.append("text outside the selection differs from the source line layout")
                 changed[pixels(allowed * old.rotation_matrix, changed.shape)] = False
                 source_words, saved_words = (local_words(pg, unrot) for pg in (old, new))
                 rows = reading_rows(saved_words)
@@ -498,6 +544,7 @@ def verify(src, dest, target, crops=None):
                 value = target["value"]
                 fidelity_words = []
                 blank_at = None
+                cover = False
                 if target["route"] == inspector.NATIVE_TEXT and not replacement_in_order(old, new, target["old"], value):
                     errors.append("full page extraction order differs after native replacement")
                 if target["action"] == "paragraph":
@@ -540,11 +587,27 @@ def verify(src, dest, target, crops=None):
                         if scan:
                             optical = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
                                        for w in ui._word_targets(old, True, True) if w["text"]]
-                        candidates = optical or old.get_text("words") or (ocr.page_words(old) if scan else [])
-                        closest = blank_reference(candidates, blank_at, old.rotation_matrix)
+                        def exemplar(words):
+                            return blank_reference(words, blank_at, old.rotation_matrix)
+                        closest = exemplar(optical or []) or exemplar(old.get_text("words"))
+                        if not closest and scan and ocr.available():
+                            closest = exemplar(ocr.page_words(old))
+                            if not closest:
+                                # Page OCR misses small runs on illustrated covers.
+                                # Read their actual pixels before declaring that
+                                # this page has no comparable type.
+                                runs = [w for w in ui._ink_words(old) if 4 <= w[3]-w[1] <= 36
+                                        and w[2]-w[0] >= w[3]-w[1]]
+                                candidate = regional_word(old, runs)
+                                closest = exemplar([candidate[0]]) if candidate else None
+                            if not closest:
+                                closest = exemplar(ocr.page_words(old, dpi=144))
+                            cover = closest is None and (i == 0 or np.all(before == before[0, 0]))
                         if closest:
                             reference, source_label = pdf.Rect(closest[:4]), closest[4]
                             stats["blank_reference"] = dict(text=source_label, rect=list(reference * old.rotation_matrix))
+                        elif cover:
+                            stats["blank_reference"] = None
                         else:
                             errors.append("no source type reference for blank insertion")
                     if not found or matches(old, source_words):
@@ -555,16 +618,12 @@ def verify(src, dest, target, crops=None):
                     if target["old"] and any(w[4] == target["old"] and
                             center(pdf.Rect(w[:4])) in anchor for w in saved_words):
                         errors.append("old word still present at the click")
-                scan_edit = None
-                if scan and blank_at is None:
-                    scan_edit = target.get("scan_edit")
-                    if scan_edit is None:
-                        run = ui._hidden_run(inspector.text_spans(old), reference, target["old"], old.rotation_matrix)
-                        scan_edit = dict(rect=list(reference*old.rotation_matrix), value=value,
-                                         layer_rect=run[1] if run else None)
-                stats["fidelity"], failures = compare_fidelity(old, new, reference, fidelity_words,
-                    scan=scan, original_text=source_label, paragraph=target["action"] == "paragraph",
-                    blank_at=blank_at, scan_edit=scan_edit, reference_words=optical)
+                if cover:
+                    stats["fidelity"], failures = cover_typing(old, new, fidelity_words, blank_at, value)
+                else:
+                    stats["fidelity"], failures = compare_fidelity(old, new, reference, fidelity_words,
+                        scan=scan, original_text=source_label, paragraph=target["action"] == "paragraph",
+                        blank_at=blank_at, scan_edit=scan_edit, reference_words=optical)
                 errors.extend(failures)
             count = int(changed.sum())
             if count:

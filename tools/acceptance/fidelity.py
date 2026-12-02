@@ -13,7 +13,8 @@ import cv2
 import numpy as np
 import pymupdf as pdf
 from PIL import Image, ImageDraw, ImageFont
-from pdf_patch import fields, fonts, inspector, ui
+from pdf_patch import fields, fonts, inspector, overlay, ui
+from pdf_patch.geometry import placements
 
 if __package__:
     from .native_stencil import residual_pixels
@@ -130,6 +131,152 @@ def _knockout(page, stack):
 def _rgb(page, clip, zoom):
     pix = page.get_pixmap(clip=clip, matrix=pdf.Matrix(zoom, zoom), colorspace=pdf.csRGB, alpha=False)
     return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+
+
+def _mrc_paper(page: pdf.Page, box: pdf.Rect, clip: pdf.Rect,
+               render: _Render) -> tuple[np.ndarray, np.ndarray] | None:
+    """Isolate an explicit bilevel foreground over a separate source paper image."""
+    layers = [pl for pl in placements(page) if pl.bbox.intersects(box)]
+    if len(layers) != 2 or any(not pl.bbox.contains(box) or not pl.xref for pl in layers):
+        return None
+    foreground = layers[-1]
+    for key in ("SMask", "Mask"):
+        kind, ref = page.parent.xref_get_key(foreground.xref, key)
+        if kind == "xref":
+            break
+    else:
+        return None
+    mask_xref = int(ref.split()[0])
+    if page.parent.xref_get_key(mask_xref, "BitsPerComponent")[1] != "1" and (
+            page.parent.xref_get_key(mask_xref, "ImageMask")[1] != "true"):
+        return None
+    samples = overlay.decode_pixels(page.parent, mask_xref)[:, :, 0]
+    ink = samples > 0 if key == "SMask" else samples == 0
+    if ink.mean() >= .5:  # An opaque page-clipping mask cannot isolate lettering.
+        return None
+    placement = replace(foreground, xref=mask_xref, height=ink.shape[0], width=ink.shape[1])
+    interpolate = page.parent.xref_get_key(mask_xref, "Interpolate")[1] == "true"
+    mask = rasterize_stencil((ink, placement, None, interpolate), page, clip, render.zoom)
+    region = render.region(box)
+    rgb = render.rgb[region]
+    contrast = np.abs(rgb.astype(np.int16) - _rim_background(rgb)).max(axis=2)
+    visible = contrast[contrast > 8]
+    if not visible.size or np.any((contrast >= max(10, .94*np.percentile(visible, 95))) & ~mask[region]):
+        # A watermark or a sparse clipping mask over flattened body print
+        # cannot establish which parts of that print belong to the word.
+        return None
+    with pdf.open() as scratch:
+        scratch.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+        copy = scratch[0]
+        fg = [pl for pl in placements(copy) if pl.bbox.intersects(box)][-1]
+        scratch.update_object(fg.xref, "<</Type/XObject/Subtype/Form/BBox[0 0 1 1]/Resources<<>>>>")
+        scratch.update_stream(fg.xref, b"")
+        paper = _rgb(copy, clip, render.zoom)
+    return mask, paper
+
+
+def _separate_scan_row(box: pdf.Rect, render: _Render, mask: np.ndarray) -> tuple[pdf.Rect, list[tuple[slice, slice]]]:
+    """Split only across a paper gutter from ink continuing into another row."""
+    displayed = box * render.rotation
+    rows, cols = render.region(box)
+    occupied = mask[:, cols].any(axis=1)
+    bands = [(a, b) for a, b in np.flatnonzero(np.diff(np.pad(occupied, 1))).reshape(-1, 2)
+             if a < rows.stop and rows.start < b]
+    if len(bands) < 2 or displayed.height > displayed.width:
+        return box, []
+    lo, hi = rows.start, rows.stop
+    mid = (lo + hi) / 2
+    body = next((b-a for a, b in bands if a <= mid < b), None)
+    if body is None:
+        return box, []
+    protected = []
+    for a, b in (bands[0], bands[-1]):
+        if b-a < .5*body:  # A separated dot or accent is not another body line.
+            continue
+        if a < lo and (a+b)/2 < lo and b < mid:
+            protected.append((slice(lo, b), cols))
+            displayed.y0 = (render.origin.y + (b+bands[1][0])/2) / render.zoom
+        elif b > hi and (a+b)/2 > hi and a > mid:
+            protected.append((slice(a, hi), cols))
+            displayed.y1 = (render.origin.y + (bands[-2][1]+a)/2) / render.zoom
+    return displayed * ~render.rotation, protected
+
+
+def _ink_projection(source: np.ndarray, saved: np.ndarray, paper: np.ndarray) -> np.ndarray:
+    paper = paper.astype(np.float32, copy=False)
+    direction = source - paper
+    return ((saved-paper)*direction).sum(axis=2) / np.maximum(1., np.linalg.norm(direction, axis=2))
+
+
+def _mrc_residue(source: np.ndarray, saved: np.ndarray, mask: np.ndarray, paper: np.ndarray,
+                 threshold: float) -> np.ndarray:
+    """Measure foreground residue and any old stroke carried by the backing image."""
+    if mask.all():
+        raise ValueError("foreground covers the entire paper sample")
+    local = _ink_projection(source, saved, paper)
+    plain = cv2.inpaint(paper, mask.astype(np.uint8), 3, cv2.INPAINT_NS)
+    shadow = _ink_projection(source, paper, plain)
+    clean = paper[~mask]
+    unusual = ((paper < clean.min(axis=0)) | (paper > clean.max(axis=0))).any(axis=2)
+    # Inpainting cannot predict the grain under a glyph. Only use its estimate
+    # where the backing itself carries anomalous ink-coloured samples or a
+    # coherent stroke-shaped deviation above the measured paper noise floor.
+    count, labels, bounds, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    for idx in range(1, count):
+        x, y, w, h = bounds[idx, :4]
+        region = np.s_[y:y+h, x:x+w]
+        component = labels[region] == idx
+        if np.median(shadow[region][component]) > threshold:
+            unusual[region] |= component
+    backed = unusual & (shadow > threshold)
+    return np.maximum(local, np.where(backed, _ink_projection(source, saved, plain), 0.))
+
+
+def cover_typing(before: pdf.Page, after: pdf.Page, output_words: list, at: tuple | list,
+                 value: str) -> tuple[dict, list[str]]:
+    """Check newly painted body text when the scan has no body-style exemplar."""
+    stats, errors = {"reference_words": 0, "words": []}, []
+    extent = pdf.Rect()
+    for word in output_words:
+        box = pdf.Rect(word[:4]) * after.rotation_matrix
+        extent |= box
+        zoom = 8
+        paper, ink = (_rgb(pg, box, zoom) for pg in (before, after))
+        strength = np.abs(ink.astype(np.int16) - paper).max(axis=2)
+        visible = strength[strength > 8]
+        if not visible.size or strength.max() < 10:
+            errors.append("no newly painted cover text")
+            continue
+        peak = np.percentile(visible, 95)
+        body = strength >= max(10, .5*peak)
+        ys = np.nonzero(body)[0]
+        height = (np.ptp(ys)+1)/zoom
+        offset = ((box*zoom).irect.y0 + (ys.min()+ys.max()+1)/2)/zoom - at[1]
+        # Require contrast in each physically separated part of the word.
+        # A single pale glyph cannot borrow the neighboring glyph's dark core.
+        def luminance(rgb):
+            v = rgb / 255.
+            return np.where(v <= .04045, v/12.92, ((v+.055)/1.055)**2.4) @ [.2126,.7152,.0722]
+        contrasts = []
+        for x0, x1 in np.flatnonzero(np.diff(np.pad((strength > 8).any(axis=0), 1))).reshape(-1, 2):
+            band = strength[:, x0:x1]
+            core = band >= np.percentile(band[band > 8], 95)
+            a, b = sorted(luminance(np.median(s[:, x0:x1][core], axis=0)) for s in (paper, ink))
+            contrasts.append((b+.05)/(a+.05))
+        stats["words"].append(dict(height_pt=round(float(height), 3), contrast=round(min(contrasts), 3),
+                                   center_offset_pt=round(float(offset), 3)))
+        if not 6 <= height <= 16:
+            errors.append("cover ink height")
+        if min(contrasts) < 4.5:
+            errors.append("cover ink contrast")
+        if abs(offset) > .08*height:
+            errors.append("cover text placement")
+    # Read rendered pixels in a fresh image-only crop. The download's hidden
+    # text cannot establish that the visible marks actually spell the phrase.
+    recognized = ui._region_words(after, (extent + (-2,-2,2,2)) & after.rect) if output_words else []
+    if not output_words or "".join("".join(w["text"].split()) for w in recognized) != "".join(value.split()):
+        errors.append("cover text unreadable in rendered crop")
+    return stats, ["fidelity: " + error for error in dict.fromkeys(errors)]
 
 
 def _stem(mask):
@@ -497,10 +644,23 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
         clip = src
         for box, _ in outputs+near:
             clip = clip | box
-        clip = (clip * before.rotation_matrix + (-1,-1,1,1)) & before.rect
+        layered = scan and any(im[1] for im in before.get_images())
+        halo = (src * before.rotation_matrix).height if layered else 1
+        clip = (clip * before.rotation_matrix + (-1,-halo,1,halo)) & before.rect
         zoom = min(12., math.sqrt(6_000_000/max(1., abs(clip))))
         with ExitStack() as stack:
             old, new = [_Render(p, None if scan else _knockout(p, stack), clip, zoom) for p in (before, after)]
+            mrc = _mrc_paper(before, src, clip, old) if layered else None
+            if mrc is not None and len(words) == 1:
+                box, adjacent = _separate_scan_row(pdf.Rect(words[0][:4]), old, mrc[0])
+                if adjacent:
+                    src = box
+                    words = [(*src, words[0][4])]
+                    stats["source_row_rect"] = list(box)
+                    changed = sum(int(np.any(old.rgb[r] != new.rgb[r], axis=2).sum()) for r in adjacent)
+                    stats["neighbor_changed_px"] = changed
+                    if changed:
+                        errors.append("neighboring scan row changed")
             samples = [old.measure(pdf.Rect(w[:4]), w[4]) for w in words]
             neighbors = [old.measure(r, text) for r, text in near]
             painted = [new.measure(r, text) for r, text in outputs]
@@ -657,6 +817,29 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                             contrast = np.max(np.abs(vec), axis=2).astype(np.uint8)
                             _, classified = cv2.threshold(contrast, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
                             source_ink &= classified != 0
+                        if mrc is not None:
+                            # The PDF supplies the foreground support and the actual
+                            # paper at each pixel. Some backdrops also contain a
+                            # ghost of the type. Check paper interpolated from just
+                            # outside its strokes as well as the pristine backdrop.
+                            mask, paper = mrc
+                            paper = paper[region]
+                            mask = mask[region]
+                            source_ink &= mask
+                            local = _mrc_residue(src_rgb, paint, mask, paper, threshold)
+                            surviving = np.minimum(surviving, local)
+                            stats["source_ink_mask"] = "PDF bilevel foreground"
+                            # A smear can also land entirely between old strokes.
+                            # Compare new paint there directly with the SAME
+                            # source paper pixel. Stationary grain cancels.
+                            _, color = old.mask(box)
+                            added = _ink_projection(color, paint, src_rgb)
+                            solid = np.linalg.norm(color-src_rgb, axis=2)
+                            off_stroke = ~mask & ~support[region]
+                            extra = int((off_stroke & (added > threshold) & (added >= .5*solid)).sum())
+                            stats["unexpected_ink_px"] = stats.get("unexpected_ink_px", 0) + extra
+                            if extra and "unexpected ink on paper" not in errors:
+                                errors.append("unexpected ink on paper")
                         residual += int((source_ink & ~support[region] & (surviving > threshold)).sum())
                     elif scan:
                         raise ValueError("missing independent scan glyph stencil")
