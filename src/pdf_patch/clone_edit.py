@@ -1532,6 +1532,7 @@ def _candidate_weight_faces(
     heavy_wanted: bool,
     thin_wanted: bool = False,
     allow_cross_class: bool = False,
+    prefer_hinted_bundled: bool = False,
 ) -> list[tuple[str, int]]:
     """Return candidate ``(font_path, face_index)`` pairs from active font dirs matching class/weight.
 
@@ -1620,10 +1621,25 @@ def _candidate_weight_faces(
     prefix_strict = {"times", "arial", "courier", "helvetica", "georgia", "charter", "palatino", "baskerville", "verdana", "tahoma"}
     bad_common = ("italic", "oblique", "condensed", "narrow", "pen", "brush", "emoji", "symbol", "arialhb", "timeslt", "rounded")
 
+    # Unhinted bundled FormSansKR/FormSerifKR rely on FreeType's auto-hinter, whose outlines
+    # diverge across FreeType builds (e.g. 2.13 in Pyodide vs 2.14 on macOS). When TrueType-hinted
+    # bundled Nanum faces are present and deterministic cross-runtime rendering is requested,
+    # exclude unhinted Form* from primary weight search (keeping them in FontChain for rare glyphs).
+    skip_unhinted_bundled = (
+        prefer_hinted_bundled
+        and len(idx_map) <= 8
+        and any(
+            fn.lower() in ("nanumgothic-regular.ttf", "nanummyeongjo-regular.ttf")
+            for fn in idx_map
+        )
+    )
+
     matched_files: list[tuple[int, int, str]] = []
     for fname, fpath in idx_map.items():
         fn_clean = fname[:-3] if fname.lower().endswith(".xz") else fname
         stem = Path(fn_clean).stem.lower().replace("-", "").replace("_", "").replace(" ", "")
+        if skip_unhinted_bundled and stem in ("formsanskr", "formserifkr"):
+            continue
         if any(bad in stem for bad in bad_common):
             continue
         fam_rank = -1
@@ -1801,6 +1817,7 @@ def _build_fallback_style(
     target_digit_ratio: float | None = None,
     target_hv_contrast: float | None = None,
     prefer_balanced_digits: bool | None = None,
+    prefer_hinted_bundled: bool = False,
 ) -> _FallbackStyle:
     """Resolve fallback font chain, select closest typeface/weight, and synthesize weight if needed."""
     chain = fonts.resolve("", fclass)
@@ -1978,6 +1995,7 @@ def _build_fallback_style(
             chain.primary, fclass, has_cjk=has_cjk,
             heavy_wanted=heavy_wanted, thin_wanted=thin_wanted,
             allow_cross_class=allow_cross,
+            prefer_hinted_bundled=prefer_hinted_bundled,
         )
         # Fast pre-rank Latin candidates via cached _face_signature so we only calibrate top ~10 faces.
         if not has_cjk and len(cands) > 10:
@@ -2091,6 +2109,8 @@ def _build_fallback_style(
                 if abs(cur_sw - target_stroke_w_px) > 0.05 * target_stroke_w_px:
                     spread = cur_sw < target_stroke_w_px
                     hi_cap = 1.80 if (spread and cur_sw < 0.88 * target_stroke_w_px) else (0.95 if spread else 0.55)
+                    if spread and has_cjk and not bilevel and target_h <= 17.0:
+                        hi_cap = min(hi_cap, 0.12)
                     lo_m, hi_m = 0.0, hi_cap
                     best_m_err = abs(cur_sw - target_stroke_w_px)
                     for _ in range(7):
@@ -2240,7 +2260,7 @@ def _render_fallback_glyph(
         # (slightly more on large 'o' glyphs); preserve overshoot without pushing 'e' past +8%.
         if ch == "o" and _glyph_height_class(ch) == "x" and target_h_px >= 25.0:
             eff_target_h = target_h_px * 1.032
-        elif ch in "oces" and _glyph_height_class(ch) == "x":
+        elif ch in "oces" and _glyph_height_class(ch) == "x" and target_h_px >= 25.0:
             eff_target_h = target_h_px * 1.022
         else:
             eff_target_h = target_h_px
@@ -2805,23 +2825,35 @@ def _erase_mrc_backgrounds(
             tmask = np.zeros(tile_f.shape[:2], dtype=bool)
             bx0_r, by0_r = bpr.x0 - tx0, bpr.y0 - ty0
             tmask[by0_r:by0_r + bpr.height, bx0_r:bx0_r + bpr.width] = footprint
-            # Also exclude any high-contrast marks in the collar from clean paper estimation.
-            t_med = np.median(tile_f[~tmask], axis=0) if (~tmask).any() else np.median(tile_f.reshape(-1, tile_f.shape[2]), axis=0)
+            # Also exclude any high-contrast marks/graphics in the collar from clean paper estimation.
+            ext_vals = tile_f[~tmask] if (~tmask).any() else tile_f.reshape(-1, tile_f.shape[2])
+            t_med = np.median(ext_vals, axis=0)
             diffs_bg = [np.abs(np.diff(tile_f, axis=i)).reshape(-1, tile_f.shape[2]) for i in (0, 1) if tile_f.shape[i] > 1]
             sig_bg = float(np.max(np.median(np.concatenate(diffs_bg), axis=0)) / 0.954) if diffs_bg else 0.0
+            clean_paper_ref = t_med.astype(np.float32)
+            has_dark_graphic = False
+            if float(np.mean(t_med)) >= 120.0 and ext_vals.shape[0] >= 16:
+                t_p80 = np.percentile(ext_vals, 80, axis=0).astype(np.float32)
+                dark_frac = float(np.mean(np.max(t_p80[None, :] - ext_vals, axis=1) > 25.0))
+                if dark_frac >= 0.04 or float(np.max(t_p80 - t_med)) >= 4.0:
+                    light_ext = ext_vals[np.max(t_p80[None, :] - ext_vals, axis=1) <= max(14.0, 3.0 * sig_bg)]
+                    if light_ext.shape[0] >= 8:
+                        clean_paper_ref = np.median(light_ext, axis=0).astype(np.float32)
+                        has_dark_graphic = True
             # Neutralize dark ghost/bleed pixels in a 5-px exterior collar around `tmask` ONLY
             # in the temporary inpaint input so edge ghosts/gradients just outside `bpr` never bleed
             # back into `bpr` during cv2.inpaint (pixels outside `bpr`/`footprint` are never written).
             tile_inp_src = tile_f.copy()
             ext_collar = (cv2.dilate(tmask.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0) & (~tmask)
             if ext_collar.any():
-                paper_lum_pre = float(np.mean(t_med))
+                paper_lum_pre = float(np.mean(clean_paper_ref))
                 if paper_lum_pre >= 120.0:
-                    ext_ghost = ext_collar & (np.max(t_med[None, None, :] - tile_f, axis=2) > max(12.0, 2.5 * sig_bg))
+                    collar_thr = max(8.0 if has_dark_graphic else 12.0, 2.5 * sig_bg)
+                    ext_ghost = ext_collar & (np.max(clean_paper_ref[None, None, :] - tile_f, axis=2) > collar_thr)
                 else:
-                    ext_ghost = ext_collar & (np.max(tile_f - t_med[None, None, :], axis=2) > max(12.0, 2.5 * sig_bg))
+                    ext_ghost = ext_collar & (np.max(tile_f - clean_paper_ref[None, None, :], axis=2) > max(12.0, 2.5 * sig_bg))
                 if ext_ghost.any():
-                    tile_inp_src[ext_ghost] = t_med
+                    tile_inp_src[ext_ghost] = clean_paper_ref
             inpainted_t = cv2.inpaint(
                 np.rint(tile_inp_src).clip(0, 255).astype(np.uint8),
                 tmask.astype(np.uint8),
@@ -2831,10 +2863,17 @@ def _erase_mrc_backgrounds(
             # Measure whether `footprint` has a real ghost/bleed deviation from inpainted paper.
             sub_orig_f = tile_f[by0_r:by0_r + bpr.height, bx0_r:bx0_r + bpr.width]
             sub_inp_f = inpainted_t[by0_r:by0_r + bpr.height, bx0_r:bx0_r + bpr.width]
+            # When a dark cover illustration extends right up to/under `footprint`, cv2.inpaint can
+            # stop short of clean paper inside deep holes; lift genuine deep dark ghosts under
+            # erased strokes up to `clean_paper_ref`.
+            if has_dark_graphic:
+                deep_ghost = footprint & (np.max(clean_paper_ref[None, None, :] - sub_orig_f, axis=2) > max(24.0, 4.0 * sig_bg))
+                if deep_ghost.any():
+                    sub_inp_f[deep_ghost] = np.maximum(sub_inp_f[deep_ghost], clean_paper_ref[None, :])
             # On edge rows where a darker graphic/gradient sits directly above or below `bpr`,
             # lift ONLY genuine dark ghost pixels directly beneath erased strokes (`proj`) up to
             # clean same-row paper; never brighten clean paper pixels on edge rows.
-            if float(np.mean(t_med)) >= 120.0 and bpr.height >= 2:
+            if float(np.mean(clean_paper_ref)) >= 120.0 and bpr.height >= 2:
                 ghost_edge_thr = max(16.0, 2.5 * sig_bg)
                 for edge_row in (0, 1, bpr.height - 2, bpr.height - 1):
                     if 0 <= edge_row < bpr.height and footprint[edge_row].any():
@@ -2845,13 +2884,41 @@ def _erase_mrc_backgrounds(
                         local_clean = ~tmask[t_row, c_lo:c_hi]
                         if int(local_clean.sum()) >= 4:
                             row_clean = tile_f[t_row, c_lo:c_hi][local_clean]
-                            row_ref = np.median(row_clean, axis=0).astype(np.float32)
+                            if has_dark_graphic:
+                                row_light = row_clean[
+                                    np.max(clean_paper_ref[None, :] - row_clean, axis=1) <= max(16.0, 3.0 * sig_bg)
+                                ]
+                                row_ref = (
+                                    np.median(row_light, axis=0).astype(np.float32)
+                                    if row_light.shape[0] >= 4
+                                    else clean_paper_ref
+                                )
+                            else:
+                                row_ref = np.median(row_clean, axis=0).astype(np.float32)
                             is_dark_ghost = footprint[edge_row] & (np.max(row_ref[None, :] - sub_orig_f[edge_row], axis=1) > ghost_edge_thr)
                             if is_dark_ghost.any():
-                                sub_inp_f[edge_row, is_dark_ghost] = np.maximum(
+                                lifted = np.maximum(
                                     sub_inp_f[edge_row, is_dark_ghost],
                                     row_ref[None, :],
                                 )
+                                # Bilinear interpolation blends an immediately adjacent dark exterior
+                                # graphic row across the outer half of row 0 / row h-1. Compensate
+                                # strictly under cleared strokes (`proj`) when a sharp dark cliff sits outside.
+                                if edge_row in (0, bpr.height - 1):
+                                    adj_t_row = t_row - 1 if edge_row == 0 else t_row + 1
+                                    if 0 <= adj_t_row < tile_f.shape[0]:
+                                        adj_px = tile_f[adj_t_row, bx0_r:bx0_r + bpr.width]
+                                        cliff = np.maximum(0.0, row_ref[None, :] - adj_px)
+                                        has_cliff = proj[edge_row] & is_dark_ghost & (np.max(cliff, axis=1) > 50.0)
+                                        if has_cliff.any():
+                                            sub_inp_f[edge_row, is_dark_ghost] = lifted
+                                            boost = np.minimum(24.0, 0.25 * cliff[has_cliff])
+                                            sub_inp_f[edge_row, has_cliff] = np.minimum(
+                                                255.0,
+                                                np.maximum(sub_inp_f[edge_row, has_cliff], row_ref[None, :] + boost),
+                                            )
+                                            continue
+                                sub_inp_f[edge_row, is_dark_ghost] = lifted
             # Only clean pixels where the backing actually carries an ink-ward shadow/ghost
             # relative to inpainted paper; never darken clean bright paper pixels (which would
             # create false positive ink-projection residuals against the original paper).
@@ -8197,6 +8264,8 @@ def _edit_printed_doc(
     snap_to_ink: bool = True,
     measure_only: bool = False,
     vertical_upright_cjk: int = 0,
+    is_vertical: bool = False,
+    restore_rotation: int | None = None,
 ) -> dict[str, Any]:
     if not 1 <= page_number <= doc.page_count:
         raise ValueError("page number outside document")
@@ -8367,12 +8436,24 @@ def _edit_printed_doc(
             ),
         )
     elif enforce_room and target_uimg.axis_aligned and raw_px_bounds is not None:
-        # When snap_to_ink is disabled (e.g. vertical columns) or rejected (merged frame), still cover
-        # ink inside the 0.5 pt raster_selection inset so no perimeter residue survives at low DPI.
-        ux0 = min(ux0, max(0, raw_px_bounds[0]))
-        uy0 = min(uy0, max(0, raw_px_bounds[1]))
-        ux1 = max(ux1, min(img_w, raw_px_bounds[2]))
-        uy1 = max(uy1, min(img_h, raw_px_bounds[3]))
+        # When snap_to_ink is disabled (e.g. vertical columns) or rejected (merged frame), expand
+        # into the 0.5 pt raster_selection inset ONLY where actual ink sits so perimeter residue
+        # is erased without ever letting new glyphs paint into empty paper outside the word box.
+        rx0_b = max(0, min(ux0, raw_px_bounds[0]))
+        ry0_b = max(0, min(uy0, raw_px_bounds[1]))
+        rx1_b = min(img_w, max(ux1, raw_px_bounds[2]))
+        ry1_b = min(img_h, max(uy1, raw_px_bounds[3]))
+        if target_uimg.bilevel and target_uimg.upright is not None and (rx0_b < ux0 or ry0_b < uy0 or rx1_b > ux1 or ry1_b > uy1):
+            raw_b_ink = target_uimg.upright[ry0_b:ry1_b, rx0_b:rx1_b, 0] < 128
+            if raw_b_ink.any():
+                ys_ri = np.flatnonzero(raw_b_ink.any(axis=1))
+                xs_ri = np.flatnonzero(raw_b_ink.any(axis=0))
+                ux0 = min(ux0, rx0_b + int(xs_ri[0]))
+                ux1 = max(ux1, rx0_b + int(xs_ri[-1]) + 1)
+                uy0 = min(uy0, ry0_b + int(ys_ri[0]))
+                uy1 = max(uy1, ry0_b + int(ys_ri[-1]) + 1)
+        else:
+            ux0, uy0, ux1, uy1 = rx0_b, ry0_b, rx1_b, ry1_b
     base_eff_rect = (
         rect_from_displayed(page, target_uimg.upright_to_disp_rect(ux0, uy0, ux1, uy1))
         if ink_snapped
@@ -9293,6 +9374,7 @@ def _edit_printed_doc(
                 sample_text=probe_sample or new_text,
                 bilevel=target_uimg.bilevel,
                 target_hv_contrast=target_hv_contrast,
+                prefer_hinted_bundled=True,
             )
             fallback_pil_cache[(fallback_style.primary_path, fallback_style.primary_index, 1.0)] = (
                 fallback_style.primary_pil
@@ -9907,7 +9989,7 @@ def _edit_printed_doc(
             h_boost = 0.0
             if (
                 not target_uimg.bilevel
-                and scale_x_eff < 0.88
+                and scale_x_eff < (0.84 if vertical_upright_cjk in (1, 3) else 0.88)
                 and target_stroke_w_px is not None
                 and target_stroke_w_px >= 1.4
             ):
@@ -9928,10 +10010,12 @@ def _edit_printed_doc(
                                 resized = cv2.resize(g.alpha, (nw, g.alpha.shape[0]), interpolation=cv2.INTER_LINEAR)
                             else:
                                 resized = cv2.resize(g.alpha, (nw, nh), interpolation=cv2.INTER_LINEAR)
-                            thr_b = max(0.18, 0.50 - 0.68 * (1.0 - min(scale_x_eff, scale_y_eff)))
+                            thr_floor = 0.32 if vertical_upright_cjk in (1, 3) else 0.18
+                            thr_b = max(thr_floor, 0.50 - 0.68 * (1.0 - min(scale_x_eff, scale_y_eff)))
                             if scale_x_eff < 0.84 and nw >= 6:
                                 dil_h = cv2.dilate(resized, np.ones((1, 3), np.uint8))
-                                mix = min(0.75, 1.45 * (0.84 - scale_x_eff))
+                                mix_cap = 0.45 if vertical_upright_cjk in (1, 3) else 0.75
+                                mix = min(mix_cap, 1.45 * (0.84 - scale_x_eff))
                                 resized = resized * (1.0 - mix) + dil_h * mix
                             resized = (resized >= thr_b).astype(np.float32)
                         else:
@@ -10255,15 +10339,24 @@ def _edit_printed_doc(
                         _resize_plans_preserve_peak(eff_scale_x, used_size_scale)
                         total_w = sum(advs)
 
-        if vertical_upright_cjk in (1, 3) and len(plans) >= 2:
-            # Traditional vertical CJK columns (세로쓰기) fill their original ink span top-to-bottom.
+        vert_gap_filled = False
+        if (vertical_upright_cjk in (1, 3) or is_vertical) and len(plans) >= 2:
+            # Vertical columns (both 세로쓰기 CJK and rotated vertical labels) fill their
+            # original vertical ink span top-to-bottom across [anchor_left, anchor_right].
             col_span = max(0.0, anchor_right - anchor_left)
-            ink_span = sum(advs[:-1]) + float(plans[-1].core_w)
-            if ink_span < col_span and col_span > 0.0:
-                extra_per_gap = min(0.85 * target_cjk_h_px, (col_span - ink_span) / float(len(plans) - 1))
-                if extra_per_gap > 0.5:
-                    advs = [av + (extra_per_gap if idx_a < len(advs) - 1 else 0.0) for idx_a, av in enumerate(advs)]
-                    total_w = sum(advs[:-1]) + float(plans[-1].core_w)
+            ink_span = sum(float(g.core_w) for g in plans)
+            nat_span = sum(advs[:-1]) + float(plans[-1].core_w)
+            if nat_span < col_span and col_span > 0.0 and col_span <= 6.0 * max(nat_span, 1.0):
+                gap_fill = (col_span - ink_span) / float(len(plans) - 1)
+                if vertical_upright_cjk == 0:
+                    gap_fill = min(1.8 * target_cap_h_px, gap_fill)
+                if gap_fill > 0.5:
+                    advs = [
+                        float(g.core_w) + (gap_fill if idx_a < len(plans) - 1 else 0.0)
+                        for idx_a, g in enumerate(plans)
+                    ]
+                    total_w = sum(advs)
+                    vert_gap_filled = True
 
         if growth is not None:
             x_cur = float(growth.x0)
@@ -10361,8 +10454,11 @@ def _edit_printed_doc(
                 x_cur = float(repl_clip_ux1) - total_w
 
         for g, adv in zip(plans, advs):
-            slot_cx = x_cur + 0.5 * adv
-            px = int(round(slot_cx - 0.5 * g.core_w - g.core_left)) - ux0
+            if vert_gap_filled:
+                px = int(round(x_cur - g.core_left)) - ux0
+            else:
+                slot_cx = x_cur + 0.5 * adv
+                px = int(round(slot_cx - 0.5 * g.core_w - g.core_left)) - ux0
             py = int(round(target_baseline_px + g.dy_top)) - work_uy0
             # Never let a rendered cap/ascender poke above work_uy0 into a close line/rule above
             # when the original word already has caps/ascenders anchored inside [work_uy0, work_uy1].
@@ -10373,10 +10469,12 @@ def _edit_printed_doc(
                 and located is not None
                 and target_latin_cap_hs_px
                 and not target_desc_hs_px
-                and work_uy0 + py < located.ink_y0
-                and abs(py) <= 2
             ):
-                py = max(0, located.ink_y0 - work_uy0)
+                ys_core = np.flatnonzero(g.alpha.max(axis=1) >= 0.5)
+                core_y0 = int(ys_core[0]) if ys_core.size else 0
+                eff_py = py + core_y0
+                if eff_py < 0 and work_uy0 + eff_py < located.ink_y0 and abs(eff_py) <= 2:
+                    py = max(0, located.ink_y0 - work_uy0) - core_y0
             paste_positions.append((px, py))
             x_cur += adv
 
@@ -10567,6 +10665,23 @@ def _edit_printed_doc(
 
         out_roi = np.rint(region_f).clip(0, 255).astype(np.uint8)
         target_uimg.upright[work_uy0:work_uy1, ux0:work_ux1] = out_roi
+        # On 1-bit vertical CJK columns (세로쓰기), clear any isolated 1x1 scanner dust speck
+        # grazing the 1-px outer rim of the selection where sub-pixel regional OCR rounding
+        # stopped within 0.7 px of the speck (never touching real multi-px neighbor ink).
+        if vertical_upright_cjk in (1, 3) and target_uimg.bilevel and enforce_room:
+            rim_ys: list[int] = []
+            if work_uy0 > 0 and (raw_ry0 - float(work_uy0)) < 0.7:
+                rim_ys.append(work_uy0 - 1)
+            if work_uy1 < img_h - 1 and (float(work_uy1) - raw_ry1) < 0.7:
+                rim_ys.append(work_uy1)
+            for ry_r in rim_ys:
+                if 1 <= ry_r < img_h - 1:
+                    x_a, x_b = max(1, erase_start_x), min(img_w - 1, erase_end_x)
+                    if x_b > x_a:
+                        band = target_uimg.upright[ry_r - 1:ry_r + 2, x_a - 1:x_b + 1, 0] < 128
+                        for dx_r in range(x_b - x_a):
+                            if band[1, dx_r + 1] and int(band[:, dx_r:dx_r + 3].sum()) == 1:
+                                target_uimg.upright[ry_r, x_a + dx_r, :] = 255
         target_uimg.sync_work_to_raw()
         target_uimg.dirty = True
         dirty_images[target_p.xref] = (target_uimg.raw, target_uimg.is_mask)
@@ -10676,7 +10791,14 @@ def _edit_printed_doc(
     #    isolating unstaged JPX streams so untouched exterior pixels never drift).
     log = provenance.log_entry(page=page_number, rect=eff_rect, mode=MODE_NAME)
     log["selections"] = [eff_rect]
-    encoding_used = _reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log)
+    work_rot = page.rotation
+    if restore_rotation is not None and work_rot != restore_rotation:
+        page.set_rotation(restore_rotation)
+    try:
+        encoding_used = _reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log)
+    finally:
+        if restore_rotation is not None and page.rotation != work_rot:
+            page.set_rotation(work_rot)
 
     # 7. Sync searchable hidden text layer in stream reading order at exact real ink positions
     #    (emitting one box per word for multi-word replacements, plus shifted boxes for moved words).
@@ -11030,6 +11152,8 @@ def edit_printed_document(
                 enforce_room=eff_enforce_v,
                 snap_to_ink=(vertical_upright_k == 0),
                 vertical_upright_cjk=vertical_upright_k,
+                is_vertical=True,
+                restore_rotation=rotation,
             )
         else:
             # A horizontal run can grow toward the available margin on its baseline.

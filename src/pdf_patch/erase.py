@@ -216,6 +216,25 @@ def _plane_gradient_paper(a: np.ndarray, clean: np.ndarray, sigma: np.ndarray) -
     return np.clip(plane, 0.0, 255.0).astype(np.float32)
 
 
+def _clean_sigma(a: np.ndarray, clean: np.ndarray) -> np.ndarray | None:
+    """Estimate per-channel paper noise strictly on adjacent clean-paper pairs."""
+    diffs = []
+    if a.shape[0] > 1:
+        m0 = clean[:-1, :] & clean[1:, :]
+        if m0.any():
+            diffs.append(np.abs(a[1:, :] - a[:-1, :])[m0])
+    if a.shape[1] > 1:
+        m1 = clean[:, :-1] & clean[:, 1:]
+        if m1.any():
+            diffs.append(np.abs(a[:, 1:] - a[:, :-1])[m1])
+    if not diffs:
+        return None
+    cat = np.concatenate(diffs, axis=0)
+    if cat.shape[0] < 64:
+        return None
+    return np.median(cat, axis=0) / 0.954
+
+
 def _paper_and_ink(a: np.ndarray,
                    box: tuple[int, int, int, int] | None = None
                    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
@@ -276,6 +295,55 @@ def _paper_and_ink(a: np.ndarray,
             break
     if missing.any() and clean.any():
         paper = _inpaint_array(a, missing, radius=5)
+
+    # Dense text columns (e.g. historical newspapers) inflate raw whole-tile MAD sigma
+    # through ink edges, leaving gray stroke fringes in `clean` and dragging `paper` dark.
+    # Re-estimate sigma strictly on clean paper pairs and refine once when heavily inflated.
+    sigma_clean = _clean_sigma(a, clean)
+    if (
+        sigma_clean is not None
+        and float(np.max(sigma)) > 2.0
+        and float(np.max(sigma_clean)) < 0.65 * float(np.max(sigma))
+    ):
+        sigma = np.minimum(sigma, sigma_clean)
+        thr_ink = np.maximum(12.0, 4.5 * sigma)
+        flat_white = False
+        ref_base = paper
+        if float(np.max(sigma)) < 0.8 and clean.any():
+            c_vals = a[clean]
+            if c_vals.shape[0] >= 64 and float(np.mean(np.min(c_vals, axis=1) >= 254.0)) >= 0.35:
+                flat_white = True
+                ref_base = np.where((paper >= 240.0).all(axis=2, keepdims=True), 255.0, paper)
+        ink_ref = (np.abs(a - ref_base) > thr_ink).any(axis=2)
+        mask_ref = _box_sum(ink_ref, 2) > 0
+        clean_ref = ~mask_ref
+        if int(clean_ref.sum()) >= 64:
+            paper_ref = ref_base.copy()
+            miss_ref = np.ones_like(clean_ref)
+            for radius in (8, 16, 32, 64, 128, 256):
+                cnt_r = _box_sum(clean_ref, radius)
+                ok_r = miss_ref & (cnt_r >= 12)
+                if ok_r.any():
+                    tot_r = _box_sum(a * clean_ref[..., None], radius)
+                    paper_ref[ok_r] = tot_r[ok_r] / cnt_r[ok_r, None]
+                    miss_ref[ok_r] = False
+                if not miss_ref.any():
+                    break
+            if miss_ref.any():
+                paper_ref = _inpaint_array(a, miss_ref, radius=5)
+            if flat_white:
+                # On clipped-white dense scans, adjacent-column JPEG ringing drags clean box means
+                # down to ~250-253; restore pure white paper so erased strokes don't leave gray halos.
+                paper_ref = np.where((paper_ref >= 245.0).all(axis=2, keepdims=True), 255.0, paper_ref)
+            paper = paper_ref
+            ink = ink | ink_ref
+            mask = mask | mask_ref
+            clean = ~mask
+            if box is not None and flat_white:
+                x0, y0, x1, y1 = box
+                faint_box = (np.abs(a[y0:y1, x0:x1] - paper[y0:y1, x0:x1]) > 4.5).any(axis=2)
+                mask[y0:y1, x0:x1] |= faint_box
+
     # Pull in faint anti-aliased stroke skirts connected to core ink inside `box`
     # so soft scanner PSF halos around erased glyphs leave zero residual ink.
     if box is not None and ink.any():
@@ -318,6 +386,13 @@ def _paper_grain(a: np.ndarray, paper: np.ndarray, mask: np.ndarray,
     ny, nx = h // step, w // step
     blocks = mask[:ny * step, :nx * step].reshape(ny, step, nx, step)
     donors = ~blocks.any(axis=(1, 3))
+    if donors.any():
+        n_blocks = noise[:ny * step, :nx * step].reshape(ny, step, nx, step, a.shape[2])
+        blk_max = np.max(np.abs(n_blocks), axis=(1, 3, 4))
+        cap = max(14.0, float(np.percentile(blk_max[donors], 75)) * 2.5)
+        clean_donors = donors & (blk_max <= cap)
+        if clean_donors.any():
+            donors = clean_donors
     if not donors.any():
         samples = noise[~mask]
         if len(samples):
@@ -794,9 +869,13 @@ def erase_patch(pixels: np.ndarray, region: tuple[int, int, int, int], *, protec
         if is_photo:
             result = paper.copy()
         else:
-            # Retain scan/JPEG grain on noisy paper; on noiseless digital artwork keep smooth paper.
-            diffs_clean = [np.abs(np.diff(a, axis=i)).reshape(-1, a.shape[2]) for i in (0, 1) if a.shape[i] > 1]
-            sigma_est = float(np.max(np.median(np.concatenate(diffs_clean), axis=0)) / 0.954) if diffs_clean else 0.0
+            # Retain scan/JPEG grain on noisy paper; on noiseless/flat paper keep smooth paper.
+            sig_clean = _clean_sigma(a, ~mask)
+            if sig_clean is not None:
+                sigma_est = float(np.max(sig_clean))
+            else:
+                diffs_clean = [np.abs(np.diff(a, axis=i)).reshape(-1, a.shape[2]) for i in (0, 1) if a.shape[i] > 1]
+                sigma_est = float(np.max(np.median(np.concatenate(diffs_clean), axis=0)) / 0.954) if diffs_clean else 0.0
             result = _paper_grain(a, paper, mask, np.random.default_rng(seed)) if sigma_est >= 0.8 else paper.copy()
     if protect_lines and ink.any():
         strength = np.full(ink.shape, -1, np.float32)
