@@ -6487,12 +6487,13 @@ def _measure_ref_glyph_classes(
 
 @dataclass
 class _BlankInk:
-    text: str
+    text: str | None
     height: float
     bottom: float
     stem: float
     color: np.ndarray
     bodies: list[tuple[str, float, float]]
+    square_script: bool = False
 
 
 def _blank_pen(mask: np.ndarray) -> float:
@@ -6525,6 +6526,19 @@ def _printed_blank_ink(page, rect, text, zoom):
     peak = np.percentile(signal, 95)
     raw = depth >= max(10., .5 * peak)
     mask = _strip_blank_borders(raw, text)
+    if text is None:
+        # A ruled frame may sit wholly inside the sample. Remove only a thin
+        # enclosing component with several separate glyphs inside its bounds.
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+        for k in range(1, count):
+            x, y, w, h, area = stats[k]
+            if w < .75 * mask.shape[1] or h < .6 * mask.shape[0] or area > .25 * w * h:
+                continue
+            inner = stats[1:]
+            inside = ((inner[:, 0] > x) & (inner[:, 0]+inner[:, 2] < x+w) &
+                      (inner[:, 1] > y) & (inner[:, 1]+inner[:, 3] < y+h) & (inner[:, 3] > .3*h))
+            if np.count_nonzero(inside) >= 2:
+                mask &= labels != k
     rows = np.flatnonzero(mask.any(axis=1))
     # A surrounding box is independent ink. Inside the accepted word body,
     # retain detached speckles and holes when measuring typewriter strokes.
@@ -6539,7 +6553,7 @@ def _printed_blank_ink(page, rect, text, zoom):
     bodies = []
     gutters = np.diff(np.pad((depth > max(8., .04 * peak)).any(axis=0), 1))
     segments = np.flatnonzero(gutters).reshape(-1, 2)
-    letters = "".join(text.split())
+    letters = "".join((text or "").split())
     if len(segments) == len(letters):
         for char, (left, right) in zip(letters, segments):
             visible = np.flatnonzero(mask[:, left:right].any(axis=1))
@@ -6550,14 +6564,46 @@ def _printed_blank_ink(page, rect, text, zoom):
                     (not letters.isdigit() or visible[-1] - visible[0] + 1 >= .6 * (rows[-1] - rows[0] + 1))):
                 bodies.append((_blank_height_class(char), (roi.y0 + visible[0]) / zoom,
                                (roi.y0 + visible[-1] + 1) / zoom))
+    square_script = False
+    if text is None:
+        # No transcription is required to find the locally repeated baseline.
+        # Detached dust, punctuation and the tails of descenders should not
+        # set the height of a newly typed capital.
+        _, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        heights = stats[1:, cv2.CC_STAT_HEIGHT]
+        widths = stats[1:, cv2.CC_STAT_WIDTH]
+        body = stats[1:][(heights >= .45*(rows[-1]+1-rows[0])) & (widths < 4*heights)]
+        # Disconnected radicals in square syllable blocks often have three
+        # or more strokes above each other. Test the occupied columns at word
+        # scale instead of treating each radical as a Latin letter.
+        columns = np.flatnonzero(np.diff(np.pad(mask.any(axis=0), 1))).reshape(-1, 2)
+        block_aspects = []
+        for left, right in columns:
+            part = mask[:, left:right]
+            yy = np.flatnonzero(part.any(axis=1))
+            if len(yy) and yy[-1]-yy[0] >= .6*(rows[-1]-rows[0]):
+                block_aspects.append((right-left)/(yy[-1]-yy[0]+1))
+        if len(block_aspects) >= 2:
+            square_script = .8 <= np.median(block_aspects) <= 1.2 and np.median(
+                np.count_nonzero(np.diff(np.pad(mask, ((1,1),(0,0))), axis=0), axis=0)[mask.any(axis=0)]
+            ) >= 6
+        if len(body) >= 2:
+            bottom = body[:, cv2.CC_STAT_TOP] + body[:, cv2.CC_STAT_HEIGHT]
+            baseline = float(np.median(bottom))
+            aligned = body[np.abs(bottom-baseline) <= max(1., .15*(rows[-1]+1-rows[0]))]
+            if len(aligned):
+                cap = float(np.percentile(aligned[:, cv2.CC_STAT_HEIGHT], 85))
+                if cap >= .82 * (rows[-1]+1-rows[0]):
+                    bodies.append(("cap", (roi.y0+baseline-cap)/zoom, (roi.y0+baseline)/zoom))
     return _BlankInk(text, (rows[-1] + 1 - rows[0]) / zoom, (roi.y0 + rows[-1] + 1) / zoom,
-                     _blank_pen(stem_mask) / zoom, np.median(rgb[core], axis=0).astype(np.float32), bodies)
+                     _blank_pen(stem_mask) / zoom, np.median(rgb[core], axis=0).astype(np.float32), bodies, square_script)
 
 
 def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width, max_height, family):
     """Set a short line on the image grid, matching each word's body and pen independently."""
     tokens = value.split()
-    if not tokens or len(value) > 48 or not source_text or not source_text.strip() or len(source_text) > 48:
+    if not tokens or len(value) > 48 or (source_text is not None and
+                                         (not source_text.strip() or len(source_text) > 48)):
         return None
     if max_width < 4 or max_height < 4 or uimg.work.shape[2] == 4:
         return None
@@ -6594,7 +6640,7 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
             refs.append(peer)
     chain = fonts.resolve("", family)
     path = fonts.nanum_fallback(family)
-    assigned, missing = chain._choices(source_text + value)
+    assigned, missing = chain._choices((source_text or "") + value)
     if not path or missing or any(selected != path for selected in assigned.values()):
         return None
     em = 128
@@ -6602,11 +6648,36 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
     def profile(word):
         height, bottom, stem, _ = _render_probe_metrics(font, word)
         return height, bottom, stem
-    profiles = {word: profile(word) for word in {r.text for r in refs} | set(tokens)}
+    exemplars = {r.text for r in refs if r.text}
+    body_char = "한" if source.square_script else "H"
+    weight_sample = "한글" if source.square_script else "Hn0"
+    if source_text is None:
+        exemplars.update((body_char, weight_sample))
+    profiles = {word: profile(word) for word in exemplars | set(tokens)}
     if any(height <= 0 or stem <= 0 for height, _, stem in profiles.values()):
         return None
     targets = []
     for token in tokens:
+        if source_text is None:
+            # Scale against the measured body and pen on the printed line.
+            # Translate its baseline offset from the line centre to the click.
+            cap = source.height
+            base = source.bottom
+            if source.bodies:
+                _, top, base = source.bodies[0]
+                cap = base - top
+            ph, pb, ps = profiles[token]
+            ch, cb, _ = profiles[body_char]
+            # Use a mixed upright reference to account for different medial
+            # widths in curved numerals and lowercase letters.
+            stem = source.stem * ps / profiles[weight_sample][2]
+            offset = base-center_y
+            # When the sample extends above or below the aligned glyphs,
+            # carry the baseline of the body to the centre of the new line.
+            if abs(offset-.5*cap) > .16*cap:
+                offset = .5*cap
+            targets.append((token, cap*ph/ch, offset+(pb-cb)*cap/ch, stem))
+            continue
         similar = [r for r in refs if _blank_script_kind(r.text) == _blank_script_kind(token)]
         samples = similar or [source]
         ph, pb, ps = profiles[token]
@@ -7843,13 +7914,21 @@ def _type_blank_in_region(
         dark = _flat_dark_scan(page, probe * page.derotation_matrix, printed=False)
         found_ref = _find_blank_reference_line(page, click_disp, allow_ocr=allow_ocr, dark=dark)
     calibrated = None
-    if found_ref and found_ref[1] and text.isascii():
+    if found_ref and found_ref[1] != "" and (text.isascii() or found_ref[1] is None):
         sample, exemplar, peers = found_ref
         from .fields import font_class as classify_face
         named = next((s["font"] for s in page.get_texttrace() if sample.intersects(s["bbox"]) and s["font"]), "")
         family = font_class or (classify_face(named) if named else "sans")
         calibrated = _matched_blank_line(page, target_uimg, sample, exemplar, peers, text,
                                          clear_w, clear_h, family)
+    if calibrated and found_ref[1] is None and blank_paper_rgb is not None:
+        # On photographic covers an isolated contour can resemble a word.
+        # If its pigment disappears into the clicked stock, use the clear
+        # paper style for an area with no legible source lettering.
+        colors = np.stack((calibrated[0].mrc_rgb, blank_paper_rgb)) / 255.
+        light = np.where(colors <= .04045, colors / 12.92, ((colors + .055) / 1.055)**2.4) @ [.2126, .7152, .0722]
+        if (light.max() + .05) / (light.min() + .05) < 1.5:
+            cover, calibrated = True, None
     if cover:
         paper = blank_paper_rgb if blank_paper_rgb is not None else np.full(3, 255.)
         luminance = np.where(paper / 255. <= .04045, paper / 3294.6, ((paper / 255. + .055) / 1.055)**2.4)

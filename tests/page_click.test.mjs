@@ -462,3 +462,57 @@ test('a connected ink run spanning two words keeps only the corroborated token',
   assert.equal(reads, 2);
   app.close();
 });
+
+test('cold Enter samples coloured type in the clicked column while OCR is pending', async () => {
+  const words = deferred(), saved = deferred();
+  let payload;
+  const {app, sheet, click, key} = paper(async (route, body) => {
+    if (route.startsWith('words')) return words.promise;
+    assert.equal(route, 'blank');
+    payload = body;
+    return {};
+  }, saved.resolve);
+  const img = new Element('img');
+  Object.assign(img, {complete: true, naturalWidth: 400, naturalHeight: 600});
+  sheet.append(img);
+  const create = document.createElement;
+  document.createElement = name => {
+    if (name !== 'canvas') return create(name);
+    let crop;
+    return {getContext: () => ({
+      drawImage(_, x, y, w, h, dx, dy, width, height) { crop = {x, y, w, h, width, height}; },
+      getImageData(_, __, width, height) {
+        const data = new Uint8ClampedArray(4*width*height).fill(255);
+        for (let j = 0; j < height; j++) for (let i = 0; i < width; i++) {
+          const x = Math.floor(crop.x + i*crop.w/crop.width);
+          const y = Math.floor(crop.y + j*crop.h/crop.height);
+          // Aligned capitals at x=70 and smaller type in the adjacent column.
+          const left = x >= 70 && x < 103 && (x-70)%8 < 6;
+          const cap = left && ((y>=48 && y<60) || (y>=72 && y<84));
+          const aside = x>=128 && x<150 && x%5 < 3 && y>=96 && y<101;
+          if (cap || aside || (y===91 && x<250))
+            data.set(cap ? [26,52,128,255] : [16,16,16,255], 4*(j*width+i));
+        }
+        return {data};
+      },
+    })};
+  };
+  const measured = scan.pixelBlankReference(sheet, [400,600], [83,104]);
+  assert.equal(measured.capHeight, 12);
+  assert.equal(measured.baseline, 84);
+  assert.deepEqual(measured.color, [26,52,128]);
+  assert.ok(measured.stroke > 0 && measured.stroke < measured.capHeight/2);
+  click(83, 104);
+  await Promise.resolve();
+  await Promise.resolve();
+  const input = sheet.querySelector('.printed-entry');
+  assert.equal(input, document.activeElement);
+  assert.equal(input.style.color, 'rgb(26,52,128)');
+  input.value = '42';
+  key('Enter');
+  await saved.promise;
+  assert.deepEqual(payload.pixel_reference, measured.rect);
+  assert.equal(payload.reference, undefined);
+  words.resolve({words: []});
+  app.close();
+});

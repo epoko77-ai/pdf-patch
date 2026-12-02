@@ -82,6 +82,194 @@ function sourceWord(at, words) {
   return body.find(w => w.rect === best);
 }
 
+// Work on the displayed page raster, whose axes already include crop and rotation.
+// Limit the first pass to the click's neighbourhood. For an empty margin or a
+// sparse cover, search a bounded overview for a line elsewhere in the column.
+export function pixelBlankReference(sheet, size, at) {
+  const img = sheet?.querySelector?.("img");
+  if (!img?.complete || !img.naturalWidth || !img.naturalHeight) return null;
+  const sx = img.naturalWidth / size[0], sy = img.naturalHeight / size[1];
+  function sample(box, limit, point = at) {
+    const left = Math.max(0, Math.floor(box[0]*sx)), top = Math.max(0, Math.floor(box[1]*sy));
+    const width = Math.min(img.naturalWidth, Math.ceil(box[2]*sx)) - left;
+    const height = Math.min(img.naturalHeight, Math.ceil(box[3]*sy)) - top;
+    const scale = Math.min(1, limit/Math.max(width, height));
+    const w = Math.max(1, Math.round(width*scale)), h = Math.max(1, Math.round(height*scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext?.("2d", {willReadFrequently: true});
+    if (!ctx || width <= 0 || height <= 0) return null;
+    // Sample source pixels, including their original pigment. Browser
+    // resampling filters can otherwise lighten or merge one-pixel stems.
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(img, left, top, width, height, 0, 0, w, h);
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const pointsX = width / (sx*w), pointsY = height / (sy*h);
+    const words = pixelRuns(rgba, w, h, pointsX, pointsY);
+    for (const word of words) {
+      word.rect = word.rect.map((v,i) => i % 2 ? top/sy + v*pointsY : left/sx + v*pointsX);
+      word.baseline = top/sy + word.baseline*pointsY;
+      word.capHeight *= pointsY;
+      word.xHeight *= pointsY;
+      word.stroke *= pointsX;
+    }
+    const complete = words.filter(({rect: r}) =>
+      (left === 0 || r[0] > left/sx+.5) && (top === 0 || r[1] > top/sy+.5) &&
+      (left+width === img.naturalWidth || r[2] < (left+width)/sx-.5) &&
+      (top+height === img.naturalHeight || r[3] < (top+height)/sy-.5));
+    const pick = sourceWord(point, complete);
+    if (!pick) return null;
+    // Other words on the baseline suppress one descender or a damaged letter.
+    const sameRow = words.filter(word => word !== pick &&
+      Math.abs(word.baseline-pick.baseline) <= .18*pick.capHeight &&
+      Math.abs(word.capHeight-pick.capHeight) <= .25*pick.capHeight &&
+      Math.max(0, word.rect[0]-pick.rect[2], pick.rect[0]-word.rect[2]) <= 3*pick.capHeight);
+    pick.baseline = quantile([pick, ...sameRow].map(word => word.baseline), .5);
+    const column = complete.filter(word =>
+      Math.max(0, pick.rect[0]-word.rect[2], word.rect[0]-pick.rect[2]) < pick.capHeight &&
+      Math.abs(word.capHeight-pick.capHeight) < .25*pick.capHeight);
+    const rows = [];
+    for (const y of column.map(word => word.baseline).sort((a,b) => a-b))
+      if (!rows.length || y-rows.at(-1) > .45*pick.capHeight) rows.push(y);
+    const steps = rows.slice(1).map((y,i) => y-rows[i]).filter(d => d>pick.capHeight && d<4*pick.capHeight);
+    if (steps.length >= 2) {
+      const pitch = quantile(steps, .5);
+      if (steps.filter(d => Math.abs(d-pitch)<.12*pitch).length >= 2) {
+        const dy = at[1]-(pick.rect[1]+pick.rect[3])/2;
+        const shift = Math.round(dy/pitch)*pitch-dy;
+        if (Math.abs(shift) <= Math.min(1., .08*pick.capHeight)) pick.gridShift = shift;
+      }
+    }
+    return pick;
+  }
+  try {
+    const local = sample([at[0]-150, at[1]-110, at[0]+150, at[1]+110], 600);
+    if (local && (rectDistance(local.rect, at) <= 3*local.capHeight ||
+        (local.rect[0]-local.capHeight <= at[0] && at[0] <= local.rect[2]+local.capHeight))) return local;
+    const overview = sample([0, 0, ...size], 880);
+    if (!overview || (local && rectsIntersect(local.rect, overview.rect))) return local || overview;
+    if (local && sourceWord(at, [local, overview]) === local) return local;
+    const [l,t,r,b] = overview.rect;
+    return sample([l-12, t-12, r+12, b+12], 600, [(l+r)/2,(t+b)/2]) || overview;
+  } catch { return null; }
+}
+
+function quantile(values, fraction) {
+  return values.sort((a,b) => a-b)[Math.round((values.length-1)*fraction)];
+}
+
+function pixelRuns(rgba, w, h, px, py) {
+  // Estimate the local paper in tiles. Its most frequent brightness works on
+  // shaded cells and reverse type as well as on ordinary white scans.
+  const lum = new Uint8Array(w*h), mask = new Uint8Array(w*h), contrast = new Uint8Array(w*h);
+  for (let i=0; i<lum.length; i++)
+    lum[i] = (77*rgba[4*i] + 150*rgba[4*i+1] + 29*rgba[4*i+2]) >> 8;
+  const tile = 32, histogram = new Uint16Array(32);
+  for (let y=0; y<h; y+=tile) for (let x=0; x<w; x+=tile) {
+    histogram.fill(0);
+    const right = Math.min(w,x+tile), bottom = Math.min(h,y+tile);
+    for (let j=y; j<bottom; j++) for (let i=x; i<right; i++) histogram[lum[j*w+i]>>3]++;
+    const peak = Math.max(...histogram);
+    if (peak < .18*(right-x)*(bottom-y)) continue;
+    const paper = 8*histogram.indexOf(peak) + 4;
+    for (let j=y; j<bottom; j++) for (let i=x; i<right; i++) {
+      const k = j*w+i;
+      contrast[k] = Math.abs(lum[k]-paper);
+      mask[k] = contrast[k] >= 40 ? 1 : 0;
+    }
+  }
+  // Suppress long thin rules before they can join otherwise separate letters.
+  for (const vertical of [false, true]) {
+    const lines = vertical ? w : h, length = vertical ? h : w, step = vertical ? w : 1;
+    const threshold = Math.ceil(40 / (vertical ? py : px));
+    for (let i=0; i<lines; i++) {
+      const start = vertical ? i : i*w;
+      let run = 0;
+      for (let j=0; j<=length; j++) {
+        if (j<length && mask[start+j*step]) { run++; continue; }
+        if (run>=threshold) for (let t=j-run; t<j; t++) mask[start+t*step]=0;
+        run=0;
+      }
+    }
+  }
+  const queue = new Int32Array(w * h);
+  const components = [];
+  for (let k = 0; k < mask.length; k++) {
+    if (mask[k] !== 1) continue;
+    mask[k] = 2;
+    queue[0] = k;
+    let count = 1, l = w, r = 0, t = h, b = 0, core = k, perimeter = 0;
+    for (let n = 0; n < count; n++) {
+      const p = queue[n], x = p % w, y = (p - x) / w;
+      l = Math.min(l, x);
+      r = Math.max(r, x + 1);
+      t = Math.min(t, y);
+      b = Math.max(b, y + 1);
+      if (contrast[p] > contrast[core]) core = p;
+      if (x === 0 || !mask[p-1]) perimeter++;
+      if (x+1 === w || !mask[p+1]) perimeter++;
+      if (y === 0 || !mask[p-w]) perimeter++;
+      if (y+1 === h || !mask[p+w]) perimeter++;
+      for (let j = Math.max(0, y-1); j <= Math.min(h-1, y+1); j++) {
+        for (let i = Math.max(0, x-1); i <= Math.min(w-1, x+1); i++) {
+          const neighbor = j*w + i;
+          if (mask[neighbor] !== 1) continue;
+          queue[count++] = neighbor;
+          mask[neighbor] = 2;
+        }
+      }
+    }
+    const height=b-t, width=r-l;
+    if (count<3 || height*py<2 || height*py>36 || width*px>75 ||
+        width>6*height || height>11*width || count < .08*width*height) continue;
+    const color=Array.from(rgba.subarray(4*core,4*core+3));
+    const stroke=2*count/Math.max(1,perimeter);
+    components.push({l,r,t,b,height,color,stroke,contrast:contrast[core]});
+    if (components.length>5000) return [];
+  }
+  const runs = [];
+  for (const c of components.sort((a, b) => a.l-b.l || a.t-b.t)) {
+    let best, bestDistance = Infinity;
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const run = runs[i], gap = c.l-run.r, height = Math.max(c.height, run.height);
+      const baselineDistance = Math.abs(c.b-run.base);
+      const overlap = Math.min(c.b, run.b) - Math.max(c.t, run.t);
+      if (gap > Math.max(2, .30*height) || gap < -height || baselineDistance > .4*height ||
+          overlap < .4*Math.min(c.height, run.height)) continue;
+      const distance = baselineDistance + Math.abs(gap)*.2;
+      if (distance < bestDistance) {
+        best = run;
+        bestDistance = distance;
+      }
+    }
+    if (!best) {
+      runs.push({...c, base: c.b, chars: [c]});
+      continue;
+    }
+    best.chars.push(c);
+    best.r = Math.max(best.r, c.r);
+    best.t = Math.min(best.t, c.t);
+    best.b = Math.max(best.b, c.b);
+    if (c.height >= best.height) {
+      best.height = c.height;
+      best.base = c.b;
+    }
+  }
+  return runs.filter(run => {
+    const bodies = run.chars.filter(c => c.height>=.55*run.height && c.contrast >= 45 &&
+      c.stroke/c.height < .35 && c.r-c.l < 3*c.height);
+    return bodies.length >= 2 && run.height*py >= 4 && run.r-run.l >= .7*run.height;
+  })
+    .map(run => {
+      const chars=run.chars.filter(c => c.height>=.45*run.height);
+      const heights=chars.map(c => c.height), pad=Math.min(1.5/py, .1*run.height);
+      return {rect:[Math.max(0,run.l-pad), Math.max(0,run.t-pad), Math.min(w,run.r+pad), Math.min(h,run.b+pad)],
+        baseline:quantile(chars.map(c => c.b),.5), capHeight:quantile(heights,.85), xHeight:quantile(heights,.35),
+        stroke:quantile(chars.map(c => c.stroke),.5), color:[0,1,2].map(i => quantile(chars.map(c => c.color[i]),.5))};
+    });
+}
+
 function blankSource(at, context, hits) {
   if (!context) {
     const under = (hits || []).filter(w => !w.outline && rectDistance(w.rect, at) === 0);
@@ -185,9 +373,9 @@ export function blankLineHeight(at, words) {
  * nearest horizontal printed line's height, keeping vertical centering symmetric
  * even near the top/bottom margins of a page.
  */
-export function blankRect(at, words, size) {
+export function blankRect(at, words, size, measuredHeight) {
   const [pageW, pageH] = size;
-  const lineH = blankLineHeight(at, words);
+  const lineH = measuredHeight ?? blankLineHeight(at, words);
   const h = Math.min(MAX_LINE_HEIGHT, Math.max(MIN_LINE_HEIGHT, lineH));
   const availHalf = Math.max(0, Math.min(at[1], pageH - at[1]));
   const halfH = Math.min(h * 0.65, availHalf);
@@ -509,6 +697,7 @@ export function createScan({
   transport = () => (typeof window !== "undefined" ? window.pdfPatchTransport : null),
   stallTimeoutMs = STALL_TIMEOUT_MS,
   maxWaitMs = MAX_OCR_WAIT_MS,
+  measurePixels = pixelBlankReference,
   blankCopy = null,
   outlineCopy = () => t("ui.editSelection"),
 }) {
@@ -528,6 +717,7 @@ export function createScan({
       cachedWordsRev = rev;
     }
     cachedWordsByPage.set(page, pageWordList);
+    if (draft?.page === page && !draft.input.value) draft.updateReference?.({words: pageWordList});
   }
 
   function getTransport() {
@@ -624,91 +814,6 @@ export function createScan({
     return !!draft && !draft.loading && draft.input.value !== draft.original;
   }
 
-  function estimateCanvasWords(sheet, size) {
-    try {
-      if (typeof document === "undefined" || typeof document.createElement !== "function") return [];
-      const img = sheet?.querySelector?.("img");
-      if (!img || !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return [];
-      const [pageW, pageH] = size;
-      if (!(pageW > 0) || !(pageH > 0)) return [];
-      const cw = Math.min(360, Math.max(64, Math.round(img.naturalWidth / 2)));
-      const ch = Math.max(64, Math.round(cw * (img.naturalHeight / img.naturalWidth)));
-      const canvas = document.createElement("canvas");
-      canvas.width = cw;
-      canvas.height = ch;
-      const ctx = canvas.getContext?.("2d", { willReadFrequently: true }) || canvas.getContext?.("2d");
-      if (!ctx || typeof ctx.drawImage !== "function" || typeof ctx.getImageData !== "function") return [];
-      ctx.drawImage(img, 0, 0, cw, ch);
-      const data = ctx.getImageData(0, 0, cw, ch)?.data;
-      if (!data || data.length < cw * ch * 4) return [];
-      const lum = new Uint8Array(cw * ch);
-      for (let i = 0, j = 0; i < lum.length; i++, j += 4) {
-        lum[i] = (data[j] * 77 + data[j + 1] * 150 + data[j + 2] * 29) >> 8;
-      }
-      // Detect crisp horizontal text edges (handles both dark-on-light and light-on-dark print,
-      // while rejecting smooth photo gradients and uniform backdrops).
-      const edgeRow = new Uint16Array(ch);
-      const mask = new Uint8Array(cw * ch);
-      for (let y = 1; y < ch - 1; y++) {
-        const rowOff = y * cw;
-        let cnt = 0;
-        for (let x = 2; x < cw - 2; x++) {
-          const v = lum[rowOff + x];
-          const gx = Math.abs(lum[rowOff + x + 1] - lum[rowOff + x - 1]);
-          const bg = (lum[rowOff + x - 2] + lum[rowOff + x + 2]) >> 1;
-          if (gx >= 36 && Math.abs(v - bg) >= 22) {
-            mask[rowOff + x] = 1;
-            cnt++;
-          }
-        }
-        edgeRow[y] = cnt;
-      }
-      const pxToPtX = pageW / cw;
-      const pxToPtY = pageH / ch;
-      const minH = Math.max(2, Math.floor(4 / pxToPtY));
-      const maxH = Math.ceil(MAX_LINE_HEIGHT / pxToPtY);
-      const out = [];
-      let y = 1;
-      while (y < ch - 1) {
-        if (edgeRow[y] < 3) { y++; continue; }
-        let yEnd = y;
-        while (yEnd < ch - 1 && edgeRow[yEnd] >= 3) yEnd++;
-        const bh = yEnd - y;
-        if (bh >= minH && bh <= maxH) {
-          // Split the horizontal band into column clusters separated by >= max(3, bh) px gaps.
-          const gapMax = Math.max(3, Math.round(bh * 1.1));
-          let xStart = -1, xLast = -1, hits = 0;
-          const flush = () => {
-            if (xStart >= 0 && xLast >= xStart) {
-              const bw = xLast - xStart + 1;
-              const rw = bw * pxToPtX;
-              const rh = bh * pxToPtY;
-              if (rh >= 4 && rh <= MAX_LINE_HEIGHT && rw >= rh * 0.4 && hits >= Math.max(4, Math.round(bw * 0.2))) {
-                out.push({ rect: [xStart * pxToPtX, y * pxToPtY, (xLast + 1) * pxToPtX, yEnd * pxToPtY], text: null });
-              }
-            }
-            xStart = -1; xLast = -1; hits = 0;
-          };
-          for (let x = 2; x < cw - 2; x++) {
-            let colOn = 0;
-            for (let yy = y; yy < yEnd; yy++) colOn += mask[yy * cw + x];
-            if (colOn > 0) {
-              if (xStart < 0) xStart = x;
-              else if (x - xLast > gapMax) { flush(); xStart = x; }
-              xLast = x;
-              hits += colOn;
-            }
-          }
-          flush();
-        }
-        y = yEnd + 1;
-      }
-      return out;
-    } catch {
-      return [];
-    }
-  }
-
   function prefetchBlankWords(page) {
     const { info } = state();
     if (!info?.allow_ocr || !info.scanned_pages?.includes(page)) return;
@@ -736,41 +841,24 @@ export function createScan({
     const observed = blankWordsByPage.get(page);
     const context = observed?.revision === curRev ? observed.context : null;
     const knownWords = passedWords?.length ? passedWords : cached?.length ? cached : null;
-    const reference = blankSource(at, context, knownWords);
-    if (reference) rect = blankRect(at, [reference], size);
-    if (
-      !reference && Array.isArray(rect) &&
-      rect.length === 4 &&
-      Math.abs((rect[3] - rect[1]) - DEFAULT_LINE_HEIGHT * 1.3) < 0.05
-    ) {
-      if (knownWords?.length) {
-        rect = blankRect(at, knownWords, size);
-      }
-      if (Math.abs((rect[3] - rect[1]) - DEFAULT_LINE_HEIGHT * 1.3) < 0.05) {
-        const est = estimateCanvasWords(sheet, size);
-        if (est.length) rect = blankRect(at, est, size);
-      }
+    const pixels = measurePixels(sheet, size, at);
+    const known = blankSource(at, context, knownWords);
+    // Recognition refines a corresponding printed run. A distant word from a
+    // partial layer must not replace a measured local line.
+    const native = !state().info?.scanned_pages?.includes(page);
+    const reference = pixels && (!known?.text || !native && !rectsIntersect(pixels.rect, known.rect)) ? pixels : known;
+    const backdrop = native && state().info?.backdrop_pages?.includes(page);
+    function draftRect(selected) {
+      const lines = selected ? [selected] : knownWords;
+      const inkHeight = !native && selected?.capHeight ?
+        Math.max(selected.rect[3]-selected.rect[1], selected.capHeight/.72) : undefined;
+      const area = lines?.length ? blankRect(at, lines, size, inkHeight) : rect;
+      if (!backdrop || Math.abs((area[1]+area[3])/2-at[1]) >= .5) return area;
+      const lineHeight = selected ? selected.rect[3]-selected.rect[1] : blankLineHeight(at, lines);
+      const half = Math.min(at[1], size[1]-at[1], 24.5, Math.max((area[3]-area[1])/2, .72*lineHeight));
+      return [area[0], at[1]-half, area[2], at[1]+half];
     }
-    const info = state().info;
-    const isNativeBackdrop = !!(info?.backdrop_pages?.includes(page) && !info?.scanned_pages?.includes(page));
-    const refLineH = reference ? reference.rect[3] - reference.rect[1] : knownWords?.length
-      ? Math.min(MAX_LINE_HEIGHT, Math.max(MIN_LINE_HEIGHT, blankLineHeight(at, knownWords)))
-      : (Array.isArray(rect) && rect.length === 4 ? (rect[3] - rect[1]) / 1.3 : DEFAULT_LINE_HEIGHT);
-    // Leave room for ascenders and descenders on large native backdrop titles.
-    if (
-      isNativeBackdrop &&
-      Array.isArray(rect) &&
-      rect.length === 4 &&
-      Array.isArray(at) &&
-      Array.isArray(size)
-    ) {
-      const availHalf = Math.max(0, Math.min(at[1], size[1] - at[1]));
-      const curHalf = 0.5 * (rect[3] - rect[1]);
-      const targetHalf = Math.min(availHalf, 24.5, Math.max(curHalf, refLineH * 0.72));
-      if (targetHalf > curHalf + 0.05 && Math.abs(0.5 * (rect[1] + rect[3]) - at[1]) < 0.5) {
-        rect = [rect[0], at[1] - targetHalf, rect[2], at[1] + targetHalf];
-      }
-    }
+    rect = draftRect(reference);
     const input = document.createElement("input");
     input.type = "text";
     input.value = "";
@@ -783,15 +871,24 @@ export function createScan({
     position(input, rect, size);
     const sheetHeight = sheet.getBoundingClientRect().height;
     styleBlankInput(input, rect, sheetHeight, size[1]);
+    if (pixels) {
+      const scale = sheetHeight / size[1];
+      const fontPx = Math.max(8, Math.min(pixels.capHeight / .72, pixels.xHeight / .5) * scale);
+      input.style.fontSize = fontPx + "px";
+      const inkOffset = pixels.baseline - (pixels.rect[1]+pixels.rect[3])/2 + (pixels.gridShift || 0);
+      input.style.paddingTop = Math.max(0, 2*(inkOffset*scale - .35*fontPx)) + "px";
+      input.style.color = "rgb(" + pixels.color.join(",") + ")";
+      input.style.fontWeight = pixels.stroke > .18 * pixels.capHeight ? "bold" : "normal";
+    }
     const current = draft = {
       page, rect, scope: "blank", at, fit: "auto",
       layerRect: null, input, element: input, loading: false, original: "",
-      reference,
+      reference, pixels,
       updateReference(context) {
         const selected = blankSource(at, context, knownWords);
-        if (!selected || !sheet.isConnected || draft !== current) return;
+        if (!selected?.text || input.value || (!native && pixels && !rectsIntersect(pixels.rect, selected.rect)) || !sheet.isConnected || draft !== current) return;
         current.reference = selected;
-        current.rect = blankRect(at, [selected], size);
+        current.rect = draftRect(selected);
         position(input, current.rect, size);
         styleBlankInput(input, current.rect, sheet.getBoundingClientRect().height, size[1]);
       },
@@ -843,7 +940,9 @@ export function createScan({
             symmetric ? at[1] + safeHalfY : Math.max(at[1] + 1, rect[3] - padY),
           ];
           const payload = { page, x: at[0], y: at[1], rect: safeRect, value: input.value };
-          if (draft.reference) payload.reference = draft.reference.rect;
+          payload.pixel_reference = draft.pixels?.rect || null;
+          if (draft.pixels?.gridShift) payload.grid_shift = draft.pixels.gridShift;
+          if (draft.reference?.text) payload.reference = draft.reference.rect;
           try {
             result = await post("blank", payload);
           } catch (blankErr) {

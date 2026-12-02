@@ -1760,18 +1760,34 @@ class Session:
                 raise UIError(tr("ui.editSelection"))
             if page in self.printed_scans and route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
                 from .clone_edit import _blank_peers
-                hits = self._blank_targets.get((self.preview, page))
-                if hits is None:
-                    hits = _word_targets(pg, True, False)
-                registered = [(*(pymupdf.Rect(hit["rect"]) * inv), hit["text"]) for hit in hits
-                              if not hit.get("outline")]
-                context = self._blank_words.get((self.doc_id, self.version, page), {})
-                observed = context.get("words", [])
-                words = [(*(pymupdf.Rect(hit["rect"]) * inv), hit["text"]) for hit in observed]
                 raw = pg.get_text("words")
+                pixel = None
+                if body.get("pixel_reference") is not None:
+                    pixel = self._box(page, body["pixel_reference"], displayed=True)
+                    if pixel.height > 40:
+                        raise UIError(tr("err.request"))
+                # Only consult background recognition if the draft actually saw
+                # a word. Its completion between Enter and apply must not change
+                # the row, face or baseline of a pixel-only click.
+                saw_words = "pixel_reference" not in body or body.get("reference") is not None
+                hits = self._blank_targets.get((self.preview, page)) if saw_words else None
+                if hits is None:
+                    hits = _word_targets(pg, True, False) if raw else []
+                registered = [(*(pymupdf.Rect(hit["rect"]) * inv), hit["text"]) for hit in hits
+                              if hit.get("text") and not hit.get("outline")]
+                context = self._blank_words.get((self.doc_id, self.version, page), {}) if saw_words else {}
+                words = [(*(pymupdf.Rect(hit["rect"]) * inv), hit["text"]) for hit in context.get("words", [])]
+                if pixel is None:
+                    boxes = [pymupdf.Rect(hit["rect"]) for hit in hits if not hit.get("outline")]
+                    if not boxes:
+                        window = pymupdf.Rect(pt.x-150, pt.y-110, pt.x+150, pt.y+110) & pg.rect
+                        # Never estimate the face from half a word cut by the window.
+                        boxes = [pymupdf.Rect(w[:4]) for w in _ink_words(pg, window)
+                                 if window.contains(pymupdf.Rect(w[:4]))]
+                    pixel = _blank_sample(boxes, pt)
+                    if pixel is None:
+                        pixel = _blank_sample([pymupdf.Rect(w[:4]) for w in _ink_words(pg)], pt)
                 ref = None
-                # The input and writer share the same source rectangle. Accept a
-                # reference only if it belongs to this revision's observations.
                 if body.get("reference") is not None:
                     chosen = self._box(page, body["reference"], displayed=True) * inv
                     for pool in (words, registered, raw):
@@ -1780,28 +1796,51 @@ class Session:
                             words = pool
                             break
                 if ref is None:
-                    layer_ref = blank_reference(raw, pt, pg.rotation_matrix)
-                    ref = blank_reference(words, pt, pg.rotation_matrix)
-                    ink = _blank_sample([pymupdf.Rect(w["rect"]) for w in context.get("ink", [])], pt)
-                    if layer_ref and (not ref or ink is None or ink.intersects(pymupdf.Rect(layer_ref[:4]) * pg.rotation_matrix)):
-                        rect = pymupdf.Rect(layer_ref[:4])
-                        matches = [w for w in registered if w[4] == layer_ref[4] and rect.intersects(w[:4])]
-                        ref = max(matches, key=lambda w: abs(rect & pymupdf.Rect(w[:4])), default=layer_ref)
-                        words = registered if matches else raw
-                near = pymupdf.Rect(ref[:4]) * pg.rotation_matrix if ref else None
-                if near is None:
-                    rects = [pymupdf.Rect(hit["rect"]) for hit in hits if not hit.get("outline")]
-                    body_ink = [r for r in rects if r.height >= 6.5]
-                    near = _blank_sample(body_ink or rects, pt)
+                    # Readable geometry can refine the pixel box, including an
+                    # optically registered word from a displaced hidden layer.
+                    chosen = blank_reference(raw, pt, pg.rotation_matrix)
+                    if chosen:
+                        matches = [w for w in registered if w[4] == chosen[4] and
+                                   pymupdf.Rect(w[:4]).intersects(chosen[:4])]
+                        ref = max(matches, key=lambda w: abs(pymupdf.Rect(w[:4]) & pymupdf.Rect(chosen[:4])),
+                                  default=chosen)
+                        optical = pymupdf.Rect(ref[:4]) * pg.rotation_matrix
+                        layer_box = pymupdf.Rect(chosen[:4]) * pg.rotation_matrix
+                        ranked = _blank_sample([optical, pixel], pt) if pixel is not None else None
+                        if pixel is None or pixel.intersects(optical) or (matches and ranked == optical):
+                            # A roomy layer box can carry the font's true line
+                            # centre, especially for tracked capitals. Keep it
+                            # when registration only tightened the same word.
+                            if (abs(layer_box & optical) > .95*abs(optical) and layer_box.height > 1.6*optical.height
+                                    and not applicant._flat_dark_scan(pg, probe * inv, printed=False)):
+                                ref, words = chosen, raw
+                            else:
+                                words = registered if matches else raw
+                        else:
+                            ref = None
+                    if ref is None:
+                        available = [w for w in words + registered + list(raw) if pixel is None or
+                                     pixel.intersects(pymupdf.Rect(w[:4]) * pg.rotation_matrix)]
+                        ref = blank_reference(available, pt, pg.rotation_matrix)
+                        words = available
                 peers = _blank_peers(pymupdf.Rect(ref[:4]), words, pg.rotation_matrix) if ref else []
-                # A completed observation with no body-sized print is common on
-                # illustrated covers. Its contours belong to the artwork.
+                near = pymupdf.Rect(ref[:4]) * pg.rotation_matrix if ref else pixel
+                if ref and pixel is not None and near is not None and body.get("pixel_reference"):
+                    # A hidden span may carry the exact spelling but lie a few
+                    # points above its printed baseline. Use the actual print
+                    # when both observations cover the same word.
+                    overlap = abs(pixel & near)
+                    if (overlap > .65*min(abs(pixel), abs(near)) and
+                            .65 < pixel.width / near.width < 1.5 and .65 < pixel.height / near.height < 1.6):
+                        near = pixel
                 text = ref[4] if ref else None
-                if not text and context and not blank_reference(words, pt, pg.rotation_matrix) and not raw:
+                if near is None:
                     text = ""
                 near = near or pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
                 height = min(72., max(6., near.height))
-                box = pymupdf.Rect(pt.x, pt.y-height/2, pt.x+1, pt.y+height/2) & pg.rect
+                shift = _number(body.get("grid_shift", 0.), -1., 1.) if pixel is not None else 0.
+                cy = pt.y + shift
+                box = pymupdf.Rect(pt.x, cy-height/2, pt.x+1, cy+height/2) & pg.rect
                 bounds = self._box(page, body["rect"], displayed=True) if "rect" in body else None
                 if bounds is not None and not bounds.contains(pt):
                     raise UIError(tr("err.inside"))

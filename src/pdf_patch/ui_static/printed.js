@@ -588,13 +588,9 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
         e.stopImmediatePropagation();
         opts.action(async () => {
           await opts.commitEditor();
-          let blankWords = wordRevision === revision() ? pageWords.get(page) || [] : words;
-          if (!blankWords.length && isNativeBackdrop) {
-            try {
-              const res = await scanPost("words", { page });
-              if (Array.isArray(res?.words)) blankWords = res.words;
-            } catch {}
-          }
+          const blankWords = wordRevision === revision() ? pageWords.get(page) || [] : words;
+          if (!blankWords.length && isNativeBackdrop)
+            scanPost("words", { page }).catch(() => {});
           if (sheet.isConnected) {
             scan.openBlank(sheet, page, at, blankRect(at, blankWords, size), size, { words: blankWords });
           }
