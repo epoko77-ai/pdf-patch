@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import groupby
 import math
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -15,7 +16,7 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
-from . import clone_edit, fill, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec
+from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec
 from .fields import Field
 from .geometry import PixelRect, placements
 
@@ -343,6 +344,8 @@ class TextEdit:
     fit: str = "auto"
     sample_rect: list[float] | None = None
     blank_bounds: list[float] | None = None
+    sample_text: str | None = None
+    sample_peers: list | None = None
 
 
 class NoRoom(ValueError):
@@ -590,36 +593,76 @@ def _calibrated_scan_word(page: pymupdf.Page, op: TextEdit, layer_rect) -> dict 
 def _type_scan(page: pymupdf.Page, op: TextEdit) -> dict:
     """Fit blank typing to the sampled line while respecting the draft bounds."""
     doc = page.parent
-    route = inspector.classify_region(doc, page, op.blank_bounds).route if op.blank_bounds else None
-    if (route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER) and op.sample_rect
-            and _flat_dark_scan(page, op.blank_bounds, printed=False)
-            and _flat_dark_scan(page, op.sample_rect, printed=True)):
-        return clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value,
-                                                   sample_rect=op.sample_rect, anchor_rect=op.rect)
+    if op.blank_bounds and op.sample_rect:
+        try:
+            result = clone_edit.type_blank_scan_document(
+                doc, op.page, op.blank_bounds, op.value, sample_rect=op.sample_rect, anchor_rect=op.rect,
+                sample_text=op.sample_text, sample_peers=op.sample_peers or (),
+            )
+        except clone_edit._NotScannedSelection:
+            pass
+        else:
+            if result.get("status") != "no_room":
+                return result
     plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False,
                                        blank_sample=op.sample_rect, blank_bounds=op.blank_bounds)
     if not plan.ok:
         raise NoRoom(plan.suggestion, extra_width_pt=plan.overflow_pt)
     if inspector.classify_region(doc, page, plan.affected_rect_unrot).route == inspector.NATIVE_TEXT:
         raise ValueError("blank insertion would cover visible native text")
-    if route == inspector.SCAN_IMAGE_ONLY and clone_edit.needs_local_scan_edit(page, op.rect):
-        from .ui import blank_reference
-
-        anchor = pymupdf.Rect(op.rect) * page.rotation_matrix
-        click = pymupdf.Point(anchor.x0, (anchor.y0 + anchor.y1) / 2)
-        layer = blank_reference(page.get_text("words"), click, page.rotation_matrix)
-        # A partial search layer can point to a footer even though the UI
-        # found a printed line beside the click. Preserve that optical choice.
-        sample = (op.sample_rect if layer and op.sample_rect
-                  and not pymupdf.Rect(layer[:4]).intersects(op.sample_rect) else None)
-        result = clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value,
-                                                     sample_rect=sample, anchor_rect=op.rect)
-        if result.get("status") != "no_room":
-            return result
     before = page.get_displaylist()
     result = reflow.apply_scan_line_shift(doc, plan)
     reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
     return result
+
+
+def _paint_group(op):
+    if (isinstance(op, Entry) and op.field.kind == "free" and op.field.style.get("size_pt")
+            and "baseline_offset" in op.field.style
+            and ("blank_stroke" in op.field.style or op.field.style.get("blank_standard"))):
+        return type(op), op.field.id
+    return type(op), None
+
+
+def _paint_native_blank(doc, field, value):
+    """Preserve the measured body height and baseline inside a narrow free field."""
+    page = doc[field.page - 1]
+    style = field.style
+    standard = style.get("blank_standard") if value.isascii() and not page.rotation else None
+    size = style["size_pt"]
+    box = pymupdf.Rect(field.rect) * page.rotation_matrix
+    color = fill._color(style)
+    if standard:
+        width = pymupdf.get_text_length(value, fontname=standard, fontsize=size)
+    else:
+        chain = fonts.resolve(style.get("font_name", ""), style.get("font_class", "serif"))
+        line = fill._line(field, value, chain)
+        width = line.width * size
+    scale = min(1., max(1., box.width - 3.) / max(1., width))
+    pen = pymupdf.Point(box.x0 + 1.5, box.y0 + style["baseline_offset"])
+    origin = pen * page.derotation_matrix
+    if standard:
+        overlay._materialize_page_resources(page)
+        page.wrap_contents()
+        page.insert_text(origin, value, fontname=standard, fontsize=size, color=color,
+                         morph=(origin, pymupdf.Matrix(scale, 1)))
+    else:
+        thickness = style.get("blank_stroke", 0)
+        for run in line.runs:
+            overlay.write_upright_text(page, pen * page.derotation_matrix, run.text, line.faces[run.path],
+                                       size * run.scale, scale_x=scale, color=color, render_mode=2 if thickness else 0)
+            if thickness:
+                # TextWriter sets its pen width inside the newly appended text object.
+                xref = page.get_contents()[-1]
+                stream = doc.xref_stream(xref)
+                doc.update_stream(xref, re.sub(rb"(?m)^2 Tr\n[.0-9]+ w$",
+                                              f"2 Tr\n1 j\n{thickness:.5f} w".encode(), stream, count=1))
+            pen.x += run.width * size * scale
+    report = dict(field=field.id, label=field.label, kind=field.kind, mode="vector", size=round(size, 2),
+                  origin=list(origin), font=standard or Path(chain.primary).name, font_exact=bool(standard))
+    entry = provenance.log_entry(page=field.page, rect=field.rect, mode="fill")
+    entry["selections"] = [pymupdf.Rect(field.rect)]
+    return [report], [entry]
 
 
 def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) -> list[dict]:
@@ -639,7 +682,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
             jpx = _stage_jpx(doc, ops)
             stencils: set[int] = set()
             active_entries: set[str] = set()
-            for kind, group in groupby(ops, type):
+            for (kind, weighted_field), group in groupby(ops, _paint_group):
                 if kind is Entry:
                     # Adjacent entries share a scan decode and font subset. Each
                     # field has one current value in an applicant draft.
@@ -655,7 +698,11 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                             erased.add(fid)
                         if op.override:
                             overrides[fid] = op.override
-                    report, entries = fill.fill_document(doc, values, fields, erased, overrides=overrides)
+                    if (weighted_field and not erased and not overrides and values[weighted_field].strip()
+                            and not fill.is_scanned(doc[fields[0].page - 1], fields[0].rect)):
+                        report, entries = _paint_native_blank(doc, fields[0], values[weighted_field])
+                    else:
+                        report, entries = fill.fill_document(doc, values, fields, erased, overrides=overrides)
                     reports.extend(report)
                     log.extend(entries)
                     _record_jpx_write(doc, jpx)

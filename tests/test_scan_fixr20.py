@@ -353,9 +353,7 @@ def web_editor(monkeypatch):
 def test_web_blank_typing_on_dark_ocr_panel_succeeds_without_prior_words(
     tmp_path: Path, web_editor, monkeypatch, drift_pt: tuple[float, float]
 ):
-    """Browser `/api/blank` on an empty dark panel area of an OCR'd dark slide runs OCR
-    observation discovery cleanly (never failing with `edit_selection`), handles subsequent
-    edits after `self.preview` changes, and passes strict fidelity checks."""
+    """Cold Apply uses the registered hidden layer and never starts a full-page OCR pass."""
     _, call = web_editor
     info_fx = _make_dark_ocr_slide_for_web_blank(tmp_path / "dark_ocr.pdf", drift_pt=drift_pt)
     raw = info_fx["path"].read_bytes()
@@ -389,7 +387,7 @@ def test_web_blank_typing_on_dark_ocr_panel_succeeds_without_prior_words(
         lang="ko",
     )
     assert st == 200, f"Web blank typing failed on dark panel: status={st} body={res}"
-    assert len(ocr_calls) == 1
+    assert not ocr_calls
 
     st_dl, pdf_bytes = call("download")
     assert st_dl == 200 and pdf_bytes.startswith(raw)
@@ -844,3 +842,69 @@ def test_dark_blank_reference_prefers_the_printed_column():
     left = pymupdf.Rect(30, 60, 55, 75)
     right = pymupdf.Rect(74, 89, 90, 95)
     assert ui._blank_sample([left, right], pymupdf.Point(50, 100)) == left
+
+
+def test_speculative_scan_read_releases_edit_lock_and_drops_stale_results(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, finish = Event(), Event()
+    fixture = _make_dark_ocr_slide_for_web_blank(tmp_path / "overlap.pdf")
+    session = ui.Session(str(fixture["path"]), allow_ocr=False, ocr_executor=ThreadPoolExecutor(1))
+    def observe(*args):
+        started.set()
+        assert finish.wait(5)
+        return []
+    monkeypatch.setattr(ui, "_observe_scan_targets", observe)
+    try:
+        with ThreadPoolExecutor(1) as requests:
+            pending = requests.submit(session.prefetch_scan_targets,
+                                      dict(page=1, doc_id=session.doc_id, version=session.version))
+            try:
+                assert started.wait(2)
+                assert session.lock.acquire(timeout=1), "a speculative read blocked Apply"
+                try:
+                    x, y = fixture["blank_pt"]
+                    assert session.type_blank(dict(page=1, x=x, y=y, rect=[x,y-12,x+180,y+12],
+                                                   value="Test 42"))["can_undo"]
+                finally:
+                    session.lock.release()
+            finally:
+                finish.set()
+            assert pending.result() == {"words": [], "stale": True}
+    finally:
+        session.close()
+
+
+def test_blank_observations_are_reused_only_for_the_observed_revision(tmp_path, web_editor, monkeypatch):
+    """A prepared reference survives the edit replay without another detector call."""
+    module, call = web_editor
+    fixture = _make_dark_ocr_slide_for_web_blank(tmp_path / "observed.pdf")
+    raw = fixture["path"].read_bytes()
+    _, info = call("upload", raw)
+    page = {"page": 1, "version": info["version"], "doc_id": info["doc_id"]}
+    reads = []
+
+    async def observe(pg, *, blank_reference):
+        reads.append((pg.number, blank_reference))
+        return [(*r, text, n, 0, 0) for n, (r, text) in enumerate(fixture["entries"])]
+
+    monkeypatch.setattr(sys.modules["ocr_bridge"], "recognize", observe)
+    status, observations = call("blank-words?prefetch=1", page)
+    assert status == 200 and observations["words"]
+    assert call("blank-words?prefetch=1", page) == (200, observations)
+    source = observations["words"][0]
+    x, y = fixture["blank_pt"]
+    status, after = call("blank", {**page, "x": x, "y": y, "value": "Test 42",
+                                   "rect": [x, y-12, x+180, y+12], "reference": source["rect"]})
+    assert status == 200 and after["can_undo"]
+    edit, = module.session.edits.values()
+    assert edit.sample_text == source["text"] and edit.sample_rect == source["rect"]
+    assert call("blank-words?prefetch=1", page)[1]["stale"]
+    assert reads == [(0, True)]
+    pdf = call("download")[1]
+    assert pdf.startswith(raw)
+    with pymupdf.open(stream=pdf) as saved:
+        metadata = saved.get_xml_metadata()
+        assert "<pdfpatch:mode>fill</pdfpatch:mode>" in metadata
+        assert "Test 42" not in metadata

@@ -283,6 +283,7 @@ const rExact = blankRect([180, 210], readable20, [500, 700]);
 
 // 4. Native backdrop card (chrome-card-08 style): openBlank grows 24 pt line to ~34.56 pt so 0.75 * h >= 24 pt.
 const backdropPayloads = [];
+let statusAtPost;
 let info = {{ doc_id: "d1", version: 1, scanned_pages: [], backdrop_pages: [1], sizes: [[595, 420]], issued: false }};
 globalThis.document = {{
   body: {{ classList: {{ contains: () => false }} }},
@@ -305,20 +306,20 @@ const fakeSheet = {{
 }};
 const ctrl = createScan({{
   state: () => ({{ info, mode: 1, busy: false }}),
-  post: async (route, body) => {{ backdropPayloads.push({{ route, body }}); return {{}}; }},
+  post: async (route, body) => {{ backdropPayloads.push({{ route, body, statusAtPost }}); return {{}}; }},
   t: k => k,
   action: fn => fn(),
   commitEditor: async () => {{}},
   openField: () => {{}},
   changed: () => {{}},
-  status: () => {{}},
+  status: value => {{ statusAtPost = value; }},
 }});
 const cardWords = [{{ rect: [40, 14, 180, 38.4], text: "안내", line: "text-1" }}];
 const inp1 = ctrl.openBlank(fakeSheet, 1, [230, 26.2], blankRect([230, 26.2], cardWords, [595, 420]), [595, 420], {{ words: cardWords }});
 inp1.value = "Test 42";
 await ctrl.commit();
 
-// 5. Near top edge (at.y = 12) on backdrop card with 24 pt line: safeRect*0.75 < 24 -> omits rect for short entry!
+// The source body and the actual clipped editor bounds both reach the writer.
 const inp2 = ctrl.openBlank(fakeSheet, 1, [230, 12], blankRect([230, 12], cardWords, [595, 420]), [595, 420], {{ words: cardWords }});
 inp2.value = "Test 42";
 await ctrl.commit();
@@ -328,14 +329,18 @@ process.stdout.write(JSON.stringify({{
   hPartial: rPartial[3] - rPartial[1],
   hExact: rExact[3] - rExact[1],
   card1RectH: backdropPayloads[0].body.rect[3] - backdropPayloads[0].body.rect[1],
-  card2HasRect: "rect" in backdropPayloads[1].body,
+  card2Rect: backdropPayloads[1].body.rect,
+  reference: backdropPayloads[1].body.reference,
+  statusAtPost: backdropPayloads[1].statusAtPost,
 }}));
 """)
     assert out["hUnread"] >= 31.0, f"unread ink fragment capped editor: {out['hUnread']}"
     assert out["hPartial"] >= 31.0, f"partial text layer capped editor: {out['hPartial']}"
     assert abs(out["hExact"] - 26.0) < 1e-4, f"readable 20 pt line changed: {out['hExact']}"
     assert out["card1RectH"] * 0.75 >= 24.0, f"backdrop card editor capped below 24 pt: {out['card1RectH']}"
-    assert out["card2HasRect"] is False, "near-edge backdrop card should omit edge-capped rect for short entries"
+    assert out["card2Rect"] == [230, .25, 449.25, 23.75]
+    assert out["reference"] == [40, 14, 180, 38.4]
+    assert out["statusAtPost"] == "ui.waitingEdit"
 
 
 def test_mrc_background_layer_reference_and_color_fallback(tmp_path: Path):

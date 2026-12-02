@@ -5693,14 +5693,10 @@ def _clear_blank_subrect(uimg: _UprightImage, ux0: int, uy0: int, ux1: int, uy1:
         return ux0, uy0, ux1, uy1
 
     # Remove tiny isolated dust specks before measuring clear bounds.
-    clean_ink = np.zeros_like(ink)
-    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
-    for k in range(1, n_cc):
-        area = int(stats[k, cv2.CC_STAT_AREA])
-        cw = int(stats[k, cv2.CC_STAT_WIDTH])
-        ch = int(stats[k, cv2.CC_STAT_HEIGHT])
-        if area >= 6 or max(cw, ch) >= 4:
-            clean_ink |= labels == k
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    keep = (stats[:, cv2.CC_STAT_AREA] >= 6) | (stats[:, cv2.CC_STAT_WIDTH:cv2.CC_STAT_HEIGHT+1].max(axis=1) >= 4)
+    keep[0] = False
+    clean_ink = keep[labels]
     if not clean_ink.any():
         return ux0, uy0, ux1, uy1
 
@@ -6112,6 +6108,28 @@ def _strip_blank_borders(mask_bool: np.ndarray, text: str | None = None) -> np.n
     return work
 
 
+def _blank_peers(ref_ur: pymupdf.Rect, pool: list, rot: pymupdf.Matrix) -> list[tuple[pymupdf.Rect, str]]:
+    row = ref_ur * rot
+    peers: list[tuple[float, pymupdf.Rect, str]] = []
+    for w in pool:
+        txt = (w[4] or "").strip() if len(w) >= 5 else ""
+        if not txt:
+            continue
+        r = pymupdf.Rect(w[:4])
+        if r.intersects(ref_ur):
+            continue
+        box = r * rot
+        gap = min(abs(box.x0 - row.x1), abs(row.x0 - box.x1))
+        if (
+            abs(box.y1 - row.y1) < 0.22 * max(row.height, 1.0)
+            and 0.8 * row.height <= box.height <= 1.2 * row.height
+            and gap < 3.0 * max(row.height, 1.0)
+        ):
+            peers.append((gap, r, txt))
+    peers.sort(key=lambda item: item[0])
+    return [(r, t) for _, r, t in peers[:4]]
+
+
 def _find_blank_reference_line(
     page: pymupdf.Page,
     click_disp: pymupdf.Point,
@@ -6125,27 +6143,6 @@ def _find_blank_reference_line(
     raw_words = list(page.get_text("words"))
     rot = page.rotation_matrix
     page_r = page.rect
-
-    def _same_line_peers(ref_ur: pymupdf.Rect, ref_txt: str, pool: list[Any]) -> list[tuple[pymupdf.Rect, str]]:
-        row = ref_ur * rot
-        peers: list[tuple[float, pymupdf.Rect, str]] = []
-        for w in pool:
-            txt = str(w[4]).strip() if len(w) >= 5 else ""
-            if not txt:
-                continue
-            r = pymupdf.Rect(w[:4])
-            if r.intersects(ref_ur):
-                continue
-            box = r * rot
-            gap = min(abs(box.x0 - row.x1), abs(row.x0 - box.x1))
-            if (
-                abs(box.y1 - row.y1) < 0.22 * max(row.height, 1.0)
-                and 0.8 * row.height <= box.height <= 1.2 * row.height
-                and gap < 3.0 * max(row.height, 1.0)
-            ):
-                peers.append((gap, r, txt))
-        peers.sort(key=lambda item: item[0])
-        return [(r, t) for _, r, t in peers[:4]]
 
     # 1. Shared rule: ui.blank_scan_words -> ui.blank_reference.
     try:
@@ -6257,7 +6254,7 @@ def _find_blank_reference_line(
         return None
     ref_ur = pymupdf.Rect(chosen[:4])
     ref_txt = str(chosen[4]).strip()
-    return ref_ur, ref_txt, _same_line_peers(ref_ur, ref_txt, source_pool)
+    return ref_ur, ref_txt, _blank_peers(ref_ur, source_pool, rot)
 
 
 def _find_blank_reference(
@@ -6486,6 +6483,236 @@ def _measure_ref_glyph_classes(
         if vals:
             out.class_strokes[wcls] = float(np.median(vals))
     return out
+
+
+@dataclass
+class _BlankInk:
+    text: str
+    height: float
+    bottom: float
+    stem: float
+    color: np.ndarray
+    bodies: list[tuple[str, float, float]]
+
+
+def _blank_pen(mask: np.ndarray) -> float:
+    """Measure medial diameters without filling pinholes in worn scan strokes."""
+    dist = cv2.distanceTransform(np.pad(mask.astype(np.uint8), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    ridges = dist[(dist > 0) & (dist >= cv2.dilate(dist, np.ones((3, 3), np.uint8)) - .01)]
+    if not ridges.size:
+        return 0.
+    return 2 * float(np.mean(np.clip(ridges, *np.percentile(ridges, [25, 75]))))
+
+
+def _printed_blank_ink(page, rect, text, zoom):
+    """Measure the composited source, including coloured ink carried by an MRC backing layer."""
+    box = rect_to_displayed(page, pymupdf.Rect(rect)) & page.rect
+    if box.is_empty or box.width * box.height * zoom**2 > 1_000_000:
+        return None
+    clip = (box + (-2, -2, 2, 2)) & page.rect
+    pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB)
+    roi = (box * zoom).irect & pix.irect
+    if min(roi.width, roi.height) < 3:
+        return None
+    rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+    rgb = rgb[roi.y0-pix.y:roi.y1-pix.y, roi.x0-pix.x:roi.x1-pix.x]
+    rim = np.concatenate((rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]))
+    paper = np.median(rim, axis=0)
+    depth = np.max(np.abs(rgb - paper), axis=2)
+    signal = depth[depth > 8.]
+    if len(signal) < 4:
+        return None
+    peak = np.percentile(signal, 95)
+    raw = depth >= max(10., .5 * peak)
+    mask = _strip_blank_borders(raw, text)
+    rows = np.flatnonzero(mask.any(axis=1))
+    # A surrounding box is independent ink. Inside the accepted word body,
+    # retain detached speckles and holes when measuring typewriter strokes.
+    stem_mask = raw.copy()
+    if rows.size:
+        cols = np.flatnonzero(mask.any(axis=0))
+        stem_mask[:rows[0]] = stem_mask[rows[-1]+1:] = False
+        stem_mask[:, :cols[0]] = stem_mask[:, cols[-1]+1:] = False
+    core = mask & (depth >= max(10., .94 * peak))
+    if rows.size < 2 or not core.any():
+        return None
+    bodies = []
+    gutters = np.diff(np.pad((depth > max(8., .04 * peak)).any(axis=0), 1))
+    segments = np.flatnonzero(gutters).reshape(-1, 2)
+    letters = "".join(text.split())
+    if len(segments) == len(letters):
+        for char, (left, right) in zip(letters, segments):
+            visible = np.flatnonzero(mask[:, left:right].any(axis=1))
+            # An isolated fleck can occupy the gutter of a damaged numeral.
+            # Retain its word's overall ink measurement but exclude the fleck
+            # from the full-height letter estimates.
+            if (len(visible) and char.isalnum() and
+                    (not letters.isdigit() or visible[-1] - visible[0] + 1 >= .6 * (rows[-1] - rows[0] + 1))):
+                bodies.append((_blank_height_class(char), (roi.y0 + visible[0]) / zoom,
+                               (roi.y0 + visible[-1] + 1) / zoom))
+    return _BlankInk(text, (rows[-1] + 1 - rows[0]) / zoom, (roi.y0 + rows[-1] + 1) / zoom,
+                     _blank_pen(stem_mask) / zoom, np.median(rgb[core], axis=0).astype(np.float32), bodies)
+
+
+def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width, max_height, family):
+    """Set a short line on the image grid, matching each word's body and pen independently."""
+    tokens = value.split()
+    if not tokens or len(value) > 48 or not source_text or not source_text.strip() or len(source_text) > 48:
+        return None
+    if max_width < 4 or max_height < 4 or uimg.work.shape[2] == 4:
+        return None
+    zoom = 12.
+    source = _printed_blank_ink(page, sample, source_text, zoom)
+    if source is None or source.height < .75 or source.stem <= 0:
+        return None
+    center = rect_to_displayed(page, pymupdf.Rect(sample))
+    center_y = .5 * (center.y0 + center.y1)
+    if uimg.is_mask and center.width >= center.height:
+        bounds = pymupdf.Rect(uimg.disp_to_upright(center))
+        sample_area = (bounds + (0, -bounds.height, 0, bounds.height)).irect
+        sample_area &= pymupdf.IRect(0, 0, *uimg.upright_size())
+        strip = uimg.crop_upright(*sample_area)
+        if strip.size:
+            bands = np.flatnonzero(np.diff(np.pad((strip[..., 0] < 128).any(axis=1), 1))).reshape(-1, 2) + sample_area.y0
+            middle = (bounds.y0 + bounds.y1) / 2
+            body = next(((a, b) for a, b in bands if a <= middle < b), None)
+            if body:
+                left, right = bounds.y0, bounds.y1
+                for a, b in bands:
+                    if b - a < .5 * (body[1] - body[0]):
+                        continue
+                    if a < bounds.y0 < b < body[0]:
+                        left = (b + body[0]) / 2
+                    if body[1] < a < bounds.y1 < b:
+                        right = (body[1] + a) / 2
+                center_y += ((left + right) / 2 - middle) / uimg.sy
+    refs = [source]
+    for rect, spelling in peers:
+        peer = _printed_blank_ink(page, rect, spelling, zoom)
+        if (peer and 0 < len(peer.text) <= 48 and abs(peer.height / source.height - 1) <= .08
+                and np.linalg.norm(peer.color - source.color) < 30):
+            refs.append(peer)
+    chain = fonts.resolve("", family)
+    path = fonts.nanum_fallback(family)
+    assigned, missing = chain._choices(source_text + value)
+    if not path or missing or any(selected != path for selected in assigned.values()):
+        return None
+    em = 128
+    font = _load_pil_font(path, em)
+    def profile(word):
+        height, bottom, stem, _ = _render_probe_metrics(font, word)
+        return height, bottom, stem
+    profiles = {word: profile(word) for word in {r.text for r in refs} | set(tokens)}
+    if any(height <= 0 or stem <= 0 for height, _, stem in profiles.values()):
+        return None
+    targets = []
+    for token in tokens:
+        similar = [r for r in refs if _blank_script_kind(r.text) == _blank_script_kind(token)]
+        samples = similar or [source]
+        ph, pb, ps = profiles[token]
+        h = np.median([r.height for r in samples])
+        bottom = np.median([r.bottom for r in samples]) - center_y
+        if not similar:
+            sh, sb, _ = profiles[source.text]
+            bottom += (pb - sb) * h / sh
+            h *= ph / sh
+        if token.isascii() and token.isalnum():
+            bodies = [body for ref in samples for body in ref.bodies]
+            groups = [[g for g in bodies if g[0] == _blank_height_class(c)] for c in token]
+            if all(groups):
+                top = min(np.median([g[1] for g in group]) for group in groups)
+                base = max(np.median([g[2] for g in group]) for group in groups)
+                if .65 * h <= base - top <= 1.25 * h:
+                    h, bottom = base - top, base - center_y
+        weights = [r.stem for r in samples if _blank_weight_class(r.text) == _blank_weight_class(token)]
+        stem = np.median(weights or [r.stem * ps / profiles[r.text][2] for r in samples])
+        targets.append((token, h, bottom, stem))
+    # Apply morphological weight at a high em, then measure the actual reduced
+    # pixels. Low-resolution stencils can gain a full pixel at a rounding boundary.
+    advances = [font.getlength(t) * h / profiles[t][0] * uimg.sx for t, h, _, _ in targets]
+    gap = max(2, round(.38 * np.median([h for _, h, _, _ in targets]) * uimg.sx))
+    natural = sum(advances) + (len(tokens)-1) * gap
+    sx = min(1., max_width / max(1., natural))
+    if sx < .48 or (sx < 1 and len(value) > 18) or max(h for _, h, _, _ in targets) * uimg.sy > max_height + 1:
+        return None
+    parts = []
+    x = 0
+    for (token, h, bottom, stem), advance in zip(targets, advances):
+        width, height = max(1, round(advance * sx)), max(1, round(h * uimg.sy))
+        if width > 3000 or height > 300 or width * height > 400_000:
+            return None
+        mask = font.getmask(token, mode="L")
+        buf = np.array(mask, np.uint8).reshape(mask.size[::-1])
+        if not buf.any():
+            return None
+        buf = np.pad(buf, 18)
+        raw = (buf >= 128).astype(np.uint8)
+        distance = cv2.distanceTransform(raw, cv2.DIST_L2, 5) - cv2.distanceTransform(1 - raw, cv2.DIST_L2, 5)
+        lo, hi = -min(16., .15 * profiles[token][0]), 16.
+        best, best_error = None, math.inf
+        for iteration in range(7):
+            pen = 0. if iteration == 0 else (lo + hi) * .5
+            weighted = np.clip(distance + pen + .5, 0., 1.)
+            bx, by, bw, bh = cv2.boundingRect((weighted > .1).astype(np.uint8))
+            if not bw or not bh:
+                lo = pen
+                continue
+            tile = cv2.resize(weighted[by:by+bh, bx:bx+bw], (width, height), interpolation=cv2.INTER_AREA)
+            if uimg.bilevel:
+                tile = (tile >= .5).astype(np.float32)
+            observed = cv2.resize(tile, (max(2, round(width * zoom / uimg.sx)), max(2, round(height * zoom / uimg.sy))),
+                                  interpolation=cv2.INTER_NEAREST if uimg.bilevel else cv2.INTER_LINEAR)
+            actual = _blank_pen(observed >= max(.1, .5 * float(observed.max()))) / zoom
+            error = abs(actual - stem)
+            if error < best_error:
+                best, best_error = tile, error
+            if error < .04 * stem:
+                break
+            if actual < stem:
+                lo = pen
+            else:
+                hi = pen
+        if best is None:
+            return None
+        top = round(bottom * uimg.sy) - height
+        parts.append((x, top, token, best))
+        x += width + max(1, round(gap * sx))
+    top = min(y for _, y, _, _ in parts)
+    bottom = max(y + tile.shape[0] for _, y, _, tile in parts)
+    width = max(x + tile.shape[1] for x, _, _, tile in parts)
+    if width > max_width or bottom - top > max_height:
+        return None
+    alpha = np.zeros((bottom - top, width), np.float32)
+    for x, y, _, tile in parts:
+        alpha[y-top:y-top+tile.shape[0], x:x+tile.shape[1]] = tile
+    # Pixel space is grayscale for ordinary one-channel images and for MRC masks.
+    ink = source.color if uimg.work.shape[2] == 3 else np.array([source.color @ [.299, .587, .114]], np.float32)
+    face = _BlankFace(source.height*uimg.sy/.72, 0., 0., ink, chain=chain, mrc_rgb=source.color)
+    return face, (value, alpha, float(top)), parts
+
+
+def _paint_blank_margin(page, grid, calibrated, margin, anchor_y):
+    """Continue a one-bit scan's measured lettering into exposed PDF paper."""
+    face, (_, alpha, offset), words = calibrated
+    sx, sy = grid.sx, grid.sy
+    y0 = min(max(margin.y0, anchor_y + offset / sy), margin.y1 - alpha.shape[0] / sy)
+    if y0 < margin.y0 or alpha.shape[1] / sx > margin.width:
+        return False
+    shape = page.new_shape()
+    # Each filled run represents source-resolution ink. A single fill keeps
+    # adjacent scan rows joined when a viewer antialiases the page.
+    for y, ink in enumerate(alpha >= .5):
+        edges = np.flatnonzero(np.diff(np.pad(ink, 1))).reshape(-1, 2)
+        for a, b in edges:
+            box = pymupdf.Rect(margin.x0 + a/sx, y0 + y/sy, margin.x0 + b/sx, y0 + (y+1)/sy)
+            shape.draw_rect(rect_from_displayed(page, box))
+    shape.finish(color=None, fill=tuple(float(c) / 255 for c in face.mrc_rgb))
+    shape.commit()
+    for x, y, spelling, tile in words:
+        left, top = margin.x0 + x/sx, y0 + (y-offset)/sy
+        box = pymupdf.Rect(left, top, left + tile.shape[1]/sx, top + tile.shape[0]/sy)
+        overlay.insert_hidden_text(page, rect_from_displayed(page, box), spelling)
+    return True
 
 
 def _sample_blank_face(
@@ -7575,13 +7802,17 @@ def _type_blank_in_region(
     uy1: int,
     font_class: str | None = None,
     sample_rect=None,
+    sample_text: str | None = None,
+    sample_peers: tuple | list = (),
+    allow_ocr: bool = True,
     click_y: float | None = None,
     click_disp: pymupdf.Point | None = None,
 ) -> dict[str, Any]:
     """Type new text into a blank scan region, wrapping onto multiple lines and scaling down to 85%."""
     text = new_text.strip()
     mode = "fill" if sample_rect is not None else MODE_NAME
-    cx0, cy0, cx1, cy1 = _clear_blank_subrect(target_uimg, ux0, uy0, ux1, uy1)
+    cover = sample_text == ""
+    cx0, cy0, cx1, cy1 = (ux0, uy0, ux1, uy1) if cover else _clear_blank_subrect(target_uimg, ux0, uy0, ux1, uy1)
     clear_w = float(max(1, cx1 - cx0))
     clear_h = float(max(1, cy1 - cy0))
 
@@ -7602,76 +7833,42 @@ def _type_blank_in_region(
     face: _BlankFace | None = None
     if click_disp is None:
         click_disp = pymupdf.Point(rect_disp_b.x0, 0.5 * (rect_disp_b.y0 + rect_disp_b.y1))
-    # Match ui.type_blank / live_sweep.mjs dark-panel detection so blank_scan_words agrees.
-    dark_blank = bool(blank_paper_rgb is not None and float(np.mean(blank_paper_rgb)) < 96.0)
-    try:
-        from . import session as _session
-        probe_u = (
-            pymupdf.Rect(click_disp.x - 1.0, click_disp.y - 1.0, click_disp.x + 1.0, click_disp.y + 1.0) & page.rect
-        ) * page.derotation_matrix
-        if not probe_u.is_empty:
-            dark_blank = bool(_session._flat_dark_scan(page, probe_u, printed=False))
-    except Exception:  # noqa: BLE001
-        pass
-
-    # Resolve the reference line through the shared ui.blank_scan_words + ui.blank_reference rule
-    # so product and oracle agree on the reference word, exemplar text, and same-line peers.
-    # On dark panels when ui.type_blank already supplied sample_rect (via blank_scan_words +
-    # word_targets cache), reuse it directly without re-running OCR so web worker caches and
-    # multi-edit replay against self.src stay intact.
-    if dark_blank and sample_rect is not None:
-        sr_u = pymupdf.Rect(sample_rect)
-        sr_txt: str | None = None
-        sr_peers: list[tuple[pymupdf.Rect, str]] = []
-        raw_ws = page.get_text("words")
-        if raw_ws:
-            rot_p = page.rotation_matrix
-            sr_disp = sr_u * rot_p
-            ov = [w for w in raw_ws if str(w[4]).strip() and pymupdf.Rect(w[:4]).intersects(sr_u)]
-            if ov:
-                best_w = max(ov, key=lambda w: abs(pymupdf.Rect(w[:4]) & sr_u))
-                sr_txt = str(best_w[4]).strip()
-                best_r = pymupdf.Rect(best_w[:4])
-                for w in raw_ws:
-                    wt = str(w[4]).strip()
-                    if not wt:
-                        continue
-                    wr = pymupdf.Rect(w[:4])
-                    if wr.intersects(best_r) or wr.intersects(sr_u):
-                        continue
-                    wb = wr * rot_p
-                    gap = min(abs(wb.x0 - sr_disp.x1), abs(sr_disp.x0 - wb.x1))
-                    if (
-                        abs(wb.y1 - sr_disp.y1) < 0.22 * max(sr_disp.height, 1.0)
-                        and 0.8 * sr_disp.height <= wb.height <= 1.2 * sr_disp.height
-                        and gap < 3.0 * max(sr_disp.height, 1.0)
-                    ):
-                        sr_peers.append((wr, wt))
-        face = _sample_blank_face(
-            page, target_uimg, sr_u, chain, text,
-            parent_xref=parent_xref, top_p=top_p, exemplar_text=sr_txt, font_class=font_class,
-            blank_paper_rgb=blank_paper_rgb, ref_line_words=sr_peers[:4],
-        )
+    if sample_rect is not None:
+        sample = pymupdf.Rect(sample_rect)
+        peers = [(pymupdf.Rect(w[:4]), w[4]) for w in sample_peers]
+        found_ref = sample, sample_text, peers
     else:
-        found_ref = _find_blank_reference_line(page, click_disp, allow_ocr=True, dark=dark_blank)
-        if found_ref is not None and (
-            sample_rect is None or found_ref[0].intersects(pymupdf.Rect(sample_rect))
-        ):
-            ref_ur, ref_txt, ref_peers = found_ref
-            face = _sample_blank_face(
-                page, target_uimg, ref_ur, chain, text,
-                parent_xref=parent_xref, top_p=top_p, exemplar_text=ref_txt, font_class=font_class,
-                blank_paper_rgb=blank_paper_rgb, ref_line_words=ref_peers,
-            )
-            auto_face = face is not None and sample_rect is None
-        if face is None and sample_rect is not None:
-            # Preserve ui.blank_scan_words optical sample_rect (e.g. partial layer or web replay).
-            sr_u = pymupdf.Rect(sample_rect)
-            face = _sample_blank_face(
-                page, target_uimg, sr_u, chain, text,
-                parent_xref=parent_xref, top_p=top_p, exemplar_text=None, font_class=font_class,
-                blank_paper_rgb=blank_paper_rgb, ref_line_words=[],
-            )
+        from .session import _flat_dark_scan
+        probe = (pymupdf.Rect(click_disp, click_disp) + (-1, -1, 1, 1)) & page.rect
+        dark = _flat_dark_scan(page, probe * page.derotation_matrix, printed=False)
+        found_ref = _find_blank_reference_line(page, click_disp, allow_ocr=allow_ocr, dark=dark)
+    calibrated = None
+    if found_ref and found_ref[1] and text.isascii():
+        sample, exemplar, peers = found_ref
+        from .fields import font_class as classify_face
+        named = next((s["font"] for s in page.get_texttrace() if sample.intersects(s["bbox"]) and s["font"]), "")
+        family = font_class or (classify_face(named) if named else "sans")
+        calibrated = _matched_blank_line(page, target_uimg, sample, exemplar, peers, text,
+                                         clear_w, clear_h, family)
+    if cover:
+        paper = blank_paper_rgb if blank_paper_rgb is not None else np.full(3, 255.)
+        luminance = np.where(paper / 255. <= .04045, paper / 3294.6, ((paper / 255. + .055) / 1.055)**2.4)
+        level = 0. if luminance @ [.2126, .7152, .0722] > .179 else 255.
+        rgb = np.full(3, level, np.float32)
+        channels = target_uimg.work.shape[2]
+        ink = np.array([0., 0., 0., 255. - level], np.float32) if channels == 4 else np.full(channels, level, np.float32)
+        em = min(14., clear_h / target_uimg.sy) * target_uimg.sy
+        face = _BlankFace(em, 0., .35 * em, ink, chain=chain, mrc_rgb=rgb)
+    elif calibrated:
+        face = calibrated[0]
+    elif found_ref:
+        sample, exemplar, peers = found_ref
+        face = _sample_blank_face(
+            page, target_uimg, sample, chain, text, parent_xref=parent_xref, top_p=top_p,
+            exemplar_text=exemplar, font_class=font_class, blank_paper_rgb=blank_paper_rgb,
+            ref_line_words=peers,
+        )
+        auto_face = face is not None and sample_rect is None
 
     has_cjk = any(_is_cjk(c) for c in text)
     n_ch = target_uimg.work.shape[2]
@@ -7834,7 +8031,30 @@ def _type_blank_in_region(
                 break
         return c_lines, c_scale, c_step, c_tot_h, short_h, short_w, cur_chain, cur_cap, cur_cjk, cur_ink, cur_paper
 
-    if face is not None and len(text) <= 18:
+    if calibrated:
+        face, line, word_parts = calibrated
+        # Preserve the sampled hue on similarly coloured stock while keeping
+        # the written strokes distinguishable from the destination paper.
+        if blank_paper_rgb is not None and np.max(np.abs(face.mrc_rgb - blank_paper_rgb)) < 32:
+            toward = 0. if np.mean(face.mrc_rgb) <= np.mean(blank_paper_rgb) else 255.
+            if max(abs(toward - blank_paper_rgb)) < 32:
+                toward = 255. - toward
+            step = (toward - face.mrc_rgb) / max(1., float(np.max(np.abs(toward - face.mrc_rgb))))
+            for _ in range(32):
+                if np.max(np.abs(face.mrc_rgb - blank_paper_rgb)) >= 32.:
+                    break
+                face.mrc_rgb = np.clip(face.mrc_rgb + step, 0., 255.)
+            if face.ink.shape == (3,):
+                face.ink = face.mrc_rgb
+            elif not target_uimg.bilevel:
+                face.ink = np.array([face.mrc_rgb @ [.299, .587, .114]], np.float32)
+        chosen_lines, chosen_scale = [line], 1.
+        chosen_total_h = chosen_step_y = line[1].shape[0]
+        last_shortfall_h = last_shortfall_w = 0.
+        chain = face.chain
+        dst_ink = face.ink
+        dst_paper = _estimate_paper(target_uimg.crop_upright(cx0, cy0, cx1, cy1), cmyk)
+    elif face is not None and len(text) <= 18:
         # Preserve reference height within -4% first (natural width, then gentle 1-line condensing)
         # before shrinking height further or wrapping a short phrase across two lines.
         full_scales = (1.0, 0.98, 0.96)
@@ -7910,6 +8130,24 @@ def _type_blank_in_region(
                         break
                 margin_w_pt = min(rect_disp.width, mw_px / 2.0)
                 margin_h_pt = rect_disp.height
+                if target_uimg.bilevel and found_ref and found_ref[1] and text.isascii():
+                    sample, exemplar, peers = found_ref
+                    margin = pymupdf.Rect(rect_disp)
+                    margin.x1 = margin.x0 + margin_w_pt
+                    line = _matched_blank_line(page, target_uimg, sample, exemplar, peers, text,
+                                               margin.width * target_uimg.sx, margin.height * target_uimg.sy, family)
+                    if line and _paint_blank_margin(page, target_uimg, line, margin, click_disp.y):
+                        log = provenance.log_entry(page=page_number, rect=rect, mode=mode)
+                        log["selections"] = [rect]
+                        overlay.write_raster_log(doc, [log])
+                        chars = [c for c in text if not c.isspace()]
+                        font = os.path.basename(line[0].chain.primary)
+                        return dict(page=page_number, rect=list(rect), affected_rect=list(rect), mode=mode,
+                                    route=info.route, encoding="vector-margin", align="left", text_source="none",
+                                    blank_wrapped=True, wrapped_lines=1, lines=[text], size_scale=1.,
+                                    cloned=[], rendered=chars, cloned_count=0, rendered_count=len(chars),
+                                    fallback_font=font, overflow=False, extra_width_pt=0.,
+                                    characters=[dict(char=c, source="rendered", font=font) for c in chars])
                 use_saved_vec = bool(
                     saved_face is not None
                     and saved_face.cap_h_px
@@ -8147,9 +8385,16 @@ def _type_blank_in_region(
     log["selections"] = [rect]
     encoding_used = _reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log)
 
-    for ln_text, ln_rect in placed_lines:
-        if ln_text.strip():
-            overlay.insert_hidden_text(page, ln_rect, ln_text.strip())
+    if calibrated:
+        for x, y, spelling, tile in word_parts:
+            left = cx0 + x
+            top = cy0 + py_rel + y - chosen_lines[0][2]
+            disp = target_uimg.upright_to_disp_rect(left, top, left + tile.shape[1], top + tile.shape[0])
+            overlay.insert_hidden_text(page, rect_from_displayed(page, disp), spelling)
+    else:
+        for ln_text, ln_rect in placed_lines:
+            if ln_text.strip():
+                overlay.insert_hidden_text(page, ln_rect, ln_text.strip())
     overlay.write_raster_log(doc, [log])
 
     rect_out = [round(float(v), 2) for v in rect]
@@ -8304,7 +8549,7 @@ def _edit_printed_doc(
             info=info, imgs=imgs, top_p=top_p, target_p=target_p,
             target_uimg=target_uimg, parent_xref=parent_xref,
             ux0=ux0, uy0=uy0, ux1=ux1, uy1=uy1, font_class=font_class,
-            click_y=0.5 * (uy0 + uy1),
+            allow_ocr=use_ocr, click_y=0.5 * (uy0 + uy1),
             click_disp=pymupdf.Point(rect_disp.x0, 0.5 * (rect_disp.y0 + rect_disp.y1)),
         )
 
@@ -11055,6 +11300,10 @@ def edit_printed_document(
     return report
 
 
+class _NotScannedSelection(ValueError):
+    """The bounded editor spans a region requiring the line-layout writer."""
+
+
 def type_blank_scan_document(
     doc: pymupdf.Document,
     page: int,
@@ -11064,6 +11313,8 @@ def type_blank_scan_document(
     font_class: str | None = None,
     sample_rect=None,
     anchor_rect=None,
+    sample_text: str | None = None,
+    sample_peers: tuple | list = (),
 ) -> dict[str, Any]:
     """Type new text into a blank region on a scanned page, wrapping lines inside ``rect``."""
     r = pymupdf.Rect(rect)
@@ -11082,7 +11333,7 @@ def type_blank_scan_document(
     spans = inspector.text_spans(pg, bboxlog)
     info = inspector.classify_region(doc, pg, r, spans=spans, plc=all_placements, bboxlog=bboxlog)
     if info.route not in (inspector.SCAN_WITH_TEXT_LAYER, inspector.SCAN_IMAGE_ONLY):
-        raise ValueError(f"selected region is not a scanned image ({info.route})")
+        raise _NotScannedSelection(f"selected region is not a scanned image ({info.route})")
     imgs = [p for p in all_placements if p.bbox.intersects(r) and p.xref]
     if not imgs:
         raise ValueError("no embedded image XObject under selected region")
@@ -11117,7 +11368,7 @@ def type_blank_scan_document(
         info=info, imgs=imgs, top_p=top_p, target_p=target_p,
         target_uimg=target_uimg, parent_xref=parent_xref,
         ux0=ux0, uy0=uy0, ux1=ux1, uy1=uy1, font_class=font_class,
-        sample_rect=sample_rect, click_y=0.5 * (click_u[1] + click_u[3]),
+        sample_rect=sample_rect, sample_text=sample_text, sample_peers=sample_peers, click_y=0.5 * (click_u[1] + click_u[3]),
         click_disp=click_pt,
     )
     if report.get("status") != "no_room":
