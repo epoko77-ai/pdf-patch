@@ -322,6 +322,47 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
                             continue
                         boxes.append(q_hi)
                         existing_rects.append(rl)
+        if not region and dpi >= 180 and 0 < len(boxes) <= 2:
+            # Sparse cover pages (e.g. a single giant >36 pt display word at 200 dpi) can miss
+            # medium 12-34 pt body/cover lettering until retried at ~144 dpi (matching ocr.py).
+            has_body = any(
+                4.0 <= ((float(q[:, 1].max()) - float(q[:, 1].min())) / scale) <= 36.0
+                and (float(q[:, 0].max()) - float(q[:, 0].min())) >= 0.25 * (float(q[:, 1].max()) - float(q[:, 1].min()))
+                for q in boxes
+            )
+            low_scale = min(scale * 0.72, 144.0 / 72.0)
+            if not has_body and low_scale < scale - 0.15 and low_scale >= 1.0:
+                img_lo, left_lo, top_lo = ocr._page_image(page, low_scale)
+                h_lo, w_lo = img_lo.shape[:2]
+                pad_lo = 0
+                if h_lo <= 30 or w_lo > 8 * h_lo:
+                    pad_lo = abs(max(w_lo // 8, 30) * 2 - h_lo) // 2
+                    img_lo = cv2.copyMakeBorder(
+                        img_lo, pad_lo, pad_lo, 0, 0, cv2.BORDER_CONSTANT, value=_paper_border_color(img_lo),
+                    )
+                h_lo, w_lo = img_lo.shape[:2]
+                ratio_lo = min(1, _FULL_DET_LIMIT / max(h_lo, w_lo))
+                wl, hl = (max(32, round(int(v * ratio_lo) / 32) * 32) for v in (w_lo, h_lo))
+                interp_lo = cv2.INTER_AREA if (wl < w_lo or hl < h_lo) else cv2.INTER_LINEAR
+                res_lo = cv2.resize(img_lo, (wl, hl), interpolation=interp_lo).astype(np.float32) * np.float32(1/255)
+                ten_lo = np.ascontiguousarray(((res_lo - .5) / .5).transpose(2, 0, 1)[None])
+                out_lo = await run_ocr_model("detector", ten_lo)
+                prob_lo = np.frombuffer(out_lo.to_py(), np.float32).reshape(hl, wl)
+                existing_rects = [
+                    pymupdf.Rect(float(q[:, 0].min()), float(q[:, 1].min()),
+                                 float(q[:, 0].max()), float(q[:, 1].max()))
+                    for q in boxes
+                ]
+                for q_lo in _boxes(prob_lo, w_lo, h_lo):
+                    q_hi = np.empty_like(q_lo, dtype=np.float32)
+                    q_hi[:, 0] = np.clip(((q_lo[:, 0] + left_lo) / low_scale) * scale - left, 0.0, width - 1.0)
+                    q_hi[:, 1] = np.clip(((q_lo[:, 1] - pad_lo + top_lo) / low_scale) * scale - top + pad, 0.0, height - 1.0)
+                    rl = pymupdf.Rect(float(q_hi[:, 0].min()), float(q_hi[:, 1].min()),
+                                      float(q_hi[:, 0].max()), float(q_hi[:, 1].max()))
+                    if any(abs(rl & er) > 0.35 * max(abs(rl), 1e-6) for er in existing_rects):
+                        continue
+                    boxes.append(q_hi)
+                    existing_rects.append(rl)
         if region and len(boxes) > _REGION_MAX_BOXES:
             # Keep the boxes containing or nearest to the crop center so dense crops finish < 2 s.
             cx, cy = 0.5 * width, 0.5 * height

@@ -41,13 +41,16 @@ export function clipRect([x0, y0, x1, y1], [w, h]) {
   return [Math.min(cx0, cx1), Math.min(cy0, cy1), Math.max(cx0, cx1), Math.max(cy0, cy1)];
 }
 
+function rectsIntersect(a, b) {
+  return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+}
+
 /**
- * Size and position a blank-space inline editor from the clicked point and the
- * nearest horizontal printed line's height, keeping vertical centering symmetric
- * even near the top/bottom margins of a page.
+ * Estimate the reference line height (in PDF points) at a blank click `at`
+ * using the same same-column preference and partial-layer fallback as
+ * `ui.blank_scan_words` + `ui.blank_reference`.
  */
-export function blankRect(at, words, size) {
-  const [pageW, pageH] = size;
+export function blankLineHeight(at, words) {
   const horizontal = [];
   const plausible = [];
   for (const w of words || []) {
@@ -59,40 +62,101 @@ export function blankRect(at, words, size) {
       if (bw >= bh * 0.25) horizontal.push(w);
     }
   }
-  let lineH = DEFAULT_LINE_HEIGHT;
-  if (horizontal.length) {
+  if (!horizontal.length) {
+    if (!plausible.length) return DEFAULT_LINE_HEIGHT;
+    plausible.sort((a, b) => a - b);
+    return plausible[Math.floor(plausible.length / 2)];
+  }
+  const dx = r => Math.max(0, r[0] - at[0], at[0] - r[2]);
+  const dy = r => Math.abs((r[1] + r[3]) / 2 - at[1]);
+  const distance = r => dx(r) ** 2 + 4 * dy(r) ** 2;
+  const pickLine = pool => {
     const lines = [];
-    const readable = horizontal.filter(w => w.text);
-    const atClick = horizontal.filter(w => rectDistance(w.rect, at) === 0);
-    // Ignore tiny < 6.5 pt unread ink specks (e.g. cover marks/rules) when larger unread print runs exist.
-    const bodyUnread = horizontal.filter(w => (w.rect[3] - w.rect[1]) >= 6.5);
-    const candidates = atClick.length ? atClick : readable.length ? readable : bodyUnread.length ? bodyUnread : horizontal;
-    for (const {rect} of candidates.sort((a, b) => a.rect[0] - b.rect[0])) {
-      const line = lines.find(({extent}) => {
-        const h = Math.min(extent[3]-extent[1], rect[3]-rect[1]);
-        return Math.abs(extent[1]+extent[3]-rect[1]-rect[3]) <= .8*h && rect[0]-extent[2] <= 2*h;
+    for (const { rect } of [...pool].sort((a, b) => a.rect[0] - b.rect[0])) {
+      const line = lines.find(({ extent }) => {
+        const h = Math.min(extent[3] - extent[1], rect[3] - rect[1]);
+        return Math.abs(extent[1] + extent[3] - rect[1] - rect[3]) <= 0.8 * h && rect[0] - extent[2] <= 2 * h;
       });
       if (line) {
         line.extent = bounds([line.extent, rect]);
         line.words.push(rect);
       } else {
-        lines.push({extent: rect, words: [rect]});
+        lines.push({ extent: rect, words: [rect] });
       }
     }
-    const dx = r => Math.max(0, r[0]-at[0], at[0]-r[2]);
-    const dy = r => Math.abs((r[1]+r[3])/2-at[1]);
-    const distance = r => dx(r)**2 + 4*dy(r)**2;
-    const column = lines.filter(({extent: r}) => {
-      const h = r[3]-r[1];
-      return dx(r) <= h || (dx(r) <= 3*h && dy(r) <= h);
+    const column = lines.filter(({ extent: r }) => {
+      const h = r[3] - r[1];
+      return dx(r) <= h || (dx(r) <= 3 * h && dy(r) <= h);
     });
     const line = (column.length ? column : lines).reduce((a, b) => distance(a.extent) <= distance(b.extent) ? a : b);
     const best = line.words.reduce((a, b) => distance(a) <= distance(b) ? a : b);
-    lineH = best[3] - best[1];
-  } else if (plausible.length) {
-    plausible.sort((a, b) => a - b);
-    lineH = plausible[Math.floor(plausible.length / 2)];
+    return { line, best, dist: distance(line.extent), inColumn: column.length > 0 };
+  };
+  // Compute vertical clear-paper half-span above/below the click start so unread
+  // fragment expansion never collides with adjacent horizontal lines on tight forms.
+  const clearFloorH = () => {
+    let minHalf = 24 * 0.65;
+    for (const w of words || []) {
+      if (!w?.rect || w.rect.length !== 4) continue;
+      const [wx0, wy0, wx1, wy1] = w.rect;
+      if (wx1 < at[0] - 2 || wx0 > at[0] + 72) continue;
+      if (wy1 <= at[1] - 1) minHalf = Math.min(minHalf, at[1] - wy1 - 1);
+      else if (wy0 >= at[1] + 1) minHalf = Math.min(minHalf, wy0 - at[1] - 1);
+    }
+    return Math.max(0, minHalf / 0.65);
+  };
+  const readable = horizontal.filter(w => w.text);
+  const atClick = horizontal.filter(w => rectDistance(w.rect, at) === 0);
+  // Ignore tiny < 6.5 pt unread ink specks (e.g. cover marks/rules) when larger unread print runs exist.
+  const bodyUnread = horizontal.filter(w => !w.text && (w.rect[3] - w.rect[1]) >= 6.5);
+  if (atClick.length) {
+    const pick = pickLine(atClick);
+    return pick.best[3] - pick.best[1];
   }
+  if (readable.length) {
+    const readPick = pickLine(readable);
+    const readH = readPick.best[3] - readPick.best[1];
+    // Mirror ui.blank_scan_words: on a partial hidden text layer (e.g. kr-ia-04),
+    // when a closer unread printed line exists that does not intersect the text-layer
+    // match, grow to at least that unread line's height so the editor never caps OCR text.
+    if (bodyUnread.length) {
+      const unreadPick = pickLine(bodyUnread);
+      const intersectsRead = rectsIntersect(unreadPick.best, readPick.best) ||
+        readable.some(w => rectsIntersect(unreadPick.best, w.rect));
+      if (!intersectsRead && ((unreadPick.inColumn && !readPick.inColumn) || unreadPick.dist < readPick.dist)) {
+        const unreadH = Math.max(
+          unreadPick.best[3] - unreadPick.best[1],
+          unreadPick.line.extent[3] - unreadPick.line.extent[1],
+        );
+        return Math.max(readH, unreadH, clearFloorH());
+      }
+    }
+    // In wide-open margins where a small readable word has a drifted taller layer box
+    // (e.g. ia-book-06), allow at least 15 pt line room when vertically clear of other words.
+    if (readH < 15) {
+      return Math.max(readH, Math.min(15, clearFloorH()));
+    }
+    return readH;
+  }
+  // Un-OCR'd _ink_words fragments can split tall headings into 8-10 pt pieces;
+  // expand into clear vertical space (up to 24 pt line height) so the editor
+  // never caps the reference style once OCR resolves the real heading.
+  const unreadPick = pickLine(bodyUnread.length ? bodyUnread : horizontal);
+  return Math.max(
+    unreadPick.best[3] - unreadPick.best[1],
+    unreadPick.line.extent[3] - unreadPick.line.extent[1],
+    clearFloorH(),
+  );
+}
+
+/**
+ * Size and position a blank-space inline editor from the clicked point and the
+ * nearest horizontal printed line's height, keeping vertical centering symmetric
+ * even near the top/bottom margins of a page.
+ */
+export function blankRect(at, words, size) {
+  const [pageW, pageH] = size;
+  const lineH = blankLineHeight(at, words);
   const h = Math.min(MAX_LINE_HEIGHT, Math.max(MIN_LINE_HEIGHT, lineH));
   const availHalf = Math.max(0, Math.min(at[1], pageH - at[1]));
   const halfH = Math.min(h * 0.65, availHalf);
@@ -606,38 +670,43 @@ export function createScan({
     }
   }
 
-  function openBlank(sheet, page, at, rect, size, { label, note } = {}) {
+  function openBlank(sheet, page, at, rect, size, { label, note, words: passedWords } = {}) {
     close();
     const curRev = state().info ? state().info.doc_id + "/" + state().info.version : "";
     const cached = curRev === cachedWordsRev ? cachedWordsByPage.get(page) : null;
+    const knownWords = passedWords?.length ? passedWords : cached?.length ? cached : null;
     if (
       Array.isArray(rect) &&
       rect.length === 4 &&
       Math.abs((rect[3] - rect[1]) - DEFAULT_LINE_HEIGHT * 1.3) < 0.05
     ) {
-      if (cached?.length) {
-        rect = blankRect(at, cached, size);
+      if (knownWords?.length) {
+        rect = blankRect(at, knownWords, size);
       }
       if (Math.abs((rect[3] - rect[1]) - DEFAULT_LINE_HEIGHT * 1.3) < 0.05) {
         const est = estimateCanvasWords(sheet, size);
         if (est.length) rect = blankRect(at, est, size);
       }
     }
-    // On native-text backdrop cards (non-scanned pages with a photo/pattern backdrop),
-    // the backend caps font size at 0.75 * rect.height; keep halfH at 0.72 * lineH (~1.44 * lineH
-    // total) so post-inset height * 0.75 never clips below the nearby reference line's size_pt.
     const info = state().info;
+    const isNativeBackdrop = !!(info?.backdrop_pages?.includes(page) && !info?.scanned_pages?.includes(page));
+    const refLineH = knownWords?.length
+      ? Math.min(MAX_LINE_HEIGHT, Math.max(MIN_LINE_HEIGHT, blankLineHeight(at, knownWords)))
+      : (Array.isArray(rect) && rect.length === 4 ? (rect[3] - rect[1]) / 1.3 : DEFAULT_LINE_HEIGHT);
+    // On native-text backdrop cards (non-scanned pages with a photo/pattern backdrop),
+    // the backend caps font size at 0.75 * rect.height; grow halfH to 0.72 * refLineH
+    // (~1.44 * refLineH total, capped at <= 49 pt) so post-inset height * 0.75 never
+    // clips below the nearby reference line's size_pt.
     if (
+      isNativeBackdrop &&
       Array.isArray(rect) &&
       rect.length === 4 &&
       Array.isArray(at) &&
-      Array.isArray(size) &&
-      info?.backdrop_pages?.includes(page) &&
-      !info?.scanned_pages?.includes(page)
+      Array.isArray(size)
     ) {
       const availHalf = Math.max(0, Math.min(at[1], size[1] - at[1]));
       const curHalf = 0.5 * (rect[3] - rect[1]);
-      const targetHalf = Math.min(availHalf, curHalf * (0.72 / 0.65));
+      const targetHalf = Math.min(availHalf, 24.5, Math.max(curHalf, refLineH * 0.72));
       if (targetHalf > curHalf + 0.05 && Math.abs(0.5 * (rect[1] + rect[3]) - at[1]) < 0.5) {
         rect = [rect[0], at[1] - targetHalf, rect[2], at[1] + targetHalf];
       }
@@ -657,6 +726,7 @@ export function createScan({
     const current = draft = {
       page, rect, scope: "blank", at, fit: "auto",
       layerRect: null, input, element: input, loading: false, original: "",
+      refLineH, isNativeBackdrop,
     };
     const isEnabled = () => state().mode === 1 && !state().info.issued &&
       !document.body.classList.contains("draw-mode") && sheet.isConnected;
@@ -702,8 +772,23 @@ export function createScan({
             Math.max(at[0] + 4, rect[2] - padR),
             symmetric ? at[1] + safeHalfY : Math.max(at[1] + 1, rect[3] - padY),
           ];
+          const trimmedLen = input.value.trim().length;
+          // Near the top/bottom edge of a native backdrop card, symmetric centering
+          // caps safeRect height at 2 * distToEdge, which would trigger the backend's
+          // 0.75 * bounds.height font-size cap below the reference line. Omit rect for
+          // short entries that easily fit horizontally inside the offered box.
+          const omitEdgeCappedRect = !!(
+            draft.isNativeBackdrop &&
+            draft.refLineH > 0 &&
+            (safeRect[3] - safeRect[1]) * 0.75 < draft.refLineH - 0.1 &&
+            trimmedLen > 0 &&
+            trimmedLen * draft.refLineH * 0.75 <= (safeRect[2] - safeRect[0])
+          );
+          const payload = omitEdgeCappedRect
+            ? { page, x: at[0], y: at[1], value: input.value }
+            : { page, x: at[0], y: at[1], rect: safeRect, value: input.value };
           try {
-            result = await post("blank", { page, x: at[0], y: at[1], rect: safeRect, value: input.value });
+            result = await post("blank", payload);
           } catch (blankErr) {
             if (blankErr?.code === "no_room") {
               // Single-line blank writer refused; fall back to wrapping inside the blank rect.
@@ -1504,6 +1589,7 @@ export function createScan({
   return {
     onDocumentOpen,
     cancelPreload,
+    cachePageWords,
     resolveTarget,
     readRegion,
     bindPage,

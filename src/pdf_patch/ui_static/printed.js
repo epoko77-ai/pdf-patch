@@ -423,7 +423,7 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
     blankCopy: kind => (kind === "coarse-ocr" ? unrecognizedCopy() : null),
   });
   const base = createPrinted({ ...opts, action: paperAction, post: scanPost,
-    blankEditor: (sheet, page, at, words, size) => scan.openBlank(sheet, page, at, blankRect(at, words, size), size),
+    blankEditor: (sheet, page, at, words, size) => scan.openBlank(sheet, page, at, blankRect(at, words, size), size, { words }),
   });
   const editor = scan.wrap(base);
 
@@ -464,6 +464,7 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
         if (wordRevision !== expected) pageWords.clear();
         wordRevision = expected;
         pageWords.set(body.page, result.words);
+        scan.cachePageWords?.(expected, body.page, result.words);
       }
       return result;
     }
@@ -575,7 +576,8 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
       const drag = down && Math.hypot((e.clientX-down[0])*size[0]/b.width, (e.clientY-down[1])*size[1]/b.height) > 2;
       const words = wordRevision === revision() ? pageWords.get(page) || [] : [];
       const info = opts.state().info;
-      const hasScan = info.scanned_pages.includes(page) || info.backdrop_pages?.includes(page);
+      const isNativeBackdrop = !info.scanned_pages.includes(page) && !!info.backdrop_pages?.includes(page);
+      const hasScan = info.scanned_pages.includes(page) || isNativeBackdrop;
       if (e.detail === 1 && !drag && !opts.state().busy && !e.target.closest(".field-target") &&
           hasScan && !words.some(word => {
             const [l,t,r,b] = word.rect;
@@ -586,7 +588,16 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
         e.stopImmediatePropagation();
         opts.action(async () => {
           await opts.commitEditor();
-          if (sheet.isConnected) scan.openBlank(sheet, page, at, blankRect(at, words, size), size);
+          let blankWords = wordRevision === revision() ? pageWords.get(page) || [] : words;
+          if (!blankWords.length && isNativeBackdrop) {
+            try {
+              const res = await scanPost("words", { page });
+              if (Array.isArray(res?.words)) blankWords = res.words;
+            } catch {}
+          }
+          if (sheet.isConnected) {
+            scan.openBlank(sheet, page, at, blankRect(at, blankWords, size), size, { words: blankWords });
+          }
         });
         return;
       }

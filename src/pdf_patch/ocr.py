@@ -1770,6 +1770,33 @@ def page_words(page: pymupdf.Page, *, dpi: int = 200) -> list[tuple]:
                 scale=scale, offset_x_px=float(left), offset_y_px=float(top),
             )
 
+    # Sparse cover pages (e.g. a single giant >36 pt title at 200 dpi) can miss medium
+    # 12-34 pt body/cover numbers in DBNet at 200 dpi yet detect them cleanly at 144 dpi.
+    # Merging a fast lower-scale pass keeps desktop and web worker (dpi=200) aligned.
+    if not is_small_crop and dpi >= 180 and 0 < len(words) <= 2 and img.size:
+        has_body = any(
+            4.0 <= (dl.height) <= 36.0 and dl.width >= 0.25 * dl.height
+            for dl in (rect_to_displayed(page, pymupdf.Rect(w[:4])) for w in words)
+        )
+        low_scale = min(scale * 0.72, 144.0 / 72.0)
+        if not has_body and low_scale < scale - 0.15 and low_scale >= 1.0:
+            img_lo, left_lo, top_lo = _page_image(page, low_scale)
+            _, boxes_lo, txts_lo, wr_lo = _recognize_array(img_lo, allow_single_line=False)
+            if boxes_lo is not None and txts_lo is not None:
+                words_lo = _extract_words_from_detections(
+                    page, img_lo, boxes_lo, txts_lo, wr_lo,
+                    scale=low_scale, offset_x_px=float(left_lo), offset_y_px=float(top_lo),
+                )
+                existing = [pymupdf.Rect(w[:4]) for w in words]
+                next_line = max((w[5] for w in words), default=-1) + 1
+                for wl in words_lo:
+                    rl = pymupdf.Rect(wl[:4])
+                    if any(abs(rl & er) > 0.35 * max(abs(rl), 1e-6) for er in existing):
+                        continue
+                    words.append((*wl[:5], next_line, 0, 0))
+                    existing.append(rl)
+                    next_line += 1
+
     if key is not None:
         with _LOCK:
             _CACHE[key] = list(words)
