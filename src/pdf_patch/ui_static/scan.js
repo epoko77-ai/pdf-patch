@@ -11,8 +11,12 @@ const MISS_CHECK_RADIUS_PT = 2;
 const MIN_READ_HALF_W = 100;
 const MIN_READ_HALF_H = 65;
 const SLAB_READ_HALF_H = 55;
+const GIANT_SLAB_READ_HALF_H = 95;
 const MAX_SINGLE_READ_W = 200;
 const MAX_SINGLE_READ_H = 130;
+const MAX_SLAB_READ_H = 110;
+const MAX_GIANT_SLAB_READ_H = 195;
+const MAX_VERTICAL_READ_H = 220;
 const MAX_MULTI_READ_W = 420;
 const MAX_MULTI_READ_H = 180;
 const FALLBACK_SAFE_HALF_W = 18;
@@ -230,15 +234,22 @@ export function cappedReadRect(at, rect, contextRects, size, { whole = false, en
   }
   const rw = rect[2] - rect[0];
   const rh = rect[3] - rect[1];
-  const isMergedSlab = (rw > 160 && rh > 24) || rh > 2.2 * Math.max(1, rw);
-  const minHalfH = isMergedSlab ? SLAB_READ_HALF_H : MIN_READ_HALF_H;
+  const isVerticalCol = rh > 2.2 * Math.max(1, rw) && rw <= 40;
+  const isGiantSlab = rw > 500 && rh > 45;
+  const isMergedSlab = !isGiantSlab && ((rw > 160 && rh > 24) || (rh > 2.2 * Math.max(1, rw) && !isVerticalCol));
+  const minHalfH = isGiantSlab
+    ? GIANT_SLAB_READ_HALF_H
+    : (isMergedSlab ? SLAB_READ_HALF_H : (isVerticalCol ? Math.max(MIN_READ_HALF_H, rh / 2 + 8) : MIN_READ_HALF_H));
+  const maxSingleH = isVerticalCol
+    ? MAX_VERTICAL_READ_H
+    : (isGiantSlab ? MAX_GIANT_SLAB_READ_H : (isMergedSlab ? MAX_SLAB_READ_H : MAX_SINGLE_READ_H));
   const maxHalfW = MAX_SINGLE_READ_W / 2;
-  const maxHalfH = MAX_SINGLE_READ_H / 2;
+  const maxHalfH = maxSingleH / 2;
 
   // Keep single-word crops centered around `at` with enough horizontal and
   // vertical context for both boxed stamps and tall vertical CJK columns,
   // without letting wide neighbor runs drag the crop off-center.
-  const baseRect = (rw <= MAX_SINGLE_READ_W && rh <= MAX_SINGLE_READ_H) ? rect : [at[0], at[1], at[0], at[1]];
+  const baseRect = (rw <= MAX_SINGLE_READ_W && rh <= maxSingleH) ? rect : [at[0], at[1], at[0], at[1]];
   let x0 = Math.min(baseRect[0], at[0] - MIN_READ_HALF_W);
   let x1 = Math.max(baseRect[2], at[0] + MIN_READ_HALF_W);
   if (x1 - x0 > MAX_SINGLE_READ_W) {
@@ -252,10 +263,10 @@ export function cappedReadRect(at, rect, contextRects, size, { whole = false, en
 
   let y0 = Math.min(baseRect[1], at[1] - minHalfH);
   let y1 = Math.max(baseRect[3], at[1] + minHalfH);
-  if (y1 - y0 > MAX_SINGLE_READ_H) {
+  if (y1 - y0 > maxSingleH) {
     y0 = Math.max(y0, at[1] - maxHalfH);
     y1 = Math.min(y1, at[1] + maxHalfH);
-    if (y1 - y0 > MAX_SINGLE_READ_H) {
+    if (y1 - y0 > maxSingleH) {
       y0 = at[1] - maxHalfH;
       y1 = at[1] + maxHalfH;
     }
@@ -372,13 +383,13 @@ export function pickRecognizedWord(found, at, initialRect, { whole = false, end 
     const bw = pickedRect[2] - pickedRect[0];
     const bh = pickedRect[3] - pickedRect[1];
     const isVerticalMulti = bh > 1.3 * Math.max(1, bw) && best.text.length >= 2;
-    const crossBlowup = ih <= 60 && (isVerticalMulti
+    const crossBlowup = ih <= 100 && (isVerticalMulti
       ? bw > Math.max(iw * 2.0, iw + 14)
-      : bh > Math.max(ih * 2.0, ih + 14));
+      : bh > Math.max(ih * (ih > 60 ? 1.45 : 1.65), ih + (ih > 60 ? 25 : 14)));
     const singleCharBlowup = best.text.length <= 1 && (
       bw > Math.max(iw * 2.5, iw + 24) || bh > Math.max(ih * 2.5, ih + 24)
     );
-    const areaBlowup = singleCharBlowup ? (bw * bh > 2.0 * iw * ih) : (bw * bh > 3.5 * iw * ih);
+    const areaBlowup = singleCharBlowup ? (bw * bh > 2.0 * iw * ih) : (bw * bh > (ih > 60 ? 1.45 : 3.5) * iw * ih);
     if (areaBlowup && (crossBlowup || singleCharBlowup)) {
       const clamped = [
         Math.max(pickedRect[0], initialRect[0] - 1),
