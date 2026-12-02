@@ -40,6 +40,7 @@ from . import batch, inspector, native_edit, ocr_review, pdfsec, reflow
 from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
+from .fields import fix_mojibake, font_class
 from .fields import VALID_PURPOSES, Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
 from .geometry import PixelRect, page_box, placements
 from .i18n import LANGUAGES, current_language, catalog, choose_language, diagnostic, language, tr
@@ -392,8 +393,15 @@ def _ink_words(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> list[tup
     return words
 
 
-def _blank_sample(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> pymupdf.Rect | None:
-    """Find the nearest word on a printed line in the click's column."""
+def blank_samples(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> Iterator[pymupdf.Rect]:
+    """Rank displayed body words using only the geometry of the source page.
+
+    Group 4–36 pt words into lines across gaps of at most two word heights
+    and center offsets of at most 0.4 height. Prefer lines within one line
+    height horizontally, or within three heights when continuing the row.
+    Rank lines, then their words, by dx² + 4 dy² to the click. If no line
+    qualifies as same-column, rank all eligible lines by that distance.
+    """
     lines: list[tuple[pymupdf.Rect, list[pymupdf.Rect]]] = []
     for box in sorted(boxes, key=lambda r: r.x0):
         if not (4 <= box.height <= 36 and box.width >= .25 * box.height):
@@ -414,15 +422,81 @@ def _blank_sample(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> pymupdf.Rect 
         dx, dy = gaps(r)
         return dx*dx + 4*dy*dy
 
-    column = []
-    for line, words in lines:
+    def rank(entry):
+        line, _ = entry
         dx, dy = gaps(line)
-        if dx <= line.height or (dx <= 3*line.height and dy <= line.height):
-            column.append((line, words))
-    if lines:
-        _, words = min(column or lines, key=lambda item: distance(item[0]))
-        return min(words, key=distance)
-    return None
+        same_column = dx <= line.height or (dx <= 3*line.height and dy <= line.height)
+        return not same_column, distance(line)
+
+    for _, words in sorted(lines, key=rank):
+        yield from sorted(words, key=distance)
+
+
+def _blank_sample(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> pymupdf.Rect | None:
+    return next(blank_samples(boxes, pt), None)
+
+
+def blank_reference(words, at, rotation=pymupdf.Identity) -> tuple | None:
+    """Return the original unrotated word for a click in displayed coordinates."""
+    candidates = [(pymupdf.Rect(w[:4]) * rotation, w) for w in words if w[4] and w[4].strip()]
+    near = _blank_sample([r for r, _ in candidates], pymupdf.Point(at))
+    return next((w for r, w in candidates if r is near), None)
+
+
+def blank_scan_words(page: pymupdf.Page, at: pymupdf.Point, *, dark: bool, allow_ocr: bool,
+                     targets: Callable[[], list[dict]] | None = None) -> list:
+    """Supply source words for a scan click, including print missed by a partial layer."""
+    layer = page.get_text("words")
+    if layer and dark:
+        hits = targets() if targets else _word_targets(page, True, allow_ocr)
+        return [(*(pymupdf.Rect(w["rect"]) * page.derotation_matrix), w["text"])
+                for w in hits if w["text"]] or layer
+    if not allow_ocr or not local_ocr.available():
+        return layer
+    if layer:
+        ink = _blank_sample([pymupdf.Rect(w[:4]) for w in _ink_words(page)], at)
+        if ink is None:
+            return layer
+        chosen = blank_reference(layer, at, page.rotation_matrix)
+        if chosen and ink.intersects(pymupdf.Rect(chosen[:4]) * page.rotation_matrix):
+            return layer
+    # The layer has no word on the nearest printed run. Reading the source
+    # avoids silently selecting a different column or an unrelated footer.
+    try:
+        return local_ocr.page_words(page) or layer
+    except (ImportError, OSError, RuntimeError):
+        return layer
+
+
+def native_blank_reference(page: pymupdf.Page, pt: pymupdf.Point) -> tuple | None:
+    """Pick a printed native word, excluding hidden search-layer lettering."""
+    words = page.get_text("words")
+    if words:
+        spans = inspector.text_spans(page)
+        if any(s.visibility != "visible" for s in spans):
+            visible = [(pymupdf.Rect(s.bbox), [(pymupdf.Rect(b).tl+pymupdf.Rect(b).br)/2
+                        for char, _, b in s.chars if not char.isspace()]) for s in spans if s.visibility == "visible"]
+            def printed(box):
+                return any(box.intersects(bounds) and any(pt in box for pt in centers)
+                           for bounds, centers in visible)
+            words = [w for w in words if printed(pymupdf.Rect(w[:4]))]
+    return blank_reference(words, pt, page.rotation_matrix)
+
+
+def _native_blank_style(page: pymupdf.Page, pt: pymupdf.Point) -> dict:
+    """Read the authored style from the selected native word."""
+    word = native_blank_reference(page, pt)
+    if word is None:
+        return {}
+    box = pymupdf.Rect(word[:4])
+    data = page.get_text("dict", clip=box, flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+    spans = [s for block in data["blocks"] for line in block.get("lines", []) for s in line["spans"]
+             if s["text"].strip() and s.get("alpha", 255) and s.get("char_flags", 16) & 24]
+    span = max(spans, key=lambda s: abs(pymupdf.Rect(s["bbox"]) & box), default=None)
+    if not span:
+        return {}
+    face = fix_mojibake(span["font"].split("+")[-1])
+    return dict(source="text", font_name=face, font_class=font_class(face), color=span["color"], size_pt=span["size"])
 
 
 def _slanted_ink_word(page: pymupdf.Page, word: applicant._SlantedWord) -> tuple | None:
@@ -1524,19 +1598,12 @@ class Session:
             if route == inspector.VECTOR_OUTLINES and any(box.contains(pt * inv) for box in inspector.outline_boxes(pg)):
                 raise UIError(tr("ui.editSelection"))
             if page in self.printed_scans and route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
-                boxes = []
                 dark = applicant._flat_dark_scan(pg, probe * inv, printed=False)
-                if dark and pg.get_text("words"):
-                    boxes = [pymupdf.Rect(w["rect"]) for w in self.word_targets(page) if w["text"]]
-                if not boxes:
-                    boxes = [pymupdf.Rect(r[:4]) for r in _ink_words(pg)]
-                if dark:
-                    near = _blank_sample(boxes, pt)
-                else:
-                    runs = (r for r in boxes if 4 <= r.height <= 36 and r.width >= .25*r.height)
-                    def distance(r):
-                        return max(r.x0-pt.x, pt.x-r.x1, 0)**2 + 4*((r.y0+r.y1)/2-pt.y)**2
-                    near = min(runs, key=distance, default=None)
+                words = blank_scan_words(pg, pt, dark=dark, allow_ocr=self.allow_ocr,
+                                         targets=lambda: self.word_targets(page))
+                ref = blank_reference(words, pt, pg.rotation_matrix)
+                near = (pymupdf.Rect(ref[:4]) * pg.rotation_matrix if ref else
+                        _blank_sample([pymupdf.Rect(w[:4]) for w in _ink_words(pg)], pt))
                 near = near or pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
                 height = min(72., max(6., near.height))
                 box = pymupdf.Rect(pt.x, pt.y-height/2, pt.x+1, pt.y+height/2) & pg.rect
@@ -1550,6 +1617,13 @@ class Session:
                                          blank_bounds=list(bounds * inv) if bounds is not None else None)
             else:
                 field = infer_style_at(doc, page - 1, pt * inv, f"p{page}-u{self._free_seq+1:02d}")
+                style = _native_blank_style(pg, pt)
+                if style:
+                    field.style.update(style)
+                    size = style["size_pt"]
+                    area = pymupdf.Rect(pt.x, pt.y-.8*size, pt.x+260, pt.y+.5*size) & pg.rect
+                    field.rect = list(area * inv)
+                    field.style["baseline_offset"] = pt.y + .35*size - area.y0
                 if "rect" in body and inspector.has_backdrop(pg, probe * inv):
                     bounds = self._box(page, body["rect"], displayed=True)
                     if not bounds.contains(pt):

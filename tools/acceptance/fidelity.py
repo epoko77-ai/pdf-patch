@@ -15,6 +15,7 @@ import pymupdf as pdf
 from PIL import Image, ImageDraw, ImageFont
 from pdf_patch import fields, fonts, inspector, overlay, ui
 from pdf_patch.geometry import placements
+from pdf_patch.ui import blank_reference
 
 if __package__:
     from .native_stencil import residual_pixels
@@ -55,38 +56,6 @@ def delta_e2000(rgb1, rgb2) -> float:
 
 def _words(page, box):
     return [w for w in page.get_text("words") if (pdf.Point(w[:2])+pdf.Point(w[2:4]))/2 in box]
-
-
-def blank_reference(words, at, rotation=pdf.Identity):
-    """Find a body-sized printed line in the click's column, in displayed space."""
-    candidates = [(pdf.Rect(w[:4]) * rotation, w) for w in words if w[4].strip()]
-    # The blank writer samples horizontal body print in this height range.
-    # A display title spanning several columns is not a body-line exemplar.
-    candidates = [(r, w) for r, w in candidates if 4 <= r.height <= 36 and r.width >= .25*r.height]
-    lines = []
-    for box, word in sorted(candidates, key=lambda pair: pair[0].x0):
-        cy = (box.y0+box.y1)/2
-        for extent, members in lines:
-            h = min(extent.height, box.height)
-            if abs((extent.y0+extent.y1)/2-cy) <= .4*h and box.x0-extent.x1 <= 2*h:
-                extent.include_rect(box)
-                members.append((box, word))
-                break
-        else:
-            lines.append((pdf.Rect(box), [(box, word)]))
-    if not lines:
-        return None
-    def dx(r):
-        return max(r.x0-at[0], at[0]-r.x1, 0.)
-    def distance(r):
-        return dx(r)**2 + 4*((r.y0+r.y1)/2-at[1])**2
-    def same_column(r):
-        # Blank space immediately following a line is a continuation of
-        # that line, including when the paragraph below extends farther right.
-        return dx(r) <= r.height or (dx(r) <= 3*r.height and abs((r.y0+r.y1)/2-at[1]) <= r.height)
-    column = [line for line in lines if same_column(line[0])]
-    _, members = min(column or lines, key=lambda line: distance(line[0]))
-    return min(members, key=lambda pair: distance(pair[0]))[1]
 
 
 def stationary_hidden_swap(before, after, source, original, output):
@@ -288,6 +257,63 @@ def _stem(mask):
     return float(np.mean(np.clip(diameters, *np.percentile(diameters, [25, 75]))))
 
 
+def _vertical_stem(mask: np.ndarray) -> float | None:
+    """Width of straight strokes that persist through half a glyph's ink height."""
+    ys = np.nonzero(mask)[0]
+    length = max(2, math.ceil((np.ptp(ys) + 1) / 2))
+    stems = cv2.erode(np.pad(mask.astype(np.uint8), ((length, length), (1, 1))),
+                      np.ones((length, 1), np.uint8))
+    edges = np.diff(stems.astype(np.int8), axis=1)
+    widths = np.nonzero(edges < 0)[1] - np.nonzero(edges > 0)[1]
+    return float(np.median(widths)) if widths.size else None
+
+
+def _unruled_body(mask: np.ndarray, text: str):
+    """Recognize a disconnected cell border around a complete horizontal word."""
+    if len(text) < 2 or not text.isascii() or not all(c.isalnum() or c in "-./" for c in text):
+        return None
+    # Require a horizontal rule spanning the two edges near the top or bottom.
+    band = max(1, mask.shape[0] // 10)
+    border_rows = np.r_[mask[:band].all(axis=1), mask[-band:].all(axis=1)]
+    # A tight OCR crop can cut off both horizontal rules, leaving the two
+    # sides of a rounded frame entering and leaving the crop.
+    margin = max(1, mask.shape[0] // 4)
+    sides = all(region[0].any() and region[-1].any() for region in (mask[:, :margin], mask[:, -margin:]))
+    if not border_rows.any() and not sides:
+        return None
+    _, labels, boxes, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    edges = np.r_[labels[:band, 0], labels[-band:, 0]]
+    border = set(edges[border_rows])
+    if sides:
+        tall = [(i, x, x+w) for i, (x, y, w, h, _) in enumerate(boxes[1:], 1)
+                if y == 0 and h == mask.shape[0] and w <= margin]
+        left = [i for i, _, right in tall if right <= margin]
+        right = [i for i, left, _ in tall if left >= mask.shape[1]-margin]
+        if left and right:
+            border.update(left + right)
+    if not border:
+        return None
+    remainder = mask & ~np.isin(labels, list(border))
+    ys, xs = np.nonzero(remainder)
+    if not len(xs):
+        return None
+    # A touching letter, stray rule or diacritic must not authorize trimming.
+    runs = np.flatnonzero(np.diff(np.pad(remainder.any(axis=0), 1))).reshape(-1, 2)
+    interior = slice(ys.min(), ys.max()+1), slice(xs.min(), xs.max()+1)
+    if len(runs) == len(text) and np.array_equal(mask[interior], remainder[interior]):
+        return interior
+    return None
+
+
+@dataclass
+class Glyph:
+    char: str
+    height: float
+    bottom: float
+    color: np.ndarray
+    stroke: float
+
+
 @dataclass
 class Ink:
     text: str
@@ -296,7 +322,7 @@ class Ink:
     bottom: float
     stroke: float
     color: np.ndarray
-    bodies: list[tuple[str, float, float, np.ndarray]]
+    bodies: list[Glyph]
     normal: tuple[float, float]
     baseline: float
     start: float
@@ -304,6 +330,8 @@ class Ink:
     face: str
     em: float
     hscale: float
+    upright: float | None
+    silhouette: np.ndarray | None
 
 
 def _rim_background(rgb):
@@ -398,7 +426,7 @@ class _Render:
         peak = np.percentile(samples, 95)
         return diff >= max(10, .5*peak), np.median(rgb[diff >= max(10, .94*peak)], axis=0)
 
-    def measure(self, box, text):
+    def measure(self, box, text, *, ruled_reference=False):
         word_box = box
         glyphs = [(c, r) for c, r in self.glyphs if (r.tl+r.br)/2 in box]
         if glyphs:
@@ -429,6 +457,21 @@ class _Render:
         rgb = self.rgb[rows, cols]
         background = self.background[rows, cols] if self.background is not None else _rim_background(rgb)
         contrast = np.abs(rgb.astype(np.int16)-background).max(axis=2)
+        if ruled_reference:
+            # On a boxed label the two horizontal rules can dominate the rim.
+            # Accept the interior paper estimate only with a distinct border
+            # and a complete run of physically separated source glyphs.
+            paper = np.median(rgb.reshape(-1, 3), axis=0)
+            strength = np.abs(rgb-paper).max(axis=2)
+            ink = strength[strength > 8]
+            printed = strength >= max(10, .5*np.percentile(ink, 95)) if ink.size else mask
+            interior = _unruled_body(printed, text)
+            if interior is not None:
+                contrast = np.zeros_like(contrast)
+                contrast[interior] = strength[interior]
+                peak = np.percentile(contrast[contrast > 8], 95)
+                mask = contrast >= max(10, .5*peak)
+                color = np.median(rgb[contrast >= max(10, .94*peak)], axis=0)
         # Physical gutters can isolate letters even when the scan has no text
         # objects. Map them only if the ordered run count agrees with the word.
         # Native glyph extents also isolate touching letters and kerning.
@@ -474,6 +517,7 @@ class _Render:
             return (np.ptp(projection)+2*half)/self.zoom, (projection.max()+half)/self.zoom
 
         bodies = []
+        uprights = []
         for c, yr, xr in segments:
             if not c.isalnum():
                 continue
@@ -488,18 +532,53 @@ class _Render:
                 shape = alpha[yr, xr]
                 local = shape >= max(10, .5*shape.max())
             h, base = extent(local, cols.start+xr.start, rows.start+yr.start)
-            bodies.append((c, h, base, np.median(rgb[yr, xr][core], axis=0)))
+            if c in "14BDEFHIKLMNPRTbdhiklmnpr":
+                width = _vertical_stem(local)
+                if width is not None:
+                    uprights.append(width/self.zoom)
+            bodies.append(Glyph(c, h, base, np.median(rgb[yr, xr][core], axis=0), _stem(local)/self.zoom))
         height, bottom = extent(mask, cols.start, rows.start)
         chars = [(r, o, f, z) for r, o, f, z in self.origins if (r.tl+r.br)/2 in word_box]
         origins = [nx*o.x + ny*o.y for _, o, _, _ in chars]
         face = Counter(c[2] for c in chars).most_common(1)[0][0] if chars else ""
-        vertical = float(np.median([r.height for r, _, f, _ in chars if f == face])) if face else 1.
+        # The standard-face model paints a horizontal displayed line. A stored
+        # vertical glyph on a /Rotate 90 page has its em across the raw x axis.
+        em_boxes = [r*self.rotation if abs(ny) > .999 else r for r, _, f, _ in chars if f == face]
+        vertical = float(np.median([r.height for r in em_boxes])) if face else 1.
         size = float(np.median([z for _, _, f, z in chars if f == face])) if face else 1.
         corners = [pt*self.rotation for pt in (word_box.tl, word_box.tr, word_box.bl, word_box.br)]
         inline = [direction[0]*pt.x + direction[1]*pt.y for pt in corners]
+        shape = None
+        if ruled_reference and text.isascii() and 3 <= len(text) <= 32:
+            ys, xs = np.nonzero(mask)
+            shape = mask[ys.min():ys.max()+1, xs.min():xs.max()+1].astype(np.uint8)
         return Ink(text, box, height, bottom, _stem(mask)/self.zoom, color, bodies, (nx, ny),
                    float(np.median(origins)) if origins else bottom, min(inline), max(inline),
-                   face, vertical, size/max(vertical, .001))
+                   face, vertical, size/max(vertical, .001), float(np.median(uprights)) if uprights else None, shape)
+
+
+def _height_class(char: str) -> str:
+    """Only pool glyphs sharing a vertical metric and baseline in Latin type."""
+    if char in "ABCDEFGHIJKLMNOPRSTUVWXYZ0123456789":
+        return "cap"
+    if char in "acemnorsuvwxz":
+        return "x-height"
+    if char in "bdhkl":
+        return "ascender"
+    if char in "gpqy":
+        return "descender"
+    # t can have a short ascender. Dotted i/j, Q and f have their own extents.
+    return char
+
+
+def _glyph_peers(refs: list[Ink], letter: str) -> list[tuple[Ink, Glyph]]:
+    """Prefer identical glyphs, then matching numeral or letter body metrics."""
+    pool = [(ref, g) for ref in refs for g in ref.bodies]
+    exact = [(ref, g) for ref, g in pool if g.char == letter]
+    if exact:
+        return exact
+    matched = [(ref, g) for ref, g in pool if _height_class(g.char) == _height_class(letter)]
+    return [(ref, g) for ref, g in matched if g.char.isdigit() == letter.isdigit()] or matched
 
 
 def _kind(text):
@@ -518,6 +597,8 @@ def _median(samples, attr):
 
 @lru_cache(maxsize=512)
 def _body_sample(path, value, em):
+    if not path:
+        raise ValueError("missing source font profile")
     font = ImageFont.truetype(path, em)
     l, t, r, b = font.getbbox(value, anchor="ls")
     mask = Image.new("L", (max(1, r-l+2), max(1, b-t+2)))
@@ -536,6 +617,39 @@ def _body_proportions(path, original, text, em):
     return nh/h, (nb-b)/h, nw/w
 
 
+def _weight_class(text: str) -> str:
+    if not text.isascii():
+        return _kind(text)
+    letters = [c for c in text if c.isalnum()]
+    if letters and all(c.isdigit() for c in letters):
+        return "numerals"
+    if text.isupper():
+        return "capitals"
+    if text.islower():
+        return "lowercase"
+    return "mixed"
+
+
+def _blank_stroke(painted: Ink, refs: list[Ink], profile: str, em: int) -> tuple[float, str, float | None]:
+    """Compare whole-word weight, preserving an independent common-stem check."""
+    exact = [s for s in refs if s.text == painted.text]
+    peers = exact or [s for s in refs if _weight_class(s.text) == _weight_class(painted.text)]
+    if peers:
+        return painted.stroke/float(_median(peers, "stroke")), "same-class ridges", None
+
+    # Transfer the shape-dependent ridge statistic using the same fixed source
+    # profile used for cross-script proportions. Never select a profile or a
+    # reference word by its agreement with the download.
+    weights = [s.stroke * _body_proportions(profile, s.text, painted.text, em)[2] for s in refs]
+    ratio = painted.stroke/float(np.median(weights))
+    stem = None
+    if painted.upright and all(s.upright and abs(s.upright/s.stroke-1) <= .20 for s in refs):
+        # In a high-contrast face the hairline and main-stem widths differ by
+        # design. Compare uprights across classes only for uniform-weight ink.
+        stem = painted.upright/float(_median(refs, "upright"))
+    return ratio, "profile-adjusted ridges", stem
+
+
 @lru_cache(maxsize=256)
 def _standard_word(face, em, hscale, text, zoom):
     """Paint the replacement in the source Base 14 face at its original em."""
@@ -547,6 +661,85 @@ def _standard_word(face, em, hscale, text, zoom):
                        morph=(origin, pdf.Matrix(hscale, 1)))
         plate = _Render(pg, _knockout(pg, stack), pg.rect, zoom)
         return plate.measure(pg.rect, text)
+
+
+@lru_cache(maxsize=32)
+def _standard_shape(face: str, text: str, em: int) -> np.ndarray:
+    """Render a source-word template at the specified pixels per em."""
+    with pdf.open() as doc:
+        width = pdf.get_text_length(text, fontname=face, fontsize=em)
+        pg = doc.new_page(width=width+2*em, height=3*em)
+        pg.insert_text((em, 2*em), text, fontname=face, fontsize=em)
+        pix = pg.get_pixmap(colorspace=pdf.csGRAY)
+        mask = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width) < 128
+        ys, xs = np.nonzero(mask)
+        return mask[ys.min():ys.max()+1, xs.min():xs.max()+1].astype(np.uint8)
+
+
+def _shape_iou(ink: np.ndarray, model: np.ndarray) -> float:
+    """Register separated glyphs horizontally and compare their complete silhouettes."""
+    def runs(mask):
+        return np.flatnonzero(np.diff(np.pad(mask.any(axis=0), 1))).reshape(-1, 2)
+    src_runs, model_runs = runs(ink), runs(model)
+    if len(src_runs) != len(model_runs):
+        src_runs, model_runs = [(0, ink.shape[1])], [(0, model.shape[1])]
+    overlap = union = width_error = 0
+    for (l, r), (a, b) in zip(src_runs, model_runs):
+        width_error += abs((r-l) - (b-a)*ink.shape[1]/model.shape[1])
+        sample = cv2.resize(model[:, a:b].astype(np.float32), (r-l, ink.shape[0]),
+                            interpolation=cv2.INTER_AREA) >= .5
+        overlap += np.count_nonzero(sample & ink[:, l:r])
+        union += np.count_nonzero(sample | ink[:, l:r])
+    return overlap/union if width_error <= .10*ink.shape[1] else 0.
+
+
+def _scan_face(source: Ink, page: pdf.Page) -> tuple[str, float, float, float] | None:
+    """Identify a standard face using only a distinctive word and its source image grid."""
+    ink = source.silhouette
+    if ink is None or len({c for c in source.text if c.isalnum()}) < 3:
+        return None
+    image = next((p for p in reversed(placements(page)) if p.axis_aligned and p.bbox.contains(source.box)), None)
+    if image is None or not all(image.dpi) or abs(image.dpi[0]/image.dpi[1]-1) > .02:
+        return None
+    scale = image.dpi[1]/72
+    h = round(source.height*scale)
+    if not 8 <= h <= 160:
+        return None
+    w = max(1, round(ink.shape[1]*h/ink.shape[0]))
+    ink = cv2.resize(ink.astype(np.float32), (w, h), interpolation=cv2.INTER_AREA) >= .5
+    scores = []
+    for face in ("Helvetica", "Helvetica-Bold", "Times-Roman", "Times-Bold", "Courier", "Courier-Bold"):
+        reference = _standard_shape(face, source.text, 128)
+        ppem = round(h*128/reference.shape[0])
+        fits = []
+        # Raster hinting rounds both the top and bottom at the native resolution.
+        for pixels in range(max(1, ppem-2), ppem+3):
+            model = _standard_shape(face, source.text, pixels)
+            hscale = (w/h) / (model.shape[1]/model.shape[0])
+            if abs(model.shape[0]-h) <= 1 and abs(hscale-1) <= .10:
+                fits.append((_shape_iou(ink, model), face, pixels/scale, hscale))
+        if fits:
+            scores.append(max(fits))
+    scores.sort(reverse=True)
+    if not scores or scores[0][0] < .90 or len(scores) > 1 and scores[0][0]-scores[1][0] < .05:
+        return None
+    score, face, em, hscale = scores[0]
+    return face, em, hscale, score
+
+
+def _scan_model_word(source: Ink, match: tuple, text: str, zoom: float) -> Ink:
+    """Transfer metrics within the identified face, anchored to the actual source ink."""
+    face, em, hscale, _ = match
+    original = _standard_word(face, em, hscale, source.text, zoom)
+    ideal = _standard_word(face, em, hscale, text, zoom)
+    scale = source.height/original.height
+    weight = source.stroke/original.stroke
+    def bottom(y):
+        return source.bottom + (y-original.bottom)*scale
+    bodies = [replace(g, height=g.height*scale, bottom=bottom(g.bottom), color=source.color,
+                      stroke=g.stroke*weight) for g in ideal.bodies]
+    return replace(ideal, height=ideal.height*scale, stroke=ideal.stroke*weight, bottom=bottom(ideal.bottom),
+                   color=source.color, bodies=bodies)
 
 
 def _line_grid(words):
@@ -568,7 +761,7 @@ def _hangul_envelope(samples, source, text):
 
     peers = [s for s in samples if same_face(s.face) and abs(s.em-source.em) < .02
              and delta_e2000(s.color, source.color) < 1.]
-    bodies = [(c, h, b-s.baseline) for s in peers for c, h, b, _ in s.bodies if "가" <= c <= "힣"]
+    bodies = [(g.char, g.height, g.bottom-s.baseline) for s in peers for g in s.bodies if "가" <= g.char <= "힣"]
     if not bodies:
         return None
     tops, bottoms = [], []
@@ -634,13 +827,19 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
         outputs = [(pdf.Rect(w[:4]), w[4]) for w in output_words]
         if not outputs:
             raise ValueError("missing localized replacement")
-        near = []
+        # The blank selector finds horizontal print on the displayed page.
+        # Keep neighboring reference bodies on that same displayed line.
+        rotated = blank_at is not None and before.rotation != 0
+        row = src * before.rotation_matrix if rotated else src
+        nearby_words = []
         for w in before.get_text("words") if reference_words is None else reference_words:
             r = pdf.Rect(w[:4])
-            if not r.intersects(src) and abs(r.y1-src.y1) < .2*src.height and .8*src.height <= r.height <= 1.2*src.height:
-                near.append((r, w[4]))
-        near.sort(key=lambda item: min(abs(item[0].x0-src.x1), abs(src.x0-item[0].x1)))
-        near = [pair for pair in near[:2] if min(abs(pair[0].x0-src.x1), abs(src.x0-pair[0].x1)) < 3*src.height]
+            box = r * before.rotation_matrix if rotated else r
+            gap = min(abs(box.x0-row.x1), abs(row.x0-box.x1))
+            if (not r.intersects(src) and abs(box.y1-row.y1) < .2*row.height
+                    and .8*row.height <= box.height <= 1.2*row.height and gap < 3*row.height):
+                nearby_words.append((gap, r, w[4]))
+        near = [(r, t) for _, r, t in sorted(nearby_words, key=lambda candidate: candidate[0])[:2]]
         clip = src
         for box, _ in outputs+near:
             clip = clip | box
@@ -661,8 +860,9 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                     stats["neighbor_changed_px"] = changed
                     if changed:
                         errors.append("neighboring scan row changed")
-            samples = [old.measure(pdf.Rect(w[:4]), w[4]) for w in words]
-            neighbors = [old.measure(r, text) for r, text in near]
+            ruled = scan and blank_at is not None
+            samples = [old.measure(pdf.Rect(w[:4]), w[4], ruled_reference=ruled) for w in words]
+            neighbors = [old.measure(r, text, ruled_reference=ruled) for r, text in near]
             painted = [new.measure(r, text) for r, text in outputs]
             stats.update(reference_words=len(samples), same_line_neighbors=len(neighbors), words=[])
             # Use only neighbours belonging to the source style. A slide often
@@ -681,13 +881,18 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
             name = spans[0]["font"] if spans else ""
             family = fields.font_class(name) if name else "sans"
             profile = fonts.nanum_fallback(family)
-            exact_profile = name in ("NanumMyeongjo", "NanumGothic", "NanumMyeongjoRegular", "NanumGothicRegular")
+            exact_profile = not scan and name in (
+                "NanumMyeongjo", "NanumGothic", "NanumMyeongjoRegular", "NanumGothicRegular")
             em = round(zoom*spans[0]["size"]) if spans else 128
             standard_faces = {f[3] for f in before.get_fonts(full=True) if f[2] == "Type1"
                               and f[3] in pdf.Base14_fontnames and (not f[0] or not before.parent.extract_font(f[0])[-1])}
             standard_faces.difference_update(s["font"] for s in spans if s["type"] == 1)
             grid = _paragraph_reference(samples, painted, shift_y, leading, stats, errors) if paragraph else {}
+            model = _scan_face(samples[0], before) if ruled and len(samples) == 1 else None
+            if model:
+                stats["source_face_match"] = {"face": model[0], "source_word_iou": round(model[3], 4)}
             for p in painted:
+                direct = []
                 if paragraph:
                     refs, expected, row_base = grid[id(p)]
                     refs = [s for s in refs if any(c.isalnum() for c in s.text)] or refs
@@ -720,62 +925,102 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                     source_base += base * height
                     height *= h
                     stroke *= width
-                if paragraph:
+                stem_ratio = None
+                stroke_metric = "word ridges"
+                if paragraph or blank_at is not None:
                     faces = Counter()
                     for ref in refs:
                         faces[ref.face] += sum(c.isalpha() for c in ref.text)
                     family = max(faces, key=faces.get)
-                    source = max((s for s in refs if s.face == family), key=lambda s: sum(c.isalpha() for c in s.text))
+                    source = (max((s for s in refs if s.face == family), key=lambda s: sum(c.isalpha() for c in s.text))
+                              if paragraph else samples[0])
+                    if blank_at is not None:
+                        translation = nx*(blank_at[0]-center.x) + ny*(blank_at[1]-center.y)
+                        row_base = source.baseline
+                        expected = row_base + translation
                     if (source.face in standard_faces and abs(p.normal[1]) > .999 and p.text.isascii()
                             and source.face not in ("Symbol", "ZapfDingbats")):
                         ideal = _standard_word(source.face, source.em, source.hscale, p.text, zoom)
                         height, stroke = ideal.height, ideal.stroke
                         source_base = expected + ideal.bottom - ideal.baseline
                         comparable = [replace(ideal, color=source.color, bodies=[
-                            (c, h, b + row_base - ideal.baseline, source.color) for c, h, b, _ in ideal.bodies])]
-                    elif envelope := _hangul_envelope(samples, source, p.text):
-                        height, bottom = envelope
-                        source_base = expected + bottom
-                metrics = dict(height_ratio=p.height/height, stroke_ratio=p.stroke/stroke,
+                            replace(g, bottom=g.bottom + row_base - ideal.baseline, color=source.color) for g in ideal.bodies])]
+                        stroke_metric = "source face"
+                    elif model and p.text.isascii() and p.text.isalnum():
+                        direct = comparable
+                        ideal = _scan_model_word(source, model, p.text, zoom)
+                        height, stroke = ideal.height, ideal.stroke
+                        source_base = ideal.bottom + translation
+                        comparable = [ideal]
+                        stroke_metric = "source face"
+                    elif paragraph:
+                        if envelope := _hangul_envelope(samples, source, p.text):
+                            height, bottom = envelope
+                            source_base = expected + bottom
+                    elif p.text.isascii() and p.text.isalnum():
+                        groups = [_glyph_peers(comparable, c) for c in p.text]
+                        if all(groups):
+                            # Measure the envelope of this spelling. For instance a short
+                            # t need not reach the height of the l in a reference word.
+                            top = min(float(np.median([g.bottom-g.height for _, g in group])) for group in groups)
+                            bottom = max(float(np.median([g.bottom for _, g in group])) for group in groups)
+                            height, source_base = bottom-top, bottom+translation
+                stroke_ratio = p.stroke/stroke
+                if (blank_at is not None and stroke_metric != "source face" and p.text.isascii()
+                        and p.text.isalnum() and all(s.text and s.text.isascii() for s in comparable)
+                        and not exact_profile):
+                    stroke_ratio, stroke_metric, stem_ratio = _blank_stroke(p, comparable, profile, max(16, em))
+                metrics = dict(height_ratio=p.height/height, stroke_ratio=stroke_ratio,
                                delta_e2000=delta_e2000(p.color, _median(comparable, 'color')),
                                baseline_offset=(p.bottom-source_base)/height)
                 stats['words'].append({k: round(float(v), 4) for k, v in metrics.items()})
+                if blank_at is not None:
+                    if stem_ratio is not None:
+                        stats['words'][-1]['vertical_stem_ratio'] = round(stem_ratio, 4)
+                    stats['words'][-1].update(stroke_metric=stroke_metric,
+                                              source_height_pt=round(height, 4), saved_height_pt=round(p.height, 4))
                 for label, failed in [('ink height', abs(metrics['height_ratio']-1) > (.08 if scan else .05)),
-                                      ('stroke width', abs(metrics['stroke_ratio']-1) > .20),
+                                      ('stroke width', abs(metrics['stroke_ratio']-1) > .20
+                                       or stem_ratio is not None and abs(stem_ratio-1) > .20),
                                       ('ink colour', metrics['delta_e2000'] >= 12),
                                       ('baseline', abs(metrics['baseline_offset']) > .08)]:
                     if failed and label not in errors:
                         errors.append(label)
-                for letter, body, bottom, color in p.bodies:
+                for glyph in p.bodies:
+                    letter, body, bottom, color = glyph.char, glyph.height, glyph.bottom, glyph.color
                     # A single short or discoloured letter can disappear in a
                     # word-wide median. Compare the same character when its
                     # source silhouette can be identified without guessing.
-                    peers = [(ref, h, b, col) for ref in comparable for c, h, b, col in ref.bodies if c == letter]
+                    peers = [(ref, g) for ref in direct for g in ref.bodies if g.char == letter]
+                    peers = peers or _glyph_peers(comparable, letter)
                     if not peers:
                         if delta_e2000(color, _median(comparable, 'color')) >= 12 and 'ink colour' not in errors:
                             errors.append('ink colour')
-                        # Latin flat-topped capitals share the cap height and baseline.
-                        if letter in 'EFHIKLMNTXZ':
-                            peers = [(ref, h, b, col) for ref in comparable for c, h, b, col in ref.bodies
-                                     if c in 'EFHIKLMNTXZ']
-                        if not peers:
-                            continue
-                    h = float(np.median([v[1] for v in peers]))
-                    offset = np.median([v[2]-v[0].bottom for v in peers])
+                        continue
+                    h = float(np.median([g.height for _, g in peers]))
+                    offset = np.median([g.bottom-ref.bottom for ref, g in peers])
                     body_ratio = body/h
-                    de = delta_e2000(color, np.median([v[3] for v in peers], axis=0))
-                    if paragraph:
-                        glyph_base = expected + float(np.median([b-row_base for _, _, b, _ in peers]))
+                    de = delta_e2000(color, np.median([g.color for _, g in peers], axis=0))
+                    if paragraph or blank_at is not None:
+                        glyph_base = expected + float(np.median([g.bottom-row_base for _, g in peers]))
                     else:
                         glyph_base = source_base + offset
                     baseline = (bottom-glyph_base)/height
                     checks = [('ink height', abs(body_ratio-1) > (.08 if scan else .05)),
                               ('ink colour', de >= 12), ('baseline', abs(baseline) > .08)]
+                    stroke_ratio = None
+                    observed = not model or any(g.char == letter for s in direct for g in s.bodies)
+                    if blank_at is not None and observed and all(g.char == letter for _, g in peers):
+                        stroke_ratio = glyph.stroke / float(np.median([g.stroke for _, g in peers]))
+                        checks.append(("stroke width", abs(stroke_ratio-1) > .20))
                     for label, failed in checks:
                         if failed and label not in errors:
                             errors.append(label)
                     if any(failed for _, failed in checks):
                         stats.setdefault('glyph_failures', []).append(dict(letter=letter,
+                            source_letters=[g.char for _, g in peers],
+                            stroke_ratio=round(stroke_ratio, 4) if stroke_ratio is not None else None,
+                            source_height_pt=round(h, 4), saved_height_pt=round(float(body), 4),
                             height_ratio=round(float(body_ratio), 4), delta_e2000=round(de, 4),
                             baseline_offset=round(float(baseline), 4)))
             residual = 0

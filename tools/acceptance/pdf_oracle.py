@@ -19,7 +19,7 @@ import numpy as np
 from PIL import Image
 import pymupdf as pdf
 
-from pdf_patch import fields, ocr
+from pdf_patch import fields, ocr, ui
 from pdf_patch.geometry import PixelRect, placements
 from pdf_patch.inspector import text_spans
 
@@ -720,17 +720,16 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                     # Applicant fields start empty. Use the nearest printed
                     # exemplar, when the original sheet actually contains one.
                     candidates = pa.get_text("words") or (ocr.page_words(pa) if images else [])
-                    if candidates:
-                        point = (box.tl+box.br)/2
-                        def distance(w):
-                            r = pdf.Rect(w[:4])
-                            return 4*(point.y-word_center(w).y)**2 + max(0, r.x0-point.x, point.x-r.x1)**2
-                        ref = min(candidates, key=distance)
+                    point = ((box.tl+box.br)/2) * pa.rotation_matrix
+                    ref = ui.blank_reference(candidates, point, pa.rotation_matrix)
+                    if ref:
                         source = pdf.Rect(ref[:4])
                         stat["fidelity"], failures = compare_fidelity(pa, pb, source,
                             _phrase_words(pb, t["text"], box), scan=not visible_fonts(pa, source),
                             original_text=ref[4], blank_at=point)
                         errors.extend(f"{key}: {f}" for f in failures)
+                    elif candidates:
+                        errors.append(f"{key}: no body-sized source type reference for blank insertion")
                     else:
                         stat["fidelity"] = {"reference_words": 0, "note": "No printed type on the source page"}
                 if item == 16:

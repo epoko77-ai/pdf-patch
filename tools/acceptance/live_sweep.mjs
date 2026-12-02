@@ -124,13 +124,18 @@ def layer_click(pg, word, layer, image):
         return pdf.Point(x[i], y[i])
     return at
 
-def regional_word(pg, runs):
+def regional_word(pg, runs, blank_at=None):
     # Both the rendered ink runs and _region_words use DISPLAY coordinates.
     # A word elsewhere in the crop does not establish text at this click.
     def word_sized(run):
         box = pdf.Rect(run[:4])
         return 4 <= box.height <= 36 and 8 <= box.width <= 150
-    for run in sorted(runs, key=lambda run: (not word_sized(run), run[1], run[0])):
+    if blank_at is None:
+        ordered = sorted(runs, key=lambda run: (not word_sized(run), run[1], run[0]))
+    else:
+        by_box = {tuple(run[:4]): run for run in runs}
+        ordered = (by_box[tuple(box)] for box in ui.blank_samples(list(map(pdf.Rect, by_box)), pdf.Point(blank_at)))
+    for run in ordered:
         r = pdf.Rect(run[:4])
         at = center(r)
         for word in crop_words(pg, at):
@@ -139,7 +144,8 @@ def regional_word(pg, runs):
             # Single-line OCR can label the entire crop as a letter or rule.
             # Require comparable ink geometry before using it as a source word.
             if (at in box and usable(w, pg) and any(c.isalnum() for c in w[4])
-                    and box.height <= max(18, 2.5*r.height) and box.width <= max(24, 3*r.width)):
+                    and box.height <= max(18, 2.5*r.height) and box.width <= max(24, 3*r.width)
+                    and (blank_at is None or blank_reference([w], blank_at, pg.rotation_matrix))):
                 return w, at
 
 def blocks_for(pg, words, valid):
@@ -584,12 +590,24 @@ def verify(src, dest, target, crops=None):
                     fidelity_words = found[0] if found else []
                     if target["action"] == "blank":
                         blank_at = target["at"]
-                        if scan:
-                            optical = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
-                                       for w in ui._word_targets(old, True, True) if w["text"]]
                         def exemplar(words):
                             return blank_reference(words, blank_at, old.rotation_matrix)
-                        closest = exemplar(optical or []) or exemplar(old.get_text("words"))
+                        x, y = blank_at
+                        probe = pdf.Rect(x-1, y-1, x+1, y+1) * old.derotation_matrix
+                        if scan:
+                            dark = session._flat_dark_scan(old, probe, printed=False)
+                            optical = ui.blank_scan_words(old, pdf.Point(blank_at), dark=dark, allow_ocr=True)
+                        closest = exemplar(optical) if scan else ui.native_blank_reference(old, pdf.Point(blank_at))
+                        if scan and closest and old.get_text("words") and not dark:
+                            # Keep the selected source word. A registered optical box for
+                            # that same printed token can isolate it from neighboring ink.
+                            raw = pdf.Rect(closest[:4])
+                            hits = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
+                                    for w in ui._word_targets(old, True, True) if w["text"]]
+                            matches_ref = [w for w in hits if w[4] == closest[4] and raw.intersects(w[:4])]
+                            if matches_ref:
+                                closest = max(matches_ref, key=lambda w: abs(raw & pdf.Rect(w[:4])))
+                                optical = hits
                         if not closest and scan and ocr.available():
                             closest = exemplar(ocr.page_words(old))
                             if not closest:
@@ -598,7 +616,7 @@ def verify(src, dest, target, crops=None):
                                 # this page has no comparable type.
                                 runs = [w for w in ui._ink_words(old) if 4 <= w[3]-w[1] <= 36
                                         and w[2]-w[0] >= w[3]-w[1]]
-                                candidate = regional_word(old, runs)
+                                candidate = regional_word(old, runs, blank_at=blank_at)
                                 closest = exemplar([candidate[0]]) if candidate else None
                             if not closest:
                                 closest = exemplar(ocr.page_words(old, dpi=144))

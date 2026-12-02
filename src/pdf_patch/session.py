@@ -603,7 +603,17 @@ def _type_scan(page: pymupdf.Page, op: TextEdit) -> dict:
     if inspector.classify_region(doc, page, plan.affected_rect_unrot).route == inspector.NATIVE_TEXT:
         raise ValueError("blank insertion would cover visible native text")
     if route == inspector.SCAN_IMAGE_ONLY and clone_edit.needs_local_scan_edit(page, op.rect):
-        result = clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value)
+        from .ui import blank_reference
+
+        anchor = pymupdf.Rect(op.rect) * page.rotation_matrix
+        click = pymupdf.Point(anchor.x0, (anchor.y0 + anchor.y1) / 2)
+        layer = blank_reference(page.get_text("words"), click, page.rotation_matrix)
+        # A partial search layer can point to a footer even though the UI
+        # found a printed line beside the click. Preserve that optical choice.
+        sample = (op.sample_rect if layer and op.sample_rect
+                  and not pymupdf.Rect(layer[:4]).intersects(op.sample_rect) else None)
+        result = clone_edit.type_blank_scan_document(doc, op.page, op.blank_bounds, op.value,
+                                                     sample_rect=sample, anchor_rect=op.rect)
         if result.get("status") != "no_room":
             return result
     before = page.get_displaylist()
