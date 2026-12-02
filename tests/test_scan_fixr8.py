@@ -532,7 +532,7 @@ globalThis.document = {{
 }};
 
 // Scenario A: overlapping words in array order (huge box first, small centered word second)
-// + prefetch on page 1 with transport() -> sends words?prefetch=1
+// Hover starts a background read on page 1. Binding a scan alone leaves OCR idle.
 const postsA = [];
 let resolveWordsA;
 const ctrlA = scan.createScan({{
@@ -555,6 +555,8 @@ const ctrlA = scan.createScan({{
 const sheetA = new FakeEl("div");
 sheetA.append(new FakeEl("img"));
 ctrlA.bindPage(sheetA, 1);
+const idleRequests = postsA.length;
+sheetA.listeners.pointermove[0]({{ target: sheetA, clientX: 176, clientY: 138, buttons: 0 }});
 const prefetchedRoute = postsA[0]?.path;
 
 // Click BEFORE words resolves -> immediate inline editor + visible <progress> must appear!
@@ -618,7 +620,7 @@ ctrlB.dispose();
 process.stdout.write(JSON.stringify({{
   goingRect: goingPick.rect,
   vertPick,
-  prefetchedRoute,
+  idleRequests, prefetchedRoute,
   progressDuringWords,
   readOnlyDuringWords,
   progressBarVal,
@@ -632,7 +634,8 @@ process.stdout.write(JSON.stringify({{
 """)
     assert out["goingRect"] == [112.3, 169.2, 146.8, 179.3]
     assert out["vertPick"]["matched"] is True and out["vertPick"]["text"] == "5"
-    assert out["prefetchedRoute"] == "words?prefetch=1"
+    assert out["idleRequests"] == 0
+    assert out["prefetchedRoute"] == "words?prefetch=1&hover=1"
     assert out["progressDuringWords"] is True
     assert out["readOnlyDuringWords"] is True
     assert out["progressBarVal"] == 12000000 and out["progressBarMax"] == 35000000

@@ -885,8 +885,8 @@ def test_blank_observations_are_reused_only_for_the_observed_revision(tmp_path, 
     page = {"page": 1, "version": info["version"], "doc_id": info["doc_id"]}
     reads = []
 
-    async def observe(pg, *, blank_reference):
-        reads.append((pg.number, blank_reference))
+    async def observe(pg, *, region):
+        reads.append((pg.number, region))
         return [(*r, text, n, 0, 0) for n, (r, text) in enumerate(fixture["entries"])]
 
     monkeypatch.setattr(sys.modules["ocr_bridge"], "recognize", observe)
@@ -901,7 +901,7 @@ def test_blank_observations_are_reused_only_for_the_observed_revision(tmp_path, 
     edit, = module.session.edits.values()
     assert edit.sample_text == source["text"] and edit.sample_rect == source["rect"]
     assert call("blank-words?prefetch=1", page)[1]["stale"]
-    assert reads == [(0, True)]
+    assert reads == [(0, False)]
     pdf = call("download")[1]
     assert pdf.startswith(raw)
     with pymupdf.open(stream=pdf) as saved:

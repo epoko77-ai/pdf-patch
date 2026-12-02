@@ -23,7 +23,7 @@ import webbrowser
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -36,12 +36,13 @@ import pymupdf
 from PIL import Image
 
 from . import fill as filler
-from . import batch, inspector, native_edit, ocr_review, pdfsec, reflow
+from . import batch, inspector, native_edit, ocr_review, pdfsec, reflow, scanstyle
 from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
 from .fields import fix_mojibake, font_class
 from .fields import VALID_PURPOSES, Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
+from .scanstyle import blank_samples
 from .geometry import PixelRect, page_box, placements
 from .i18n import LANGUAGES, current_language, catalog, choose_language, diagnostic, language, tr
 
@@ -409,45 +410,6 @@ def _ink_words(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> list[tup
     return words
 
 
-def blank_samples(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> Iterator[pymupdf.Rect]:
-    """Rank displayed body words using only the geometry of the source page.
-
-    Group 4–36 pt words into lines across gaps of at most two word heights
-    and center offsets of at most 0.4 height. Prefer lines within one line
-    height horizontally, or within three heights when continuing the row.
-    Rank lines, then their words, by dx² + 4 dy² to the click. If no line
-    qualifies as same-column, rank all eligible lines by that distance.
-    """
-    lines: list[tuple[pymupdf.Rect, list[pymupdf.Rect]]] = []
-    for box in sorted(boxes, key=lambda r: r.x0):
-        if not (4 <= box.height <= 36 and box.width >= .25 * box.height):
-            continue
-        for line, words in lines:
-            h = min(line.height, box.height)
-            if abs((line.y0 + line.y1) - (box.y0 + box.y1)) <= .8*h and box.x0-line.x1 <= 2*h:
-                line.include_rect(box)
-                words.append(box)
-                break
-        else:
-            lines.append((pymupdf.Rect(box), [box]))
-
-    def gaps(r):
-        return max(r.x0-pt.x, pt.x-r.x1, 0.), abs((r.y0+r.y1)/2-pt.y)
-
-    def distance(r):
-        dx, dy = gaps(r)
-        return dx*dx + 4*dy*dy
-
-    def rank(entry):
-        line, _ = entry
-        dx, dy = gaps(line)
-        same_column = dx <= line.height or (dx <= 3*line.height and dy <= line.height)
-        return not same_column, distance(line)
-
-    for _, words in sorted(lines, key=rank):
-        yield from sorted(words, key=distance)
-
-
 def _blank_sample(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> pymupdf.Rect | None:
     return next(blank_samples(boxes, pt), None)
 
@@ -501,71 +463,66 @@ def native_blank_reference(page: pymupdf.Page, pt: pymupdf.Point) -> tuple | Non
 
 def _native_blank_style(page: pymupdf.Page, pt: pymupdf.Point, value: str = "") -> dict:
     """Read the authored style from the selected native word."""
+    observation = _native_observation(page, pt, "")
+    return _native_paint_style(observation, value)
+
+
+def _native_observation(page, pt, revision):
     word = native_blank_reference(page, pt)
     if word is None:
-        return {}
+        return scanstyle.measure_line_style(page, None, revision)
     box = pymupdf.Rect(word[:4])
     data = page.get_text("dict", clip=box, flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
     spans = [s for block in data["blocks"] for line in block.get("lines", []) for s in line["spans"]
              if s["text"].strip() and s.get("alpha", 255) and s.get("char_flags", 16) & 24]
     span = max(spans, key=lambda s: abs(pymupdf.Rect(s["bbox"]) & box), default=None)
     if not span:
-        return {}
+        return scanstyle.measure_line_style(page, box, revision, word[4])
     face = fix_mojibake(span["font"].split("+")[-1])
-    style = dict(source="text", font_name=face, font_class=font_class(face), color=span["color"], size_pt=span["size"])
-    if (value.isascii() and face in pymupdf.Base14_fontnames and face not in ("Symbol", "ZapfDingbats")
+    native = dict(source="text", font_name=face, font_class=font_class(face), color=span["color"], size_pt=span["size"])
+    if (face in pymupdf.Base14_fontnames and face not in ("Symbol", "ZapfDingbats")
             and not page.rotation and any(f[2] == "Type1" and f[3] == face and not f[6]
             and (not f[0] or not page.parent.extract_font(f[0])[-1]) for f in page.get_fonts(full=True))):
-        style.update(blank_standard=face, blank_baseline=span["origin"][1] - (box.y0 + box.y1) / 2)
-    elif value:
-        style.update(_blank_ink_style(page, word, style, value))
-    return style
+        native.update(blank_standard=face, blank_baseline=span["origin"][1] - (box.y0 + box.y1) / 2)
+    return scanstyle.measure_line_style(page, box, revision, word[4], native=native)
 
 
-def _blank_ink_style(page, word, style, value) -> dict:
-    """Fit an available face to the printed body when a producer ships only a subset."""
-    import numpy as np
+def _native_paint_style(observation, value):
+    """Fit the entered spelling to the native metrics frozen at the paper click."""
     from . import clone_edit, fonts
 
+    style = dict(observation.get("native", {}))
+    if not style:
+        return {}
+    if value.isascii() and style.get("blank_standard"):
+        return style
+    style.pop("blank_standard", None)
+    style.pop("blank_baseline", None)
+    if not value or not observation.get("authored_ink"):
+        return style
     chain = fonts.resolve(style["font_name"], style["font_class"])
     if chain.exact or not fonts.nanum_fallback(style["font_class"]):
-        return {}
-    box = pymupdf.Rect(word[:4]) * page.rotation_matrix
-    zoom = min(12., 1024 / max(box.width, box.height, 1))
-    pix = page.get_pixmap(clip=box, matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False)
-    if pix.width < 2 or pix.height < 2:
-        return {}
-    rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3).astype(np.float32)
-    color = np.array([(style["color"] >> shift) & 255 for shift in (16, 8, 0)])
-    paper = np.median(np.concatenate((rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1])), axis=0)
-    contrast = color - paper
-    if np.max(np.abs(contrast)) < 24:
-        return {}
-    alpha = np.clip(((rgb - paper) @ contrast) / (contrast @ contrast), 0, 1)
-    ys = np.flatnonzero((alpha >= .5).any(axis=1))
-    if not len(ys):
-        return {}
-    source_height = (ys[-1] - ys[0] + 1) / zoom
-    source_bottom = (pix.y + ys[-1] + 1) / zoom - (box.y0 + box.y1) / 2
-    source_stem = clone_edit._measure_stroke_width(alpha, peak=1.) / zoom
+        return style
+    source_height, source_bottom, source_stem = observation["authored_ink"]
+    token = observation["text"]
     # Render the reference spelling in the fallback. Measuring both spellings
     # preserves the natural cap/x-height and descender differences across scripts.
     em = 160
     font = clone_edit._load_pil_font(chain.primary, em)
-    example_h, example_bottom, example_stem, _ = clone_edit._render_probe_metrics(font, word[4][:128])
+    example_h, example_bottom, example_stem, _ = clone_edit._render_probe_metrics(font, token[:128])
     output_h, output_bottom, output_stem, _ = clone_edit._render_probe_metrics(font, value[:64])
     if min(example_h, example_stem, output_stem, output_h) <= 0:
-        return {}
+        return style
     scale = source_height / example_h
     thickness = max(0., (source_stem / example_stem - scale) * output_stem)
     thickness = min(thickness, .12 * em * scale)
     size = em * (scale - thickness / output_h)
     baseline = source_bottom - scale * example_bottom + (scale - size / em) * output_bottom - thickness / 2
-    if not any(c.isalnum() for c in word[4]):
+    if not any(c.isalnum() for c in token):
         # Punctuation alone supplies an ink edge, but no reliable alphabetic baseline.
         baseline = source_bottom - size * output_bottom / em - thickness / 2
-    return dict(size_pt=float(size), blank_baseline=float(baseline), blank_stroke=float(thickness))
-
+    style.update(size_pt=float(size), blank_baseline=float(baseline), blank_stroke=float(thickness))
+    return style
 
 
 def _slanted_ink_word(page: pymupdf.Page, word: applicant._SlantedWord) -> tuple | None:
@@ -936,6 +893,9 @@ class Session:
         self.analysis_progress = analysis_progress
         self._ocr_jobs: dict[int, Future] = {}
         self._field_jobs: dict[int, Future] = {}
+        self._style_doc = None
+        self._style_cache = scanstyle.RasterCache()
+        self._style_digest = (None, None)
         self._blank_jobs: dict[tuple, Future] = {}
         self._blank_words: OrderedDict[tuple, dict] = OrderedDict()
         self._displayed_scan = None
@@ -995,6 +955,7 @@ class Session:
         """Delete the per-session temporary directory."""
         with self.lock:
             self._clear_batch()
+            self._close_style_doc()
             if self._preload_ocr and self.ocr_pages:
                 local_ocr.cancel_preload()
             self.ocr_pages = []
@@ -1209,6 +1170,8 @@ class Session:
         self.pending_pages.clear()
         self._word_target_cache.clear()
         self._blank_targets.clear()
+        self._close_style_doc()
+        self._style_digest = (None, None)
         self._blank_words.clear()
         self._displayed_scan = None
         for job in self._blank_jobs.values():
@@ -1740,6 +1703,39 @@ class Session:
         with pymupdf.open(self.preview) as doc:
             return reflow.paragraph_targets(doc[page - 1])
 
+    def _close_style_doc(self):
+        if self._style_doc is not None:
+            self._style_doc.close()
+            self._style_doc = None
+
+    def _preview_for_measurement(self):
+        # Keep MuPDF's decoded image resources from the preview render for the
+        # subsequent full-resolution crop. The session lock owns this document.
+        if self._style_doc is None:
+            self._style_doc = pymupdf.open(self.preview)
+        return self._style_doc
+
+    def _style_revision(self) -> str:
+        if self._style_digest[0] != self.preview:
+            with open(self.preview, "rb") as fh:
+                self._style_digest = self.preview, hashlib.file_digest(fh, "sha256").hexdigest()
+        return self._style_digest[1]
+
+    def line_style(self, body: dict) -> dict:
+        """Resolve the click on the current immutable preview, without starting OCR."""
+        self._allow_design()
+        n = self._page_number(body["page"])
+        with self.lock:
+            page = self._preview_for_measurement()[n-1]
+            revision = self._style_revision()
+            if "rect" in body:
+                box = self._box(n, body["rect"], displayed=True)*page.derotation_matrix
+                return scanstyle.measure_line_style(page, box, revision, body.get("text"))
+            pt = pymupdf.Point(_number(body["x"], 0, page.rect.width), _number(body["y"], 0, page.rect.height))
+            if n not in self.printed_scans:
+                return _native_observation(page, pt, revision)
+            return scanstyle.blank_reference(page, pt, revision, cache=self._style_cache)
+
     def type_blank(self, body: dict) -> dict:
         """Insert at a paper click. Only a successful write enters the undo stack."""
         self._allow_design()
@@ -1758,101 +1754,44 @@ class Session:
                 raise UIError(tr("ui.editSelection"))
             if route == inspector.VECTOR_OUTLINES and any(box.contains(pt * inv) for box in inspector.outline_boxes(pg)):
                 raise UIError(tr("ui.editSelection"))
+            style = body.get("line_style")
+            if style is not None:
+                scanstyle.validate(style, page, pg.rect*inv)
+                if style["source_revision"] != self._style_revision() or style["rotation"] != pg.rotation:
+                    raise UIError(tr("err.stale"))
             if page in self.printed_scans and route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
-                from .clone_edit import _blank_peers
-                raw = pg.get_text("words")
-                pixel = None
-                if body.get("pixel_reference") is not None:
-                    pixel = self._box(page, body["pixel_reference"], displayed=True)
-                    if pixel.height > 40:
-                        raise UIError(tr("err.request"))
-                # Only consult background recognition if the draft actually saw
-                # a word. Its completion between Enter and apply must not change
-                # the row, face or baseline of a pixel-only click.
-                saw_words = "pixel_reference" not in body or body.get("reference") is not None
-                hits = self._blank_targets.get((self.preview, page)) if saw_words else None
-                if hits is None:
-                    hits = _word_targets(pg, True, False) if raw else []
-                registered = [(*(pymupdf.Rect(hit["rect"]) * inv), hit["text"]) for hit in hits
-                              if hit.get("text") and not hit.get("outline")]
-                context = self._blank_words.get((self.doc_id, self.version, page), {}) if saw_words else {}
-                words = [(*(pymupdf.Rect(hit["rect"]) * inv), hit["text"]) for hit in context.get("words", [])]
-                if pixel is None:
-                    boxes = [pymupdf.Rect(hit["rect"]) for hit in hits if not hit.get("outline")]
-                    if not boxes:
-                        window = pymupdf.Rect(pt.x-150, pt.y-110, pt.x+150, pt.y+110) & pg.rect
-                        # Never estimate the face from half a word cut by the window.
-                        boxes = [pymupdf.Rect(w[:4]) for w in _ink_words(pg, window)
-                                 if window.contains(pymupdf.Rect(w[:4]))]
-                    pixel = _blank_sample(boxes, pt)
-                    if pixel is None:
-                        pixel = _blank_sample([pymupdf.Rect(w[:4]) for w in _ink_words(pg)], pt)
-                ref = None
-                if body.get("reference") is not None:
-                    chosen = self._box(page, body["reference"], displayed=True) * inv
-                    for pool in (words, registered, raw):
-                        ref = next((w for w in pool if pymupdf.Rect(w[:4]) == chosen), None)
-                        if ref:
-                            words = pool
-                            break
-                if ref is None:
-                    # Readable geometry can refine the pixel box, including an
-                    # optically registered word from a displaced hidden layer.
-                    chosen = blank_reference(raw, pt, pg.rotation_matrix)
-                    if chosen:
-                        matches = [w for w in registered if w[4] == chosen[4] and
-                                   pymupdf.Rect(w[:4]).intersects(chosen[:4])]
-                        ref = max(matches, key=lambda w: abs(pymupdf.Rect(w[:4]) & pymupdf.Rect(chosen[:4])),
-                                  default=chosen)
-                        optical = pymupdf.Rect(ref[:4]) * pg.rotation_matrix
-                        layer_box = pymupdf.Rect(chosen[:4]) * pg.rotation_matrix
-                        ranked = _blank_sample([optical, pixel], pt) if pixel is not None else None
-                        if pixel is None or pixel.intersects(optical) or (matches and ranked == optical):
-                            # A roomy layer box can carry the font's true line
-                            # centre, especially for tracked capitals. Keep it
-                            # when registration only tightened the same word.
-                            if (abs(layer_box & optical) > .95*abs(optical) and layer_box.height > 1.6*optical.height
-                                    and not applicant._flat_dark_scan(pg, probe * inv, printed=False)):
-                                ref, words = chosen, raw
-                            else:
-                                words = registered if matches else raw
-                        else:
-                            ref = None
-                    if ref is None:
-                        available = [w for w in words + registered + list(raw) if pixel is None or
-                                     pixel.intersects(pymupdf.Rect(w[:4]) * pg.rotation_matrix)]
-                        ref = blank_reference(available, pt, pg.rotation_matrix)
-                        words = available
-                peers = _blank_peers(pymupdf.Rect(ref[:4]), words, pg.rotation_matrix) if ref else []
-                near = pymupdf.Rect(ref[:4]) * pg.rotation_matrix if ref else pixel
-                if ref and pixel is not None and near is not None and body.get("pixel_reference"):
-                    # A hidden span may carry the exact spelling but lie a few
-                    # points above its printed baseline. Use the actual print
-                    # when both observations cover the same word.
-                    overlap = abs(pixel & near)
-                    if (overlap > .65*min(abs(pixel), abs(near)) and
-                            .65 < pixel.width / near.width < 1.5 and .65 < pixel.height / near.height < 1.6):
-                        near = pixel
-                text = ref[4] if ref else None
-                if near is None:
-                    text = ""
-                near = near or pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
-                height = min(72., max(6., near.height))
-                shift = _number(body.get("grid_shift", 0.), -1., 1.) if pixel is not None else 0.
-                cy = pt.y + shift
+                if style is None:
+                    # Older controllers may supply an explicitly selected rectangle.
+                    ref = body.get("reference") or body.get("pixel_reference")
+                    if ref is not None:
+                        known = self._blank_words.get((self.doc_id, self.version, page), {})
+                        label = next((item["text"] for item in known.get("words", []) if item["rect"] == ref), None)
+                        style = self.line_style(dict(page=page, rect=ref, text=label))
+                    else:
+                        style = self.line_style(dict(page=page, x=pt.x, y=pt.y))
+                near = pymupdf.Rect(style["rect"])*pg.rotation_matrix if style["rect"] else probe
+                height = max(8., min(72., near.height))
+                cy = pt.y + style.get("grid_shift_pt", 0.)
                 box = pymupdf.Rect(pt.x, cy-height/2, pt.x+1, cy+height/2) & pg.rect
-                bounds = self._box(page, body["rect"], displayed=True) if "rect" in body else None
-                if bounds is not None and not bounds.contains(pt):
+                bounds = (self._box(page, body["rect"], displayed=True) if "rect" in body else
+                          pymupdf.Rect(pt.x, pt.y-height, pt.x+220, pt.y+height) & pg.rect)
+                if not bounds.contains(pt):
                     raise UIError(tr("err.inside"))
-                if bounds is None and applicant._flat_dark_scan(pg, probe * inv, printed=False):
-                    bounds = pymupdf.Rect(pt.x, pt.y-height, w, pt.y+height) & pg.rect
                 edit = self._text_record("type_scan", page, list(box * inv), value, scope="blank",
-                                         sample_rect=list((near & pg.rect) * inv), sample_text=text,
-                                         sample_peers=[[*r, t] for r, t in peers],
-                                         blank_bounds=list(bounds * inv) if bounds is not None else None)
+                                         sample_rect=list(near * inv), sample_text=style["text"],
+                                         blank_bounds=list(bounds * inv), line_style=style,
+                                         fit="shrink" if body.get("blank_fallback") or "line_style" not in body else "auto")
             else:
-                field = infer_style_at(doc, page - 1, pt * inv, f"p{page}-u{self._free_seq+1:02d}")
-                style = _native_blank_style(pg, pt, value)
+                observation = style if style is not None else _native_observation(pg, pt, self._style_revision())
+                style = _native_paint_style(observation, value)
+                fid = f"p{page}-u{self._free_seq+1:02d}"
+                if style:
+                    field = Field(fid, page, "free", list(probe*inv), style={"baseline_y": (pt*inv).y})
+                else:
+                    field = Field(fid, page, "free", list((pymupdf.Rect(pt.x, pt.y-8, pt.x+220, pt.y+5)
+                                                          & pg.rect)*inv), style={"size_pt": 10.})
+                field.style["line_style"] = observation
+                field.style["blank_at"] = list(pt)
                 if style:
                     field.style.update(style)
                     size = style["size_pt"]
@@ -1876,7 +1815,10 @@ class Session:
                 self._set_entry(field.id, value, False, None)
         if not edit:
             self._free_seq += 1
-        return self._info_unlocked()
+        result = self._info_unlocked()
+        if self.report and "line_metrics" in self.report[-1]:
+            result["line_metrics"] = self.report[-1]["line_metrics"]
+        return result
 
     def _append_text(self, edit: applicant.TextEdit):
         key = "edit-" + secrets.token_hex(8)
@@ -1884,7 +1826,7 @@ class Session:
         self.ops.append((key, edit.kind))
 
     def _text_record(self, kind, page, rect, value, layer_rect=None, scope="fixed", fit="auto",
-                     sample_rect=None, blank_bounds=None, sample_text=None, sample_peers=None) -> applicant.TextEdit:
+                     sample_rect=None, blank_bounds=None, sample_text=None, sample_peers=None, line_style=None) -> applicant.TextEdit:
         self._allow_design()
         multi = scope in ("paragraph", "page")
         if (kind not in ("edit_text", "edit_printed", "type_scan") or scope not in ("fixed", "word", "paragraph", "page", "blank")
@@ -1911,10 +1853,14 @@ class Session:
                 if not isinstance(word, list) or len(word) != 5 or not isinstance(word[4], str):
                     raise UIError(tr("err.request"))
                 self._box(page, word[:4], displayed=False)
+        if line_style is not None:
+            scanstyle.validate(line_style, page, pymupdf.Rect(0, 0, *self.sizes[page-1])*~self.rotations[page-1])
         return applicant.TextEdit(page, list(box), value, kind, layer_rect, scope, fit, sample_rect,
-                                  blank_bounds, sample_text, sample_peers)
+                                  blank_bounds, sample_text, sample_peers, line_style)
 
     def correct_text(self, body: dict) -> dict:
+        if body.get("blank_fallback") and body.get("line_style") is not None:
+            return self.type_blank(body)
         self._allow_design()
         page = body["page"]
         display = self._box(page, body["rect"], displayed=True)
@@ -1927,11 +1873,17 @@ class Session:
             kind = "edit_printed"
         else:
             raise UIError(tr("ui.editSelection"))
+        style = body.get("line_style") if kind == "edit_printed" else None
+        if style is not None and style.get("source_revision") != self._style_revision():
+            raise UIError(tr("err.stale"))
         edit = self._text_record(kind, page, list(rect), body["value"], body.get("layer_rect"),
-                                 body.get("scope", "word"), body.get("fit", "auto"))
+                                 body.get("scope", "word"), body.get("fit", "auto"), line_style=style)
         with self._edit(edit):
             self._append_text(edit)
-        return self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
+        result = self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
+        if kind == "edit_printed":
+            result["line_metrics"] = self.report[-1]["line_metrics"]
+        return result
 
     def _operations(self, page: int | None = None) -> list[applicant.Entry | applicant.Mark | applicant.TextEdit]:
         fields = {f.id: f for f in self.fields}
@@ -1956,6 +1908,8 @@ class Session:
         return os.path.join(self.tmpdir, f"preview-{self.doc_id}-{self.version + 1}.pdf")
 
     def _set_preview(self, dst: str, report: list[dict]) -> None:
+        self._close_style_doc()
+        self._style_digest = (None, None)
         old, self.preview, self.report = self.preview, dst, report
         self.version += 1
         if old and old != self.src:
@@ -1985,13 +1939,18 @@ class Session:
                 raise PageNotFound(tr("err.noDoc"))
             if not (1 <= page <= self.pages):
                 raise PageNotFound(tr("err.missingPage", page=page))
-            with pymupdf.open(self.src if original else self.preview) as doc:
+            with (pymupdf.open(self.src) if original else nullcontext(self._preview_for_measurement())) as doc:
                 pg = doc[page - 1]
                 pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
                 # Keep a single immutable source render at the validation scale.
                 if (not original and page in self.printed_scans and pix.width * pix.height <= 5_000_000
                         and scale == min(2., 3072 / max(pg.rect.width, pg.rect.height))):
                     self._displayed_scan = (self.preview, page, pix)
+                if not original and page in self.printed_scans:
+                    search_scale = min(2., 3072/max(pg.rect.width, pg.rect.height))
+                    self._style_cache.overview(pg, self._style_revision(), search_scale,
+                                               displayed=pix if scale == search_scale else None)
+                    self._style_cache.composite(pg, self._style_revision())
                 return pix.tobytes("png")
 
     def render_thumb(self, page: int, *, original: bool = False) -> bytes:
@@ -2055,6 +2014,12 @@ class Session:
                 style[k] = _number(st[k], low, high)
         if st.get("blank_standard") in pymupdf.Base14_fontnames:
             style["blank_standard"] = st["blank_standard"]
+        if "line_style" in st:
+            scanstyle.validate(st["line_style"], page, pymupdf.Rect(0, 0, w, h)*~self.rotations[page-1])
+            style["line_style"] = st["line_style"]
+            if "blank_at" in st:
+                x, y = st["blank_at"]
+                style["blank_at"] = [_number(x, 0, w), _number(y, 0, h)]
         if "sign_marker" in st:
             marker = st["sign_marker"]
             if not isinstance(marker, list) or len(marker) != 4:
@@ -3277,6 +3242,8 @@ def make_handler(session: Session, token: str, port: int):
                         result = {"blocks": session.block_targets(body["page"])}
                     elif u.path == "/api/hit":
                         result = {"ink": session.has_ink(body["page"], body["rect"])}
+                    elif u.path == "/api/line-style":
+                        result = session.line_style(body)
                     elif u.path == "/api/blank":
                         result = session.type_blank(body)
                     elif u.path == "/api/words":

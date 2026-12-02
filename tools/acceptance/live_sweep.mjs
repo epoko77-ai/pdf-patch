@@ -32,7 +32,7 @@ from pdf_patch.fill import is_scanned
 from pdf_patch.geometry import page_box, placements
 sys.path.insert(0, sys.argv[1])
 from layout_oracle import paragraph_rows
-from fidelity import blank_reference, cover_typing, stationary_hidden_swap
+from fidelity import freeze_blank, cover_typing, stationary_hidden_swap
 from pdf_oracle import allowed_box, compare_fidelity, native_glyph_ink, pixels, raster, replacement_in_order
 from sweep_oracle import replacement
 
@@ -124,17 +124,13 @@ def layer_click(pg, word, layer, image):
         return pdf.Point(x[i], y[i])
     return at
 
-def regional_word(pg, runs, blank_at=None):
+def regional_word(pg, runs):
     # Both the rendered ink runs and _region_words use DISPLAY coordinates.
     # A word elsewhere in the crop does not establish text at this click.
     def word_sized(run):
         box = pdf.Rect(run[:4])
         return 4 <= box.height <= 36 and 8 <= box.width <= 150
-    if blank_at is None:
-        ordered = sorted(runs, key=lambda run: (not word_sized(run), run[1], run[0]))
-    else:
-        by_box = {tuple(run[:4]): run for run in runs}
-        ordered = (by_box[tuple(box)] for box in ui.blank_samples(list(map(pdf.Rect, by_box)), pdf.Point(blank_at)))
+    ordered = sorted(runs, key=lambda run: (not word_sized(run), run[1], run[0]))
     for run in ordered:
         r = pdf.Rect(run[:4])
         at = center(r)
@@ -144,8 +140,7 @@ def regional_word(pg, runs, blank_at=None):
             # Single-line OCR can label the entire crop as a letter or rule.
             # Require comparable ink geometry before using it as a source word.
             if (at in box and usable(w, pg) and any(c.isalnum() for c in w[4])
-                    and box.height <= max(18, 2.5*r.height) and box.width <= max(24, 3*r.width)
-                    and (blank_at is None or blank_reference([w], blank_at, pg.rotation_matrix))):
+                    and box.height <= max(18, 2.5*r.height) and box.width <= max(24, 3*r.width)):
                 return w, at
 
 def blocks_for(pg, words, valid):
@@ -402,6 +397,10 @@ def plan(src, target_word=None, page=None, action=None):
                 continue
             actions.append(dict(action=variant, page=applicable["page"], route=applicable["route"],
                                 unavailable="No " + variant + " target on " + scope))
+    with pdf.open(src) as original:
+        for target in actions:
+            if target["action"] == "blank" and "at" in target:
+                target["source_style"] = freeze_blank(original[target["page"]-1], target)
     if no_modify:
         for action in actions:
             action["no_modify"] = True
@@ -480,7 +479,7 @@ def verify(src, dest, target, crops=None):
                 layout = None
                 scan_edit = target.get("scan_edit")
                 source_label = target["old"]
-                if scan and target["route"] == inspector.SCAN_WITH_TEXT_LAYER:
+                if scan and target["action"] != "blank" and target["route"] == inspector.SCAN_WITH_TEXT_LAYER:
                     optical = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
                                for w in ui._word_targets(old, True, True) if w["text"]]
                     matches = [pdf.Rect(w[:4]) for w in optical if w[4] == source_label and
@@ -590,40 +589,12 @@ def verify(src, dest, target, crops=None):
                     fidelity_words = found[0] if found else []
                     if target["action"] == "blank":
                         blank_at = target["at"]
-                        def exemplar(words):
-                            return blank_reference(words, blank_at, old.rotation_matrix)
-                        x, y = blank_at
-                        probe = pdf.Rect(x-1, y-1, x+1, y+1) * old.derotation_matrix
-                        if scan:
-                            dark = session._flat_dark_scan(old, probe, printed=False)
-                            optical = ui.blank_scan_words(old, pdf.Point(blank_at), dark=dark, allow_ocr=True)
-                        closest = exemplar(optical) if scan else ui.native_blank_reference(old, pdf.Point(blank_at))
-                        if scan and closest and old.get_text("words") and not dark:
-                            # Keep the selected source word. A registered optical box for
-                            # that same printed token can isolate it from neighboring ink.
-                            raw = pdf.Rect(closest[:4])
-                            hits = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
-                                    for w in ui._word_targets(old, True, True) if w["text"]]
-                            matches_ref = [w for w in hits if w[4] == closest[4] and raw.intersects(w[:4])]
-                            if matches_ref:
-                                closest = max(matches_ref, key=lambda w: abs(raw & pdf.Rect(w[:4])))
-                                optical = hits
-                        if not closest and scan and ocr.available():
-                            closest = exemplar(ocr.page_words(old))
-                            if not closest:
-                                # Page OCR misses small runs on illustrated covers.
-                                # Read their actual pixels before declaring that
-                                # this page has no comparable type.
-                                runs = [w for w in ui._ink_words(old) if 4 <= w[3]-w[1] <= 36
-                                        and w[2]-w[0] >= w[3]-w[1]]
-                                candidate = regional_word(old, runs, blank_at=blank_at)
-                                closest = exemplar([candidate[0]]) if candidate else None
-                            if not closest:
-                                closest = exemplar(ocr.page_words(old, dpi=144))
-                            cover = closest is None and (i == 0 or np.all(before == before[0, 0]))
-                        if closest:
-                            reference, source_label = pdf.Rect(closest[:4]), closest[4]
-                            stats["blank_reference"] = dict(text=source_label, rect=list(reference * old.rotation_matrix))
+                        frozen = target["source_style"]
+                        optical, cover = frozen["peers"], frozen["cover"]
+                        if frozen["primary"]:
+                            stats["blank_reference"] = frozen["primary"]
+                            reference = pdf.Rect(frozen["primary"]["rect"])*old.derotation_matrix
+                            source_label = frozen["primary"]["text"]
                         elif cover:
                             stats["blank_reference"] = None
                         else:
@@ -677,7 +648,11 @@ def owner_target(src):
         return dict(**site(pg, r, inspector.NATIVE_TEXT, "PDF words", word[4]), action="single",
                     value="보안정보", owner_poster=True)
 
-print(json.dumps({"plan": plan, "verify": verify, "owner": owner_target}[sys.argv[2]](**request), ensure_ascii=True))
+def freeze(src, target, historical):
+    with pdf.open(src) as doc:
+        return freeze_blank(doc[target["page"]-1], target, historical)
+
+print(json.dumps({"freeze": freeze, "plan": plan, "verify": verify, "owner": owner_target}[sys.argv[2]](**request), ensure_ascii=True))
 `;
 
 export function pdfProbe(op, request, edition) {

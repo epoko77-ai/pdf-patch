@@ -588,9 +588,9 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
         e.stopImmediatePropagation();
         opts.action(async () => {
           await opts.commitEditor();
-          const blankWords = wordRevision === revision() ? pageWords.get(page) || [] : words;
+          let blankWords = wordRevision === revision() ? pageWords.get(page) || [] : words;
           if (!blankWords.length && isNativeBackdrop)
-            scanPost("words", { page }).catch(() => {});
+            blankWords = (await scanPost("words", { page })).words || [];
           if (sheet.isConnected) {
             scan.openBlank(sheet, page, at, blankRect(at, blankWords, size), size, { words: blankWords });
           }

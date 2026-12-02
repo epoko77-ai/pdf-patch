@@ -16,7 +16,7 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
-from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec
+from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec, scanstyle
 from .fields import Field
 from .geometry import PixelRect, placements
 
@@ -346,6 +346,7 @@ class TextEdit:
     blank_bounds: list[float] | None = None
     sample_text: str | None = None
     sample_peers: list | None = None
+    line_style: dict | None = None
 
 
 class NoRoom(ValueError):
@@ -597,12 +598,25 @@ def _type_scan(page: pymupdf.Page, op: TextEdit) -> dict:
         try:
             result = clone_edit.type_blank_scan_document(
                 doc, op.page, op.blank_bounds, op.value, sample_rect=op.sample_rect, anchor_rect=op.rect,
-                sample_text=op.sample_text, sample_peers=op.sample_peers or (),
+                sample_text=op.sample_text, sample_peers=op.sample_peers or (), line_style=op.line_style,
+                wrap=op.line_style is None or op.fit == "shrink",
             )
         except clone_edit._NotScannedSelection:
-            pass
+            if op.line_style is not None:
+                # A broad input box may brush native lettering at its far edge.
+                # Trim to that obstacle and retry with the original measurement.
+                area = pymupdf.Rect(op.blank_bounds)*page.rotation_matrix
+                obstacles = [pymupdf.Rect(s.bbox)*page.rotation_matrix for s in inspector.text_spans(page)
+                             if s.visibility == "visible" and s.text.strip()]
+                edge = min((r.x0 for r in obstacles if r.intersects(area)), default=area.x1)
+                if edge >= area.x1 or edge <= area.x0+1:
+                    raise
+                area.x1 = edge-.5
+                return clone_edit.type_blank_scan_document(
+                    doc, op.page, area*page.derotation_matrix, op.value, anchor_rect=op.rect,
+                    sample_rect=op.sample_rect, line_style=op.line_style, wrap=op.fit == "shrink")
         else:
-            if result.get("status") != "no_room":
+            if op.line_style is not None or result.get("status") != "no_room":
                 return result
     plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False,
                                        blank_sample=op.sample_rect, blank_bounds=op.blank_bounds)
@@ -671,6 +685,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
     if dst.exists() and src.samefile(dst):
         raise ValueError("refusing to edit the input file in place")
     reports, log = [], []
+    measurements = []
     with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
         staged = Path(tmp) / "applicant.pdf"
         permission = pdfsec.OP_FILL
@@ -687,8 +702,19 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                     # Adjacent entries share a scan decode and font subset. Each
                     # field has one current value in an applicant draft.
                     fields, values, erased, overrides = [], {}, set(), {}
+                    field_metrics = {}
                     for op in group:
                         fid = op.field.id
+                        style = op.field.style.get("line_style")
+                        if style and op.value.strip():
+                            pg = doc[op.field.page-1]
+                            bounds = pymupdf.Rect(op.field.rect)
+                            center = (bounds.tl + bounds.br)/2 * pg.rotation_matrix
+                            x, y = op.field.style.get("blank_at", center)
+                            anchor = pymupdf.Rect(x, y-.5, x+1, y+.5)*pg.derotation_matrix
+                            measured = TextEdit(op.field.page, list(anchor), op.value, "type_scan",
+                                                blank_bounds=list(bounds), line_style=style)
+                            field_metrics[fid] = (measured, scanstyle.target_snapshot(pg, measured, style["source_revision"]))
                         if fid in active_entries:
                             raise ValueError("duplicate active entry")
                         active_entries.add(fid)
@@ -703,6 +729,9 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                         report, entries = _paint_native_blank(doc, fields[0], values[weighted_field])
                     else:
                         report, entries = fill.fill_document(doc, values, fields, erased, overrides=overrides)
+                    for item in report:
+                        if item.get("field") in field_metrics:
+                            measurements.append((item, *field_metrics[item["field"]]))
                     reports.extend(report)
                     log.extend(entries)
                     _record_jpx_write(doc, jpx)
@@ -711,6 +740,10 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                         overlay.write_raster_log(doc, log)
                         log.clear()
                     for op in group:
+                        snapshot = None
+                        if op.kind in ("edit_printed", "type_scan"):
+                            source_revision = op.line_style["source_revision"] if op.line_style else scanstyle.revision_id(doc)
+                            snapshot = scanstyle.target_snapshot(doc[op.page-1], op, source_revision)
                         if op.scope in ("paragraph", "page") and op.kind == "edit_text":
                             pg = doc[op.page - 1]
                             if op.scope == "paragraph" and op.fit == "auto" and inspector.has_backdrop(pg, op.rect):
@@ -762,6 +795,8 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                         if result.get("status") == "no_room":
                             raise NoRoom(result["suggestion"], extra_width_pt=result.get("extra_width_pt", 0.),
                                          extra_height_pt=result.get("extra_height_pt", 0.))
+                        if snapshot is not None:
+                            measurements.append((result, op, snapshot))
                         reports.append(result)
                         _record_jpx_write(doc, jpx)
                 elif kind is Mark:
@@ -778,6 +813,11 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
             for image in jpx:
                 image.finish(doc)
             overlay.save_incremental(doc)
+        if measurements:
+            with pymupdf.open(staged) as saved:
+                revision = scanstyle.revision_id(saved)
+                for report, op, snapshot in measurements:
+                    report["line_metrics"] = scanstyle.saved_metrics(saved[op.page-1], op, report, snapshot, revision)
         staged.replace(dst)
     return reports
 

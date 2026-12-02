@@ -306,7 +306,12 @@ const fakeSheet = {{
 }};
 const ctrl = createScan({{
   state: () => ({{ info, mode: 1, busy: false }}),
-  post: async (route, body) => {{ backdropPayloads.push({{ route, body, statusAtPost }}); return {{}}; }},
+  post: async (route, body) => {{
+    if (route === "line-style") return {{display_rect: [40,14,180,38.4], samples: [{{height: 18, color: [0,0,0],
+      stroke: 1}}], class_heights: {{cap: 18}}, baseline_offset: 7}};
+    backdropPayloads.push({{ route, body, statusAtPost }});
+    return {{}};
+  }},
   t: k => k,
   action: fn => fn(),
   commitEditor: async () => {{}},
@@ -503,3 +508,25 @@ def test_web_ocr_bridge_and_desktop_ocr_include_lower_scale_fallback():
     # Confirm web/ocr_bridge.py parses cleanly.
     import ast
     ast.parse(web_src)
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_partial_hidden_layer_does_not_override_nearby_optical_word(rotation):
+    from pdf_patch import scanstyle
+
+    with pymupdf.open() as art, pymupdf.open() as scan:
+        drawn = art.new_page(width=200, height=200)
+        drawn.insert_text((24, 51), "Local", fontsize=16)
+        drawn.insert_text((24, 169), "Footer", fontsize=10)
+        page = scan.new_page(width=200, height=200)
+        page.insert_image(page.rect, pixmap=drawn.get_pixmap(matrix=pymupdf.Matrix(3, 3)), rotate=rotation)
+        page.set_rotation(rotation)
+        footer = pymupdf.Rect(drawn.get_text("words")[1][:4])*page.derotation_matrix
+        overlay.insert_hidden_text(page, footer, "Footer")
+        cache = scanstyle.RasterCache(1 << 20)
+        frozen = scanstyle.blank_reference(page, (33, 65), "revision", cache=cache)
+        assert frozen["rect"] and frozen["display_rect"][3] < 55
+        assert frozen["text"] is None
+        assert frozen["samples"][0]["height"] > 10
+        assert scanstyle.blank_reference(page, (33, 65), "revision", cache=cache) == frozen
+        assert 0 < cache.used <= cache.limit

@@ -49,14 +49,15 @@ class Element extends EventTarget {
   getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 600 }; }
 }
 
-function paper(post, changed = () => {}, busy = () => false, action = work => work(), pageInfo = {}) {
+function paper(post, changed = () => {}, busy = () => false, action = work => work(), pageInfo = {}, measure = () => ({samples: []})) {
   globalThis.document = { body: new Element('body'), createElement: tag => new Element(tag),
     getElementById: () => null };
   const messages = [];
   const app = createPageEditor({
     state: () => ({ mode: 1, busy: busy(), info: { doc_id: 1, version: 0, sizes: [[400, 600]],
       scanned_pages: [1], ...pageInfo } }),
-    t: key => key, status: (msg, error) => messages.push([msg, error]), post, changed,
+    t: key => key, status: (msg, error) => messages.push([msg, error]),
+    post: async (route, body) => route === 'line-style' ? measure(body) : post(route, body), changed,
     lang: () => 'ko', transport: () => null, commitEditor: () => app.commit(), action,
   }, scan);
   const sheet = new Element('div');
@@ -463,56 +464,32 @@ test('a connected ink run spanning two words keeps only the corroborated token',
   app.close();
 });
 
-test('cold Enter samples coloured type in the clicked column while OCR is pending', async () => {
-  const words = deferred(), saved = deferred();
-  let payload;
-  const {app, sheet, click, key} = paper(async (route, body) => {
-    if (route.startsWith('words')) return words.promise;
-    assert.equal(route, 'blank');
-    payload = body;
-    return {};
-  }, saved.resolve);
-  const img = new Element('img');
-  Object.assign(img, {complete: true, naturalWidth: 400, naturalHeight: 600});
-  sheet.append(img);
-  const create = document.createElement;
-  document.createElement = name => {
-    if (name !== 'canvas') return create(name);
-    let crop;
-    return {getContext: () => ({
-      drawImage(_, x, y, w, h, dx, dy, width, height) { crop = {x, y, w, h, width, height}; },
-      getImageData(_, __, width, height) {
-        const data = new Uint8ClampedArray(4*width*height).fill(255);
-        for (let j = 0; j < height; j++) for (let i = 0; i < width; i++) {
-          const x = Math.floor(crop.x + i*crop.w/crop.width);
-          const y = Math.floor(crop.y + j*crop.h/crop.height);
-          // Aligned capitals at x=70 and smaller type in the adjacent column.
-          const left = x >= 70 && x < 103 && (x-70)%8 < 6;
-          const cap = left && ((y>=48 && y<60) || (y>=72 && y<84));
-          const aside = x>=128 && x<150 && x%5 < 3 && y>=96 && y<101;
-          if (cap || aside || (y===91 && x<250))
-            data.set(cap ? [26,52,128,255] : [16,16,16,255], 4*(j*width+i));
-        }
-        return {data};
-      },
-    })};
-  };
-  const measured = scan.pixelBlankReference(sheet, [400,600], [83,104]);
-  assert.equal(measured.capHeight, 12);
-  assert.equal(measured.baseline, 84);
-  assert.deepEqual(measured.color, [26,52,128]);
-  assert.ok(measured.stroke > 0 && measured.stroke < measured.capHeight/2);
-  click(83, 104);
-  await Promise.resolve();
-  await Promise.resolve();
-  const input = sheet.querySelector('.printed-entry');
-  assert.equal(input, document.activeElement);
-  assert.equal(input.style.color, 'rgb(26,52,128)');
+test('cold Enter waits for its measured line even when words arrive first', async () => {
+  const measurement = deferred(), saved = deferred();
+  const style = {source_revision: 'original', display_rect: [70,72,103,84], baseline_offset: 6,
+    class_heights: {cap: null}, samples: [{height:12, color:[26,52,128], stroke:1}]};
+  const requests = [];
+  const {app,sheet,key} = paper(async () => assert.fail('unexpected background request'));
+  const ctrl = scan.createScan({state:()=>({info:{scanned_pages:[1]},mode:1}),
+    post:async (route, body) => {
+      if (route === 'line-style') return measurement.promise;
+      requests.push(route);
+      assert.deepEqual(body.line_style, style);
+      assert.ok(body.rect[3]-body.rect[1] > 20);
+      assert.equal(sheet.querySelector('.printed-entry').style.color, 'rgb(26,52,128)');
+      if (route === 'blank') throw Object.assign(Error('no room'), {code:'no_room'});
+      assert.equal(body.blank_fallback,true);
+      return {};
+    }, action:fn=>fn(), t:k=>k, status(){}, changed:saved.resolve});
+  const input = ctrl.openBlank(sheet,1,[83,104],[83,98,303,110],[400,600]);
   input.value = '42';
   key('Enter');
+  ctrl.cachePageWords('1/0',1,[{rect:[25,54,55,62],text:'Late'}]);
+  await delay(0);
+  assert.deepEqual(requests,[]);
+  measurement.resolve(style);
   await saved.promise;
-  assert.deepEqual(payload.pixel_reference, measured.rect);
-  assert.equal(payload.reference, undefined);
-  words.resolve({words: []});
+  assert.deepEqual(requests,['blank','edit-text']);
+  ctrl.close();
   app.close();
 });

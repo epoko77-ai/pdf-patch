@@ -357,6 +357,7 @@ class El extends EventTarget {{
   getBoundingClientRect() {{ return {{ left: 0, top: 0, width: {w_pt}, height: {h_pt} }}; }}
 }}
 
+const styles = {json.dumps([sess.line_style(dict(page=1, x=x, y=y)) for x,y in (blank_at,cover_at)])};
 const wordsData = {json.dumps(words)};
 const sizes = {json.dumps(info["sizes"])};
 const scannedPages = {json.dumps(info["scanned_pages"])};
@@ -377,6 +378,7 @@ async function runCase(at, inkResult, blankNoRoom, typed) {{
     status: () => {{}},
     post: async (route, body) => {{
       calls.push({{ route, body }});
+      if (route === "line-style") return styles[blankNoRoom ? 1 : 0];
       if (route === "words") return {{ words: wordsData }};
       if (route === "hit") return {{ ink: inkResult }};
       if (route === "read-region") return {{ words: [] }};

@@ -402,3 +402,33 @@ process.stdout.write(JSON.stringify({{
     # Cross-blowup clamp should keep picked height near init_rect (75 pt + 2 pt pad), not 130 pt.
     ph = out["pickedRect"][3] - out["pickedRect"][1]
     assert ph <= 80.0, f"crossBlowup failed to clamp 60<ih<=100 box: {out['pickedRect']}"
+
+
+@pytest.mark.parametrize("replacement", ["HATS", "HATS AGAIN"])
+def test_click_and_saved_metrics_for_scan_corrections(tmp_path, replacement):
+    from contextlib import closing
+    from pdf_patch import ui
+
+    src = tmp_path / "target.pdf"
+    with pymupdf.open() as art, pymupdf.open() as scan:
+        drawn = art.new_page(width=250, height=120)
+        drawn.insert_text((22, 48), "HALL", fontsize=15)
+        word = drawn.get_text("words")[0]
+        page = scan.new_page(width=250, height=120)
+        page.insert_image(page.rect, pixmap=drawn.get_pixmap(matrix=pymupdf.Matrix(3, 3)))
+        overlay.insert_hidden_text(page, word[:4], word[4])
+        scan.save(src)
+    with closing(ui.Session(str(src), allow_ocr=False)) as editor:
+        click = dict(page=1, rect=list(word[:4]), text="HALL")
+        frozen = editor.line_style(click)
+        response = editor.correct_text(dict(**click, scope="word", value=replacement, line_style=frozen))
+        metrics = response["line_metrics"]
+        assert metrics["source"] == frozen
+        assert [s["text"] for s in metrics["saved"]] == replacement.split()
+        assert metrics["saved_revision"] != frozen["source_revision"]
+        for saved in metrics["saved"]:
+            assert saved["samples"][0]["height"] > 0
+            assert saved["samples"][0]["stroke"] > 0
+            assert saved["source_revision"] == metrics["saved_revision"]
+        assert len(metrics["baseline_error_pt"]) == len(replacement.split())
+        assert isinstance(metrics["residual_old_px"], int)
