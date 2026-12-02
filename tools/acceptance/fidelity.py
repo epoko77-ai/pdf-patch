@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from contextlib import ExitStack, closing
 import ctypes
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 
@@ -150,6 +151,12 @@ class Ink:
     color: np.ndarray
     bodies: list[tuple[str, float, float, np.ndarray]]
     normal: tuple[float, float]
+    baseline: float
+    start: float
+    end: float
+    face: str
+    em: float
+    hscale: float
 
 
 def _rim_background(rgb):
@@ -166,9 +173,22 @@ class _Render:
         self.origin = (clip * zoom).irect.tl
         self.rgb = _rgb(page, clip, zoom)
         self.background = _rgb(background, clip, zoom) if background is not None else None
+        self.alpha = None
+        if self.background is not None and np.ptp(self.background, axis=(0, 1)).max() > 16:
+            ops = [op for op, _ in page.get_bboxlog()]
+            first_text = next((i for i, op in enumerate(ops) if op.endswith("text")), len(ops))
+            images_under_text = (first_text > 0 and all(op == "fill-image" for op in ops[:first_text])
+                                 and all(op.endswith("text") for op in ops[first_text:]))
+            # Black text over black marks on a scan has zero difference from
+            # the backdrop. Only remove images painted below all native text.
+            if images_under_text:
+                self.alpha = self._text_alpha(page, clip)
         self.glyphs = []
         self.native = background is not None
-        self.directions = [(pdf.Rect(s["bbox"]), s["dir"]) for s in page.get_texttrace()
+        trace = page.get_texttrace() if self.native else []
+        self.origins = [(pdf.Rect(c[3]), pdf.Point(c[2])*self.rotation, s["font"], s["size"]) for s in trace
+                        if s["type"] in (0, 1) for c in s["chars"] if c[0] > 32]
+        self.directions = [(pdf.Rect(s["bbox"]), s["dir"]) for s in trace
                            if self.native and s["type"] in (0, 1)]
         if background is not None:
             import pypdfium2 as pdfium
@@ -199,6 +219,20 @@ class _Render:
                             r += (-radius,-radius,radius,radius)
                         self.glyphs.append((c, r))
 
+    def _text_alpha(self, page, clip):
+        with pdf.open() as single:
+            single.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+            plate = single[0]
+            for xref in {f[0] for f in plate.get_images(full=True)}:
+                # Retain the original text operators, stroke widths and clips.
+                single.update_object(xref, "<</Type/XObject/Subtype/Form/BBox[0 0 1 1]/Resources<<>>>>")
+                single.update_stream(xref, b"")
+            if all(op.endswith("text") for op, _ in plate.get_bboxlog()):
+                pix = plate.get_pixmap(clip=clip, matrix=pdf.Matrix(self.zoom, self.zoom),
+                                       colorspace=pdf.csGRAY, alpha=True)
+                return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 2)[:, :, 1]
+        return None
+
     def region(self, rect):
         r = ((rect * self.rotation) * self.zoom).irect
         x, y = map(int, self.origin)
@@ -218,6 +252,7 @@ class _Render:
         return diff >= max(10, .5*peak), np.median(rgb[diff >= max(10, .94*peak)], axis=0)
 
     def measure(self, box, text):
+        word_box = box
         glyphs = [(c, r) for c, r in self.glyphs if (r.tl+r.br)/2 in box]
         if glyphs:
             # Loose em boxes can contain the tops of glyphs on the next row.
@@ -228,6 +263,12 @@ class _Render:
             margin = 1/self.zoom
             box = extent + (-margin, -margin, margin, margin)
         mask, color = self.mask(box)
+        alpha = None
+        if self.alpha is not None:
+            region = self.region(box)
+            if np.ptp(self.background[region], axis=(0, 1)).max() > 16:
+                alpha = self.alpha[region]
+                mask = alpha >= max(10, .5*alpha.max())
         if glyphs:
             support = np.zeros_like(mask)
             rows, cols = self.region(box)
@@ -296,10 +337,22 @@ class _Render:
             peak = np.percentile(ink, 95)
             local = strength >= max(10, .5*peak)
             core = strength >= max(10, .94*peak)
+            if alpha is not None:
+                shape = alpha[yr, xr]
+                local = shape >= max(10, .5*shape.max())
             h, base = extent(local, cols.start+xr.start, rows.start+yr.start)
             bodies.append((c, h, base, np.median(rgb[yr, xr][core], axis=0)))
         height, bottom = extent(mask, cols.start, rows.start)
-        return Ink(text, box, height, bottom, _stem(mask)/self.zoom, color, bodies, (nx, ny))
+        chars = [(r, o, f, z) for r, o, f, z in self.origins if (r.tl+r.br)/2 in word_box]
+        origins = [nx*o.x + ny*o.y for _, o, _, _ in chars]
+        face = Counter(c[2] for c in chars).most_common(1)[0][0] if chars else ""
+        vertical = float(np.median([r.height for r, _, f, _ in chars if f == face])) if face else 1.
+        size = float(np.median([z for _, _, f, z in chars if f == face])) if face else 1.
+        corners = [pt*self.rotation for pt in (word_box.tl, word_box.tr, word_box.bl, word_box.br)]
+        inline = [direction[0]*pt.x + direction[1]*pt.y for pt in corners]
+        return Ink(text, box, height, bottom, _stem(mask)/self.zoom, color, bodies, (nx, ny),
+                   float(np.median(origins)) if origins else bottom, min(inline), max(inline),
+                   face, vertical, size/max(vertical, .001))
 
 
 def _kind(text):
@@ -336,8 +389,94 @@ def _body_proportions(path, original, text, em):
     return nh/h, (nb-b)/h, nw/w
 
 
+@lru_cache(maxsize=256)
+def _standard_word(face, em, hscale, text, zoom):
+    """Paint the replacement in the source Base 14 face at its original em."""
+    width = max(4., pdf.get_text_length(text, fontname=face, fontsize=em)*hscale + 2*em)
+    with pdf.open() as doc, ExitStack() as stack:
+        pg = doc.new_page(width=width, height=4*em)
+        origin = pdf.Point(em, 2*em)
+        pg.insert_text(origin, text, fontname=face, fontsize=em,
+                       morph=(origin, pdf.Matrix(hscale, 1)))
+        plate = _Render(pg, _knockout(pg, stack), pg.rect, zoom)
+        return plate.measure(pg.rect, text)
+
+
+def _line_grid(words):
+    rows = []
+    for word in sorted(words, key=lambda w: w.baseline):
+        if not rows or word.baseline - rows[-1][0].baseline > .45 * rows[-1][0].height:
+            rows.append([])
+        rows[-1].append(word)
+    return rows
+
+
+def _hangul_envelope(samples, source, text):
+    """Measure syllable tops and bottoms from the original row style."""
+    letters = [c for c in text if "가" <= c <= "힣"]
+    if not letters or any(c not in letters and c != "." for c in text):
+        return None
+    def same_face(face):
+        return face == source.face or face.startswith("Type3 (") and source.face.startswith("Type3 (")
+
+    peers = [s for s in samples if same_face(s.face) and abs(s.em-source.em) < .02
+             and delta_e2000(s.color, source.color) < 1.]
+    bodies = [(c, h, b-s.baseline) for s in peers for c, h, b, _ in s.bodies if "가" <= c <= "힣"]
+    if not bodies:
+        return None
+    tops, bottoms = [], []
+    for c in letters:
+        shape = [v for v in bodies if v[0] == c]
+        if not shape:
+            # Blocks with and without a final consonant have different extents.
+            final = (ord(c)-0xac00) % 28 != 0
+            shape = [v for v in bodies if ((ord(v[0])-0xac00) % 28 != 0) == final] or bodies
+        tops.append(float(np.median([b-h for _, h, b in shape])))
+        bottoms.append(float(np.median([b for _, h, b in shape])))
+    return max(bottoms)-min(tops), max(bottoms)
+
+
+def _paragraph_reference(source, painted, shift, leading, stats, errors):
+    """Pair lines by ordinal, extending only the original paragraph's grid."""
+    rows, output = _line_grid(source), _line_grid(painted)
+    bases = [float(_median(row, "baseline")) for row in rows]
+    step = leading or (float(np.median(np.diff(bases))) if len(rows) > 1 else None)
+    lefts = [min(w.start for w in row) for row in rows]
+    rights = [max(w.end for w in row) for row in rows]
+    centers = [(x+y)/2 for x, y in zip(lefts, rights)]
+    tolerance = .08 * float(_median(source, "height"))
+    align = "left"
+    if len(rows) > 1 and np.ptp(lefts) > tolerance:
+        if np.ptp(rights) <= tolerance:
+            align = "right"
+        elif np.ptp(centers) <= tolerance:
+            align = "center"
+    mapping = {}
+    stats["line_grid"] = []
+    for index, row in enumerate(output):
+        ref = min(index, len(rows)-1)
+        if index > ref and step is None:
+            raise ValueError("no source leading for additional paragraph line")
+        expected = bases[ref] + shift + (index-ref)*(step or 0.)
+        actual = float(_median(row, "baseline"))
+        ink_height = float(_median(rows[ref], "height"))
+        left, right = min(w.start for w in row), max(w.end for w in row)
+        offset = {"left": left-lefts[ref], "right": right-rights[ref],
+                  "center": (left+right)/2-centers[ref]}[align]
+        stats["line_grid"].append(dict(expected_pt=round(expected, 4), actual_pt=round(actual, 4),
+                                       alignment=align, edge_offset_pt=round(offset, 4)))
+        # A replacement face can require a different text origin to put its
+        # painted baseline on the grid. The word and glyph checks below use
+        # this ordinal's expected baseline, even when an entire row is shifted.
+        if abs(offset) > .08*ink_height and "paragraph alignment" not in errors:
+            errors.append("paragraph alignment")
+        for w in row:
+            mapping[id(w)] = rows[ref], expected, bases[ref]
+    return mapping
+
+
 def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words, *, scan=False, original_text="",
-                     blank_at=None, shift_y=0., leading=None, scan_edit=None, stencil=None, reference_words=None) -> tuple[dict, list[str]]:
+                     blank_at=None, shift_y=0., leading=None, paragraph=False, scan_edit=None, stencil=None, reference_words=None) -> tuple[dict, list[str]]:
     """Compare each saved word to source typography in unrotated PDF coordinates."""
     stats, errors = {}, []
     try:
@@ -384,14 +523,23 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
             profile = fonts.nanum_fallback(family)
             exact_profile = name in ("NanumMyeongjo", "NanumGothic", "NanumMyeongjoRegular", "NanumGothicRegular")
             em = round(zoom*spans[0]["size"]) if spans else 128
+            standard_faces = {f[3] for f in before.get_fonts(full=True) if f[2] == "Type1"
+                              and f[3] in pdf.Base14_fontnames and (not f[0] or not before.parent.extract_font(f[0])[-1])}
+            standard_faces.difference_update(s["font"] for s in spans if s["type"] == 1)
+            grid = _paragraph_reference(samples, painted, shift_y, leading, stats, errors) if paragraph else {}
             for p in painted:
+                if paragraph:
+                    refs, expected, row_base = grid[id(p)]
+                    refs = [s for s in refs if any(c.isalnum() for c in s.text)] or refs
                 comparable = ([s for s in refs if s.text == p.text]
                               or [s for s in refs if _kind(s.text) == _kind(p.text)] or refs)
                 height = float(_median(comparable, 'height'))
                 stroke = float(_median(comparable, 'stroke'))
                 source_base = min((s.bottom + shift_y for s in comparable), key=lambda b: abs(b-p.bottom))
                 step = leading or (float(np.median(leads)) if len(leads) else None)
-                if step and abs(p.bottom-source_base) > .5*step:
+                if paragraph:
+                    source_base = expected + float(_median(comparable, 'bottom')) - row_base
+                elif step and abs(p.bottom-source_base) > .5*step:
                     # Use the source line sequence extended by its measured leading.
                     source_base += max(-len(rows)+1, round((p.bottom-source_base)/step))*step
                 if blank_at is not None:
@@ -407,9 +555,27 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                     h, base, width = _body_proportions(profile, source_word, p.text, max(16, em))
                     height = comparable[0].height
                     stroke = comparable[0].stroke
+                    if paragraph:
+                        source_base = expected + comparable[0].bottom - row_base
                     source_base += base * height
                     height *= h
                     stroke *= width
+                if paragraph:
+                    faces = Counter()
+                    for ref in refs:
+                        faces[ref.face] += sum(c.isalpha() for c in ref.text)
+                    family = max(faces, key=faces.get)
+                    source = max((s for s in refs if s.face == family), key=lambda s: sum(c.isalpha() for c in s.text))
+                    if (source.face in standard_faces and abs(p.normal[1]) > .999 and p.text.isascii()
+                            and source.face not in ("Symbol", "ZapfDingbats")):
+                        ideal = _standard_word(source.face, source.em, source.hscale, p.text, zoom)
+                        height, stroke = ideal.height, ideal.stroke
+                        source_base = expected + ideal.bottom - ideal.baseline
+                        comparable = [replace(ideal, color=source.color, bodies=[
+                            (c, h, b + row_base - ideal.baseline, source.color) for c, h, b, _ in ideal.bodies])]
+                    elif envelope := _hangul_envelope(samples, source, p.text):
+                        height, bottom = envelope
+                        source_base = expected + bottom
                 metrics = dict(height_ratio=p.height/height, stroke_ratio=p.stroke/stroke,
                                delta_e2000=delta_e2000(p.color, _median(comparable, 'color')),
                                baseline_offset=(p.bottom-source_base)/height)
@@ -438,7 +604,11 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                     offset = np.median([v[2]-v[0].bottom for v in peers])
                     body_ratio = body/h
                     de = delta_e2000(color, np.median([v[3] for v in peers], axis=0))
-                    baseline = (bottom-source_base-offset)/height
+                    if paragraph:
+                        glyph_base = expected + float(np.median([b-row_base for _, _, b, _ in peers]))
+                    else:
+                        glyph_base = source_base + offset
+                    baseline = (bottom-glyph_base)/height
                     checks = [('ink height', abs(body_ratio-1) > (.08 if scan else .05)),
                               ('ink colour', de >= 12), ('baseline', abs(baseline) > .08)]
                     for label, failed in checks:

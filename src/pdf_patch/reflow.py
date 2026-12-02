@@ -41,7 +41,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from itertools import count
+from itertools import count, groupby
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -820,6 +820,9 @@ def _class_from_ink(font: _Font, samples: dict[str, fonts.Ink]) -> str:
     if contrast:
         return "serif" if median(contrast) < 0.68 else "sans"
     if font.kind != "Type3":
+        family = fields.fix_mojibake(font.family).lower()
+        if any(h in family for h in fields.SANS_HINTS + fields.SERIF_HINTS):
+            return fields.font_class(family)
         return "serif" if mupdf.ll_fz_font_is_serif(font.desc.m_internal.font) else "sans"
     return fields.font_class(fields.fix_mojibake(font.family))
 
@@ -1337,6 +1340,7 @@ class Plan:
     scale_floor: float = MIN_HORIZONTAL_SCALE
     tracking: float = 0.
     block_shift: float = 0.
+    authored_rows: bool = False
 
     @property
     def ok(self) -> bool:
@@ -1344,11 +1348,22 @@ class Plan:
 
 
 # ------------------------------------------------------------------ native extraction & layout geometry
+def _native_spans(page: pymupdf.Page) -> list[dict]:
+    """Recover the vertical em independently of horizontal tracking on older MuPDF."""
+    from .session import _MUPDF_LEGACY_TZ_BBOX, _fix_tz_texttrace_spans
+
+    spans = page.get_texttrace()
+    if _MUPDF_LEGACY_TZ_BBOX:
+        flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+        spans = _fix_tz_texttrace_spans(spans, page.get_text("rawdict", flags=flags), native=True)
+    return spans
+
+
 def _visible_spans_and_chars(
     page: pymupdf.Page,
 ) -> tuple[list[dict], list[tuple[tuple, dict]]]:
     """Return ``(all_spans, visible_chars)`` filtering hidden/transparent/covered text."""
-    spans = page.get_texttrace()
+    spans = _native_spans(page)
     type3 = {name for f in page.get_fonts(full=True) if f[2] == "Type3" for name in (f[3], f[4]) if name}
     bboxlog = page.get_bboxlog()
     covers = [(i, pymupdf.Rect(r)) for i, (t, r) in enumerate(bboxlog) if t in inspector.COVERING_IMAGE_EVENTS]
@@ -2707,7 +2722,7 @@ def _collect_picked_for_removal(
     plan: Plan,
 ) -> tuple[list[tuple[tuple, dict]], list[dict], dict[int, list[int]]]:
     """Match ``plan.removed_words`` back to exact ``page.get_texttrace()`` entries."""
-    spans = page.get_texttrace()
+    spans = _native_spans(page)
     type3 = {name for f in page.get_fonts(full=True) if f[2] == "Type3" for name in (f[3], f[4]) if name}
     bboxlog = page.get_bboxlog()
     covers = [(i, pymupdf.Rect(r)) for i, (t, r) in enumerate(bboxlog) if t in inspector.COVERING_IMAGE_EVENTS]
@@ -2947,6 +2962,7 @@ def _build_native_replacement_stream(
     *,
     space_letter: _Letter | None = None,
     force_alpha_gs: bool = False,
+    fitted_stems: bool = False,
 ) -> bytes:
     """Emit PDF content stream operators for every word in ``plan.placements`` in reading order."""
     inv = ~pdf_to_page_matrix(pg)
@@ -2962,13 +2978,20 @@ def _build_native_replacement_stream(
     opacities: dict[tuple[float, float], str] = {}
     last_key: tuple | None = None
     condensed_stem = 0.
-    if plan.right_bound_kind == "block" and plan.scale_x < .8:
+    if plan.right_bound_kind == "block" and plan.scale_x < .8 and not fitted_stems:
         examples = {chr(c[0]): g.code for (c, _), g in zip(picked, ordered_glyphs)
                     if g.font.name == anchor_glyph.font.name and chr(c[0]).isalnum()}
         ink = _source_ink(anchor_glyph.font, dict(list(examples.items())[:12]))
         stems = [m.vertical for m in ink.values() if m.vertical]
         if stems:
-            condensed_stem = median(stems) * (1 - math.sqrt(plan.scale_x))
+            crossbars = [m.horizontal for m in ink.values() if m.horizontal]
+            condensed_stem = min(median(stems), median(crossbars) if crossbars else median(stems)) * (1 - math.sqrt(plan.scale_x))
+        # Missing source glyphs have a measured substitute. Its own outline
+        # determines how much vertical scale a new stroke adds to the body.
+        substitute_ink = {}
+        for (_, ch), letter in chosen_new.items():
+            if letter.font is not anchor_glyph.font and letter.font.kind != "Type3":
+                substitute_ink.update(_source_ink(letter.font, {ch: letter.code}))
 
     def emit_glyph(
         font: _Font,
@@ -3133,7 +3156,7 @@ def _build_native_replacement_stream(
         # Guard against custom approximate font_metrics underestimating actual font width.
         eff_scale_x = pw.scale_x
         if raw_extent > 1e-6 and raw_extent * eff_scale_x > pw.width + 0.25:
-            eff_scale_x = max(plan.scale_floor, pw.width / raw_extent)
+            eff_scale_x = pw.width / raw_extent if plan.authored_rows else max(plan.scale_floor, pw.width / raw_extent)
 
         vertical_fit = 1.
         if plan.right_bound_kind == "block":
@@ -3141,11 +3164,32 @@ def _build_native_replacement_stream(
             substitutes = [letter for _, letter, _, _ in char_advs if letter.font is not anchor_glyph.font]
             vertical_fit = _fit_vertical_ink(substitutes, pw.baseline, em, bounds, lw if mode in (1, 2) else 0.)
 
-        for _, target, off, _ in char_advs:
+        inset = 0.
+        if plan.authored_rows and condensed_stem and pw.line_index == 0:
+            # A source em box can be shorter than its ink. Share the top
+            # overhang between a small size correction and a baseline inset
+            # instead of clipping Hangul ascenders at the paragraph edge.
+            letters = [letter for _, letter, _, _ in char_advs]
+            source_top = min(w.y0 for w in plan.removed_words)
+            bounds.y0 = min(bounds.y0, source_top)
+            scale = _fit_vertical_ink(letters, pw.baseline, em, bounds, condensed_stem*em)
+            if 0 < scale < 1:
+                inset = (pw.baseline - bounds.y0)*(1/scale-1)/2
+                vertical_fit = _fit_vertical_ink(letters, pw.baseline+inset, em, bounds, condensed_stem*em)
+        for ch, target, off, extent in char_advs:
             fit = target.fit
             if condensed_stem:
+                if ch in substitute_ink:
+                    shape = substitute_ink[ch]
+                    h = shape.bottom-shape.top
+                    fit = replace(fit, y=max(fit.y/2, fit.y-condensed_stem/h),
+                                  down=fit.down + condensed_stem*(shape.bottom/h-.5))
+                elif (source_ink := ink.get(ch)) is not None:
+                    h = source_ink.bottom - source_ink.top
+                    fit = replace(fit, y=fit.y*(1-condensed_stem/h),
+                                  down=fit.down + condensed_stem*(source_ink.bottom/h-.5))
                 fit = replace(fit, stroke=fit.stroke + condensed_stem)
-            if target.font is not anchor_glyph.font and 0. < vertical_fit < 1.:
+            if (inset or target.font is not anchor_glyph.font) and 0. < vertical_fit < 1.:
                 fit = replace(fit, y=fit.y * vertical_fit)
             emit_glyph(
                 font=target.font,
@@ -3160,7 +3204,7 @@ def _build_native_replacement_stream(
                 line_width=lw,
                 line_join=lj,
                 ox_read=pw.x0 + off * eff_scale_x,
-                base_read=pw.baseline,
+                base_read=pw.baseline+inset,
             )
 
     # An isolated replacement may now be the last show in its BT, after
@@ -3422,6 +3466,137 @@ def _translate_block(page: pymupdf.Page, plan: Plan, picked: list) -> dict:
     return dict(page=plan.page_number, status="ok", affected_rect=list(plan.affected_rect))
 
 
+def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_picked_indices, force_alpha):
+    """Encode a run in its source row's face, paint and vertical em."""
+    doc = pg.parent
+
+    source_index = next((i for i, w in enumerate(plan.removed_words) if w is source_word), 0)
+    first_w_indices = word_picked_indices.get(source_index) or [0]
+    target_font = plan.removed_words[source_index].font
+    anchor_idx = next(
+        (i for i in first_w_indices if picked[i][1]["font"] == target_font),
+        first_w_indices[0],
+    )
+    anchor_char, anchor_span = picked[anchor_idx]
+    anchor_glyph = ordered_glyphs[anchor_idx]
+    anchor_font = anchor_glyph.font
+
+    # Resolve replacement characters: original embedded font first, fallback chain for missing.
+    new_chars = "".join(
+        dict.fromkeys(ch for pw in plan.placements if pw.is_replacement for ch in pw.text)
+    )
+    chosen_new: dict[tuple[str, str], _Letter] = {}
+    numeric_style = False
+    if new_chars:
+        family = fields.fix_mojibake(anchor_font.family)
+        observed = [(c[0], c[1]) for s in spans if s["font"] == anchor_font.family for c in s["chars"]]
+        known = {
+            chr(c[0]): g.code
+            for (c, _), g in zip(picked, ordered_glyphs)
+            if g.font.xref == anchor_font.xref and c[1] > 0 and _unicode_glyph(g.font, c[0], g.code)
+        }
+        codes = {ch: known[ch] for ch in new_chars if ch in known}
+        codes.update(anchor_font.codes("".join(ch for ch in new_chars if ch not in codes), observed))
+        if len(codes) < len(new_chars) and anchor_font.identity_gid and not anchor_font.desc.m_internal.to_unicode:
+            for sibling in doc:
+                same_family = {
+                    f[0]
+                    for f in sibling.get_fonts()
+                    if re.sub(r"^[A-Z]{6}\+", "", f[3]) == anchor_font.family
+                }
+                if sibling.number != pg.number and same_family == {anchor_font.xref}:
+                    observed.extend(
+                        (c[0], c[1])
+                        for s in sibling.get_texttrace()
+                        if s["font"] == anchor_font.family
+                        for c in s["chars"]
+                    )
+            codes.update(anchor_font.codes("".join(ch for ch in new_chars if ch not in codes), observed))
+        mapping: dict[str, _Letter] = {
+            ch: _Letter(anchor_font, code, family) for ch, code in codes.items()
+        }
+        sibling_samples = {}
+        if anchor_font.kind == "Type3":
+            for (char, style), glyph in zip(picked, ordered_glyphs):
+                ch = chr(char[0])
+                if (glyph.font.kind == "Type3" and glyph.font.name != anchor_font.name
+                        and all(anchor_span[k] == style[k] for k in ("size", "flags", "color", "dir", "opacity", "type"))
+                        and _unicode_glyph(glyph.font, char[0], glyph.code)):
+                    sibling_samples.setdefault(glyph.font.name, (glyph.font, {}))[1][ch] = glyph.code
+                    if ch in new_chars:
+                        mapping.setdefault(ch, _Letter(glyph.font, glyph.code, glyph.font.family))
+        missing = [ch for ch in new_chars if ch not in mapping]
+        if missing:
+            samples = {
+                chr(c[0]): g.code
+                for (c, _), g in zip(picked, ordered_glyphs)
+                if g.font.name == anchor_font.name and not chr(c[0]).isspace()
+            }
+            ink = _source_ink(anchor_font, dict(list(samples.items())[:12]))
+            for other_font, examples in sibling_samples.values():
+                ink.update(_source_ink(other_font, examples))
+            mapping.update(_fallback_install(pg, family, _class_from_ink(anchor_font, ink), ink, missing))
+            digits = [metric for ch, metric in ink.items() if ch.isdecimal()]
+            numeric_style = bool(digits) and not any(ch.isalpha() for ch in ink)
+            if numeric_style:
+                cap = median(v.bottom-v.top for v in digits)
+                base = median(v.bottom for v in digits)
+                for ch in missing:
+                    if ch.isupper() or ch in "bdfhklt":
+                        letter = mapping[ch]
+                        glyph = _source_ink(letter.font, {ch: letter.code}).get(ch)
+                        if glyph:
+                            fit = letter.fit
+                            height = (cap-fit.stroke)/(glyph.bottom-glyph.top)
+                            mapping[ch] = replace(letter, fit=replace(fit, y=height,
+                                down=base-height*glyph.bottom-fit.stroke/2))
+        for ch, letter in mapping.items():
+            chosen_new[anchor_font.name, ch] = letter
+
+    # Resolve a space glyph (prefer original embedded font, else installed fallback, else Type1 Helvetica).
+    space_letter: _Letter | None = None
+    observed_all = [(c[0], c[1]) for s in spans if s["font"] == anchor_font.family for c in s["chars"]]
+    sp_codes = anchor_font.codes(" ", observed_all)
+    if " " in sp_codes:
+        space_letter = _Letter(anchor_font, sp_codes[" "], anchor_font.family)
+    else:
+        for letter in chosen_new.values():
+            if letter.font.name != anchor_font.name:
+                sc = letter.font.codes(" ", [])
+                if " " in sc:
+                    space_letter = _Letter(letter.font, sc[" "], letter.family)
+                    break
+    if space_letter is None and len(plan.placements) > 1:
+        pg.insert_font(fontname="helv")
+        helv_info = next((f for f in pg.get_fonts() if f[4] == "helv"), None)
+        if helv_info is not None:
+            hf = _Font.load(pg, helv_info)
+            hc = hf.codes(" ", [])
+            if " " in hc:
+                space_letter = _Letter(hf, hc[" "], "Helvetica")
+
+    fitted_stems = numeric_style and plan.authored_rows and plan.scale_x < .8
+    if fitted_stems:
+        from .native_edit import _condensed_letters
+        chosen_new = _condensed_letters(pg, picked, ordered_glyphs, chosen_new, plan.scale_x)
+    stream = _build_native_replacement_stream(
+        pg,
+        plan,
+        picked,
+        spans,
+        ordered_glyphs,
+        word_picked_indices,
+        chosen_new,
+        anchor_glyph,
+        anchor_char,
+        anchor_span,
+        space_letter=space_letter,
+        force_alpha_gs=force_alpha, fitted_stems=fitted_stems,
+    )
+
+    return stream, chosen_new, anchor_font, anchor_span
+
+
 def apply_plan(
     doc: pymupdf.Document,
     plan: Plan,
@@ -3477,100 +3652,24 @@ def apply_plan(
 
         _local_resources(pg)
 
-        # Anchor glyph & span from the first replaced word (preferring its dominant/original font).
-        source_word = next((p.source_word for p in plan.placements if p.is_replacement), None)
-        source_index = next((i for i, w in enumerate(plan.removed_words) if w is source_word), 0)
-        first_w_indices = word_picked_indices.get(source_index) or [0]
-        target_font = plan.removed_words[source_index].font
-        anchor_idx = next(
-            (i for i in first_w_indices if picked[i][1]["font"] == target_font),
-            first_w_indices[0],
-        )
-        anchor_char, anchor_span = picked[anchor_idx]
-        anchor_glyph = ordered_glyphs[anchor_idx]
-        anchor_font = anchor_glyph.font
-
-        # Resolve replacement characters: original embedded font first, fallback chain for missing.
-        new_chars = "".join(
-            dict.fromkeys(ch for pw in plan.placements if pw.is_replacement for ch in pw.text)
-        )
-        chosen_new: dict[tuple[str, str], _Letter] = {}
-        if new_chars:
-            family = fields.fix_mojibake(anchor_font.family)
-            observed = [(c[0], c[1]) for s in spans if s["font"] == anchor_font.family for c in s["chars"]]
-            known = {
-                chr(c[0]): g.code
-                for (c, _), g in zip(picked, ordered_glyphs)
-                if g.font.xref == anchor_font.xref and c[1] > 0 and _unicode_glyph(g.font, c[0], g.code)
-            }
-            codes = {ch: known[ch] for ch in new_chars if ch in known}
-            codes.update(anchor_font.codes("".join(ch for ch in new_chars if ch not in codes), observed))
-            if len(codes) < len(new_chars) and anchor_font.identity_gid and not anchor_font.desc.m_internal.to_unicode:
-                for sibling in doc:
-                    same_family = {
-                        f[0]
-                        for f in sibling.get_fonts()
-                        if re.sub(r"^[A-Z]{6}\+", "", f[3]) == anchor_font.family
-                    }
-                    if sibling.number != pg.number and same_family == {anchor_font.xref}:
-                        observed.extend(
-                            (c[0], c[1])
-                            for s in sibling.get_texttrace()
-                            if s["font"] == anchor_font.family
-                            for c in s["chars"]
-                        )
-                codes.update(anchor_font.codes("".join(ch for ch in new_chars if ch not in codes), observed))
-            mapping: dict[str, _Letter] = {
-                ch: _Letter(anchor_font, code, family) for ch, code in codes.items()
-            }
-            missing = [ch for ch in new_chars if ch not in codes]
-            if missing:
-                samples = {
-                    chr(c[0]): g.code
-                    for (c, _), g in zip(picked, ordered_glyphs)
-                    if g.font.name == anchor_font.name and not chr(c[0]).isspace()
-                }
-                ink = _source_ink(anchor_font, dict(list(samples.items())[:12]))
-                mapping.update(_fallback_install(pg, family, _class_from_ink(anchor_font, ink), ink, missing))
-            for ch, letter in mapping.items():
-                chosen_new[anchor_font.name, ch] = letter
-
-        # Resolve a space glyph (prefer original embedded font, else installed fallback, else Type1 Helvetica).
-        space_letter: _Letter | None = None
-        observed_all = [(c[0], c[1]) for s in spans if s["font"] == anchor_font.family for c in s["chars"]]
-        sp_codes = anchor_font.codes(" ", observed_all)
-        if " " in sp_codes:
-            space_letter = _Letter(anchor_font, sp_codes[" "], anchor_font.family)
-        else:
-            for letter in chosen_new.values():
-                if letter.font.name != anchor_font.name:
-                    sc = letter.font.codes(" ", [])
-                    if " " in sc:
-                        space_letter = _Letter(letter.font, sc[" "], letter.family)
-                        break
-        if space_letter is None and len(plan.placements) > 1:
-            pg.insert_font(fontname="helv")
-            helv_info = next((f for f in pg.get_fonts() if f[4] == "helv"), None)
-            if helv_info is not None:
-                hf = _Font.load(pg, helv_info)
-                hc = hf.codes(" ", [])
-                if " " in hc:
-                    space_letter = _Letter(hf, hc[" "], "Helvetica")
-
-        repl_stream = _build_native_replacement_stream(
-            pg,
-            plan,
-            picked,
-            spans,
-            ordered_glyphs,
-            word_picked_indices,
-            chosen_new,
-            anchor_glyph,
-            anchor_char,
-            anchor_span,
-            space_letter=space_letter,
-            force_alpha_gs=slot.force_alpha,
-        )
+        # A display block can contain a small coloured kicker above a large
+        # title. Each row owns its font and paint even when all text changes.
+        streams = []
+        chosen_new = {}
+        runs = (groupby(plan.placements, lambda p: id(p.source_word)) if plan.authored_rows and plan.placements
+                else [(None, plan.placements)])
+        for _, group in runs:
+            placements = list(group)
+            source = next((p.source_word for p in placements if p.is_replacement), plan.removed_words[0])
+            tracking = plan.tracking
+            if plan.authored_rows and source is not None and tracking:
+                tracking = FontMetrics.from_page(pg, [source]).tracking
+            run = replace(plan, placements=placements, tracking=tracking)
+            stream, mapping, anchor_font, anchor_span = _write_style_run(
+                pg, run, source, picked, spans, ordered_glyphs, word_picked_indices, slot.force_alpha)
+            streams.append(stream)
+            chosen_new.update(mapping)
+        repl_stream = b"\n".join(streams)
 
         if invocation:
             # Keep the Form's private bindings. Add only resources created for
@@ -3899,7 +3998,7 @@ def edit_native_document(
             # its original baseline. All its words share the available width.
             for factor in (1., .975, .95, .925, .90):
                 fitted = _fit_block_line(pg, plan, line_words, start, end, replacement,
-                                         min(plan.right_margin, clip_right), .8, factor)
+                                         min(plan.right_margin, clip_right), .7 if factor == 1. else .8, factor)
                 if fitted is not None:
                     plan = fitted
                     break
@@ -4035,10 +4134,10 @@ def _paragraphs(page: pymupdf.Page, reading_dir):
         leads = leads or [dy for s, dy in typical_leads if abs(s - em) < .1]
         leading = median(leads) if leads else em * 1.25
         alignment = "left"
-        if len(group) > 1 and max(ln[0].x0 for ln in group) - box.x0 > em / 3:
-            if all(abs(ln[-1].x1 - box.x1) < em / 3 for ln in group):
+        if len(group) > 1 and max(ln[0].x0 for ln in group) - box.x0 > .08 * em:
+            if all(abs(ln[-1].x1 - box.x1) < .08*em for ln in group):
                 alignment = "right"
-            elif all(abs(ln[0].x0 + ln[-1].x1 - box.x0 - box.x1) < em / 2 for ln in group):
+            elif all(abs(ln[0].x0 + ln[-1].x1 - box.x0 - box.x1) < .16*em for ln in group):
                 alignment = "center"
         if (len(group) > 2 and alignment == "left" and all(len(ln) > 1 for ln in group[:-1])
                 and all(abs(ln[-1].x1-box.x1) < .08*em for ln in group[:-1])):
@@ -4320,12 +4419,35 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                       if d["type"] == "clip" and d.get("scissor")]
         clips = {i: min((r for r in clip_paths if r.contains(b.box) and r.height < size[1]*.8),
                         key=abs, default=None) for i, b in enumerate(blocks)}
+    styles = {}
+    use_grid = scope == "paragraph" and fit == "auto" and word_edit is None and all(
+        "\n" not in text for text in replacements.values())
     for i, block in enumerate(blocks):
         if id(block) in replacements:
             selected = block.lines[word_edit[1]][word_edit[2]:word_edit[3]] if word_edit else block.lines[0]
             m = FontMetrics.from_page(page, selected)
             m.prewarm(new[i])
             metrics[i] = m
+            if not use_grid:
+                continue
+            row_styles = []
+            for row in block.lines:
+                anchor = row[0]
+                # Prefer a letter over a decorative numeral, bullet or dash.
+                weights = Counter()
+                for word in row:
+                    weights[word.font.split(" (")[0]] += sum(c.isalpha() for c in word.text)
+                family = max(weights, key=weights.get)
+                styled = next((w for w in row if w.font.split(" (")[0] == family and
+                               any(c.isalpha() for c in w.text)), anchor)
+                key = (styled.font.split(" (")[0], round(styled.size, 2), styled.color)
+                if row_styles and row_styles[-1][0] == key:
+                    _, styled, face = row_styles[-1]
+                else:
+                    face = FontMetrics.from_page(page, [styled], line_words=row)
+                    face.prewarm(new[i])
+                row_styles.append((key, styled, face))
+            styles[i] = row_styles
     obstacles = [pymupdf.Rect(r) * forward for event, r in paints
                  if event in ("fill-image", "fill-image-mask", "fill-shade")]
     # bboxlog bounds include the maximum miter extension even for a single
@@ -4348,7 +4470,7 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
         shortfall = (max(.01, distance), axis)
         return None
 
-    def layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False):
+    def layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False, grid=False):
         plans, occupied = [], []
         for i in sorted(range(len(blocks)), key=lambda n: blocks[n].box.y0):
             block = blocks[i]
@@ -4396,10 +4518,28 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                 factor = horizontal_scale * font_scale
                 # Keep ordinary words searchable as whole tokens when a
                 # later permitted scale can fit them on one baseline.
-                if not slide and any(width < metrics[i].measure(t)*factor and metrics[i].measure(t)*.72 <= width
+                if not grid and not slide and any(width < metrics[i].measure(t)*factor and metrics[i].measure(t)*.72 <= width
                        for t in new[i].split()):
                     return blocked(max(metrics[i].measure(t)*factor for t in new[i].split()) - width, "width")
-                rows = _wrap_block(new[i], metrics[i], width, factor)
+                if grid:
+                    rows, remaining = [], deque(new[i].split())
+                    while remaining:
+                        li = min(len(rows), len(block.lines)-1)
+                        _, _, face = styles[i][li]
+                        left = block.lines[li][0].x0 if block.alignment == "left" else box.x0
+                        available = right - left
+                        row = []
+                        while remaining:
+                            length = face.measure(remaining[0])*factor
+                            if length > available + .01:
+                                break
+                            row.append((remaining.popleft(), length))
+                            available -= length + face.space_width*factor
+                        if not row:
+                            return blocked(length - available, "width")
+                        rows.append(row)
+                else:
+                    rows = _wrap_block(new[i], metrics[i], width, factor)
                 if rows is None:
                     return blocked(max(metrics[i].char_width(c) * factor for c in new[i]) - width, "width")
                 if keep_rows and len(rows) > len(block.lines):
@@ -4420,16 +4560,27 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                         stops.append(clip.y1)
                     ink_bottom = anchor.baseline + dy + (anchor.y1-anchor.baseline)*font_scale + block.metric_padding[1]
                     space = (min(stops) - .25 - ink_bottom) / (len(rows) - 1)
-                    if not fixed_rows or clip is None or not any(j != i and cell == clip for j, cell in clips.items()):
+                    if grid and space + .01 < lead and ink_bottom + (len(rows)-1)*lead > min(stops) + .01:
+                        return blocked((lead-space) * (len(rows)-1))
+                    if not grid and (not fixed_rows or clip is None or not any(j != i and cell == clip for j, cell in clips.items())):
                         lead = min(lead, max(anchor.height * font_scale, space))
                 for li, row in enumerate(rows):
-                    base = anchor.baseline + dy + li * lead
-                    gap = metrics[i].space_width * factor
+                    row_left = box.x0
+                    face = metrics[i]
+                    if grid:
+                        source_line = block.lines[min(li, len(block.lines)-1)]
+                        base = source_line[0].baseline + dy + max(0, li-len(block.lines)+1)*lead
+                        _, anchor, face = styles[i][min(li, len(block.lines)-1)]
+                        if block.alignment == "left":
+                            row_left = source_line[0].x0
+                    else:
+                        base = anchor.baseline + dy + li * lead
+                    gap = face.space_width * factor
                     length = sum(w for _, w in row) + max(0, len(row)-1) * gap
                     offset = {"right": width-length, "center": (width-length)/2}.get(block.alignment, 0.)
                     if block.alignment == "justify" and li + 1 < len(rows) and len(row) > 1:
                         gap += (width-length) / (len(row)-1)
-                    x = box.x0 + offset
+                    x = row_left + offset
                     for token, w in row:
                         dest = pymupdf.Rect(x, base + (anchor.y0-anchor.baseline)*font_scale,
                                            x+w, base + (anchor.y1-anchor.baseline)*font_scale)
@@ -4492,8 +4643,18 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                 0., 0, "", placements, words, list(range(len(block.lines))), block.lines, direction,
                 forward, inverse, tuple(swept * inverse), scale_floor=min(.8, horizontal_scale),
                 tracking=metrics[i].tracking if slide and i in metrics else 0.,
+                authored_rows=grid and i in styles,
                 block_shift=dy if slide and i not in metrics else 0.))
         return plans
+
+    if use_grid:
+        # Try the authored baselines at full type height before borrowing
+        # interline space or reducing the em to fit a bounded text box.
+        for percent in range(100, 49, -1):
+            scale = percent / 100
+            plans = layout(scale, 1., False, grid=True, keep_rows=backdrop)
+            if plans is not None:
+                return plans, scale, 1., 0.
 
     if slide:
         # A soft-wrapped headline has an authored set of baselines. Fit the

@@ -563,7 +563,8 @@ def verify(src, dest, target, crops=None):
                         scan_edit = dict(rect=list(reference*old.rotation_matrix), value=value,
                                          layer_rect=run[1] if run else None)
                 stats["fidelity"], failures = compare_fidelity(old, new, reference, fidelity_words,
-                    scan=scan, original_text=source_label, blank_at=blank_at, scan_edit=scan_edit, reference_words=optical)
+                    scan=scan, original_text=source_label, paragraph=target["action"] == "paragraph",
+                    blank_at=blank_at, scan_edit=scan_edit, reference_words=optical)
                 errors.extend(failures)
             count = int(changed.sum())
             if count:
@@ -1051,7 +1052,7 @@ Default: Chromium headless at ${live}
 --docs matches a filename in the default corpus or a path glob relative to the checkout.
 --limit caps the sorted document list. --dry-run prints target plans without starting Chromium.
 --target WORD runs just the single-word correction on an exact source word. --page N selects a 1-based page.
---action long selects the longer replacement for that word. --action blank selects the paper insertion.
+--action long selects the longer replacement for that word. --action paragraph selects the page's paragraph. --action blank selects the paper insertion.
 --keep-pdfs retains each download and 200-dpi before/after PNGs of its permitted area in the run directory.
 Results: out/live-sweep/<timestamp>/{report.json,summary.md} and up to three failure WebMs.`;
 
@@ -1169,8 +1170,8 @@ async function main() {
   const page = values.page === undefined ? undefined : Number(values.page);
   assert.ok(page === undefined || Number.isSafeInteger(page) && page > 0, '--page must be a positive integer');
   assert.ok(values.target === undefined || /^\S+$/u.test(values.target), '--target requires one word');
-  assert.ok(values.action === undefined || ['single', 'long', 'blank'].includes(values.action), 'Unknown --action');
-  assert.ok(!(values.action === 'blank' && values.target), 'A blank insertion takes no --target word');
+  assert.ok(values.action === undefined || ['single', 'long', 'paragraph', 'blank'].includes(values.action), 'Unknown --action');
+  assert.ok(!(['blank', 'paragraph'].includes(values.action) && values.target), 'Only word edits take a --target word');
   assert.ok(values.limit === undefined || Number.isSafeInteger(limit) && limit > 0, '--limit must be a positive integer');
   assert.ok(!(values.web && values['web-dir']), 'Choose --web or --web-dir');
   const webDir = values['web-dir'] && path.resolve(values['web-dir']);

@@ -90,6 +90,62 @@ def test_colour_difference_is_ciede2000():
     assert delta_e2000((128, 128, 128), (128, 128, 128)) == 0
 
 
+@pytest.mark.parametrize(("fault", "error"), [
+    ("", None), ("first baseline", "baseline"), ("leading", "baseline"),
+    ("skipped row", "baseline"), ("indent", "paragraph alignment"),
+    ("one lowered glyph", "baseline"), ("short capitals", "ink height"),
+    ("heavy", "stroke width"),
+])
+def test_rewrapped_paragraph_uses_its_authored_grid(fault, error):
+    with pdf.open() as before, pdf.open() as after:
+        src = before.new_page(width=280, height=140)
+        dst = after.new_page(width=280, height=140)
+        for row, line in enumerate(("right away", "much bigger")):
+            src.insert_text((20, 38 + 24*row), line, fontsize=16)
+        for row, line in enumerate(("FIT", "looks", "slightly bigger")):
+            x, y = 20, 38 + 24*row
+            if fault == "first baseline" and row == 0:
+                y += 3
+            if fault == "leading":
+                y += 2*row
+            if fault == "skipped row" and row:
+                y += 24
+            if fault == "indent" and row == 1:
+                x += 5
+            if fault == "one lowered glyph" and row == 0:
+                dst.insert_text((x, y), "FI", fontsize=16)
+                dst.insert_text((x + pdf.get_text_length("FI", fontsize=16), y+2), "T", fontsize=16)
+            else:
+                dst.insert_text((x, y), line, fontsize=13 if fault == "short capitals" and row == 0 else 16,
+                                render_mode=2 if fault == "heavy" else 0, border_width=.13)
+        stats, errors = compare_fidelity(src, dst, (17, 18, 135, 68), dst.get_text("words"), paragraph=True)
+        if error:
+            assert "fidelity: "+error in errors, (errors, stats)
+        else:
+            assert errors == []
+            assert [row["expected_pt"] for row in stats["line_grid"]] == [38, 62, 86]
+            assert all(row["edge_offset_pt"] == 0 for row in stats["line_grid"])
+
+
+@pytest.mark.parametrize(("fault", "error"), [("", None), ("short", "ink height"), ("bold", "stroke width")])
+def test_native_ink_on_textured_paper(fault, error):
+    with pdf.open() as before, pdf.open() as after:
+        texture = np.full((80, 150, 3), 255, dtype=np.uint8)
+        texture[33:37, :] = 0
+        paper = pdf.Pixmap(pdf.csRGB, 150, 80, texture.tobytes(), False)
+        for doc, word in [(before, "HALL"), (after, "TALL")]:
+            page = doc.new_page(width=150, height=80)
+            page.insert_image(page.rect, pixmap=paper)
+            page.insert_text((22, 48), word, fontname="hebo", fontsize=15 if fault == "short" and doc is after else 20,
+                             render_mode=2 if fault == "bold" and doc is after else 0, border_width=.15)
+        old, = before[0].get_text("words")
+        stats, errors = compare_fidelity(before[0], after[0], old[:4], after[0].get_text("words"), original_text="HALL")
+        if error:
+            assert "fidelity: "+error in errors, (errors, stats)
+        else:
+            assert errors == [] and stats["residual_old_px"] == 0
+
+
 def test_direct_source_selection_on_diagonal_ocr(tmp_path):
     src, dst = tmp_path/"diagonal.pdf", tmp_path/"edited.pdf"
     with pdf.open() as source, pdf.open() as scan:

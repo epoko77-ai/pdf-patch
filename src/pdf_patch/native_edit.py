@@ -186,7 +186,9 @@ class _Font:
 
 
 def _selection(page: pymupdf.Page, rect: pymupdf.Rect) -> tuple[list, list, list]:
-    spans = page.get_texttrace()
+    from .reflow import _native_spans
+
+    spans = _native_spans(page)
     type3 = {name for f in page.get_fonts(full=True) if f[2] == "Type3" for name in (f[3], f[4])}
     paints = page.get_bboxlog()
     last_cover = max((i for i, (op, _) in enumerate(paints)
@@ -481,23 +483,91 @@ class _Letter:
     fit: _Fit = _Fit()
 
 
-def _source_ink(font, samples):
-    """Render the original glyph program, including anonymous Type 3 CharProcs."""
+def _glyph_mask(font, code, sx=1., sy=1.):
+    """Sample a font at the intended text transform, in a common em grid."""
     em = fonts.STYLE_EM
     face = mupdf.FzFont(mupdf.ll_fz_keep_font(font.desc.m_internal.font))
-    matrix = mupdf.FzMatrix(em, 0, 0, -em, 0, 0)
-    clip = mupdf.FzIrect(-2 * em, -2 * em, 2 * em, 2 * em)
+    gid = font.desc.pdf_font_cid_to_gid(font.cid(code))
+    matrix = mupdf.FzMatrix(em*sx, 0, 0, -em*sy, 0, 0)
+    clip = mupdf.FzIrect(-2*em, -2*em, 2*em, 2*em)
+    pix = mupdf.fz_render_glyph_pixmap(face, gid, matrix, clip, 8)
+    if not pix.m_internal or pix.n() != 1:
+        return None
+    samples = mupdf.fz_pixmap_samples_memoryview(pix)
+    return np.frombuffer(samples, np.uint8).reshape(pix.h(), pix.w()).copy(), pix.y()
+
+
+def _source_ink(font, samples):
+    """Render the original glyph program, including anonymous Type 3 CharProcs."""
     result = {}
     for ch, code in samples.items():
-        gid = font.desc.pdf_font_cid_to_gid(font.cid(code))
-        pix = mupdf.fz_render_glyph_pixmap(face, gid, matrix, clip, 8)
-        if not pix.m_internal or pix.n() != 1:
-            continue
-        mask = np.frombuffer(mupdf.fz_pixmap_samples_memoryview(pix), np.uint8).reshape(pix.h(), pix.w())
-        ink = fonts.measure_ink(mask, pix.y(), font.width(code) / 1000)
-        if ink:
-            result[ch] = ink
+        rendered = _glyph_mask(font, code)
+        if rendered is not None:
+            ink = fonts.measure_ink(*rendered, font.width(code) / 1000)
+            if ink:
+                result[ch] = ink
     return result
+
+
+def _stroke_diameter(mask):
+    import cv2
+
+    padded = np.pad((mask > 127).astype("uint8"), 1)
+    distance = cv2.distanceTransform(padded, cv2.DIST_L2, 5)
+    ridge = (distance > 0) & (distance >= cv2.dilate(distance, np.ones((3, 3), np.uint8)) - .01)
+    widths = 2*distance[ridge] / fonts.STYLE_EM
+    return float(np.mean(np.clip(widths, *np.percentile(widths, [25, 75])))) if widths.size else 0.
+
+
+def _condensed_letters(pg, picked, glyphs, chosen, squeeze):
+    """Preserve the painted height and stem width after narrowing a word."""
+    # Type 3 CharProcs own their paint. PDF text render mode 2 does not
+    # stroke their paths. Use a measured installed face for those letters.
+    examples = {}
+    metrics = {}
+    stems = {}
+    for (c, _), g in zip(picked, glyphs):
+        ch = chr(c[0])
+        if ch.isalnum() and ch not in examples:
+            rendered = _glyph_mask(g.font, g.code)
+            if rendered is not None:
+                metric = fonts.measure_ink(*rendered, g.font.width(g.code) / 1000)
+                if metric:
+                    metrics[ch] = metric
+                    stems[ch] = _stroke_diameter(rendered[0])
+                    examples[ch] = g
+    if not metrics:
+        return chosen
+    missing = list(dict.fromkeys(ch for (_, ch), t in chosen.items() if t.font.kind == "Type3"))
+    replacements = {}
+    if missing:
+        source = next(iter(examples.values())).font
+        replacements = _fallback(pg, fields.fix_mojibake(source.family), _class_from_ink(source, metrics),
+                                 metrics, missing)
+    fitted = {}
+    for key, target in chosen.items():
+        ch = key[1]
+        letter = replacements.get(ch, target)
+        fit = letter.fit
+        sx = fit.x
+        if target.font.kind == "Type3":
+            sx = target.font.width(target.code)*target.fit.x / max(1, letter.font.width(letter.code))
+        src = metrics.get(ch)
+        ink = _source_ink(letter.font, {ch: letter.code}).get(ch)
+        if not ink or ch.isspace():
+            fitted[key] = letter
+            continue
+        height = src.bottom-src.top if src else (ink.bottom-ink.top)*fit.y + fit.stroke
+        bottom = src.bottom if src else ink.bottom*fit.y + fit.down + fit.stroke/2
+        rendered = _glyph_mask(letter.font, letter.code, sx*squeeze, fit.y)
+        if rendered is None:
+            fitted[key] = letter
+            continue
+        desired = stems.get(ch, median(stems.values()))
+        stroke = max(0., min(.16, height/2, desired - _stroke_diameter(rendered[0])))
+        sy = (height-stroke) / (ink.bottom-ink.top)
+        fitted[key] = replace(letter, fit=_Fit(sx, sy, bottom-sy*ink.bottom-stroke/2, stroke))
+    return fitted
 
 
 def _class_from_ink(font, samples):
@@ -510,6 +580,9 @@ def _class_from_ink(font, samples):
     if contrast:
         return "serif" if median(contrast) < .68 else "sans"
     if font.kind != "Type3":
+        family = fields.fix_mojibake(font.family).lower()
+        if any(h in family for h in fields.SANS_HINTS + fields.SERIF_HINTS):
+            return fields.font_class(family)
         return "serif" if mupdf.ll_fz_font_is_serif(font.desc.m_internal.font) else "sans"
     return fields.font_class(fields.fix_mojibake(font.family))
 
@@ -748,20 +821,6 @@ def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
     last = None
     run = []
     baseline = next_x = 0.
-    stem = 0.
-    body_height = 1.
-    if squeeze < .7:
-        source = glyphs[0].font
-        examples = {chr(c[0]): g.code for (c, _), g in zip(picked, glyphs)
-                    if g.font.name == source.name and chr(c[0]).isalnum()}
-        samples = _source_ink(source, dict(list(examples.items())[:12]))
-        widths = [m.vertical for m in samples.values() if m.vertical]
-        if widths:
-            # A horizontal fit narrows uprights but preserves crossbars.
-            # Uprights lose their full share of the squeeze. Crossbars
-            # keep their thickness. Balance their contributions to the stroke.
-            stem = median(widths) * (1-squeeze) * 2/3
-            body_height = median(m.bottom-m.top for m in samples.values())
     for i, offset, letter in zip(indices, positions, text):
         c, style = picked[i]
         glyph = glyphs[i]
@@ -771,22 +830,22 @@ def _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
         mode = int(glyph.state.render)
         fill, stroke = _paints(spans, c, style, mode)
         em = _glyph_box(c, frame).height
-        vertical = fit.y * (1 - stem/body_height)
+        vertical = fit.y
         size = em * smaller / unit * vertical
         scale = style["size"] / em * squeeze * 100 * fit.x / vertical
         ctm = glyph.state.ctm or pymupdf.Identity
         line_width = glyph.state.line_width * math.hypot(ctm.a, ctm.b)
         line_join = int(glyph.state.line_join)
-        if (fit.stroke or stem) and mode in (0, 2):
-            line_width = (line_width if mode == 2 else 0.) + (fit.stroke + stem) * em * smaller / unit
+        if fit.stroke and mode in (0, 2):
+            line_width = (line_width if mode == 2 else 0.) + fit.stroke * em * smaller / unit
             line_join = 1
             mode = 2
         key = (font.name, size, scale, mode, fill["color"], stroke["color"],
                fill["opacity"], stroke["opacity"], line_width, line_join)
         baseline_read = (pymupdf.Point(c[2]) * frame).y
-        inset = stem * em * (.5 - offset / positions[-1]) if stem and positions[-1] > 0 else 0.
+        inset = fit.stroke * em * (.5 - offset / positions[-1]) if positions[-1] > 0 else 0.
         pos = pymupdf.Point(x + offset * factor + inset,
-                            baseline_read + (fit.down-stem/2) * em * smaller) * ~frame * inv
+                            baseline_read + fit.down * em * smaller) * ~frame * inv
         if run and (key != last or pos.y != baseline):
             stream.append("[" + " ".join(run) + "] TJ")
             run.clear()
@@ -1184,6 +1243,14 @@ def _edit(doc, number, rect, text, align, *, slot_width=None, uniform=False):
     positions, x, squeeze, smaller, extra_width = _layout(
         layout_chars, glyphs, indices, text, layout_box, primary, chosen, left, right, align, auto,
         fit_slot=slot_width is not None, uniform=uniform)
+    if squeeze < .75:
+        chosen = _condensed_letters(pg, picked, glyphs, chosen, squeeze)
+        if abs(style["dir"][0]) < 1e-6:
+            # PDFium orders vertical runs by column before it orders their glyphs.
+            # Keep one physical baseline across the differently stroked letters.
+            down = median(letter.fit.down for letter in chosen.values())
+            chosen = {key: replace(letter, fit=replace(letter.fit, down=down))
+                      for key, letter in chosen.items()}
     stream = _replacement_stream(pg, picked, spans, glyphs, indices, text, chosen,
                                  positions, x, squeeze, smaller, rotation, frame)
     stripped = _InkProof(pg) if text.strip() else None

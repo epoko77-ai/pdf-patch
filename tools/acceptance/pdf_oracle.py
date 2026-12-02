@@ -684,6 +684,7 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                         group = _phrase_words(pb, text, pdf.Rect(output))
                         measured, failures = compare_fidelity(pa, pb, source, group, scan=item == 14,
                             original_text=old, shift_y=dy, leading=detail.get("source_leading_pt"),
+                            paragraph=item in (12, 13),
                             scan_edit=t.get("scan_edit"), stencil=t.get("stencil"))
                         stats[-1]["fidelity"].append(measured)
                         errors.extend(f"{t['key']}: {f}" for f in failures)
@@ -712,7 +713,7 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                     group = _phrase_words(pb, t["text"], box)
                     stat["fidelity"], failures = compare_fidelity(pa, pb, source, group,
                         scan=t.get("scan", False), original_text="" if item == 16 else t.get("reference_text", t.get("old", "")),
-                        blank_at=t.get("at") if item == 15 else None, scan_edit=t.get("scan_edit"),
+                        blank_at=t.get("at") if item == 15 else None, paragraph=item == 16, scan_edit=t.get("scan_edit"),
                         stencil=t.get("stencil"))
                     errors.extend(f"{key}: {f}" for f in failures)
                 elif t.get("text"):

@@ -276,6 +276,39 @@ def test_soft_wrapped_slide_preserves_the_two_title_baselines(tmp_path, slide_fo
             assert not changed.any()
 
 
+def test_rewrapped_display_keeps_each_rows_type_and_indent(tmp_path):
+    src, dst = tmp_path / "poster.pdf", tmp_path / "edited.pdf"
+    with pdf.open() as doc:
+        page = doc.new_page(width=340, height=150)
+        page.draw_rect(page.rect, fill=(0, 0, 0))
+        page.insert_text((30, 35), "STATUS AND NOTES", fontsize=10, color=(.6, .6, .6))
+        for y, title in [(48, "Public Notice"), (71, "New deadline")]:
+            page.insert_text((32, y), title, fontname="hebo", fontsize=20, color=(1, 1, 1))
+        doc.save(src)
+
+    with pdf.open(src) as doc:
+        target, = reflow.paragraph_targets(doc[0])
+    value = "Updated information about the new deadline for applications"
+    session.apply(src, dst, [session.TextEdit(1, target["rect"], value, "edit_text", scope="paragraph")])
+    assert dst.read_bytes().startswith(src.read_bytes())
+    with pdf.open(dst) as doc:
+        assert doc.version_count == 2
+        spans = doc[0].get_texttrace()
+        rows = {}
+        for span in spans:
+            for c in span["chars"]:
+                if c[0] != ord(" "):
+                    rows.setdefault(c[2][1], []).append((c, span))
+        assert list(rows) == [35, 48, 71]
+        for y, runs in rows.items():
+            assert min(c[2][0] for c, _ in runs) == (30 if y == 35 else 32)
+            for char, span in runs:
+                assert span["font"] == ("Helvetica" if y == 35 else "Helvetica-Bold")
+                assert span["color"] == pytest.approx((.6 if y == 35 else 1.,)*3)
+                assert pdf.Rect(char[3]).height == pytest.approx(10 if y == 35 else 20)
+        assert "".join(doc[0].get_text().split()) == "".join(value.split())
+
+
 def test_pushing_box_preserves_original_glyph_shapes(tmp_path, slide_font):
     src, dst = tmp_path / "panel.pdf", tmp_path / "pushed.pdf"
     _slide(src, slide_font, "positioned-tj", next_y=119, same_row=True)

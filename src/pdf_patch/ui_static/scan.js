@@ -414,6 +414,16 @@ export function createScan({
   let preloadDoc = null;
   const progressListeners = new Set();
   const pageEditors = new Map();
+  const cachedWordsByPage = new Map();
+  let cachedWordsRev = "";
+
+  function cachePageWords(rev, page, pageWordList) {
+    if (cachedWordsRev !== rev) {
+      cachedWordsByPage.clear();
+      cachedWordsRev = rev;
+    }
+    cachedWordsByPage.set(page, pageWordList);
+  }
 
   function getTransport() {
     return typeof transport === "function" ? transport() : transport;
@@ -511,6 +521,16 @@ export function createScan({
 
   function openBlank(sheet, page, at, rect, size, { label, note } = {}) {
     close();
+    const curRev = state().info ? state().info.doc_id + "/" + state().info.version : "";
+    const cached = curRev === cachedWordsRev ? cachedWordsByPage.get(page) : null;
+    if (
+      cached?.length &&
+      Array.isArray(rect) &&
+      rect.length === 4 &&
+      Math.abs((rect[3] - rect[1]) - DEFAULT_LINE_HEIGHT * 1.3) < 0.05
+    ) {
+      rect = blankRect(at, cached, size);
+    }
     const input = document.createElement("input");
     input.type = "text";
     input.value = "";
@@ -867,6 +887,7 @@ export function createScan({
           if (expected === revision() && !r?.stale && Array.isArray(r?.words)) {
             words = r.words;
             wordsLoaded = true;
+            cachePageWords(expected, page, words);
             cancelHoverProbe();
             if (last) highlight(last);
           } else if (expected === key && prefetchRequest === req) {
@@ -894,6 +915,7 @@ export function createScan({
           if (expected === revision()) {
             words = r.words;
             wordsLoaded = true;
+            cachePageWords(expected, page, words);
             cancelHoverProbe();
             if (last) highlight(last);
           }

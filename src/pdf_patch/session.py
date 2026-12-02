@@ -39,8 +39,9 @@ def _fix_tz_texttrace_spans(
     spans: list[dict],
     rawdict: dict,
     derot: pymupdf.Matrix | None = None,
+    *, native: bool = False,
 ) -> list[dict]:
-    """Undo MuPDF < 1.28's Tz vertical inflation on hidden (type 3) texttrace spans.
+    """Undo MuPDF < 1.28's Tz vertical inflation on the requested texttrace spans.
 
     In MuPDF 1.27, ``get_texttrace()`` sets ``span['size']`` to ``s_y * (Tz / 100)``
     and scales char height by that value, while ``get_text('rawdict')`` reports
@@ -76,7 +77,7 @@ def _fix_tz_texttrace_spans(
 
     fixed: list[dict] = []
     for sp in spans:
-        if sp.get("type") != 3 or not sp.get("chars"):
+        if (sp.get("type") == 3) == native or not sp.get("chars"):
             fixed.append(sp)
             continue
         tsize = float(sp.get("size") or 0.0)
@@ -103,7 +104,7 @@ def _fix_tz_texttrace_spans(
                 rsize = by_pos.get((u, round(ox, 1), round(oy, 1)))
             if rsize is not None and rsize > 0.0:
                 ratio = (rsize / tsize) ** 2
-                if abs(ratio - 1.0) > 0.05 and 0.02 <= ratio <= 20.0:
+                if abs(ratio - 1.0) > (1e-4 if native else .05) and 0.02 <= ratio <= 20.0:
                     if horiz:
                         ny0 = oy + (y0 - oy) * ratio
                         ny1 = oy + (y1 - oy) * ratio

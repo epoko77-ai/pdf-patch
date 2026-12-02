@@ -276,6 +276,26 @@ def _paper_and_ink(a: np.ndarray,
             break
     if missing.any() and clean.any():
         paper = _inpaint_array(a, missing, radius=5)
+    # Pull in faint anti-aliased stroke skirts connected to core ink inside `box`
+    # so soft scanner PSF halos around erased glyphs leave zero residual ink.
+    if box is not None and ink.any():
+        import cv2
+
+        x0, y0, x1, y1 = box
+        low_thr = np.maximum(3.5, 2.2 * sigma)
+        weak_inner = (np.abs(a[y0:y1, x0:x1] - paper[y0:y1, x0:x1]) > low_thr).any(axis=2)
+        seed_inner = ink[y0:y1, x0:x1]
+        if seed_inner.any() and weak_inner.any():
+            n_cc, labels = cv2.connectedComponents(weak_inner.astype(np.uint8), connectivity=8)
+            if n_cc > 1:
+                hit_ids = np.unique(labels[seed_inner])
+                hit_ids = hit_ids[hit_ids > 0]
+                if hit_ids.size:
+                    grown = np.isin(labels, hit_ids)
+                    # Guard against leaking across an entire illumination-shifted box.
+                    if float(grown.mean()) < 0.85 or float(seed_inner.mean()) >= 0.45:
+                        extra = _box_sum(grown, 2) > 0
+                        mask[y0:y1, x0:x1] |= extra
     # On steep noiseless gradients with wide erased strokes (> 32 px), Telea avoids any box-mean step.
     if box is not None and mask.any() and clean.any() and float(np.max(sigma)) < 1.2:
         x0, y0, x1, y1 = box
@@ -354,6 +374,16 @@ def _directional_stripe_paper(tile: np.ndarray, box: tuple[int, int, int, int]) 
             den += d.size
         return (num / den) if den else None
 
+    # Require distributed background pattern variation across the collar rather than a
+    # single isolated dark letter/handwriting stroke on mostly uniform paper.
+    non_flat_fracs = []
+    for s in strips:
+        med_s = np.median(s.reshape(-1, c), axis=0)
+        dev_s = np.abs(s - med_s).max(axis=2)
+        non_flat_fracs.append(float(np.mean(dev_s >= 6)))
+    if not non_flat_fracs or max(non_flat_fracs) < 0.08:
+        return None
+
     best: tuple[float, int, int] | None = None
     for dx, dy in ((1, -1), (1, 1), (2, -1), (1, -2), (2, 1), (1, 2)):
         along = _shift_err(dx, dy)
@@ -403,6 +433,13 @@ def _directional_stripe_paper(tile: np.ndarray, box: tuple[int, int, int, int]) 
     c_pos, d_pos, has_pos = _sample_side(t_pos, 1)
     c_neg, d_neg, has_neg = _sample_side(t_neg, -1)
     both = has_pos & has_neg
+    # A genuine continuing stripe matches on both exits of each ray (modulo a smooth gradient).
+    # Localized neighbor letters on one side of the box create large localized disagreement.
+    if int(both.sum()) >= 16:
+        diff_pn = c_pos[both] - c_neg[both]
+        med_shift = np.median(diff_pn, axis=0)
+        if float(np.mean(np.max(np.abs(diff_pn - med_shift), axis=-1) > 22.0)) > 0.08:
+            return None
     box_model = tile[y0:y1, x0:x1].astype(np.float32)
     if both.any():
         w_pos = (d_neg[both] / np.maximum(d_neg[both] + d_pos[both], 1.0))[:, None]
@@ -416,6 +453,10 @@ def _directional_stripe_paper(tile: np.ndarray, box: tuple[int, int, int, int]) 
 
     residual = np.abs(box_model - tile[y0:y1, x0:x1].astype(np.float32)).max(axis=2)
     if float(np.mean(residual <= 9.0)) < 0.35:
+        return None
+    # Reject models that project isolated dark foreground blobs from the collar into flat paper.
+    if float(np.max(np.percentile(box_model.reshape(-1, c), 95, axis=0)
+                    - np.percentile(box_model.reshape(-1, c), 5, axis=0))) < 5.0:
         return None
     model = tile.astype(np.float32)
     model[y0:y1, x0:x1] = box_model
@@ -656,6 +697,7 @@ def _restore_rules(a: np.ndarray, paper: np.ndarray, ink: np.ndarray,
 
         min_slender = max(min(w, _MIN_RULE_RUN), int(round(12.0 * thickness)))
         ext_margin = max(6, int(round(0.20 * text_height)))
+        clean_cols = ~(ink[ys, xs] & (rows == ys) & wings).any(axis=0)
         for first, last in edges.reshape(-1, 2):
             seg_len = last - first
             extends = (
@@ -667,10 +709,15 @@ def _restore_rules(a: np.ndarray, paper: np.ndarray, ink: np.ndarray,
             full_rule = xs[first] == 0 and xs[last - 1] == w - 1
             frame = (seg_len >= .85 * (selection[1] - selection[0]) and
                      meets_crossbar(first) and meets_crossbar(last - 1))
-            if seg_len < min_slender or (not (extends or full_rule or frame)
-                                         and seg_len < 1.5 * text_height):
+            if seg_len < min_slender:
                 supported[first:last] = False
-        clean = supported & ~(ink[ys, xs] & (rows == ys) & wings).any(axis=0)
+            elif not (extends or full_rule or frame):
+                # Connected letter baseline serifs stay strictly inside the word box and have
+                # glyph bodies attached along most columns; a genuine finite rule is mostly open.
+                seg_clean = int(clean_cols[first:last].sum())
+                if seg_len < 1.5 * text_height or seg_clean < max(12, int(0.35 * seg_len)):
+                    supported[first:last] = False
+        clean = supported & clean_cols
         if clean.sum() < 3:
             continue
 
@@ -723,20 +770,22 @@ def erase_patch(pixels: np.ndarray, region: tuple[int, int, int, int], *, protec
     gray = tile[..., 0]
     binary = np.all((gray == 0) | (gray == 255)) and (tile.shape[2] == 1 or np.all(tile == gray[..., None]))
     box = (x0 - left, y0 - top, x1 - left, y1 - top)
-    pattern = _periodic_paper(tile, box)
-    if pattern is not None:
-        a = tile.astype(np.float32)
-        paper = pattern
-        ink = np.max(np.abs(a - paper), axis=2) > 6
-        mask = _box_sum(ink, 2) > 0
-        result = paper.copy()
-    elif binary:
+    # 1-bit scans and MRC masks carry binary ink/paper without continuous-tone stripe patterns;
+    # running directional stripe projection on binary tiles smears nearby diagonal letters into `box`.
+    pattern = None if binary else _periodic_paper(tile, box)
+    if binary:
         a = tile
         background = 255 if np.count_nonzero(gray) >= gray.size / 2 else 0
         ink = gray != background
         mask = ink
         paper = np.broadcast_to(np.float32(background), tile.shape)
         result = np.full_like(tile, background)
+    elif pattern is not None:
+        a = tile.astype(np.float32)
+        paper = pattern
+        ink = np.max(np.abs(a - paper), axis=2) > 6
+        mask = _box_sum(ink, 2) > 0
+        result = paper.copy()
     else:
         a = tile.astype(np.float32)
         paper, ink, mask, is_photo = _paper_and_ink(a, box)
