@@ -91,7 +91,10 @@ class Handler(ui.make_handler(session, "worker", 1)):
     pending_style = None
 
     def _line_style(self, body):
-        return ui._click_steps(*session._click_args(body))
+        args = session._click_args(body)
+        displayed = session._displayed_scan
+        pix = displayed[2] if displayed and displayed[:2] == args[:2] else None
+        return ui._click_steps(*args, displayed=pix)
 
     def _json(self, obj, code=200):
         if isinstance(obj, GeneratorType):
@@ -101,13 +104,25 @@ class Handler(ui.make_handler(session, "worker", 1)):
 
     async def finish_style(self):
         steps = self.pending_style
+        words = None
         try:
             while True:
                 await js.yield_worker_turn()
-                if js.style_superseded():
+                if js.style_superseded() or js.ocr_should_preempt():
                     self._json(ui.edit_error("edit_stale", ui.current_language()), 409)
                     return
-                next(steps)
+                page = steps.send(words)
+                words = None
+                if page is not None:
+                    from ocr_bridge import OCRPreempted, recognize
+
+                    try:
+                        words = await recognize(page)
+                    except OCRPreempted:
+                        self._json(ui.edit_error("edit_stale", ui.current_language()), 409)
+                        return
+                    except Exception:
+                        pass  # Optical segmentation can still measure the print.
         except StopIteration as done:
             session._style_digest = session.preview, done.value["source_revision"]
             self._json(done.value)

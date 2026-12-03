@@ -124,7 +124,7 @@ self.report_pdf_progress = (done, total) => {
 // Yield between optical passes so a newer click, Escape or revision can retire
 // a running measurement before another full-resolution decode.
 self.style_superseded = () => highQueue.some(data => isDocumentSwitch(data) || isMutatingRequest(data) ||
-  data.path === '/api/line-style' || cancelsStyle(data, activeData));
+  cancelsStyle(data, activeData)) || lowQueue.some(data => data.path === '/api/line-style');
 function cancelsStyle(data, active) {
   if (data.path !== '/api/cancel-line-style' || active?.path !== '/api/line-style') return false;
   try {
@@ -177,7 +177,7 @@ function prioritizeHoverPrefetch(hoverReq) {
 function isBackgroundRequest(data) {
   if (data.op !== 'request' || typeof data.path !== 'string') return false;
   const route = data.path.split('?')[0];
-  if (route === '/api/analyze-page' || route === '/api/ocr' || route.startsWith('/api/thumb/')) return true;
+  if (route === '/api/line-style' || route === '/api/analyze-page' || route === '/api/ocr' || route.startsWith('/api/thumb/')) return true;
   return isWordsPrefetch(data);
 }
 
@@ -237,6 +237,11 @@ async function pumpQueue() {
       activePrefetchSuperseded = false;
       try {
         const result = await handle(data);
+        if (data.path === '/api/line-style' && result.status === 409 && startEpoch === docEpoch &&
+            highQueue.length && !self.style_superseded()) {
+          lowQueue.unshift(data);
+          continue;
+        }
         if (fromHigh && isMutatingRequest(data) && result.status >= 200 && result.status < 300) {
           editEpoch++;
           dropStalePrefetch();
@@ -302,6 +307,14 @@ self.onmessage = ({ data }) => {
     if (data.id !== undefined) self.postMessage({ id: data.id, canceled: true });
     return;
   }
+  if (data.path === '/api/cancel-line-style' || data.path === '/api/line-style') {
+    for (let i = lowQueue.length - 1; i >= 0; i--) {
+      if (lowQueue[i].path === '/api/line-style' &&
+          (data.path === '/api/line-style' || cancelsStyle(data, lowQueue[i]))) {
+        replyStale(lowQueue.splice(i, 1)[0]);
+      }
+    }
+  }
   if (isDocumentSwitch(data)) {
     docEpoch++;
     editEpoch = 0;
@@ -310,7 +323,8 @@ self.onmessage = ({ data }) => {
   if (isHoverPrefetch(data)) {
     prioritizeHoverPrefetch(data);
     lowQueue.unshift(data);
-  } else if (isBackgroundRequest(data)) lowQueue.push(data);
+  } else if (data.path === '/api/line-style') lowQueue.unshift(data);
+  else if (isBackgroundRequest(data)) lowQueue.push(data);
   else highQueue.push(data);
   pumpQueue();
 };

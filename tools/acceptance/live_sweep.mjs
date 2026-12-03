@@ -926,7 +926,7 @@ async function trial(page, url, src, target, dest, row) {
     assert.ok(await page.locator('#undo').isDisabled());
     throw new Refusal('Lettering consists of vector outlines', 'outlines');
   }
-  if (target.route.startsWith('scan_') && target.action !== 'blank') {
+  if (!target.cold_click && target.route.startsWith('scan_') && target.action !== 'blank') {
     await sheet.hover({ position: { x, y } });
     const hover = sheet.locator('.word-hover');
     try { await hover.waitFor({ state: 'visible', timeout: 4000 }); }
@@ -1105,6 +1105,7 @@ Default: Chromium headless at ${live}
 --limit caps the sorted document list. --dry-run prints target plans without starting Chromium.
 --target WORD runs just the single-word correction on an exact source word. --page N selects a 1-based page.
 --action long selects the longer replacement for that word. --action paragraph selects the page's paragraph. --action blank selects the paper insertion.
+--cold-click presses the first target without waiting for an OCR hover highlight.
 --keep-pdfs retains each download and 200-dpi before/after PNGs of its permitted area in the run directory.
 Results: out/live-sweep/<timestamp>/{report.json,summary.md} and up to three failure WebMs.`;
 
@@ -1219,7 +1220,7 @@ export async function routeSite(context, url, directory) {
 async function main() {
   const { values } = parseArgs({ options: { web: { type: 'string' }, desktop: { type: 'boolean' },
     'desktop-pipe': { type: 'boolean' }, 'web-dir': { type: 'string' },
-    target: { type: 'string' }, page: { type: 'string' }, action: { type: 'string' }, 'keep-pdfs': { type: 'boolean' },
+    'cold-click': { type: 'boolean' }, target: { type: 'string' }, page: { type: 'string' }, action: { type: 'string' }, 'keep-pdfs': { type: 'boolean' },
     limit: { type: 'string' }, docs: { type: 'string' }, 'dry-run': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' } } });
   if (values.help) { console.log(help); return; }
@@ -1290,7 +1291,7 @@ async function main() {
       report.plans[doc] = plan;
       for (const edition of editions) {
         for (const planned of plan.actions) {
-          const target = { ...planned };
+          const target = { ...planned, cold_click: !!values['cold-click'] };
           const row = { edition, document: doc, page: target.page, route: target.route, action: target.action,
             stage: 'startup', status: 'FAIL', reason: '', video: null };
           if (target.notApplicable) {

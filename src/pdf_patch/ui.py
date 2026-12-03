@@ -504,7 +504,7 @@ def _native_observation(page, pt, revision):
 
 
 def _click_steps(source: str, page: int, scanned: bool, box: list | None,
-                 point: tuple | None, text: str | None) -> Generator[None, None, dict]:
+                 point: tuple | None, text: str | None, allow_ocr: bool, *, displayed=None) -> Generator[pymupdf.Page | None, list | None, dict]:
     """Measure the exact immutable bytes named by the click."""
     yield
     data = Path(source).read_bytes()
@@ -515,15 +515,22 @@ def _click_steps(source: str, page: int, scanned: bool, box: list | None,
             return scanstyle.measure_line_style(pg, pymupdf.Rect(box)*pg.derotation_matrix, revision, text)
         at = pymupdf.Point(point)
         if scanned:
-            return (yield from scanstyle.blank_reference_steps(pg, at, revision))
+            return (yield from scanstyle.blank_reference_steps(pg, at, revision, recognize=allow_ocr, displayed=displayed))
         return _native_observation(pg, at, revision)
 
 
 def _measure_click(args: tuple, marker: str | None) -> dict:
     with closing(_click_steps(*args)) as steps:
+        words = None
         while marker is None or os.path.exists(marker):
             try:
-                next(steps)
+                page = steps.send(words)
+                words = None
+                if page is not None and local_ocr.available():
+                    try:
+                        words = local_ocr.page_words(page)
+                    except (ImportError, OSError, RuntimeError):
+                        pass
             except StopIteration as done:
                 return done.value
     raise StaleRequest(tr("err.stale"))
@@ -934,6 +941,7 @@ class Session:
         self.analysis_progress = analysis_progress
         self._ocr_jobs: dict[int, Future] = {}
         self._field_jobs: dict[int, Future] = {}
+        self._style_pool: Executor | None = None
         self._style_job: Future | None = None
         self._style_marker: str | None = None
         self._style_request = None
@@ -1000,8 +1008,9 @@ class Session:
             self._cancel_style()
             self.ocr_pages = []
             pool = self._ocr_pool
-        if pool:
-            pool.shutdown(wait=True, cancel_futures=True)
+        for executor in (pool, self._style_pool):
+            if executor:
+                executor.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _clear_batch(self) -> None:
@@ -1767,7 +1776,7 @@ class Session:
                 self._style_digest = self.preview, hashlib.file_digest(fh, "sha256").hexdigest()
         return self._style_digest[1]
 
-    def _click_args(self, body: dict) -> tuple:
+    def _click_args(self, body: dict, *, recognize: bool = True) -> tuple:
         self._allow_design()
         page = self._page_number(body["page"])
         if (body.get("doc_id", self.doc_id), body.get("version", self.version)) != (self.doc_id, self.version):
@@ -1775,17 +1784,17 @@ class Session:
         w, h = self.sizes[page - 1]
         box = list(self._box(page, body["rect"], displayed=True)) if "rect" in body else None
         point = None if box else (_number(body["x"], 0, w), _number(body["y"], 0, h))
-        return self.preview, page, page in self.printed_scans, box, point, body.get("text")
+        return self.preview, page, page in self.printed_scans, box, point, body.get("text"), recognize and self.allow_ocr
 
     def cancel_line_style(self, body: dict) -> None:
         with self.lock:
             if self._style_request == (body.get("doc_id"), body.get("version"), body.get("request_id")):
                 self._cancel_style()
 
-    def line_style(self, body: dict) -> dict:
+    def line_style(self, body: dict, *, recognize: bool = True) -> dict:
         """Measure a click on its immutable revision, outside the edit lock."""
         with self.lock:
-            args = self._click_args(body)
+            args = self._click_args(body, recognize=recognize)
             self._cancel_style()
             request = (self.doc_id, self.version, body.get("request_id"))
             self._style_request = request
@@ -1796,7 +1805,13 @@ class Session:
                 with tempfile.NamedTemporaryFile(dir=self.tmpdir, delete=False) as marker:
                     self._style_marker = marker.name
                 try:
-                    job = self._style_job = self._executor().submit(_measure_click, args, marker.name)
+                    if self._desktop_analysis and self._style_pool is None:
+                        import multiprocessing
+                        from concurrent.futures import ProcessPoolExecutor
+
+                        self._style_pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+                    pool = self._style_pool or self._executor()
+                    job = self._style_job = pool.submit(_measure_click, args, marker.name)
                 except Exception:
                     self._cancel_style()
                     raise
@@ -1845,10 +1860,15 @@ class Session:
                         label = next((item["text"] for item in known.get("words", []) if item["rect"] == ref), None)
                         style = self.line_style(dict(page=page, rect=ref, text=label))
                     else:
-                        style = self.line_style(dict(page=page, x=pt.x, y=pt.y))
+                        style = self.line_style(dict(page=page, x=pt.x, y=pt.y), recognize=False)
                 near = pymupdf.Rect(style["rect"])*pg.rotation_matrix if style["rect"] else probe
                 height = max(8., min(72., near.height))
                 cy = pt.y + style.get("grid_shift_pt", 0.)
+                # The narrow anchor records the click independently of the
+                # editor bounds. Clipping a tall exemplar can move its midpoint.
+                clearance = min(cy, pg.rect.height-cy)
+                if 0 < clearance <= height/2:
+                    height = clearance
                 box = pymupdf.Rect(pt.x, cy-height/2, pt.x+1, cy+height/2) & pg.rect
                 bounds = (self._box(page, body["rect"], displayed=True) if "rect" in body else
                           pymupdf.Rect(pt.x, pt.y-height, pt.x+220, pt.y+height) & pg.rect)
@@ -2002,7 +2022,7 @@ class Session:
             report = applicant.apply(self.src, dst, self._operations())
             if text_edit is not None:
                 displayed = self._displayed_scan
-                old = (displayed[2] if text_edit.kind == "type_scan" and displayed and
+                old = (displayed[2] if displayed and
                        displayed[:2] == (self.preview, text_edit.page) else None)
                 _check_saved_edit(self.preview, dst, text_edit, report[-1], old)
         except Exception:

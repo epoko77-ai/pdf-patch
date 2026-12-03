@@ -497,3 +497,27 @@ test('cold Enter waits for its measured line even when words arrive first', asyn
   ctrl.close();
   app.close();
 });
+
+test('a cold blank accepts typing while its form field is still being identified', async () => {
+  const lookup = deferred(), saved = deferred();
+  const { sheet, key } = paper(() => assert.fail('unexpected paper request'));
+  const field = new Element('button');
+  const controller = scan.createScan({
+    state: () => ({info: {doc_id: 1, version: 0, scanned_pages: [1]}, mode: 1}),
+    findBlankField: () => lookup.promise,
+    applyBlankField: (target, value) => {
+      assert.equal(target, field);
+      saved.resolve(value);
+      return true;
+    },
+    post: async route => assert.equal(route, 'cancel-line-style'),
+    t: key => key, status() {}, action: work => work(),
+  });
+  const input = controller.openBlank(sheet, 1, [40, 90], [40, 80, 260, 100], [400, 600]);
+  assert.equal(document.activeElement, input);
+  input.value = '신청인';
+  key('Enter');
+  lookup.resolve(field);
+  assert.equal(await saved.promise, '신청인');
+  controller.close();
+});

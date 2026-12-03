@@ -6054,6 +6054,19 @@ def _vertical_stem_px(mask_bool: np.ndarray) -> float | None:
     return float(np.median(widths)) if widths.size else None
 
 
+def _word_upright(mask: np.ndarray, text: str) -> float | None:
+    """Measure straight strokes when ink gutters resolve the individual letters."""
+    if not text or not text.isascii():
+        return None
+    runs = np.flatnonzero(np.diff(np.pad(mask.any(axis=0), 1))).reshape(-1, 2)
+    if len(runs) != len(text):
+        return None
+    widths = [_vertical_stem_px(mask[:, left:right]) for char, (left, right) in zip(text, runs)
+              if char in "14BDEFHIKLMNPRTbdhiklmnpr"]
+    widths = [width for width in widths if width is not None]
+    return float(np.median(widths)) if widths else None
+
+
 def _blank_weight_class(text: str) -> str:
     """Classify word casing/script for stroke-weight peer grouping."""
     if not text.isascii():
@@ -6561,6 +6574,7 @@ class _BlankInk:
     color: np.ndarray
     bodies: list[tuple[str, float, float]]
     square_script: bool = False
+    upright: float | None = None
 
 
 def _blank_pen(mask: np.ndarray) -> float:
@@ -6584,7 +6598,7 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
     def frozen(obs, label):
         if obs:
             return _BlankInk(label, obs["height"], obs["bottom"], obs["stroke"],
-                             np.asarray(obs["color"], np.float32), obs["bodies"], obs["square_script"])
+                             np.asarray(obs["color"], np.float32), obs["bodies"], obs["square_script"], obs.get("glyph_upright"))
     source = frozen(line_style["samples"][0], source_text)
     if source is None or source.height < .75 or source.stem <= 0:
         return None
@@ -6616,6 +6630,18 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
     profiles = {word: profile(word) for word in sorted(exemplars | set(tokens))}
     if any(height <= 0 or stem <= 0 for height, _, stem in profiles.values()):
         return None
+    # At small sizes font hinting changes the relative widths of capitals,
+    # numerals and lowercase. Sample that ratio at the measured print scale.
+    spans = (s for s in page.get_texttrace() if center.intersects(pymupdf.Rect(s["bbox"])*page.rotation_matrix))
+    size = next((s["size"] for s in spans if .5*source.height <= s["size"] <= 3*source.height), None)
+    weights_px = {word: metric[2] for word, metric in profiles.items()}
+    if size is not None and size*zoom < em:
+        small = _load_pil_font(path, max(16, round(size*zoom)))
+        for word in weights_px:
+            mask = small.getmask(word, mode="L")
+            ink = np.asarray(mask, np.uint8).reshape(mask.size[::-1]) >= 128
+            if ink.any():
+                weights_px[word] = _blank_pen(ink)
     targets = []
     for token in tokens:
         if source_text is None:
@@ -6640,7 +6666,7 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
             continue
         similar = [r for r in refs if _blank_script_kind(r.text) == _blank_script_kind(token)]
         samples = similar or [source]
-        ph, pb, ps = profiles[token]
+        ph, pb, _ = profiles[token]
         h = np.median([r.height for r in samples])
         bottom = np.median([r.bottom for r in samples]) - center_y
         if not similar:
@@ -6656,8 +6682,15 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
                 if .65 * h <= base - top <= 1.25 * h:
                     h, bottom = base - top, base - center_y
         weights = [r.stem for r in samples if _blank_weight_class(r.text) == _blank_weight_class(token)]
-        stem = np.median(weights or [r.stem * ps / profiles[r.text][2] for r in samples])
+        stem = np.median(weights or [r.stem * weights_px[token] / weights_px[r.text] for r in samples])
         targets.append((token, h, bottom, stem))
+    # An inward-rounded image boundary can be a few device pixels shorter
+    # than the measured word. Keep the measured pen when fitting that line.
+    top = min(bottom-h for _, h, bottom, _ in targets)
+    height = max(bottom for _, _, bottom, _ in targets) - top
+    fit = min(1., max_height/(height*uimg.sy))
+    if .96 <= fit < 1.:
+        targets = [(token, h*fit, bottom*fit, stem) for token, h, bottom, stem in targets]
     # Apply morphological weight at a high em, then measure the actual reduced
     # pixels. Low-resolution stencils can gain a full pixel at a rounding boundary.
     advances = [font.getlength(t) * h / profiles[t][0] * uimg.sx for t, h, _, _ in targets]
@@ -6680,6 +6713,10 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
         raw = (buf >= 128).astype(np.uint8)
         distance = cv2.distanceTransform(raw, cv2.DIST_L2, 5) - cv2.distanceTransform(1 - raw, cv2.DIST_L2, 5)
         lo, hi = -min(16., .15 * profiles[token][0]), 16.
+        # A very small uniform-weight face can lose a whole device pixel on its
+        # straight strokes while still matching the average width of curves.
+        upright = source.upright if (size and size*zoom < 64 and source.upright
+                                     and abs(source.upright/source.stem-1) <= .22) else None
         best, best_error = None, math.inf
         for iteration in range(7):
             pen = 0. if iteration == 0 else (lo + hi) * .5
@@ -6693,29 +6730,38 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
                 tile = (tile >= .5).astype(np.float32)
             observed = cv2.resize(tile, (max(2, round(width * zoom / uimg.sx)), max(2, round(height * zoom / uimg.sy))),
                                   interpolation=cv2.INTER_NEAREST if uimg.bilevel else cv2.INTER_LINEAR)
-            actual = _blank_pen(observed >= max(.1, .5 * float(observed.max()))) / zoom
-            error = abs(actual - stem)
+            ink = observed >= max(.1, .5 * float(observed.max()))
+            actual = _blank_pen(ink) / zoom
+            deviation = actual/stem - 1
+            if upright and (width_px := _word_upright(ink, token)):
+                straight = width_px/(zoom*upright) - 1
+                if abs(straight) > abs(deviation):
+                    deviation = straight
+            error = abs(deviation)
             if error < best_error:
                 best, best_error = tile, error
-            if error < .04 * stem:
+            if error < .04:
                 break
-            if actual < stem:
+            if deviation < 0:
                 lo = pen
             else:
                 hi = pen
         if best is None:
             return None
-        top = round(bottom * uimg.sy) - height
+        top = bottom * uimg.sy - height
         parts.append((x, top, token, best))
         x += width + max(1, round(gap * sx))
     top = min(y for _, y, _, _ in parts)
-    bottom = max(y + tile.shape[0] for _, y, _, tile in parts)
+    # Round relative token positions once. The absolute line position is
+    # rounded on the destination grid only after adding the click coordinate.
+    parts = [(x, round(y-top), token, tile) for x, y, token, tile in parts]
+    height = max(y + tile.shape[0] for _, y, _, tile in parts)
     width = max(x + tile.shape[1] for x, _, _, tile in parts)
-    if width > max_width or bottom - top > max_height:
+    if width > max_width or height > max_height:
         return None
-    alpha = np.zeros((bottom - top, width), np.float32)
+    alpha = np.zeros((height, width), np.float32)
     for x, y, _, tile in parts:
-        alpha[y-top:y-top+tile.shape[0], x:x+tile.shape[1]] = tile
+        alpha[y:y+tile.shape[0], x:x+tile.shape[1]] = tile
     # Pixel space is grayscale for ordinary one-channel images and for MRC masks.
     ink = source.color if uimg.work.shape[2] == 3 else np.array([source.color @ [.299, .587, .114]], np.float32)
     face = _BlankFace(source.height*uimg.sy/.72, 0., 0., ink, chain=chain, mrc_rgb=source.color)
@@ -6740,7 +6786,7 @@ def _paint_blank_margin(page, grid, calibrated, margin, anchor_y):
     shape.finish(color=None, fill=tuple(float(c) / 255 for c in face.mrc_rgb))
     shape.commit()
     for x, y, spelling, tile in words:
-        left, top = margin.x0 + x/sx, y0 + (y-offset)/sy
+        left, top = margin.x0 + x/sx, y0 + y/sy
         box = pymupdf.Rect(left, top, left + tile.shape[1]/sx, top + tile.shape[0]/sy)
         overlay.insert_hidden_text(page, rect_from_displayed(page, box), spelling)
     return True
@@ -8417,7 +8463,7 @@ def _type_blank_in_region(
     if calibrated:
         for x, y, spelling, tile in word_parts:
             left = cx0 + x
-            top = cy0 + py_rel + y - chosen_lines[0][2]
+            top = cy0 + py_rel + y
             disp = target_uimg.upright_to_disp_rect(left, top, left + tile.shape[1], top + tile.shape[0])
             overlay.insert_hidden_text(page, rect_from_displayed(page, disp), spelling)
     else:

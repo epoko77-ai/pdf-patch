@@ -260,12 +260,13 @@ def blank_reference(page: pdf.Page, at, revision: str, *, cache=None) -> dict:
         return done.value
 
 
-def blank_reference_steps(page: pdf.Page, at, revision: str, *, cache=None) -> Generator[None, None, dict]:
+def blank_reference_steps(page: pdf.Page, at, revision: str, *, cache=None,
+                          recognize=False, displayed=None) -> Generator[pdf.Page | None, list | None, dict]:
     """Yield between optical passes so an obsolete click can release its raster."""
     at = pdf.Point(at)
     scale = min(2., 3072/max(page.rect.width, page.rect.height))
     cache = cache or RasterCache()
-    gray = cache.overview(page, revision, scale)
+    gray = cache.overview(page, revision, scale, displayed)
     yield
     window = (pdf.Rect(at.x-150, at.y-110, at.x+150, at.y+110) * scale).irect
     window &= pdf.IRect(0, 0, gray.shape[1], gray.shape[0])
@@ -319,6 +320,45 @@ def blank_reference_steps(page: pdf.Page, at, revision: str, *, cache=None) -> G
                     or not .65 < pick.width/hint.width < 1.5 or not .65 < pick.height/hint.height < 1.6):
                 pick = _register_hint(gray, scale, hint)
             registered = True
+    # A registered label on reverse type, or in a column of similarly sized
+    # body text, supplies both spelling and a locally verified ink envelope.
+    if recognize and registered and optical_pick is not None and hint.intersects(optical_pick):
+        body = [w for w in layer if .8*hint.height <= (pdf.Rect(w[:4])*page.rotation_matrix).height <= 1.25*hint.height]
+        coherent_column = (len({(w[5], w[6]) for w in body if len(w) > 6}) >= 8 and
+                           max(hint.x0-at.x, at.x-hint.x1, 0) <= .15*hint.height and
+                           abs((hint.y0+hint.y1)/2-at.y) <= 6*hint.height and
+                           abs(hint & optical_pick) >= .5*abs(hint))
+        recognize = not (coherent_column or np.median(sub) < 90)
+    if recognize:
+        # On noisy scans a run of connected components may contain just one
+        # radical, or parts of several words. Rank complete recognized words
+        # in page space, then measure their ink on the pristine revision.
+        from .clone_edit import _blank_peers
+
+        words = (yield page) or []
+        bounds = page.rect * page.derotation_matrix
+        labels = {tuple(pdf.Rect(w[:4]) * page.rotation_matrix): w[4] for w in words
+                  if w[4].strip() and w[4].isprintable() and bounds.contains(pdf.Rect(w[:4]))}
+        box = next(blank_samples([pdf.Rect(key) for key in labels], at), None)
+        if box is not None:
+            rect = box * page.derotation_matrix
+            label = labels[tuple(box)]
+            # A recognizer can split widely tracked capitals into several
+            # words. Keep a complete layer word when its ends match the ink.
+            if registered and label.casefold() in by_box[tuple(hint)].casefold() and box.intersects(hint):
+                fragments = sorted((b, word) for b, word in labels.items()
+                                   if hint.contains((pdf.Rect(b).tl + pdf.Rect(b).br)/2)
+                                   and abs((b[1]+b[3]-box.y0-box.y1)/2) < .4*box.height)
+                spelling = by_box[tuple(hint)]
+                if len(fragments) > 1 and "".join(w for _, w in fragments).casefold() == spelling.casefold():
+                    rect, label, words = hint * page.derotation_matrix, spelling, layer
+            peers = [(list(r), text) for r, text in _blank_peers(rect, words, page.rotation_matrix)
+                     if bounds.contains(r)]
+            composite = cache.composite(page, revision) if peers else None
+            yield
+            style = measure_line_style(page, rect, revision, label, peers, composite=composite)
+            if style["samples"][0]:
+                return style
     if pick is None:
         return measure_line_style(page, None, revision)
     if not registered and .85 <= pick.width/pick.height <= 1.75:
@@ -360,7 +400,7 @@ def blank_reference_steps(page: pdf.Page, at, revision: str, *, cache=None) -> G
 
 def _printed_blank_ink(page, rect, text, zoom, pix):
     """Measure the composited source, including coloured ink carried by an MRC backing layer."""
-    from .clone_edit import _blank_height_class, _blank_pen, _is_cjk, _strip_blank_borders, _vertical_stem_px
+    from .clone_edit import _blank_height_class, _blank_pen, _is_cjk, _strip_blank_borders, _vertical_stem_px, _word_upright
 
     box = (pdf.Rect(rect)*page.rotation_matrix) & page.rect
     roi = (box * zoom).irect & pix.irect
@@ -454,10 +494,11 @@ def _printed_blank_ink(page, rect, text, zoom, pix):
                     bodies.append(("cap", (roi.y0+baseline-cap)/zoom, (roi.y0+baseline)/zoom))
     vertical = _vertical_stem_px(mask)
     horizontal = _vertical_stem_px(mask.T)
+    upright = _word_upright(mask, text) if text else None
     return dict(height=float(rows[-1]+1-rows[0])/zoom, bottom=float(roi.y0+rows[-1]+1)/zoom,
                 stroke=_blank_pen(stem_mask)/zoom, color=np.median(rgb[core], axis=0).tolist(),
                 bodies=[[c,float(t),float(b)] for c,t,b in bodies], square_script=bool(square_script),
-                vertical_stroke=vertical/zoom if vertical else None,
+                glyph_upright=upright/zoom if upright else None, vertical_stroke=vertical/zoom if vertical else None,
                 horizontal_stroke=horizontal/zoom if horizontal else None)
 
 
@@ -491,9 +532,13 @@ def measure_line_style(page: pdf.Page, rect, revision: str, text=None, peers=(),
     """Measure primary and peers in one bounded RGB crop. Unknown classes stay null."""
     measurements = []
     boxes = [] if rect is None else [(list(rect), text), *peers]
-    pix, scale = raster or _measurement_crop(page, [box for box, _ in boxes], composite)
+    separate = composite is not None and len(boxes) > 1 and native is None and raster is None
+    pix, scale = (None, 1.) if separate else raster or _measurement_crop(page, [box for box, _ in boxes], composite)
     for box, label in boxes:
-        measurements.append(_printed_blank_ink(page, box, label, scale, pix) if pix else None)
+        # The pen of a wide word should not depend on the distance to a peer.
+        # A cached native grid lets each word use its own bounded sampling scale.
+        tile, zoom = _measurement_crop(page, [box], composite) if separate else (pix, scale)
+        measurements.append(_printed_blank_ink(page, box, label, zoom, tile) if tile else None)
     primary = measurements[0] if measurements else None
     heights = dict.fromkeys(("cap", "x-height", "ascender", "descender", "t", "hangul"))
     baseline = None
@@ -579,6 +624,7 @@ def validate(style, page, bounds):
             raise ValueError
         for obs in style["samples"]:
             if obs is not None and not (number(obs["height"], .001, 1000) and number(obs["stroke"], 0, 1000)
+                    and (obs.get("glyph_upright") is None or number(obs["glyph_upright"], 0, 1000))
                     and number(obs["bottom"], -1e6, 1e6) and len(obs["color"]) == 3
                     and all(number(c,0,255) for c in obs["color"]) and isinstance(obs["square_script"], bool)
                     and len(obs["bodies"]) <= 4096 and all(isinstance(c,str) and number(t,-1e6,1e6)

@@ -591,11 +591,12 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
         e.stopImmediatePropagation();
         opts.action(async () => {
           await opts.commitEditor();
-          let blankWords = wordRevision === revision() ? pageWords.get(page) || [] : words;
-          if (!blankWords.length && isNativeBackdrop)
-            blankWords = (await scanPost("words", { page })).words || [];
+          const blankWords = wordRevision === revision() ? pageWords.get(page) || [] : words;
           if (sheet.isConnected) {
-            scan.openBlank(sheet, page, at, blankRect(at, blankWords, size), size, { words: blankWords });
+            scan.openBlank(sheet, page, at, blankRect(at, blankWords, size), size, {
+              words: blankWords,
+              readWords: isNativeBackdrop && !blankWords.length ? () => scanPost("words", { page }) : null,
+            });
           }
         });
         return;

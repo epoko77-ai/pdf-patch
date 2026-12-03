@@ -74,6 +74,17 @@ function loadPendingImage(img) {
   // One visible thumbnail at a time, after the first sheet is actually decoded.
   thumbnailQueue = thumbnailQueue.then(async () => {
     await firstPreview;
+    // A thumbnail can require a full JPEG 2000 decode. Keep the worker
+    // available for the next request from the focused paper editor.
+    const pages = document.getElementById("pages");
+    const editing = () => img.isConnected && pendingImages.get(img) === path &&
+      pages.querySelector(".printed-entry, .paper-pending:not([hidden])");
+    if (editing()) await new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        if (!editing()) { observer.disconnect(); resolve(); }
+      });
+      observer.observe(pages, {childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"]});
+    });
     if (!img.isConnected || pendingImages.get(img) !== path) return;
     await setImage(img, path);
     await img.decode?.();
@@ -146,7 +157,24 @@ const printedOpts = {
   state: () => ({ info, mode, busy }), post, t, action, commitEditor, status: setStatus,
   openField: button => {
     const field = info.fields.find(f => f.id === button.closest(".f").dataset.id);
-    if (field && !locked(field)) openEditor(field, button);
+    if (!field || locked(field)) return false;
+    openEditor(field, button);
+    return true;
+  },
+  async findBlankField(page, at) {
+    if (info.pending_pages.includes(page) && !await analyzePage(info.doc_id, page)) return;
+    const field = info.fields.find(f => {
+      const [l, t, r, b] = f.display_rect;
+      return f.page === page && l <= at[0] && at[0] <= r && t <= at[1] && at[1] <= b && !locked(f);
+    });
+    return field && fieldElement(field.id)?.querySelector("button");
+  },
+  async applyBlankField(button, value) {
+    if (!printedOpts.openField(button)) return false;
+    if (fieldKind(editor) === "checkbox") $("check-entry").checked = true;
+    else $("entry").value = value;
+    await commitEditor();
+    return true;
   },
   changed: (updated, page) => {
     info = updated;
@@ -602,35 +630,6 @@ function renderDocument() {
     const [pw, ph] = info.sizes[p - 1];
     img.style.aspectRatio = `${pw} / ${ph}`;
     d.appendChild(img);
-    let fieldRead, latestClick;
-    const editingPaper = () => !drawingScreen && (mode === 1 || mode === 2);
-    d.addEventListener("pointerdown", e => {
-      if (e.button === 0 && editingPaper() && info.pending_pages.includes(p)) {
-        fieldRead ??= analyzePage(info.doc_id, p);
-        fieldRead.catch(() => {}); // A canceled pointer need not produce a click.
-      }
-    }, true);
-    d.addEventListener("pointercancel", () => { fieldRead = null; });
-    d.addEventListener("click", async e => {
-      const read = fieldRead;
-      fieldRead = null;
-      if (!e.detail || (!read && !info.pending_pages.includes(p)) || !editingPaper()) return;
-      e.stopImmediatePropagation();
-      const doc = info.doc_id, version = info.version, bounds = d.getBoundingClientRect();
-      const x = (e.clientX-bounds.left)/bounds.width, y = (e.clientY-bounds.top)/bounds.height;
-      const gesture = latestClick = {};
-      try {
-        if (!await (read || analyzePage(doc, p)) || latestClick !== gesture || !d.isConnected || info.version !== version) return;
-        const box = d.getBoundingClientRect();
-        const clientX = box.left + x*box.width, clientY = box.top + y*box.height;
-        const target = document.elementFromPoint(clientX, clientY)?.closest(".field-target");
-        const paper = target && d.contains(target) ? target : img;
-        paper.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true,
-          detail: e.detail, clientX, clientY }));
-      } catch (error) {
-        if (info.doc_id === doc) setStatus(error.message, true);
-      }
-    }, true);
     bindPlacement(d, p);
     printed.bind(d, p);
     wrap.appendChild(d);

@@ -175,6 +175,10 @@ export function blankRect(at, words, size, measuredHeight) {
   const halfH = Math.min(h * 0.65, availHalf);
   let y0 = at[1] - halfH;
   let y1 = at[1] + halfH;
+  // At a page edge keep a small inward allowance for ascenders and descenders.
+  const clipped = measuredHeight === undefined ? 0 : Math.min(2, h * .65 - halfH);
+  if (y0 === 0) y1 = Math.min(pageH, y1 + clipped);
+  if (y1 === pageH) y0 = Math.max(0, y0 - clipped);
   if (y1 - y0 < MIN_LINE_HEIGHT) {
     const clampedH = Math.min(MIN_LINE_HEIGHT, pageH);
     y0 = Math.max(0, Math.min(pageH - clampedH, at[1] - clampedH / 2));
@@ -492,6 +496,8 @@ export function createScan({
   stallTimeoutMs = STALL_TIMEOUT_MS,
   maxWaitMs = MAX_OCR_WAIT_MS,
   allowHover = () => true,
+  findBlankField,
+  applyBlankField,
   blankCopy = null,
   outlineCopy = () => t("ui.editSelection"),
 }) {
@@ -604,7 +610,7 @@ export function createScan({
     return !!draft && !draft.loading && draft.input.value !== draft.original;
   }
 
-  function openBlank(sheet, page, at, rect, size, { label, note, words: passedWords } = {}) {
+  function openBlank(sheet, page, at, rect, size, { label, note, words: passedWords, readWords } = {}) {
     close();
     const native = !state().info?.scanned_pages?.includes(page);
     const known = native && sourceWord(at, passedWords);
@@ -613,6 +619,15 @@ export function createScan({
       if (known && state().info?.backdrop_pages?.includes(page)) {
         const half = Math.min(at[1], size[1]-at[1], 24.5, .72*(known.rect[3]-known.rect[1]));
         if (half > (rect[3]-rect[1])/2) rect = [rect[0], at[1]-half, rect[2], at[1]+half];
+      }
+    }
+    // Reserve the full line envelope until the cold measurement returns. A
+    // later refinement must fit inside the area offered when typing started.
+    if (!passedWords?.length && !known) {
+      rect = blankRect(at, [], size, MAX_LINE_HEIGHT);
+      if (native && state().info?.backdrop_pages?.includes(page)) {
+        const half = Math.min(at[1], size[1]-at[1], 24.5);
+        rect = [rect[0], Math.min(rect[1], at[1]-half), rect[2], Math.max(rect[3], at[1]+half)];
       }
     }
     const input = document.createElement("input");
@@ -631,15 +646,53 @@ export function createScan({
       page, rect, scope: "blank", at, fit: "auto", nativeReference: known?.rect,
       layerRect: null, input, element: input, loading: false, original: "",
     };
+    const isEnabled = () => state().mode === 1 && !state().info.issued &&
+      !document.body.classList.contains("draw-mode") && sheet.isConnected;
+    const apply = () => action(() => draft === current && isEnabled() && commit(), true);
+    input.onkeydown = e => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.stopPropagation();
+        e.preventDefault();
+        if (e.key === "Enter") apply();
+        else { close(); status(t("ui.canceled")); }
+      }
+    };
+    sheet.append(input);
+    input.focus({ preventScroll: true });
+    input.select();
+    status(note || t("ui.printedKeys"));
     {
       const { doc_id, version } = state().info;
       const request = { doc_id, version, request_id: ++measurementSequence };
       current.cleanup = () => { post("cancel-line-style", request).catch(() => {}); };
-      current.measurement = post("line-style", { ...request, page, x: at[0], y: at[1] }).then(style => {
+      async function measure() {
         if (draft !== current) return;
+        const field = findBlankField && await findBlankField(page, at);
+        if (draft !== current) return;
+        if (field && !input.value) {
+          openField(field);
+          return;
+        }
+        if (field) { current.field = field; return; }
+        return post("line-style", { ...request, page, x: at[0], y: at[1] });
+      }
+      current.measurement = measure().then(async style => {
+        if (!style || draft !== current) return;
         current.lineStyle = style;
         const sample = style.samples?.[0];
-        if (!sample) return;
+        if (!sample) {
+          if (readWords) {
+            const word = sourceWord(at, (await readWords()).words);
+            if (draft !== current || !word) return;
+            current.nativeReference = word.rect;
+            const half = Math.min(at[1], size[1]-at[1], 24.5, .72*(word.rect[3]-word.rect[1]));
+            current.rect = [rect[0], at[1]-half, rect[2], at[1]+half];
+            position(input, current.rect, size);
+            styleBlankInput(input, current.rect, sheetHeight, size[1]);
+          }
+          return;
+        }
         const box = style.display_rect;
         const cap = style.class_heights.cap || sample.height;
         if (native) {
@@ -659,22 +712,6 @@ export function createScan({
         input.style.fontWeight = sample.stroke > .18*cap ? "bold" : "normal";
       }).catch(error => { current.measureError = error; }).finally(() => { current.cleanup = null; });
     }
-    const isEnabled = () => state().mode === 1 && !state().info.issued &&
-      !document.body.classList.contains("draw-mode") && sheet.isConnected;
-    const apply = () => action(() => draft === current && isEnabled() && commit(), true);
-    input.onkeydown = e => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Enter" || e.key === "Escape") {
-        e.stopPropagation();
-        e.preventDefault();
-        if (e.key === "Enter") apply();
-        else { close(); status(t("ui.canceled")); }
-      }
-    };
-    sheet.append(input);
-    input.focus({ preventScroll: true });
-    input.select();
-    status(note || t("ui.printedKeys"));
     return input;
   }
 
@@ -692,6 +729,7 @@ export function createScan({
         if (current.measurement) await current.measurement;
         if (draft !== current) return;
         if (current.measureError) throw current.measureError;
+        if (current.field && await applyBlankField(current.field, input.value)) return;
         const {rect, lineStyle} = current;
         let result;
         if (scope === "blank") {
@@ -1261,10 +1299,6 @@ export function createScan({
         input, element, loading,
         original: original ?? (loading ? "" : selected.map(w => w.text).join(" ")),
       };
-      if (scan) {
-        current.measurement = post("line-style", {page, rect, text: current.original || null})
-          .then(style => { current.lineStyle = style; }).catch(error => { current.measureError = error; });
-      }
       const apply = () => action(() => draft === current && enabled() && commit(), true);
       if (multi) {
         const button = document.createElement("button");
@@ -1330,7 +1364,16 @@ export function createScan({
           action(() => open(at, null, true, null, "paragraph"));
         };
       }
-      if (!loading) return;
+      function measureWord() {
+        if (!scan || draft !== current) return;
+        const { doc_id, version } = state().info;
+        const request = { doc_id, version, request_id: ++measurementSequence };
+        current.cleanup = () => { post("cancel-line-style", request).catch(() => {}); };
+        current.measurement = post("line-style", { ...request, page, rect: current.rect, text: current.original || null })
+          .then(style => { current.lineStyle = style; }).catch(error => { current.measureError = error; })
+          .finally(() => { current.cleanup = null; });
+      }
+      if (!loading) { measureWord(); return; }
 
       const context = !missed && !whole && !end ? words.filter(w =>
         w.line === selected[0].line && w.text === null &&
@@ -1343,7 +1386,7 @@ export function createScan({
         onPosition: r => position(element, r, size),
         onSized: sizeWord,
         progressUi,
-      });
+      }).then(measureWord);
     }
 
     // Hover starts word discovery. A cold paper click needs only optical measurement.
