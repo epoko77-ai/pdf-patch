@@ -49,14 +49,15 @@ class Element extends EventTarget {
   getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 600 }; }
 }
 
-function paper(post, changed = () => {}, busy = () => false, action = work => work(), pageInfo = {}) {
+function paper(post, changed = () => {}, busy = () => false, action = work => work(), pageInfo = {}, measure = () => ({samples: []})) {
   globalThis.document = { body: new Element('body'), createElement: tag => new Element(tag),
     getElementById: () => null };
   const messages = [];
   const app = createPageEditor({
     state: () => ({ mode: 1, busy: busy(), info: { doc_id: 1, version: 0, sizes: [[400, 600]],
       scanned_pages: [1], ...pageInfo } }),
-    t: key => key, status: (msg, error) => messages.push([msg, error]), post, changed,
+    t: key => key, status: (msg, error) => messages.push([msg, error]),
+    post: async (route, body) => route === 'line-style' ? measure(body) : post(route, body), changed,
     lang: () => 'ko', transport: () => null, commitEditor: () => app.commit(), action,
   }, scan);
   const sheet = new Element('div');
@@ -359,9 +360,12 @@ test('flat scanned paper accepts typing before the first page-word request finis
       return { data };
     } }),
   };
-  sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 163, clientY: 12, buttons: 0 }));
+  const hover = () => sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 163, clientY: 12, buttons: 0 }));
+  hover();
+  assert.deepEqual(routes, []);
   click(163, 12);
   await delay(0);
+  hover();
   const input = sheet.querySelector('.printed-entry');
   assert.equal(input, document.activeElement);
   assert.equal(input.getAttribute('aria-label'), 'ui.blankText');
@@ -375,16 +379,17 @@ test('flat scanned paper accepts typing before the first page-word request finis
   app.close();
 });
 
-test('desktop reuses the outstanding page read when the user clicks a hovered word', async () => {
+test('the first word click starts a single foreground read after an idle hover', async () => {
   const response = deferred(), routes = [];
   const { app, sheet, click } = paper(async route => {
     routes.push(route);
     return response.promise;
   });
   sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 104, clientY: 98, buttons: 0 }));
+  assert.deepEqual(routes, []);
   click(104, 98);
   await delay(310);
-  assert.deepEqual(routes, ['words?prefetch=1&hover=1']);
+  assert.deepEqual(routes, ['words']);
   response.resolve({ words: [{ rect: [82, 90, 122, 105], text: 'word', line: 'text-1' }] });
   await delay(0);
   assert.equal(sheet.querySelector('.printed-entry').value, 'word');
@@ -460,5 +465,35 @@ test('a connected ink run spanning two words keeps only the corroborated token',
   key('Enter');
   await saved.promise;
   assert.equal(reads, 2);
+  app.close();
+});
+
+test('cold Enter waits for its measured line even when words arrive first', async () => {
+  const measurement = deferred(), saved = deferred();
+  const style = {source_revision: 'original', display_rect: [70,72,103,84], baseline_offset: 6,
+    class_heights: {cap: null}, samples: [{height:12, color:[26,52,128], stroke:1}]};
+  const requests = [];
+  const {app,sheet,key} = paper(async () => assert.fail('unexpected background request'));
+  const ctrl = scan.createScan({state:()=>({info:{scanned_pages:[1]},mode:1}),
+    post:async (route, body) => {
+      if (route === 'line-style') return measurement.promise;
+      requests.push(route);
+      assert.deepEqual(body.line_style, style);
+      assert.ok(body.rect[3]-body.rect[1] > 20);
+      assert.equal(sheet.querySelector('.printed-entry').style.color, 'rgb(26,52,128)');
+      if (route === 'blank') throw Object.assign(Error('no room'), {code:'no_room'});
+      assert.equal(body.blank_fallback,true);
+      return {};
+    }, action:fn=>fn(), t:k=>k, status(){}, changed:saved.resolve});
+  const input = ctrl.openBlank(sheet,1,[83,104],[83,98,303,110],[400,600]);
+  input.value = '42';
+  key('Enter');
+  ctrl.cachePageWords('1/0',1,[{rect:[25,54,55,62],text:'Late'}]);
+  await delay(0);
+  assert.deepEqual(requests,[]);
+  measurement.resolve(style);
+  await saved.promise;
+  assert.deepEqual(requests,['blank','edit-text']);
+  ctrl.close();
   app.close();
 });

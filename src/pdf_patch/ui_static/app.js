@@ -34,17 +34,18 @@ function request(path, opts = {}) {
 
 function setImage(img, path) {
   if (pendingImages.delete(img)) previewObserver?.unobserve(img);
-  if (window.pdfPatchTransport) window.pdfPatchTransport.setImage(img, path);
+  if (window.pdfPatchTransport) return window.pdfPatchTransport.setImage(img, path);
   else img.src = path;
 }
 
 // Both transports render page previews on demand. Keep offscreen pages out
 // of the render queue so a paper click can get its word and ink results.
-let previewObserver;
+let previewObserver, firstPreview, thumbnailQueue = Promise.resolve();
 const pendingImages = new WeakMap();
+const queuedThumbs = new WeakMap();
 function setPageImage(img, path, defer) {
   if (!defer) {
-    setImage(img, path);
+    firstPreview = Promise.resolve(setImage(img, path)).then(() => img.decode?.()).catch(() => {});
     return;
   }
   pendingImages.set(img, path);
@@ -52,7 +53,7 @@ function setPageImage(img, path, defer) {
   previewObserver ??= new IntersectionObserver(entries => {
     for (const {target, isIntersecting} of entries) {
       if (!isIntersecting) continue;
-      if (target.isConnected && pendingImages.has(target)) setImage(target, pendingImages.get(target));
+      if (target.isConnected) loadPendingImage(target);
     }
   }, {rootMargin: "300px"});
   previewObserver.observe(img);
@@ -62,7 +63,23 @@ function setPageImage(img, path, defer) {
 let loadVisiblePreviews;
 function loadPendingImage(img) {
   const path = img && pendingImages.get(img);
-  if (path) setImage(img, path);
+  if (!path) return;
+  previewObserver?.unobserve(img);
+  if (!path.startsWith("/api/thumb/")) {
+    setImage(img, path);
+    return;
+  }
+  if (queuedThumbs.get(img) === path) return;
+  queuedThumbs.set(img, path);
+  // One visible thumbnail at a time, after the first sheet is actually decoded.
+  thumbnailQueue = thumbnailQueue.then(async () => {
+    await firstPreview;
+    if (!img.isConnected || pendingImages.get(img) !== path) return;
+    await setImage(img, path);
+    await img.decode?.();
+  }).catch(() => {}).finally(() => {
+    if (queuedThumbs.get(img) === path) queuedThumbs.delete(img);
+  });
 }
 if (typeof IntersectionObserver === "undefined") {
   let scheduled = false;
@@ -231,9 +248,16 @@ function updateHeaderControls() {
 function dismissCoach() {
   $("coach").hidden = true;
 }
-$("dismiss-coach").onclick = () => {
+$("dismiss-coach").onclick = async e => {
+  const keyboard = !e.detail;
   dismissCoach();
-  $("pages").querySelector(".field-target:enabled")?.focus({ preventScroll: true });
+  const doc = info.doc_id;
+  if (keyboard && info.pending_pages.includes(currentPage)) {
+    try { await analyzePage(doc, currentPage); }
+    catch (error) { if (info.doc_id === doc) setStatus(error.message, true); }
+  }
+  if (info.doc_id === doc && (keyboard || document.activeElement === $("dismiss-coach")))
+    $("pages").querySelector(".field-target:enabled")?.focus({ preventScroll: true });
 };
 $("pages").addEventListener("pointerdown", dismissCoach);
 $("pages").addEventListener("focusin", dismissCoach);
@@ -343,6 +367,7 @@ function refreshFieldNames(selected = $("field-list").value) {
   }
   const list = $("field-list");
   list.replaceChildren(...options);
+  list.disabled = $("delete-field").disabled = $("open-field").disabled = !options.length;
   if (positions.has(selected)) list.value = selected;
   if (editor) $("editor-title").textContent = fieldName(editor);
 }
@@ -357,8 +382,6 @@ function nameOverlay(el, f) {
 function listFields(selected = $("field-list").value) {
   const fields = orderedRows().flat();
   refreshFieldNames(selected);
-  const list = $("field-list");
-  list.disabled = $("delete-field").disabled = $("open-field").disabled = !fields.length;
   $("undo").disabled = !info.can_undo;
   $("redo").disabled = !info.can_redo;
   document.querySelectorAll(".f").forEach((el) => el.remove());
@@ -445,45 +468,56 @@ function showAnalysis(name, done, total) {
   analysisMeter.hidden = false;
 }
 
-async function analyzePages(doc) {
-  if (!info?.pending_pages?.length || analysisJob === doc) return;
-  analysisJob = doc;
-  try {
-    while (info.doc_id === doc && info.pending_pages.length) {
-      showAnalysis(info.filename, info.pages - info.pending_pages.length, info.pages);
-      // Give the foreground render, file picker and pending edit first use of the transport.
-      await new Promise(resolve => setTimeout(resolve, 100));
-      if (info.doc_id !== doc) break;
-      if (uploading || busy) continue;
-      const page = info.pending_pages.includes(currentPage) ? currentPage : info.pending_pages[0];
-      if (!page) break;
-      const next = await api("/api/analyze-page", { doc_id: doc, page });
-      if (info.doc_id !== doc || next.version !== info.version) continue;
-      info.pending_pages = next.pending_pages;
-      const previous = new Set(info.fields.map(f => f.id));
-      info.fields = next.fields;
-      syncProposals();
-      refreshFieldNames();
-      for (const field of info.fields) {
-        if (!previous.has(field.id) && pageEl(field.page)) placeField(field);
-      }
-      refreshTools();
-      recognizePages();
-    }
-  } catch (error) {
-    if (info.doc_id === doc && !uploading) setStatus(error.message, true);
-  } finally {
-    if (analysisJob === doc) {
+async function analyzePage(doc, page) {
+  const next = await api("/api/analyze-page", { doc_id: doc, page });
+  if (info.doc_id !== doc || next.version !== info.version) return false;
+  const known = new Set(info.fields.map(f => f.id));
+  const added = next.fields.filter(f => f.page === page && !known.has(f.id));
+  info.fields.push(...added);
+  info.pending_pages = info.pending_pages.filter(p => p !== page);
+  syncProposals();
+  refreshFieldNames();
+  if (pageEl(page)) added.forEach(placeField);
+  refreshTools();
+  return true;
+}
+
+function analyzePages(doc) {
+  if (analysisJob?.doc === doc) return analysisJob.promise;
+  const job = analysisJob = { doc };
+  job.promise = analyzeFieldList(job).finally(() => {
+    if (analysisJob === job) {
       analysisJob = null;
       if (!uploading) analysisMeter.hidden = true;
     }
+  });
+  return job.promise;
+}
+
+async function analyzeFieldList(job) {
+  try {
+    while (analysisJob === job && info.doc_id === job.doc && info.pending_pages.length) {
+      showAnalysis(info.filename, info.pages - info.pending_pages.length, info.pages);
+      const page = info.pending_pages.includes(currentPage) ? currentPage : info.pending_pages[0];
+      await analyzePage(job.doc, page);
+    }
+    if (analysisJob === job && info.doc_id === job.doc) await recognizePages();
+  } catch (error) {
+    if (analysisJob === job && !uploading) setStatus(error.message, true);
   }
+}
+
+function stopFieldList() {
+  analysisJob = null;
+  analysisMeter.hidden = true;
 }
 
 function renderDocument() {
   previewObserver?.disconnect();
+  thumbnailQueue = Promise.resolve();
+  stopFieldList();
   closeEditor();
-  syncScanPreload();
+  scan.cancelPreload();
   document.body.append($("editor"));
   stopDrawing();
   recognition = { doc: info.doc_id, seen: new Set(), labels: {}, running: false };
@@ -504,7 +538,6 @@ function renderDocument() {
   }
   syncProposals();
   batchPanel.sync();
-  analyzePages(info.doc_id);
   updateHeaderControls();
   const root = $("pages");
   const thumbs = $("thumbs");
@@ -519,7 +552,6 @@ function renderDocument() {
   if (mode === 5) {
     $("batch-add-fields").hidden = !info?.loaded || info.fields.length > 0 || info.issued;
     refreshFieldNames();
-    recognizePages();
     setStatus("");
     return;
   }
@@ -570,6 +602,35 @@ function renderDocument() {
     const [pw, ph] = info.sizes[p - 1];
     img.style.aspectRatio = `${pw} / ${ph}`;
     d.appendChild(img);
+    let fieldRead, latestClick;
+    const editingPaper = () => !drawingScreen && (mode === 1 || mode === 2);
+    d.addEventListener("pointerdown", e => {
+      if (e.button === 0 && editingPaper() && info.pending_pages.includes(p)) {
+        fieldRead ??= analyzePage(info.doc_id, p);
+        fieldRead.catch(() => {}); // A canceled pointer need not produce a click.
+      }
+    }, true);
+    d.addEventListener("pointercancel", () => { fieldRead = null; });
+    d.addEventListener("click", async e => {
+      const read = fieldRead;
+      fieldRead = null;
+      if (!e.detail || (!read && !info.pending_pages.includes(p)) || !editingPaper()) return;
+      e.stopImmediatePropagation();
+      const doc = info.doc_id, version = info.version, bounds = d.getBoundingClientRect();
+      const x = (e.clientX-bounds.left)/bounds.width, y = (e.clientY-bounds.top)/bounds.height;
+      const gesture = latestClick = {};
+      try {
+        if (!await (read || analyzePage(doc, p)) || latestClick !== gesture || !d.isConnected || info.version !== version) return;
+        const box = d.getBoundingClientRect();
+        const clientX = box.left + x*box.width, clientY = box.top + y*box.height;
+        const target = document.elementFromPoint(clientX, clientY)?.closest(".field-target");
+        const paper = target && d.contains(target) ? target : img;
+        paper.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true,
+          detail: e.detail, clientX, clientY }));
+      } catch (error) {
+        if (info.doc_id === doc) setStatus(error.message, true);
+      }
+    }, true);
     bindPlacement(d, p);
     printed.bind(d, p);
     wrap.appendChild(d);
@@ -587,7 +648,6 @@ function renderDocument() {
   showCoach();
   $("workspace").scrollTop = 0;
   window.scrollTo(0, 0);
-  recognizePages();
 }
 
 function translatePages() {
@@ -1047,7 +1107,7 @@ async function uploadFile(file) {
     if (!info || !info.loaded) showStartError(e.message);
   } finally {
     uploading = false;
-    if (!info?.pending_pages?.length) analysisMeter.hidden = true;
+    if (!analysisJob) analysisMeter.hidden = true;
     $("open-pdf").disabled = false;
     $("switch-pdf").disabled = false;
     $("file-input").value = "";
@@ -1186,8 +1246,14 @@ $("resize").onclick = () =>
 $("to-tools").onclick = () => {
   fieldListOpen = !fieldListOpen;
   updateHeaderControls();
-  if (fieldListOpen) $("field-list").focus();
-  else $("advanced").querySelector("summary").focus({ preventScroll: true });
+  if (fieldListOpen) {
+    analyzePages(info.doc_id);
+    $("field-list").focus();
+  }
+  else {
+    stopFieldList();
+    $("advanced").querySelector("summary").focus({ preventScroll: true });
+  }
   positionEditor();
 };
 $("manual-form").onsubmit = (e) => {
@@ -1421,13 +1487,13 @@ $("auto-ocr").onchange = (e) => {
   remember("pdf-patch.auto-ocr", e.target.checked ? "on" : "off");
   if (!info?.loaded) return;
   syncScanPreload();
+  if (e.target.checked) analyzePages(info.doc_id);
   refreshFieldNames();
   $("ocr-progress").hidden = !e.target.checked || !recognition.running;
-  recognizePages();
 };
 const batchPanel = createBatch({
   t, post, request, uploadBytes, action, setStep, saveBlob, fieldName, setStatus,
-  info: () => info, headers: JSON_HEADERS, recognizePages, open: () => $("file-input").click(),
+  info: () => info, headers: JSON_HEADERS, recognizePages: () => analyzePages(info.doc_id), open: () => $("file-input").click(),
   stamp: () => $("mark").click(),
 });
 export const machineReadableReview = createReview({
@@ -1691,7 +1757,10 @@ async function goMode(next) {
   await commitEditor();
   stopDrawing();
 
-  if (mode !== next) applicantPreview = false;
+  if (mode !== next) {
+    applicantPreview = false;
+    stopFieldList();
+  }
   drawingScreen = false;
   dismissCoach();
   mode = next;
@@ -1705,12 +1774,12 @@ async function goMode(next) {
     $("batch-add-fields").hidden = !info?.loaded || info.fields.length > 0 || info.issued;
     if (info?.loaded) {
       refreshFieldNames();
-      recognizePages();
+      analyzePages(info.doc_id);
     }
   } else if (mode === 4) machineReadableReview.enter();
   else if (info?.loaded && [1, 2].includes(mode)) {
-    if (pageEl(1)) recognizePages();
-    else renderDocument();
+    if (!pageEl(1)) renderDocument();
+    if (mode === 2) analyzePages(info.doc_id);
   }
   showCoach();
   setStatus("");

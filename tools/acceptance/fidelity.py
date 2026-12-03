@@ -13,9 +13,8 @@ import cv2
 import numpy as np
 import pymupdf as pdf
 from PIL import Image, ImageDraw, ImageFont
-from pdf_patch import fields, fonts, inspector, overlay, ui
+from pdf_patch import fields, fonts, inspector, ocr, overlay
 from pdf_patch.geometry import placements
-from pdf_patch.ui import blank_reference
 
 if __package__:
     from .native_stencil import residual_pixels
@@ -23,6 +22,111 @@ if __package__:
 else:
     from native_stencil import residual_pixels
     from scan_stencil import paint_stencil, rasterize_stencil
+
+
+def blank_reference(words, at, rotation=pdf.Identity):
+    """Independently rank printed rows and their words in displayed coordinates."""
+    rows = []
+    for w in sorted(words, key=lambda w: (*tuple(pdf.Rect(w[:4])*rotation), w[4] or "")):
+        box = pdf.Rect(w[:4])*rotation
+        if not w[4] or not w[4].strip() or not 4 <= box.height <= 36 or box.width < box.height/4:
+            continue
+        for extent, members in rows:
+            h = min(box.height, extent.height)
+            if abs(box.y0+box.y1-extent.y0-extent.y1) <= .8*h and box.x0-extent.x1 <= 2*h:
+                extent.include_rect(box)
+                members.append((box,w))
+                break
+        else:
+            rows.append((pdf.Rect(box), [(box,w)]))
+    def rank(box):
+        dx = max(0, box.x0-at[0], at[0]-box.x1)
+        dy = abs((box.y0+box.y1)/2-at[1])
+        aligned = dx <= box.height or dx <= 3*box.height and dy <= box.height
+        return not aligned, dx*dx + 4*dy*dy, tuple(box)
+    if rows:
+        _, members = min(rows, key=lambda row: rank(row[0]))
+        return min(members, key=lambda member: rank(member[0])[1:])[1]
+
+
+def _regional_reference(page, at):
+    """A page OCR miss needs an independent crop reading before a cover verdict."""
+    scale = min(2., 1600/max(page.rect.width, page.rect.height))
+    pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale), colorspace=pdf.csGRAY)
+    gray = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width)
+    paper = cv2.medianBlur(gray, 21)
+    ink = (cv2.absdiff(gray, paper) > 40).astype(np.uint8)
+    joined = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3,max(3,round(3*scale))), np.uint8))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(joined)
+    runs = []
+    for x,y,w,h,area in stats[1:]:
+        if 4*scale <= h <= 36*scale and .7*h <= w <= 150*scale and area >= .1*w*h:
+            runs.append((*list(pdf.Rect(x,y,x+w,y+h)/scale), "?"))
+    while runs:
+        run = blank_reference(runs, at)
+        if run is None:
+            break
+        runs.remove(run)
+        rect = pdf.Rect(run[:4])
+        crop = (rect+(-4,-3,4,3)) & page.rect
+        zoom = min(4., 1024/max(crop.width, crop.height))
+        pix = page.get_pixmap(matrix=pdf.Matrix(zoom,zoom), clip=crop)
+        with pdf.open() as scratch:
+            tile = scratch.new_page(width=pix.width/zoom+16, height=pix.height/zoom+16)
+            tile.insert_image((8,8,tile.rect.width-8,tile.rect.height-8), pixmap=pix)
+            words = []
+            for w in ocr.page_words(tile):
+                box = pdf.Rect(w[:4]) + (pix.x/zoom-8, pix.y/zoom-8, pix.x/zoom-8, pix.y/zoom-8)
+                if any(c.isalnum() for c in w[4]) and abs(box & rect) >= .4*min(abs(box),abs(rect)):
+                    words.append((*list(box*page.derotation_matrix), w[4]))
+            match = blank_reference(words, at, page.rotation_matrix)
+            if match:
+                return match, True
+    return None, bool(np.ptp(gray) < 3)
+
+
+def freeze_blank(page, target, historical=None):
+    """Pin the primary and comparison neighbours using only the pristine page."""
+    scan = target["route"].startswith("scan_") and not target.get("native_blank")
+    rot = page.rotation_matrix
+    words = page.get_text("words")
+    if scan and ocr.available():
+        optical = ocr.page_words(page)
+        if optical:
+            words = optical
+    elif not scan:
+        visible = [pdf.Rect(s["bbox"]) for s in page.get_texttrace() if s["type"] in (0,1)]
+        words = [w for w in words if any(r.intersects(w[:4]) for r in visible)]
+    if historical is not None:
+        # A recorded null is an explicit cover verdict. A missing reference is a failure.
+        primary = historical.get("blank_reference")
+        cover = "blank_reference" in historical and primary is None
+    else:
+        word = blank_reference(words, target["at"], rot)
+        primary = dict(rect=list(pdf.Rect(word[:4])*rot), text=word[4]) if word else None
+        # Only classify textless covers after a second source-only reading.
+        if not primary and scan and ocr.available():
+            words = ocr.page_words(page, dpi=144)
+            word = blank_reference(words, target["at"], rot)
+            if word:
+                primary = dict(rect=list(pdf.Rect(word[:4])*rot), text=word[4])
+        cover = False
+        if primary is None and scan and ocr.available():
+            word, flat = _regional_reference(page, target["at"])
+            if word:
+                primary = dict(rect=list(pdf.Rect(word[:4])*rot), text=word[4])
+            else:
+                cover = not words and (page.number == 0 or flat)
+    peers = []
+    if primary:
+        row = pdf.Rect(primary["rect"])
+        for w in words:
+            box = pdf.Rect(w[:4])*rot
+            gap = min(abs(box.x0-row.x1), abs(row.x0-box.x1))
+            if (not box.intersects(row) and abs(box.y1-row.y1) < .2*row.height
+                    and .8*row.height <= box.height <= 1.2*row.height and gap < 3*row.height):
+                peers.append((gap, list(w[:5])))
+    return dict(primary=primary, cover=cover, peers=[w for _,w in sorted(peers)[:2]])
 
 
 def delta_e2000(rgb1, rgb2) -> float:
@@ -80,10 +184,24 @@ def stationary_hidden_swap(before, after, source, original, output):
                 and (span["seqno"], glyph[0], glyph[2], glyph[3]) not in selected]
 
     spans = inspector.text_spans(before)
-    run = ui._hidden_run([s for s in spans if s.visibility != "visible"], source, original, before.rotation_matrix)
-    if not run:
+    # Match only an exact contiguous hidden spelling near the optical target.
+    # Verify the rest of the document by glyph identity, including unencoded glyphs.
+    target = pdf.Rect(source)
+    local = target + (-12,-12,12,12)
+    hidden = [(ch, pdf.Rect(r)) for span in spans if span.visibility != "visible"
+              for ch,_,r in span.chars if not ch.isspace() and local.intersects(r)]
+    spelling = "".join(ch for ch,_ in hidden)
+    candidates = []
+    for start in range(len(hidden)):
+        if original and spelling.startswith(original,start):
+            r = pdf.Rect()
+            for _, box in hidden[start:start+len(original)]:
+                r |= box
+            if r.intersects(local):
+                candidates.append((abs(r.tl-target.tl) + abs(r.br-target.br), tuple(r)))
+    if not candidates:
         return False
-    old = remaining(before, spans, pdf.Rect(run[1]), original)
+    old = remaining(before, spans, pdf.Rect(min(candidates)[1]), original)
     return old is not None and old == remaining(after, inspector.text_spans(after), pdf.Rect(output[:4]), output[4])
 
 
@@ -201,6 +319,16 @@ def _mrc_residue(source: np.ndarray, saved: np.ndarray, mask: np.ndarray, paper:
     return np.maximum(local, np.where(backed, _ink_projection(source, saved, plain), 0.))
 
 
+def _read_crop(page, box):
+    """Read a flattened crop with a clean margin and no text-layer hints."""
+    scale = min(3., 2400/max(box.width, box.height))
+    pix = page.get_pixmap(matrix=pdf.Matrix(scale,scale), clip=box, alpha=False)
+    with pdf.open() as doc:
+        crop = doc.new_page(width=box.width+24, height=box.height+24)
+        crop.insert_image((12,12,12+box.width,12+box.height), pixmap=pix)
+        return [w[4] for w in ocr.page_words(crop)]
+
+
 def cover_typing(before: pdf.Page, after: pdf.Page, output_words: list, at: tuple | list,
                  value: str) -> tuple[dict, list[str]]:
     """Check newly painted body text when the scan has no body-style exemplar."""
@@ -242,8 +370,8 @@ def cover_typing(before: pdf.Page, after: pdf.Page, output_words: list, at: tupl
             errors.append("cover text placement")
     # Read rendered pixels in a fresh image-only crop. The download's hidden
     # text cannot establish that the visible marks actually spell the phrase.
-    recognized = ui._region_words(after, (extent + (-2,-2,2,2)) & after.rect) if output_words else []
-    if not output_words or "".join("".join(w["text"].split()) for w in recognized) != "".join(value.split()):
+    recognized = _read_crop(after, (extent + (-2,-2,2,2)) & after.rect) if output_words else []
+    if not output_words or "".join("".join(w.split()) for w in recognized) != "".join(value.split()):
         errors.append("cover text unreadable in rendered crop")
     return stats, ["fidelity: " + error for error in dict.fromkeys(errors)]
 

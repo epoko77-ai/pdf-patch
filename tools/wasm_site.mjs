@@ -225,7 +225,7 @@ class Element extends EventTarget {
 }
 
 // Read the controlled release template. Only element structure and attributes are needed for UI actions.
-function pageDocument(html) {
+export function pageDocument(html) {
   const document = new Element('document');
   document.document = document;
   const ids = new Map();

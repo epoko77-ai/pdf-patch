@@ -110,7 +110,7 @@ def test_desktop_background_ocr_between_prefill_and_apply_never_rejects_edit(tmp
     class _InlinePool(Executor):
         def submit(self, fn, /, *args, **kwargs):
             fut: Future = Future()
-            fut.set_result({"f0": "Name"})
+            fut.set_result(fn(*args, **kwargs) if fn is ui._detect_page_fields else {"f0": "Name"})
             return fut
 
     session = ui.Session(allow_ocr=True, defer_ocr=True, ocr_executor=_InlinePool())
@@ -380,7 +380,7 @@ const ctrl = scan.createScan({{
   state: () => ({{ info, mode: 1 }}),
   transport: () => ({{}}),
   post: async (path, body) => {{
-    if (path === "words?prefetch=1") {{
+    if (path === "words?prefetch=1&hover=1") {{
       return await new Promise((_, rej) => {{ rejectPrefetch = rej; }});
     }}
     if (path === "words") {{
@@ -402,7 +402,7 @@ const ctrl = scan.createScan({{
 const sheet = new FakeEl("div");
 sheet.append(new FakeEl("img"));
 ctrl.bindPage(sheet, 1);
-// Pointermove attaches to the in-flight prefetchRequest
+// Pointermove starts the in-flight hover word request
 sheet.listeners.pointermove[0]({{ target: sheet, clientX: 80, clientY: 70, buttons: 0 }});
 // Click opens editor, user types and commits (bumping info.version to 1)
 sheet.listeners.click[0]({{ detail: 2, target: sheet, clientX: 80, clientY: 70, stopPropagation() {{}} }});

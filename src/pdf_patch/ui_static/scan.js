@@ -49,6 +49,39 @@ function rectsIntersect(a, b) {
   return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
 }
 
+function rankBlankLine(at, pool) {
+  const dx = r => Math.max(0, r[0] - at[0], at[0] - r[2]);
+  const dy = r => Math.abs((r[1] + r[3]) / 2 - at[1]);
+  const distance = r => dx(r) ** 2 + 4 * dy(r) ** 2;
+  const lines = [];
+  for (const { rect } of [...pool].sort((a, b) => a.rect[0] - b.rect[0])) {
+    const line = lines.find(({ extent }) => {
+      const h = Math.min(extent[3] - extent[1], rect[3] - rect[1]);
+      return Math.abs(extent[1] + extent[3] - rect[1] - rect[3]) <= 0.8 * h && rect[0] - extent[2] <= 2 * h;
+    });
+    if (line) {
+      line.extent = bounds([line.extent, rect]);
+      line.words.push(rect);
+    } else {
+      lines.push({ extent: rect, words: [rect] });
+    }
+  }
+  const column = lines.filter(({ extent: r }) => {
+    const h = r[3] - r[1];
+    return dx(r) <= h || (dx(r) <= 3 * h && dy(r) <= h);
+  });
+  const line = (column.length ? column : lines).reduce((a, b) => distance(a.extent) <= distance(b.extent) ? a : b);
+  const best = line.words.reduce((a, b) => distance(a) <= distance(b) ? a : b);
+  return { line, best, dist: distance(line.extent), inColumn: column.length > 0 };
+}
+
+function sourceWord(at, words) {
+  const body = (words || []).filter(({rect: [l, t, r, b]}) => b-t >= 4 && b-t <= 36 && r-l >= .25*(b-t));
+  if (!body.length) return null;
+  const { best } = rankBlankLine(at, body);
+  return body.find(w => w.rect === best);
+}
+
 /**
  * Estimate the reference line height (in PDF points) at a blank click `at`
  * using the same same-column preference and partial-layer fallback as
@@ -71,31 +104,7 @@ export function blankLineHeight(at, words) {
     plausible.sort((a, b) => a - b);
     return plausible[Math.floor(plausible.length / 2)];
   }
-  const dx = r => Math.max(0, r[0] - at[0], at[0] - r[2]);
-  const dy = r => Math.abs((r[1] + r[3]) / 2 - at[1]);
-  const distance = r => dx(r) ** 2 + 4 * dy(r) ** 2;
-  const pickLine = pool => {
-    const lines = [];
-    for (const { rect } of [...pool].sort((a, b) => a.rect[0] - b.rect[0])) {
-      const line = lines.find(({ extent }) => {
-        const h = Math.min(extent[3] - extent[1], rect[3] - rect[1]);
-        return Math.abs(extent[1] + extent[3] - rect[1] - rect[3]) <= 0.8 * h && rect[0] - extent[2] <= 2 * h;
-      });
-      if (line) {
-        line.extent = bounds([line.extent, rect]);
-        line.words.push(rect);
-      } else {
-        lines.push({ extent: rect, words: [rect] });
-      }
-    }
-    const column = lines.filter(({ extent: r }) => {
-      const h = r[3] - r[1];
-      return dx(r) <= h || (dx(r) <= 3 * h && dy(r) <= h);
-    });
-    const line = (column.length ? column : lines).reduce((a, b) => distance(a.extent) <= distance(b.extent) ? a : b);
-    const best = line.words.reduce((a, b) => distance(a) <= distance(b) ? a : b);
-    return { line, best, dist: distance(line.extent), inColumn: column.length > 0 };
-  };
+  const pickLine = pool => rankBlankLine(at, pool);
   // Compute vertical clear-paper half-span above/below the click start so unread
   // fragment expansion never collides with adjacent horizontal lines on tight forms.
   const clearFloorH = () => {
@@ -158,9 +167,9 @@ export function blankLineHeight(at, words) {
  * nearest horizontal printed line's height, keeping vertical centering symmetric
  * even near the top/bottom margins of a page.
  */
-export function blankRect(at, words, size) {
+export function blankRect(at, words, size, measuredHeight) {
   const [pageW, pageH] = size;
-  const lineH = blankLineHeight(at, words);
+  const lineH = measuredHeight ?? blankLineHeight(at, words);
   const h = Math.min(MAX_LINE_HEIGHT, Math.max(MIN_LINE_HEIGHT, lineH));
   const availHalf = Math.max(0, Math.min(at[1], pageH - at[1]));
   const halfH = Math.min(h * 0.65, availHalf);
@@ -482,24 +491,23 @@ export function createScan({
   transport = () => (typeof window !== "undefined" ? window.pdfPatchTransport : null),
   stallTimeoutMs = STALL_TIMEOUT_MS,
   maxWaitMs = MAX_OCR_WAIT_MS,
+  allowHover = () => true,
   blankCopy = null,
   outlineCopy = () => t("ui.editSelection"),
 }) {
   let draft = null;
   let pendingClick = null;
   let latestProgress = null;
-  let preloadDoc = null;
+  let preloadDoc = null, measurementSequence = 0;
   const progressListeners = new Set();
   const pageEditors = new Map();
   const cachedWordsByPage = new Map();
-  let cachedWordsRev = "";
+  let cachedWordsRev;
 
-  function cachePageWords(rev, page, pageWordList) {
-    if (cachedWordsRev !== rev) {
-      cachedWordsByPage.clear();
-      cachedWordsRev = rev;
-    }
-    cachedWordsByPage.set(page, pageWordList);
+  function cachePageWords(rev, page, words) {
+    if (rev !== cachedWordsRev) cachedWordsByPage.clear();
+    cachedWordsRev = rev;
+    cachedWordsByPage.set(page, words);
   }
 
   function getTransport() {
@@ -596,130 +604,15 @@ export function createScan({
     return !!draft && !draft.loading && draft.input.value !== draft.original;
   }
 
-  function estimateCanvasWords(sheet, size) {
-    try {
-      if (typeof document === "undefined" || typeof document.createElement !== "function") return [];
-      const img = sheet?.querySelector?.("img");
-      if (!img || !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return [];
-      const [pageW, pageH] = size;
-      if (!(pageW > 0) || !(pageH > 0)) return [];
-      const cw = Math.min(360, Math.max(64, Math.round(img.naturalWidth / 2)));
-      const ch = Math.max(64, Math.round(cw * (img.naturalHeight / img.naturalWidth)));
-      const canvas = document.createElement("canvas");
-      canvas.width = cw;
-      canvas.height = ch;
-      const ctx = canvas.getContext?.("2d", { willReadFrequently: true }) || canvas.getContext?.("2d");
-      if (!ctx || typeof ctx.drawImage !== "function" || typeof ctx.getImageData !== "function") return [];
-      ctx.drawImage(img, 0, 0, cw, ch);
-      const data = ctx.getImageData(0, 0, cw, ch)?.data;
-      if (!data || data.length < cw * ch * 4) return [];
-      const lum = new Uint8Array(cw * ch);
-      for (let i = 0, j = 0; i < lum.length; i++, j += 4) {
-        lum[i] = (data[j] * 77 + data[j + 1] * 150 + data[j + 2] * 29) >> 8;
-      }
-      // Detect crisp horizontal text edges (handles both dark-on-light and light-on-dark print,
-      // while rejecting smooth photo gradients and uniform backdrops).
-      const edgeRow = new Uint16Array(ch);
-      const mask = new Uint8Array(cw * ch);
-      for (let y = 1; y < ch - 1; y++) {
-        const rowOff = y * cw;
-        let cnt = 0;
-        for (let x = 2; x < cw - 2; x++) {
-          const v = lum[rowOff + x];
-          const gx = Math.abs(lum[rowOff + x + 1] - lum[rowOff + x - 1]);
-          const bg = (lum[rowOff + x - 2] + lum[rowOff + x + 2]) >> 1;
-          if (gx >= 36 && Math.abs(v - bg) >= 22) {
-            mask[rowOff + x] = 1;
-            cnt++;
-          }
-        }
-        edgeRow[y] = cnt;
-      }
-      const pxToPtX = pageW / cw;
-      const pxToPtY = pageH / ch;
-      const minH = Math.max(2, Math.floor(4 / pxToPtY));
-      const maxH = Math.ceil(MAX_LINE_HEIGHT / pxToPtY);
-      const out = [];
-      let y = 1;
-      while (y < ch - 1) {
-        if (edgeRow[y] < 3) { y++; continue; }
-        let yEnd = y;
-        while (yEnd < ch - 1 && edgeRow[yEnd] >= 3) yEnd++;
-        const bh = yEnd - y;
-        if (bh >= minH && bh <= maxH) {
-          // Split the horizontal band into column clusters separated by >= max(3, bh) px gaps.
-          const gapMax = Math.max(3, Math.round(bh * 1.1));
-          let xStart = -1, xLast = -1, hits = 0;
-          const flush = () => {
-            if (xStart >= 0 && xLast >= xStart) {
-              const bw = xLast - xStart + 1;
-              const rw = bw * pxToPtX;
-              const rh = bh * pxToPtY;
-              if (rh >= 4 && rh <= MAX_LINE_HEIGHT && rw >= rh * 0.4 && hits >= Math.max(4, Math.round(bw * 0.2))) {
-                out.push({ rect: [xStart * pxToPtX, y * pxToPtY, (xLast + 1) * pxToPtX, yEnd * pxToPtY], text: null });
-              }
-            }
-            xStart = -1; xLast = -1; hits = 0;
-          };
-          for (let x = 2; x < cw - 2; x++) {
-            let colOn = 0;
-            for (let yy = y; yy < yEnd; yy++) colOn += mask[yy * cw + x];
-            if (colOn > 0) {
-              if (xStart < 0) xStart = x;
-              else if (x - xLast > gapMax) { flush(); xStart = x; }
-              xLast = x;
-              hits += colOn;
-            }
-          }
-          flush();
-        }
-        y = yEnd + 1;
-      }
-      return out;
-    } catch {
-      return [];
-    }
-  }
-
   function openBlank(sheet, page, at, rect, size, { label, note, words: passedWords } = {}) {
     close();
-    const curRev = state().info ? state().info.doc_id + "/" + state().info.version : "";
-    const cached = curRev === cachedWordsRev ? cachedWordsByPage.get(page) : null;
-    const knownWords = passedWords?.length ? passedWords : cached?.length ? cached : null;
-    if (
-      Array.isArray(rect) &&
-      rect.length === 4 &&
-      Math.abs((rect[3] - rect[1]) - DEFAULT_LINE_HEIGHT * 1.3) < 0.05
-    ) {
-      if (knownWords?.length) {
-        rect = blankRect(at, knownWords, size);
-      }
-      if (Math.abs((rect[3] - rect[1]) - DEFAULT_LINE_HEIGHT * 1.3) < 0.05) {
-        const est = estimateCanvasWords(sheet, size);
-        if (est.length) rect = blankRect(at, est, size);
-      }
-    }
-    const info = state().info;
-    const isNativeBackdrop = !!(info?.backdrop_pages?.includes(page) && !info?.scanned_pages?.includes(page));
-    const refLineH = knownWords?.length
-      ? Math.min(MAX_LINE_HEIGHT, Math.max(MIN_LINE_HEIGHT, blankLineHeight(at, knownWords)))
-      : (Array.isArray(rect) && rect.length === 4 ? (rect[3] - rect[1]) / 1.3 : DEFAULT_LINE_HEIGHT);
-    // On native-text backdrop cards (non-scanned pages with a photo/pattern backdrop),
-    // the backend caps font size at 0.75 * rect.height; grow halfH to 0.72 * refLineH
-    // (~1.44 * refLineH total, capped at <= 49 pt) so post-inset height * 0.75 never
-    // clips below the nearby reference line's size_pt.
-    if (
-      isNativeBackdrop &&
-      Array.isArray(rect) &&
-      rect.length === 4 &&
-      Array.isArray(at) &&
-      Array.isArray(size)
-    ) {
-      const availHalf = Math.max(0, Math.min(at[1], size[1] - at[1]));
-      const curHalf = 0.5 * (rect[3] - rect[1]);
-      const targetHalf = Math.min(availHalf, 24.5, Math.max(curHalf, refLineH * 0.72));
-      if (targetHalf > curHalf + 0.05 && Math.abs(0.5 * (rect[1] + rect[3]) - at[1]) < 0.5) {
-        rect = [rect[0], at[1] - targetHalf, rect[2], at[1] + targetHalf];
+    const native = !state().info?.scanned_pages?.includes(page);
+    const known = native && sourceWord(at, passedWords);
+    if (native) {
+      if (known) rect = blankRect(at, [known], size);
+      if (known && state().info?.backdrop_pages?.includes(page)) {
+        const half = Math.min(at[1], size[1]-at[1], 24.5, .72*(known.rect[3]-known.rect[1]));
+        if (half > (rect[3]-rect[1])/2) rect = [rect[0], at[1]-half, rect[2], at[1]+half];
       }
     }
     const input = document.createElement("input");
@@ -735,10 +628,37 @@ export function createScan({
     const sheetHeight = sheet.getBoundingClientRect().height;
     styleBlankInput(input, rect, sheetHeight, size[1]);
     const current = draft = {
-      page, rect, scope: "blank", at, fit: "auto",
+      page, rect, scope: "blank", at, fit: "auto", nativeReference: known?.rect,
       layerRect: null, input, element: input, loading: false, original: "",
-      refLineH, isNativeBackdrop,
     };
+    {
+      const { doc_id, version } = state().info;
+      const request = { doc_id, version, request_id: ++measurementSequence };
+      current.cleanup = () => { post("cancel-line-style", request).catch(() => {}); };
+      current.measurement = post("line-style", { ...request, page, x: at[0], y: at[1] }).then(style => {
+        if (draft !== current) return;
+        current.lineStyle = style;
+        const sample = style.samples?.[0];
+        if (!sample) return;
+        const box = style.display_rect;
+        const cap = style.class_heights.cap || sample.height;
+        if (native) {
+          current.rect = blankRect(at, [{rect: box}], size);
+          if (state().info?.backdrop_pages?.includes(page)) {
+            const half = Math.min(at[1], size[1]-at[1], 24.5, .72*(box[3]-box[1]));
+            if (half > (current.rect[3]-current.rect[1])/2)
+              current.rect = [current.rect[0], at[1]-half, current.rect[2], at[1]+half];
+          }
+        } else current.rect = blankRect(at, [], size, Math.max(box[3]-box[1], cap/.72));
+        position(input, current.rect, size);
+        styleBlankInput(input, current.rect, sheetHeight, size[1]);
+        const scale = sheetHeight/size[1], fontPx = Math.max(8, cap/.72*scale);
+        input.style.fontSize = fontPx + "px";
+        input.style.paddingTop = Math.max(0, 2*(style.baseline_offset*scale-.35*fontPx)) + "px";
+        input.style.color = "rgb(" + sample.color.join(",") + ")";
+        input.style.fontWeight = sample.stroke > .18*cap ? "bold" : "normal";
+      }).catch(error => { current.measureError = error; }).finally(() => { current.cleanup = null; });
+    }
     const isEnabled = () => state().mode === 1 && !state().info.issued &&
       !document.body.classList.contains("draw-mode") && sheet.isConnected;
     const apply = () => action(() => draft === current && isEnabled() && commit(), true);
@@ -762,11 +682,17 @@ export function createScan({
     if (!draft) return;
     if (draft.loading) { close(); return; }
     if (dirty()) {
-      const { page, rect, input, layerRect, scope, at, fit } = draft;
-      const waiting = setTimeout(() => {
+      const current = draft;
+      const { page, input, layerRect, scope, at, fit } = current;
+      const waiting = scope === "blank" ? null : setTimeout(() => {
         if (draft?.input === input) status(t("ui.waitingEdit"));
       }, 4500);
       try {
+        if (scope === "blank") status(t("ui.waitingEdit"));
+        if (current.measurement) await current.measurement;
+        if (draft !== current) return;
+        if (current.measureError) throw current.measureError;
+        const {rect, lineStyle} = current;
         let result;
         if (scope === "blank") {
           // Inset vertical/right edges minimally inside the displayed blank box so
@@ -783,33 +709,21 @@ export function createScan({
             Math.max(at[0] + 4, rect[2] - padR),
             symmetric ? at[1] + safeHalfY : Math.max(at[1] + 1, rect[3] - padY),
           ];
-          const trimmedLen = input.value.trim().length;
-          // Near the top/bottom edge of a native backdrop card, symmetric centering
-          // caps safeRect height at 2 * distToEdge, which would trigger the backend's
-          // 0.75 * bounds.height font-size cap below the reference line. Omit rect for
-          // short entries that easily fit horizontally inside the offered box.
-          const omitEdgeCappedRect = !!(
-            draft.isNativeBackdrop &&
-            draft.refLineH > 0 &&
-            (safeRect[3] - safeRect[1]) * 0.75 < draft.refLineH - 0.1 &&
-            trimmedLen > 0 &&
-            trimmedLen * draft.refLineH * 0.75 <= (safeRect[2] - safeRect[0])
-          );
-          const payload = omitEdgeCappedRect
-            ? { page, x: at[0], y: at[1], value: input.value }
-            : { page, x: at[0], y: at[1], rect: safeRect, value: input.value };
+          const payload = { page, x: at[0], y: at[1], rect: safeRect, value: input.value };
+          if (current.nativeReference) payload.reference = current.nativeReference;
+          if (lineStyle) payload.line_style = lineStyle;
           try {
             result = await post("blank", payload);
           } catch (blankErr) {
             if (blankErr?.code === "no_room") {
               // Single-line blank writer refused; fall back to wrapping inside the blank rect.
-              result = await post("edit-text", { page, rect: safeRect, value: input.value, scope: "fixed" });
+              result = await post("edit-text", { ...payload, blank_fallback: true, scope: "fixed" });
             } else {
               throw blankErr;
             }
           }
         } else {
-          result = await post("edit-text", { page, rect, value: input.value, layer_rect: layerRect, scope, fit });
+          result = await post("edit-text", { page, rect, value: input.value, layer_rect: layerRect, scope, fit, line_style: lineStyle });
         }
         close();
         changed(result, page);
@@ -1075,8 +989,9 @@ export function createScan({
     function targets({ prefetch = false, hover: isHover = false } = {}) {
       if (key !== revision()) {
         key = revision();
-        words = [];
-        wordsLoaded = false;
+        const cached = key === cachedWordsRev && cachedWordsByPage.get(page);
+        words = cached || [];
+        wordsLoaded = !!cached;
         request = null;
         prefetchRequest = null;
         prefetchWasHover = false;
@@ -1095,7 +1010,6 @@ export function createScan({
           if (expected === revision() && !r?.stale && Array.isArray(r?.words)) {
             words = r.words;
             wordsLoaded = true;
-            cachePageWords(expected, page, words);
             cancelHoverProbe();
             if (last) highlight(last);
           } else if (expected === key && prefetchRequest === req) {
@@ -1123,7 +1037,6 @@ export function createScan({
           if (expected === revision()) {
             words = r.words;
             wordsLoaded = true;
-            cachePageWords(expected, page, words);
             cancelHoverProbe();
             if (last) highlight(last);
           }
@@ -1297,7 +1210,7 @@ export function createScan({
       if (scope === "blank") {
         hover.hidden = true;
         const copy = typeof blankCopy === "function" ? blankCopy(blankKind) : null;
-        openBlank(sheet, page, at, rect, size, copy || {});
+        openBlank(sheet, page, at, rect, size, { ...copy, words });
         return;
       }
       const layers = selected.map(w => w.layer_rect).filter(Boolean);
@@ -1348,6 +1261,10 @@ export function createScan({
         input, element, loading,
         original: original ?? (loading ? "" : selected.map(w => w.text).join(" ")),
       };
+      if (scan) {
+        current.measurement = post("line-style", {page, rect, text: current.original || null})
+          .then(style => { current.lineStyle = style; }).catch(error => { current.measureError = error; });
+      }
       const apply = () => action(() => draft === current && enabled() && commit(), true);
       if (multi) {
         const button = document.createElement("button");
@@ -1429,23 +1346,7 @@ export function createScan({
       });
     }
 
-    // Prefetch word targets for the first two scanned pages immediately in the background
-    // so hover highlights AND blank-space line sizing are ready before the first click.
-    if (page <= 2 && typeof sheet.querySelector === "function") {
-      const img = sheet.querySelector("img");
-      if (img) {
-        const startPrefetch = () => {
-          if (!enabled() || wordsLoaded) return;
-          targets({ prefetch: true }).catch(() => {});
-        };
-        if ((img.complete && img.naturalWidth > 0) || page === 1 || !transport()) {
-          startPrefetch();
-        } else if (typeof img.addEventListener === "function") {
-          img.addEventListener("load", startPrefetch, { once: true });
-        }
-      }
-    }
-
+    // Hover starts word discovery. A cold paper click needs only optical measurement.
     function highlightFromList(list, p) {
       let best = null;
       let bestArea = Infinity;
@@ -1495,7 +1396,7 @@ export function createScan({
     }
 
     sheet.addEventListener("pointermove", e => {
-      if (!enabled() || !interactive(e.target)) { cancelHoverProbe(); hover.hidden = true; return; }
+      if (!allowHover() || !enabled() || !interactive(e.target)) { cancelHoverProbe(); hover.hidden = true; return; }
       last = point(e);
       if (start && e.buttons && Math.hypot(last[0] - start[0], last[1] - start[1]) > 2) dragging = true;
       if (key !== revision() || !wordsLoaded) {
@@ -1547,27 +1448,6 @@ export function createScan({
           bindPage(sheet, page);
         } else {
           basePrinted.bind(sheet, page);
-          // Prefetch words on backdrop-image design pages (e.g. cards/posters) so openBlank()
-          // knows the nearby heading/body line height even before the first click.
-          if (
-            page <= 2 &&
-            info?.backdrop_pages?.includes(page) &&
-            typeof sheet?.querySelector === "function" &&
-            sheet.querySelector("img")
-          ) {
-            const rev = info.doc_id + "/" + info.version;
-            if (rev !== cachedWordsRev) {
-              cachedWordsRev = rev;
-              cachedWordsByPage.clear();
-            }
-            if (!cachedWordsByPage.has(page)) {
-              post("words?prefetch=1", { page }).then(r => {
-                if (state().info && state().info.doc_id + "/" + state().info.version === rev && Array.isArray(r?.words)) {
-                  cachedWordsByPage.set(page, r.words);
-                }
-              }).catch(() => {});
-            }
-          }
         }
       },
       close() {

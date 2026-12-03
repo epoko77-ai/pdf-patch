@@ -92,7 +92,7 @@ async function api(route, body, file) {
       'accept-language': 'en' }, bytes });
   const data = Buffer.from(r.bytes ?? []);
   if (r.status === 200 && /^page\/\d+/.test(route) && data.subarray(1, 4).toString() === 'PNG')
-    return { pngBytes: data.length };
+    return process.env.SWEEP_PAGE_BYTES ? {png: data.toString("base64")} : { pngBytes: data.length };
   const response = r.error ? { error: r.error } : route === 'download' && r.status === 200
     ? { pdf: data.toString('base64') } : JSON.parse(data);
   if (r.status !== 200) {
@@ -177,18 +177,26 @@ async function enter(value, modifier = input.tagName === 'TEXTAREA' ? 'Control' 
   const planned = process.env.SWEEP_OBSERVER ? JSON.parse(py.runPython('import json; json.dumps(_sweep_regions)')) : [];
   return { ...applied, planned, submitted_edit: selected, submitted_rect: selected.rect, submitted_route: selected.route };
 }
-for await (const line of readline.createInterface({ input: process.stdin })) {
+async function dispatchLine({id, route, body, file}) {
   try {
-    const { route, body, file } = JSON.parse(line);
     let response;
     if (route === '$click') response = await click(body);
     else if (route === '$enter') response = await enter(body.value, body.modifier);
     else response = await api(route, body, file);
     if (response.doc_id !== undefined) info = response;
-    process.stdout.write(JSON.stringify({ status: 200, response, release, ocrLoads }) + '\n');
+    process.stdout.write(JSON.stringify({ id, status: 200, response, release, ocrLoads, wasmBytes: py._module.HEAPU8.byteLength }) + '\n');
   } catch (error) {
-    process.stdout.write(JSON.stringify({ status: error.status ?? 500, exception: error.diagnostic || error.message, silent: error.silent,
+    process.stdout.write(JSON.stringify({ id, status: error.status ?? 500, exception: error.diagnostic || error.message, silent: error.silent,
       response: error.response ?? { error: error.message } }) + '\n');
   }
 }
+const pending = new Set();
+for await (const line of readline.createInterface({input: process.stdin})) {
+  const done = dispatchLine(JSON.parse(line));
+  if (process.env.SWEEP_PARALLEL) {
+    pending.add(done);
+    done.finally(() => pending.delete(done));
+  } else await done;
+}
+await Promise.all(pending);
 process.exit(0);

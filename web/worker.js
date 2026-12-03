@@ -121,6 +121,18 @@ let editEpoch = 0;
 self.report_pdf_progress = (done, total) => {
   self.postMessage({ id: activeRequest, analysis: { done, total } });
 };
+// Yield between optical passes so a newer click, Escape or revision can retire
+// a running measurement before another full-resolution decode.
+self.style_superseded = () => highQueue.some(data => isDocumentSwitch(data) || isMutatingRequest(data) ||
+  data.path === '/api/line-style' || cancelsStyle(data, activeData));
+function cancelsStyle(data, active) {
+  if (data.path !== '/api/cancel-line-style' || active?.path !== '/api/line-style') return false;
+  try {
+    const body = m => JSON.parse(new TextDecoder().decode(m.bytes));
+    const cancel = body(data), click = body(active);
+    return cancel.doc_id === click.doc_id && cancel.version === click.version && cancel.request_id === click.request_id;
+  } catch { return false; }
+}
 self.ocr_is_background = () => activeIsBackground;
 self.ocr_should_preempt = () => activeIsBackground && (highQueue.length > 0 || activePrefetchSuperseded);
 self.yield_worker_turn = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -243,7 +255,7 @@ async function pumpQueue() {
           }
           continue;
         }
-        if (data.op === 'request' && ['/api/edit-text', '/api/blank', '/api/words', '/api/read-region'].includes(data.path.split('?')[0])) {
+        if (data.op === 'request' && ['/api/edit-text', '/api/blank', '/api/line-style', '/api/words', '/api/read-region'].includes(data.path.split('?')[0])) {
           // Native/WASM failures can escape Python's handler entirely. Preserve the
           // HTTP contract so the open input can display the failure in its language.
           const memory = /out of memory|allocation|memory access/i.test(String(e.message ?? e));

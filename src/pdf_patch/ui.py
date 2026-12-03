@@ -21,9 +21,9 @@ import tempfile
 import threading
 import webbrowser
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Executor, Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -36,12 +36,13 @@ import pymupdf
 from PIL import Image
 
 from . import fill as filler
-from . import batch, inspector, native_edit, ocr_review, pdfsec, reflow
+from . import batch, inspector, native_edit, ocr_review, pdfsec, reflow, scanstyle
 from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
 from .fields import fix_mojibake, font_class
 from .fields import VALID_PURPOSES, Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
+from .scanstyle import blank_samples
 from .geometry import PixelRect, page_box, placements
 from .i18n import LANGUAGES, current_language, catalog, choose_language, diagnostic, language, tr
 
@@ -80,6 +81,10 @@ HTML = _html_path()
 
 class UIError(ValueError):
     """Localized session or request validation error."""
+
+
+class StaleRequest(UIError):
+    """A newer document, revision or click superseded an in-flight request."""
 
 
 class PageNotFound(LookupError):
@@ -170,6 +175,7 @@ def _parse_pdf(
             raise UIError(tr("err.noPages"))
         pages = doc.page_count
         sizes, rotations, scanned, image_only, fields = [], [], [], [], []
+        printed, backdrops = set(), set()
         embedded = policy.read_from_xmp(policy.read_catalog_xmp(doc))
         if progress:
             progress(0, pages)
@@ -178,12 +184,23 @@ def _parse_pdf(
             sizes.append((page.rect.width, page.rect.height))
             rotations.append(page.rotation_matrix)
             image_without_text = False
-            if filler.is_scanned(page):
+            has_images = bool(page.get_image_info())
+            if has_images and filler.is_scanned(page):
                 scanned.append(p + 1)
+                printed.add(p + 1)
                 image_without_text = not page.get_text("words")
                 if image_without_text:
                     image_only.append(p + 1)
-            if deferred is not None and p and not embedded and not eager_ocr:
+            elif has_images and page.get_images():
+                info = inspector.classify_region(doc, page, page_box(page))
+                image = info.top_image
+                if info.route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER) or (
+                    image and not image.imagemask and inspector.MIN_SCAN_IMAGE_COVERAGE <= image.page_coverage < .85
+                ):
+                    printed.add(p + 1)
+                elif info.route == inspector.NATIVE_TEXT and image and image.page_coverage >= .85:
+                    backdrops.add(p + 1)
+            if deferred is not None and not embedded and not eager_ocr:
                 deferred.add(p + 1)
             elif eager_ocr and image_without_text:
                 try:
@@ -203,7 +220,7 @@ def _parse_pdf(
                 if rule.page > pages or (page_box(doc[rule.page - 1]) & rule.rect).is_empty:
                     raise UIError(tr("err.recipeBounds"))
         groups = _choice_groups(doc) if embedded else {}
-    return pages, sizes, rotations, fields, scanned, image_only, embedded, groups
+    return pages, sizes, rotations, fields, scanned, image_only, (printed, backdrops), embedded, groups
 
 
 def _choice_groups(doc: pymupdf.Document) -> dict[str, str]:
@@ -286,9 +303,25 @@ def _detect_page_fields(src: str, page: int) -> list[Field]:
         return detect_fields(doc, page - 1)
 
 
+def _observe_blank_words(source: str, page: int) -> dict:
+    """Read the pristine page in the background analysis worker."""
+    with pymupdf.open(source) as doc:
+        pg = doc[page - 1]
+        def displayed(words):
+            return [{"rect": list(pymupdf.Rect(w[:4]) * pg.rotation_matrix), "text": w[4]} for w in words if w[4]]
+        return dict(words=displayed(local_ocr.page_words(pg)) if local_ocr.available() else [],
+                    layer=displayed(pg.get_text("words")),
+                    ink=[{"rect": list(w[:4])} for w in _ink_words(pg)])
+
+
+def _observe_scan_targets(source: str, page: int, scanned: bool, allow_ocr: bool) -> list[dict]:
+    with pymupdf.open(source) as doc:
+        return _word_targets(doc[page - 1], scanned, allow_ocr)
+
+
 def _recognize_labels(src: str, page: int, fields: list[Field]) -> dict[str, str]:
     """Read names in a separate process. Use displayed coordinates for row/left/right tests."""
-    if not fields:
+    if not fields or not local_ocr.available():
         return {}
     with pymupdf.open(src) as doc:
         pg = doc[page - 1]
@@ -393,45 +426,6 @@ def _ink_words(page: pymupdf.Page, clip: pymupdf.Rect | None = None) -> list[tup
     return words
 
 
-def blank_samples(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> Iterator[pymupdf.Rect]:
-    """Rank displayed body words using only the geometry of the source page.
-
-    Group 4–36 pt words into lines across gaps of at most two word heights
-    and center offsets of at most 0.4 height. Prefer lines within one line
-    height horizontally, or within three heights when continuing the row.
-    Rank lines, then their words, by dx² + 4 dy² to the click. If no line
-    qualifies as same-column, rank all eligible lines by that distance.
-    """
-    lines: list[tuple[pymupdf.Rect, list[pymupdf.Rect]]] = []
-    for box in sorted(boxes, key=lambda r: r.x0):
-        if not (4 <= box.height <= 36 and box.width >= .25 * box.height):
-            continue
-        for line, words in lines:
-            h = min(line.height, box.height)
-            if abs((line.y0 + line.y1) - (box.y0 + box.y1)) <= .8*h and box.x0-line.x1 <= 2*h:
-                line.include_rect(box)
-                words.append(box)
-                break
-        else:
-            lines.append((pymupdf.Rect(box), [box]))
-
-    def gaps(r):
-        return max(r.x0-pt.x, pt.x-r.x1, 0.), abs((r.y0+r.y1)/2-pt.y)
-
-    def distance(r):
-        dx, dy = gaps(r)
-        return dx*dx + 4*dy*dy
-
-    def rank(entry):
-        line, _ = entry
-        dx, dy = gaps(line)
-        same_column = dx <= line.height or (dx <= 3*line.height and dy <= line.height)
-        return not same_column, distance(line)
-
-    for _, words in sorted(lines, key=rank):
-        yield from sorted(words, key=distance)
-
-
 def _blank_sample(boxes: list[pymupdf.Rect], pt: pymupdf.Point) -> pymupdf.Rect | None:
     return next(blank_samples(boxes, pt), None)
 
@@ -483,20 +477,94 @@ def native_blank_reference(page: pymupdf.Page, pt: pymupdf.Point) -> tuple | Non
     return blank_reference(words, pt, page.rotation_matrix)
 
 
-def _native_blank_style(page: pymupdf.Page, pt: pymupdf.Point) -> dict:
+def _native_blank_style(page: pymupdf.Page, pt: pymupdf.Point, value: str = "") -> dict:
     """Read the authored style from the selected native word."""
+    observation = _native_observation(page, pt, "")
+    return _native_paint_style(observation, value)
+
+
+def _native_observation(page, pt, revision):
     word = native_blank_reference(page, pt)
     if word is None:
-        return {}
+        return scanstyle.measure_line_style(page, None, revision)
     box = pymupdf.Rect(word[:4])
     data = page.get_text("dict", clip=box, flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
     spans = [s for block in data["blocks"] for line in block.get("lines", []) for s in line["spans"]
              if s["text"].strip() and s.get("alpha", 255) and s.get("char_flags", 16) & 24]
     span = max(spans, key=lambda s: abs(pymupdf.Rect(s["bbox"]) & box), default=None)
     if not span:
-        return {}
+        return scanstyle.measure_line_style(page, box, revision, word[4])
     face = fix_mojibake(span["font"].split("+")[-1])
-    return dict(source="text", font_name=face, font_class=font_class(face), color=span["color"], size_pt=span["size"])
+    native = dict(source="text", font_name=face, font_class=font_class(face), color=span["color"], size_pt=span["size"])
+    if (face in pymupdf.Base14_fontnames and face not in ("Symbol", "ZapfDingbats")
+            and not page.rotation and any(f[2] == "Type1" and f[3] == face and not f[6]
+            and (not f[0] or not page.parent.extract_font(f[0])[-1]) for f in page.get_fonts(full=True))):
+        native.update(blank_standard=face, blank_baseline=span["origin"][1] - (box.y0 + box.y1) / 2)
+    return scanstyle.measure_line_style(page, box, revision, word[4], native=native)
+
+
+def _click_steps(source: str, page: int, scanned: bool, box: list | None,
+                 point: tuple | None, text: str | None) -> Generator[None, None, dict]:
+    """Measure the exact immutable bytes named by the click."""
+    yield
+    data = Path(source).read_bytes()
+    revision = hashlib.sha256(data).hexdigest()
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        pg = doc[page-1]
+        if box is not None:
+            return scanstyle.measure_line_style(pg, pymupdf.Rect(box)*pg.derotation_matrix, revision, text)
+        at = pymupdf.Point(point)
+        if scanned:
+            return (yield from scanstyle.blank_reference_steps(pg, at, revision))
+        return _native_observation(pg, at, revision)
+
+
+def _measure_click(args: tuple, marker: str | None) -> dict:
+    with closing(_click_steps(*args)) as steps:
+        while marker is None or os.path.exists(marker):
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+    raise StaleRequest(tr("err.stale"))
+
+
+def _native_paint_style(observation, value):
+    """Fit the entered spelling to the native metrics frozen at the paper click."""
+    from . import clone_edit, fonts
+
+    style = dict(observation.get("native", {}))
+    if not style:
+        return {}
+    if value.isascii() and style.get("blank_standard"):
+        return style
+    style.pop("blank_standard", None)
+    style.pop("blank_baseline", None)
+    if not value or not observation.get("authored_ink"):
+        return style
+    chain = fonts.resolve(style["font_name"], style["font_class"])
+    if chain.exact or not fonts.nanum_fallback(style["font_class"]):
+        return style
+    source_height, source_bottom, source_stem = observation["authored_ink"]
+    token = observation["text"]
+    # Render the reference spelling in the fallback. Measuring both spellings
+    # preserves the natural cap/x-height and descender differences across scripts.
+    em = 160
+    font = clone_edit._load_pil_font(chain.primary, em)
+    example_h, example_bottom, example_stem, _ = clone_edit._render_probe_metrics(font, token[:128])
+    output_h, output_bottom, output_stem, _ = clone_edit._render_probe_metrics(font, value[:64])
+    if min(example_h, example_stem, output_stem, output_h) <= 0:
+        return style
+    scale = source_height / example_h
+    thickness = max(0., (source_stem / example_stem - scale) * output_stem)
+    thickness = min(thickness, .12 * em * scale)
+    size = em * (scale - thickness / output_h)
+    baseline = source_bottom - scale * example_bottom + (scale - size / em) * output_bottom - thickness / 2
+    if not any(c.isalnum() for c in token):
+        # Punctuation alone supplies an ink edge, but no reliable alphabetic baseline.
+        baseline = source_bottom - size * output_bottom / em - thickness / 2
+    style.update(size_pt=float(size), blank_baseline=float(baseline), blank_stroke=float(thickness))
+    return style
 
 
 def _slanted_ink_word(page: pymupdf.Page, word: applicant._SlantedWord) -> tuple | None:
@@ -766,7 +834,7 @@ def _region_words(page: pymupdf.Page, box: pymupdf.Rect) -> list[dict]:
     return [{"rect": list((pymupdf.Rect(w[:4]) + offset) & box), "text": w[4]} for w in result]
 
 
-def _check_saved_edit(previous, candidate, edit, report):
+def _check_saved_edit(previous, candidate, edit, report, displayed=None):
     """Publish only a readable change at the selection in the saved revision."""
     import numpy as np
 
@@ -776,7 +844,14 @@ def _check_saved_edit(previous, candidate, edit, report):
         area = pymupdf.Rect(report.get("affected_rect") or report.get("rect") or selected)
         if edit.scope == "page":
             area = page_box(page)
-        if report.get("affected_rect") or edit.kind == "type_scan":
+        if edit.kind == "type_scan":
+            # The full-page comparison below also checks the selected pixels.
+            # Avoid two more JPEG 2000 decodes just to compare a clipped render.
+            reading = area + (-4, -4, 4, 4)
+            words = [w[4] for w in page.get_text("words") if pymupdf.Rect(w[:4]).intersects(reading)]
+            if "".join(edit.value.split()) not in "".join(words):
+                raise native_edit.EditNotApplied("saved replacement could not be read back in the blank region")
+        elif report.get("affected_rect"):
             reflow.verify_reflow(source.get_displaylist(), page, {"affected_rect": list(area)}, edit.value)
         else:
             native_edit.verify_edit(source.get_displaylist(), page, selected, edit.value)
@@ -789,7 +864,8 @@ def _check_saved_edit(previous, candidate, edit, report):
         # the actual page. Compare the saved full pages on the same device grid.
         scale = min(2., 3072 / max(page.rect.width, page.rect.height))
         matrix = pymupdf.Matrix(scale, scale)
-        a, b = (p.get_pixmap(matrix=matrix, alpha=False) for p in (source, page))
+        a = displayed if displayed is not None else source.get_pixmap(matrix=matrix, alpha=False)
+        b = page.get_pixmap(matrix=matrix, alpha=False)
         if a.irect != b.irect:
             raise native_edit.EditNotApplied("saved page dimensions changed")
         def rgb(pix):
@@ -800,7 +876,7 @@ def _check_saved_edit(previous, candidate, edit, report):
             return changed[r.y0:r.y1, r.x0:r.x1]
         if not crop(selected).any():
             raise native_edit.EditNotApplied("no saved pixels changed at the edit")
-        if edit.kind != "edit_text":
+        if edit.kind != "edit_text" and any("DCTDecode" in im[8] for im in source.get_images()):
             # A JPEG edit may affect adjacent samples in the intersecting MCU.
             for pl in placements(source):
                 if not pl.xref or not pl.bbox.intersects(area):
@@ -851,14 +927,21 @@ class Session:
         self._defer_fields = defer_ocr
         self.pending_pages: set[int] = set()
         self._eager_ocr = allow_ocr and ocr and not defer_ocr
-        # Desktop UIs use the default executor. The browser supplies its own and warms models in JS.
-        self._preload_ocr = allow_ocr and defer_ocr and ocr_executor is None
+        self._desktop_analysis = defer_ocr and ocr_executor is None
         self.ocr_pages: list[int] = []
         self.image_only: set[int] = set()
         self._ocr_pool = ocr_executor
         self.analysis_progress = analysis_progress
         self._ocr_jobs: dict[int, Future] = {}
         self._field_jobs: dict[int, Future] = {}
+        self._style_job: Future | None = None
+        self._style_marker: str | None = None
+        self._style_request = None
+        self._style_digest = (None, None)
+        self._blank_jobs: dict[tuple, Future] = {}
+        self._blank_words: OrderedDict[tuple, dict] = OrderedDict()
+        self._displayed_scan = None
+        self._blank_targets: OrderedDict[tuple, list[dict]] = OrderedDict()
         self._word_target_cache: OrderedDict[tuple, list[dict]] = OrderedDict()
         self.max_upload_bytes = int(max_upload_bytes)
         self.tmpdir = tempfile.mkdtemp(prefix="pdfpatch-")
@@ -914,11 +997,11 @@ class Session:
         """Delete the per-session temporary directory."""
         with self.lock:
             self._clear_batch()
-            if self._preload_ocr and self.ocr_pages:
-                local_ocr.cancel_preload()
+            self._cancel_style()
             self.ocr_pages = []
-            if self._ocr_pool:
-                self._ocr_pool.shutdown(wait=True, cancel_futures=True)
+            pool = self._ocr_pool
+        if pool:
+            pool.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _clear_batch(self) -> None:
@@ -934,7 +1017,7 @@ class Session:
 
     def _load_local(self, src: str, out: str) -> None:
         deferred = set()
-        pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(
+        pages, sizes, rotations, fields, scanned, image_only, routes, embedded, groups = _parse_pdf(
             src, eager_ocr=self._eager_ocr, deferred=deferred if self._defer_fields else None)
         audit = verify.verify(src) if embedded else None
         with self.lock:
@@ -946,7 +1029,7 @@ class Session:
             self.pages = pages
             self.sizes = sizes
             self.rotations = rotations
-            self._reset_edits(fields, scanned, image_only, embedded, groups, audit)
+            self._reset_edits(fields, scanned, image_only, routes, embedded, groups, audit)
             self.pending_pages = deferred
             self.preview = src
             self.version = 0
@@ -954,7 +1037,7 @@ class Session:
             self.report = []
             self._cleanup_previous(old_src, old_preview, old_uploaded)
 
-    def load_upload(self, data: bytes, filename: str | None = None) -> dict:
+    def load_upload(self, data: bytes, filename: str | None = None, *, expected: tuple | None = None) -> dict:
         """Validate and load uploaded PDF bytes into the per-session temp directory."""
         if not data:
             raise UIError(tr("err.empty"))
@@ -965,12 +1048,22 @@ class Session:
             raise UIError(tr("err.magic"))
 
         with self.lock:
+            if expected is not None and expected != (self.doc_id, self.version):
+                raise StaleRequest(tr("err.stale"))
             self._upload_seq += 1
-            tmp_src = os.path.join(self.tmpdir, f"upload-{self._upload_seq}.pdf")
+            sequence = self._upload_seq
+            self._cancel_style()
+        tmp_src = os.path.join(self.tmpdir, f"upload-{sequence}.pdf")
+
+        def progress(done: int, total: int) -> None:
+            if sequence != self._upload_seq:
+                raise StaleRequest(tr("err.stale"))
+            if self.analysis_progress:
+                self.analysis_progress(done, total)
 
         deferred = set()
-        pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(
-            None, data=data, eager_ocr=self._eager_ocr, progress=self.analysis_progress,
+        pages, sizes, rotations, fields, scanned, image_only, routes, embedded, groups = _parse_pdf(
+            None, data=data, eager_ocr=self._eager_ocr, progress=progress,
             deferred=deferred if self._defer_fields else None)
         try:
             with open(tmp_src, "wb") as fh:
@@ -981,6 +1074,9 @@ class Session:
             raise
 
         with self.lock:
+            if sequence != self._upload_seq:
+                _remove_quietly(tmp_src)
+                raise StaleRequest(tr("err.stale"))
             old_src, old_preview, old_uploaded = self.src, self.preview, self.uploaded
             self.src = tmp_src
             self.input_path = None
@@ -990,7 +1086,7 @@ class Session:
             self.pages = pages
             self.sizes = sizes
             self.rotations = rotations
-            self._reset_edits(fields, scanned, image_only, embedded, groups, audit)
+            self._reset_edits(fields, scanned, image_only, routes, embedded, groups, audit)
             self.pending_pages = deferred
             self.preview = tmp_src
             self.version = 0
@@ -1111,11 +1207,16 @@ class Session:
                 self._ocr_jobs[page] = self._executor().submit(_recognize_labels, self.src, page, fields)
             job = self._ocr_jobs[page]
         try:
-            return {"doc_id": doc_id, "labels": job.result()}
+            labels = job.result()
         except Exception as exc:
+            with self.lock:
+                if self._ocr_jobs.get(page) is job:
+                    self._ocr_jobs.pop(page)
             raise UIError(tr("err.ocr")) from exc
+        return {"doc_id": doc_id, "labels": labels}
 
     def _reset_edits(self, fields: list[Field], scanned: list[int], image_only: list[int],
+                     routes: tuple[set[int], set[int]],
                      embedded: policy.Policy | None, groups: dict, audit: dict | None,
                      rules: dict[str, policy.PolicyField] | None = None) -> None:
         self._clear_batch()
@@ -1127,18 +1228,18 @@ class Session:
         self._field_jobs.clear()
         self.pending_pages.clear()
         self._word_target_cache.clear()
+        self._blank_targets.clear()
+        self._cancel_style()
+        self._style_digest = (None, None)
+        self._blank_words.clear()
+        self._displayed_scan = None
+        for job in self._blank_jobs.values():
+            job.cancel()
+        self._blank_jobs.clear()
         self.ocr_pages = []
         self.image_only = set(image_only)
-        if self.allow_ocr and image_only:
-            try:
-                if local_ocr.available():
-                    self.ocr_pages = image_only
-                    if self._preload_ocr:
-                        local_ocr.preload_async()
-            except (ImportError, OSError, RuntimeError):
-                pass  # A missing native OCR library must still allow ordinary editing.
-        if self._preload_ocr and not self.ocr_pages:
-            local_ocr.cancel_preload()
+        if self.allow_ocr and image_only and (self._defer_fields or local_ocr.available()):
+            self.ocr_pages = image_only
         self.policy, self.groups = embedded, groups
         self.rules = self._match_rules(fields, embedded, self.sizes, self.rotations) if rules is None else rules
         present = {f["name"] for f in audit["fields"] if f["filled"]} if audit else set()
@@ -1151,20 +1252,7 @@ class Session:
         self.marks, self.private, self.seal, self.publication = {}, set(), None, None
         self.detected = fields.copy()
         self.fields, self.scanned = fields, scanned
-        self.printed_scans = set(scanned)
-        self.backdrop_pages = set()
-        with pymupdf.open(self.src) as doc:
-            for pg in doc:
-                if pg.number + 1 in self.printed_scans or not pg.get_images():
-                    continue
-                info = inspector.classify_region(doc, pg, page_box(pg))
-                image = info.top_image
-                if info.route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER) or (
-                    image and not image.imagemask and inspector.MIN_SCAN_IMAGE_COVERAGE <= image.page_coverage < .85
-                ):
-                    self.printed_scans.add(pg.number + 1)
-                elif info.route == inspector.NATIVE_TEXT and image and image.page_coverage >= .85:
-                    self.backdrop_pages.add(pg.number + 1)
+        self.printed_scans, self.backdrop_pages = routes
         self.values, self.erase, self.overrides = {}, set(), {}
         for item in self._past + self._future:
             item.discard()
@@ -1200,7 +1288,7 @@ class Session:
             if self.resume_audit is None:
                 raise UIError(tr("err.request"))
             data, values = applicant.resume_values(self.src, self.resume_audit)
-            pages, sizes, rotations, fields, scanned, image_only, embedded, groups = _parse_pdf(
+            pages, sizes, rotations, fields, scanned, image_only, routes, embedded, groups = _parse_pdf(
                 None, data, eager_ocr=self._eager_ocr)
             rules = self._match_rules(fields, embedded, sizes, rotations)
             entries = [applicant.Entry(f, _masked_value(values[rules[f.id].name], rules[f.id])) for f in fields
@@ -1217,7 +1305,7 @@ class Session:
             self._cleanup_previous(self.src, self.preview, self.uploaded)
             self.src, self.preview = clean, preview
             self.pages, self.sizes, self.rotations = pages, sizes, rotations
-            self._reset_edits(fields, scanned, image_only, embedded, groups, None, rules)
+            self._reset_edits(fields, scanned, image_only, routes, embedded, groups, None, rules)
             self.values = {entry.field.id: entry.value for entry in entries}
             self.ops = [(fid, "entry") for fid in self.values]
             self.private = set(self.values)  # A reopened PDF does not establish consent to export personal data.
@@ -1487,7 +1575,8 @@ class Session:
             raise UIError(tr("err.inside"))
         return box
 
-    def _page_word_cache_key(self, doc: pymupdf.Document, page: int) -> tuple:
+    @staticmethod
+    def _page_word_cache_key(doc: pymupdf.Document, page: int, scanned: bool, allow: bool) -> tuple:
         """Content-addressed cache key for per-page word targets (never mutates version)."""
         pg = doc[page - 1]
         h = hashlib.blake2b(digest_size=16)
@@ -1512,11 +1601,10 @@ class Session:
                 h.update(len(raw).to_bytes(8, "little", signed=False))
                 h.update(raw[:512])
                 h.update(raw[-512:])
-        allow = self.allow_ocr and page not in self.image_only
         return (
             page,
             h.digest(),
-            page in self.printed_scans,
+            scanned,
             allow,
             bool(local_ocr.available()) if allow else False,
             id(local_ocr.page_words),
@@ -1526,17 +1614,95 @@ class Session:
         self._allow_design()
         self._page_number(page)
         with pymupdf.open(self.preview) as doc:
-            key = self._page_word_cache_key(doc, page)
+            scanned, allow = page in self.printed_scans, self.allow_ocr and page not in self.image_only
+            key = self._page_word_cache_key(doc, page, scanned, allow)
             cached = self._word_target_cache.get(key)
-            if cached is not None:
-                self._word_target_cache.move_to_end(key)
-                return [dict(item) for item in cached]
-            targets = _word_targets(doc[page - 1], page in self.printed_scans, self.allow_ocr and page not in self.image_only)
-        self._word_target_cache[key] = [dict(item) for item in targets]
+            if cached is None:
+                cached = _word_targets(doc[page - 1], scanned, allow)
+        return self._remember_targets(page, key, cached)
+
+    def _remember_targets(self, page, key, cached):
+        self._word_target_cache[key] = cached
         self._word_target_cache.move_to_end(key)
-        while len(self._word_target_cache) > 16:
+        if len(self._word_target_cache) > 16:
             self._word_target_cache.popitem(last=False)
-        return targets
+        revision = (self.preview, page)
+        self._blank_targets[revision] = cached
+        self._blank_targets.move_to_end(revision)
+        if len(self._blank_targets) > 16:
+            self._blank_targets.popitem(last=False)
+        return [dict(item) for item in cached]
+
+    def prefetch_scan_targets(self, body: dict) -> dict:
+        """Let a paper edit overtake speculative OCR on the desktop."""
+        with self.lock:
+            self._allow_design()
+            page = self._page_number(body["page"])
+            revision = (self.doc_id, self.version, page)
+            if (body.get("doc_id", self.doc_id), body.get("version", self.version)) != revision[:2]:
+                return {"words": [], "stale": True}
+            source = self.preview
+            scanned, allow = page in self.printed_scans, self.allow_ocr and page not in self.image_only
+            doc = pymupdf.open(source)
+        with doc:
+            key = self._page_word_cache_key(doc, page, scanned, allow)
+        with self.lock:
+            if revision[:2] != (self.doc_id, self.version):
+                return {"words": [], "stale": True}
+            if key in self._word_target_cache:
+                return {"words": self._remember_targets(page, key, self._word_target_cache[key])}
+            job_key = (*revision, "targets")
+            if job_key not in self._blank_jobs:
+                self._blank_jobs[job_key] = self._executor().submit(
+                    _observe_scan_targets, source, page, scanned, allow)
+            job = self._blank_jobs[job_key]
+        try:
+            hits = job.result()
+        except Exception:
+            with self.lock:
+                if revision[:2] != (self.doc_id, self.version):
+                    return {"words": [], "stale": True}
+            raise
+        finally:
+            with self.lock:
+                self._blank_jobs.pop(job_key, None)
+        with self.lock:
+            if revision[:2] != (self.doc_id, self.version):
+                return {"words": [], "stale": True}
+            return {"words": self._remember_targets(page, key, hits)}
+
+    def blank_words(self, body: dict) -> dict:
+        """Observe source words before typing, without holding the edit lock through OCR."""
+        with self.lock:
+            self._allow_design()
+            page = self._page_number(body["page"])
+            revision = (self.doc_id, self.version, page)
+            if (body.get("doc_id"), body.get("version")) != revision[:2]:
+                return {"stale": True}
+            if page not in self.printed_scans or not self.allow_ocr:
+                return {"words": []}
+            words = self._blank_words.get(revision)
+            if words is not None:
+                return words
+            if revision not in self._blank_jobs:
+                self._blank_jobs[revision] = self._executor().submit(_observe_blank_words, self.preview, page)
+            job = self._blank_jobs[revision]
+        try:
+            observations = job.result()
+        except Exception:
+            with self.lock:
+                self._blank_jobs.pop(revision, None)
+                if revision[:2] != (self.doc_id, self.version):
+                    return {"stale": True}
+            raise
+        with self.lock:
+            self._blank_jobs.pop(revision, None)
+            if revision[:2] != (self.doc_id, self.version):
+                return {"stale": True}
+            self._blank_words[revision] = observations
+            if len(self._blank_words) > 8:
+                self._blank_words.popitem(last=False)
+        return observations
 
     def has_ink(self, page: int, rect: list) -> bool:
         """Check a missed scan hit locally before offering a blank insertion."""
@@ -1566,18 +1732,86 @@ class Session:
                             np.any((samples < lo-25) | (samples > hi+25), axis=1).sum() >= 3)
             return bool((pixels < max(36., np.percentile(pixels, 90)-28)).sum() >= 3)
 
-    def read_region(self, page: int, rect: list) -> list[dict]:
-        box = self._box(page, rect, displayed=True)
-        if not self.allow_ocr or not local_ocr.available():
-            return []
-        with pymupdf.open(self.preview) as doc:
-            return _region_words(doc[page - 1], box)
+    def read_region(self, page: int, rect: list, body: dict | None = None) -> list[dict]:
+        with self.lock:
+            revision = self.doc_id, self.version
+            if body and (body.get("doc_id", self.doc_id), body.get("version", self.version)) != revision:
+                raise StaleRequest(tr("err.stale"))
+            box = self._box(page, rect, displayed=True)
+            if not self.allow_ocr:
+                return []
+            doc = pymupdf.open(self.preview)
+        with doc:
+            words = _region_words(doc[page - 1], box) if local_ocr.available() else []
+        with self.lock:
+            if revision != (self.doc_id, self.version):
+                raise StaleRequest(tr("err.stale"))
+        return words
 
     def block_targets(self, page: int) -> list[dict]:
         self._allow_design()
         self._page_number(page)
         with pymupdf.open(self.preview) as doc:
             return reflow.paragraph_targets(doc[page - 1])
+
+    def _cancel_style(self) -> None:
+        _remove_quietly(self._style_marker)
+        self._style_marker = self._style_request = None
+        if self._style_job is not None:
+            self._style_job.cancel()
+            self._style_job = None
+
+    def _style_revision(self) -> str:
+        if self._style_digest[0] != self.preview:
+            with open(self.preview, "rb") as fh:
+                self._style_digest = self.preview, hashlib.file_digest(fh, "sha256").hexdigest()
+        return self._style_digest[1]
+
+    def _click_args(self, body: dict) -> tuple:
+        self._allow_design()
+        page = self._page_number(body["page"])
+        if (body.get("doc_id", self.doc_id), body.get("version", self.version)) != (self.doc_id, self.version):
+            raise StaleRequest(tr("err.stale"))
+        w, h = self.sizes[page - 1]
+        box = list(self._box(page, body["rect"], displayed=True)) if "rect" in body else None
+        point = None if box else (_number(body["x"], 0, w), _number(body["y"], 0, h))
+        return self.preview, page, page in self.printed_scans, box, point, body.get("text")
+
+    def cancel_line_style(self, body: dict) -> None:
+        with self.lock:
+            if self._style_request == (body.get("doc_id"), body.get("version"), body.get("request_id")):
+                self._cancel_style()
+
+    def line_style(self, body: dict) -> dict:
+        """Measure a click on its immutable revision, outside the edit lock."""
+        with self.lock:
+            args = self._click_args(body)
+            self._cancel_style()
+            request = (self.doc_id, self.version, body.get("request_id"))
+            self._style_request = request
+            job = None
+            if self._defer_fields:
+                # A running process cannot cancel its Future. Retire this marker
+                # on Escape, the next click, a document switch or a revision change.
+                with tempfile.NamedTemporaryFile(dir=self.tmpdir, delete=False) as marker:
+                    self._style_marker = marker.name
+                try:
+                    job = self._style_job = self._executor().submit(_measure_click, args, marker.name)
+                except Exception:
+                    self._cancel_style()
+                    raise
+        try:
+            result = job.result() if job else _measure_click(args, None)
+        finally:
+            with self.lock:
+                if self._style_request is not request:
+                    raise StaleRequest(tr("err.stale"))
+                self._cancel_style()
+        with self.lock:
+            if request[:2] != (self.doc_id, self.version):
+                raise StaleRequest(tr("err.stale"))
+            self._style_digest = self.preview, result["source_revision"]
+        return result
 
     def type_blank(self, body: dict) -> dict:
         """Insert at a paper click. Only a successful write enters the undo stack."""
@@ -1597,41 +1831,58 @@ class Session:
                 raise UIError(tr("ui.editSelection"))
             if route == inspector.VECTOR_OUTLINES and any(box.contains(pt * inv) for box in inspector.outline_boxes(pg)):
                 raise UIError(tr("ui.editSelection"))
+            style = body.get("line_style")
+            if style is not None:
+                scanstyle.validate(style, page, pg.rect*inv)
+                if style["source_revision"] != self._style_revision() or style["rotation"] != pg.rotation:
+                    raise UIError(tr("err.stale"))
             if page in self.printed_scans and route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
-                dark = applicant._flat_dark_scan(pg, probe * inv, printed=False)
-                words = blank_scan_words(pg, pt, dark=dark, allow_ocr=self.allow_ocr,
-                                         targets=lambda: self.word_targets(page))
-                ref = blank_reference(words, pt, pg.rotation_matrix)
-                near = (pymupdf.Rect(ref[:4]) * pg.rotation_matrix if ref else
-                        _blank_sample([pymupdf.Rect(w[:4]) for w in _ink_words(pg)], pt))
-                near = near or pymupdf.Rect(pt.x, pt.y-6, pt.x+12, pt.y+6)
-                height = min(72., max(6., near.height))
-                box = pymupdf.Rect(pt.x, pt.y-height/2, pt.x+1, pt.y+height/2) & pg.rect
-                bounds = self._box(page, body["rect"], displayed=True) if "rect" in body else None
-                if bounds is not None and not bounds.contains(pt):
+                if style is None:
+                    # Older controllers may supply an explicitly selected rectangle.
+                    ref = body.get("reference") or body.get("pixel_reference")
+                    if ref is not None:
+                        known = self._blank_words.get((self.doc_id, self.version, page), {})
+                        label = next((item["text"] for item in known.get("words", []) if item["rect"] == ref), None)
+                        style = self.line_style(dict(page=page, rect=ref, text=label))
+                    else:
+                        style = self.line_style(dict(page=page, x=pt.x, y=pt.y))
+                near = pymupdf.Rect(style["rect"])*pg.rotation_matrix if style["rect"] else probe
+                height = max(8., min(72., near.height))
+                cy = pt.y + style.get("grid_shift_pt", 0.)
+                box = pymupdf.Rect(pt.x, cy-height/2, pt.x+1, cy+height/2) & pg.rect
+                bounds = (self._box(page, body["rect"], displayed=True) if "rect" in body else
+                          pymupdf.Rect(pt.x, pt.y-height, pt.x+220, pt.y+height) & pg.rect)
+                if not bounds.contains(pt):
                     raise UIError(tr("err.inside"))
-                if dark and bounds is None:
-                    bounds = pymupdf.Rect(pt.x, pt.y-height, w, pt.y+height) & pg.rect
                 edit = self._text_record("type_scan", page, list(box * inv), value, scope="blank",
-                                         sample_rect=list((near & pg.rect) * inv),
-                                         blank_bounds=list(bounds * inv) if bounds is not None else None)
+                                         sample_rect=list(near * inv), sample_text=style["text"],
+                                         blank_bounds=list(bounds * inv), line_style=style,
+                                         fit="shrink" if body.get("blank_fallback") or "line_style" not in body else "auto")
             else:
-                field = infer_style_at(doc, page - 1, pt * inv, f"p{page}-u{self._free_seq+1:02d}")
-                style = _native_blank_style(pg, pt)
+                observation = style if style is not None else _native_observation(pg, pt, self._style_revision())
+                style = _native_paint_style(observation, value)
+                fid = f"p{page}-u{self._free_seq+1:02d}"
+                if style:
+                    field = Field(fid, page, "free", list(probe*inv), style={"baseline_y": (pt*inv).y})
+                else:
+                    field = Field(fid, page, "free", list((pymupdf.Rect(pt.x, pt.y-8, pt.x+220, pt.y+5)
+                                                          & pg.rect)*inv), style={"size_pt": 10.})
+                field.style["line_style"] = observation
+                field.style["blank_at"] = list(pt)
                 if style:
                     field.style.update(style)
                     size = style["size_pt"]
                     area = pymupdf.Rect(pt.x, pt.y-.8*size, pt.x+260, pt.y+.5*size) & pg.rect
                     field.rect = list(area * inv)
-                    field.style["baseline_offset"] = pt.y + .35*size - area.y0
-                if "rect" in body and inspector.has_backdrop(pg, probe * inv):
+                    field.style["baseline_offset"] = pt.y + style.get("blank_baseline", .35*size) - area.y0
+                if "rect" in body:
                     bounds = self._box(page, body["rect"], displayed=True)
                     if not bounds.contains(pt):
                         raise UIError(tr("err.inside"))
                     field.rect = list(bounds * inv)
-                    size = min(field.style.get("size_pt") or 10., bounds.height * .75)
-                    field.style.update(size_pt=size, align="left",
-                                       baseline_offset=bounds.height / 2 + .35 * size)
+                    size = field.style.get("size_pt") or 10.
+                    field.style.update(size_pt=size, align="left", baseline_offset=pt.y - bounds.y0 +
+                                       field.style.get("blank_baseline", .35 * size))
                 edit = None
         with self._edit(edit):
             if edit:
@@ -1641,7 +1892,10 @@ class Session:
                 self._set_entry(field.id, value, False, None)
         if not edit:
             self._free_seq += 1
-        return self._info_unlocked()
+        result = self._info_unlocked()
+        if self.report and "line_metrics" in self.report[-1]:
+            result["line_metrics"] = self.report[-1]["line_metrics"]
+        return result
 
     def _append_text(self, edit: applicant.TextEdit):
         key = "edit-" + secrets.token_hex(8)
@@ -1649,7 +1903,7 @@ class Session:
         self.ops.append((key, edit.kind))
 
     def _text_record(self, kind, page, rect, value, layer_rect=None, scope="fixed", fit="auto",
-                     sample_rect=None, blank_bounds=None) -> applicant.TextEdit:
+                     sample_rect=None, blank_bounds=None, sample_text=None, sample_peers=None, line_style=None) -> applicant.TextEdit:
         self._allow_design()
         multi = scope in ("paragraph", "page")
         if (kind not in ("edit_text", "edit_printed", "type_scan") or scope not in ("fixed", "word", "paragraph", "page", "blank")
@@ -1667,9 +1921,23 @@ class Session:
             if scope != "blank":
                 raise UIError(tr("err.request"))
             blank_bounds = list(self._box(page, blank_bounds, displayed=False))
-        return applicant.TextEdit(page, list(box), value, kind, layer_rect, scope, fit, sample_rect, blank_bounds)
+        if sample_text is not None and (scope != "blank" or not isinstance(sample_text, str)):
+            raise UIError(tr("err.request"))
+        if sample_peers is not None:
+            if scope != "blank" or not isinstance(sample_peers, list) or len(sample_peers) > 4:
+                raise UIError(tr("err.request"))
+            for word in sample_peers:
+                if not isinstance(word, list) or len(word) != 5 or not isinstance(word[4], str):
+                    raise UIError(tr("err.request"))
+                self._box(page, word[:4], displayed=False)
+        if line_style is not None:
+            scanstyle.validate(line_style, page, pymupdf.Rect(0, 0, *self.sizes[page-1])*~self.rotations[page-1])
+        return applicant.TextEdit(page, list(box), value, kind, layer_rect, scope, fit, sample_rect,
+                                  blank_bounds, sample_text, sample_peers, line_style)
 
     def correct_text(self, body: dict) -> dict:
+        if body.get("blank_fallback") and body.get("line_style") is not None:
+            return self.type_blank(body)
         self._allow_design()
         page = body["page"]
         display = self._box(page, body["rect"], displayed=True)
@@ -1682,11 +1950,17 @@ class Session:
             kind = "edit_printed"
         else:
             raise UIError(tr("ui.editSelection"))
+        style = body.get("line_style") if kind == "edit_printed" else None
+        if style is not None and style.get("source_revision") != self._style_revision():
+            raise UIError(tr("err.stale"))
         edit = self._text_record(kind, page, list(rect), body["value"], body.get("layer_rect"),
-                                 body.get("scope", "word"), body.get("fit", "auto"))
+                                 body.get("scope", "word"), body.get("fit", "auto"), line_style=style)
         with self._edit(edit):
             self._append_text(edit)
-        return self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
+        result = self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
+        if kind == "edit_printed":
+            result["line_metrics"] = self.report[-1]["line_metrics"]
+        return result
 
     def _operations(self, page: int | None = None) -> list[applicant.Entry | applicant.Mark | applicant.TextEdit]:
         fields = {f.id: f for f in self.fields}
@@ -1711,6 +1985,8 @@ class Session:
         return os.path.join(self.tmpdir, f"preview-{self.doc_id}-{self.version + 1}.pdf")
 
     def _set_preview(self, dst: str, report: list[dict]) -> None:
+        self._cancel_style()
+        self._style_digest = (None, None)
         old, self.preview, self.report = self.preview, dst, report
         self.version += 1
         if old and old != self.src:
@@ -1725,33 +2001,42 @@ class Session:
         try:
             report = applicant.apply(self.src, dst, self._operations())
             if text_edit is not None:
-                _check_saved_edit(self.preview, dst, text_edit, report[-1])
+                displayed = self._displayed_scan
+                old = (displayed[2] if text_edit.kind == "type_scan" and displayed and
+                       displayed[:2] == (self.preview, text_edit.page) else None)
+                _check_saved_edit(self.preview, dst, text_edit, report[-1], old)
         except Exception:
             _remove_quietly(dst)
             raise
         self._set_preview(dst, report)
 
-    def render(self, page: int, *, scale: float = SCALE, original: bool = False) -> bytes:
+    def _render_image(self, page: int, scale: float | None, original: bool) -> bytes:
         with self.lock:
             if self.preview is None:
                 raise PageNotFound(tr("err.noDoc"))
-            if not (1 <= page <= self.pages):
+            if not 1 <= page <= self.pages:
                 raise PageNotFound(tr("err.missingPage", page=page))
-            with pymupdf.open(self.src if original else self.preview) as doc:
-                pix = doc[page - 1].get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-                return pix.tobytes("png")
+            source = self.src if original else self.preview
+            scanned = page in self.printed_scans
+            if scale is None:
+                scale = min(1.0, max(0.1, THUMB_WIDTH_PX / max(self.sizes[page-1][0], 1.0)))
+            # Pin a separate read handle before a switch can retire this revision.
+            doc = pymupdf.open(source)
+        with doc:
+            pg = doc[page - 1]
+            pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+            if (not original and scanned and pix.width * pix.height <= 5_000_000
+                    and scale == min(2., 3072 / max(pg.rect.width, pg.rect.height))):
+                with self.lock:
+                    if self.preview == source:
+                        self._displayed_scan = (source, page, pix)
+            return pix.tobytes("png")
+
+    def render(self, page: int, *, scale: float = SCALE, original: bool = False) -> bytes:
+        return self._render_image(page, scale, original)
 
     def render_thumb(self, page: int, *, original: bool = False) -> bytes:
-        with self.lock:
-            if self.preview is None:
-                raise PageNotFound(tr("err.noDoc"))
-            if not (1 <= page <= self.pages):
-                raise PageNotFound(tr("err.missingPage", page=page))
-            w = max(self.sizes[page - 1][0], 1.0)
-            scale = min(1.0, max(0.1, THUMB_WIDTH_PX / w))
-            with pymupdf.open(self.src if original else self.preview) as doc:
-                pix = doc[page - 1].get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-                return pix.tobytes("png")
+        return self._render_image(page, None, original)
 
     def _source_hash(self) -> str:
         if self.src is None:
@@ -1797,9 +2082,17 @@ class Session:
         st = record.get("style", {})
         style = {k: str(st[k]) for k in ("source", "font_name", "font_class", "box") if k in st}
         for k, low, high in (("size_pt", 0, max(w, h)), ("ink_gray", 0, 255), ("color", 0, 0xffffff),
-                             ("baseline_y", -max(w, h), max(w, h)), ("baseline_offset", -h, h)):
+                             ("blank_stroke", 0, max(w, h)), ("baseline_y", -max(w, h), max(w, h)), ("baseline_offset", -h, h)):
             if k in st:
                 style[k] = _number(st[k], low, high)
+        if st.get("blank_standard") in pymupdf.Base14_fontnames:
+            style["blank_standard"] = st["blank_standard"]
+        if "line_style" in st:
+            scanstyle.validate(st["line_style"], page, pymupdf.Rect(0, 0, w, h)*~self.rotations[page-1])
+            style["line_style"] = st["line_style"]
+            if "blank_at" in st:
+                x, y = st["blank_at"]
+                style["blank_at"] = [_number(x, 0, w), _number(y, 0, h)]
         if "sign_marker" in st:
             marker = st["sign_marker"]
             if not isinstance(marker, list) or len(marker) != 4:
@@ -2883,15 +3176,19 @@ def make_handler(session: Session, token: str, port: int):
 
             name_param = (q.get("name") or [""])[0] or unquote(self.headers.get("X-Filename", ""))
             try:
-                with session.lock:
-                    if photo:
-                        if q.get("doc") != [str(session.doc_id)] or not session.src:
-                            raise UIError(tr("err.stale"))
-                        info = session.extract_seal(raw)
-                    elif path == "/api/submission":
-                        info = session.submit(raw, name_param)
-                    else:
-                        info = session.load_upload(raw, filename=name_param)
+                if path == "/api/upload":
+                    info = session.load_upload(raw, filename=name_param)
+                else:
+                    with session.lock:
+                        if photo:
+                            if q.get("doc") != [str(session.doc_id)] or not session.src:
+                                raise UIError(tr("err.stale"))
+                            info = session.extract_seal(raw)
+                        else:
+                            info = session.submit(raw, name_param)
+            except StaleRequest as ex:
+                self._json({"error": self._error(ex)}, 409)
+                return
             except PayloadTooLargeError as ex:
                 self._json({"error": self._error(ex)}, 413)
                 return
@@ -2959,6 +3256,9 @@ def make_handler(session: Session, token: str, port: int):
         def do_POST(self):  # noqa: N802
             self._localized(self._post)
 
+        def _line_style(self, body):
+            return session.line_style(body)
+
         def _post(self, u, q):
             if not self._authorized(q):
                 return self._json({"error": tr("err.forbidden")}, 403)
@@ -2986,6 +3286,24 @@ def make_handler(session: Session, token: str, port: int):
                 return self._json({"error": tr("err.object")}, 400)
 
             try:
+                if u.path == "/api/sample":
+                    name = samples.SAMPLES[body["kind"]]
+                    expected = body.get("doc_id", session.doc_id), body.get("version", session.version)
+                    return self._json(session.load_upload(files(samples).joinpath(name).read_bytes(), name, expected=expected))
+                if u.path == "/api/blank-words":
+                    return self._json(session.blank_words(body))
+                if u.path == "/api/words" and session._desktop_analysis:
+                    targets = session.prefetch_scan_targets(body)
+                    if targets.get("stale") and q.get("prefetch") != ["1"]:
+                        raise StaleRequest(tr("err.stale"))
+                    return self._json(targets)
+                if u.path == "/api/read-region":
+                    return self._json({"words": session.read_region(body["page"], body["rect"], body)})
+                if u.path == "/api/cancel-line-style":
+                    session.cancel_line_style(body)
+                    return self._json({})
+                if u.path == "/api/line-style":
+                    return self._json(self._line_style(body))
                 if u.path == "/api/analyze-page":
                     return self._json(session.analyze_page(body["doc_id"], body["page"]))
                 if u.path == "/api/ocr":
@@ -3011,9 +3329,6 @@ def make_handler(session: Session, token: str, port: int):
                     if u.path == "/api/preview":
                         png = session.preview_entry(body["id"], str(body.get("value", "")), bool(body.get("erase")), body["override"])
                         result = None
-                    elif u.path == "/api/sample":
-                        name = samples.SAMPLES[body["kind"]]
-                        result = session.load_upload(files(samples).joinpath(name).read_bytes(), name)
                     elif u.path == "/api/blocks":
                         result = {"blocks": session.block_targets(body["page"])}
                     elif u.path == "/api/hit":
@@ -3022,8 +3337,6 @@ def make_handler(session: Session, token: str, port: int):
                         result = session.type_blank(body)
                     elif u.path == "/api/words":
                         result = {"words": session.word_targets(body["page"])}
-                    elif u.path == "/api/read-region":
-                        result = {"words": session.read_region(body["page"], body["rect"])}
                     elif u.path == "/api/edit-text":
                         result = session.correct_text(body)
                     elif u.path == "/api/verify-sample":
@@ -3074,6 +3387,8 @@ def make_handler(session: Session, token: str, port: int):
                     return self._send(200, png, "image/png")
                 return self._json(result)
             except Exception as ex:  # noqa: BLE001
+                if isinstance(ex, StaleRequest):
+                    return self._json(edit_error("edit_stale", current_language()), 409)
                 if isinstance(ex, applicant.NoRoom):
                     message = tr("ui.noRoom")
                     distance = max(ex.extra_width_pt, ex.extra_height_pt)

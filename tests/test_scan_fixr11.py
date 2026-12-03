@@ -24,7 +24,7 @@ import pymupdf
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from pdf_patch import fonts, session as sess_mod, ui
+from pdf_patch import fonts, ui
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -357,6 +357,7 @@ class El extends EventTarget {{
   getBoundingClientRect() {{ return {{ left: 0, top: 0, width: {w_pt}, height: {h_pt} }}; }}
 }}
 
+const styles = {json.dumps([sess.line_style(dict(page=1, x=x, y=y)) for x,y in (blank_at,cover_at)])};
 const wordsData = {json.dumps(words)};
 const sizes = {json.dumps(info["sizes"])};
 const scannedPages = {json.dumps(info["scanned_pages"])};
@@ -377,6 +378,7 @@ async function runCase(at, inkResult, blankNoRoom, typed) {{
     status: () => {{}},
     post: async (route, body) => {{
       calls.push({{ route, body }});
+      if (route === "line-style") return styles[blankNoRoom ? 1 : 0];
       if (route === "words") return {{ words: wordsData }};
       if (route === "hit") return {{ ink: inkResult }};
       if (route === "read-region") return {{ words: [] }};
@@ -430,14 +432,11 @@ process.stdout.write(JSON.stringify({{ blankCase, coverCase }}));
         with pymupdf.open(stream=blank_out, filetype="pdf") as d:
             assert "Alice" in [w[4] for w in d[0].get_text("words")]
 
-        # 2) Replay dark cover payload on real ui.Session -> /api/blank raises NoRoom -> /api/edit-text succeeds!
+        # A bounded blank on the illustrated cover commits directly.
         sess.load_upload(src_bytes, "scan_mix.pdf")
         assert payloads["coverCase"]["label"] == "새 글 입력"
         cover_blank_req = next(c["body"] for c in payloads["coverCase"]["calls"] if c["route"] == "blank")
-        cover_edit_req = next(c["body"] for c in payloads["coverCase"]["calls"] if c["route"] == "edit-text")
-        with pytest.raises(sess_mod.NoRoom):
-            sess.type_blank(cover_blank_req)
-        sess.correct_text(cover_edit_req)
+        sess.type_blank(cover_blank_req)
         cover_out, _ = sess.download_bytes()
         assert cover_out.startswith(src_bytes)
         inside_c, outside_c = _outside_changed_pixels(

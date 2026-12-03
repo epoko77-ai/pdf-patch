@@ -187,10 +187,13 @@ def test_background_labels_are_shared_and_document_scoped(forms_dir, monkeypatch
     calls = []
 
     class Pool:
-        def submit(self, fn, src, page, fields):
-            calls.append((src, page))
+        def submit(self, fn, src, page, *args):
             future = Future()
-            future.set_result({fields[0].id: "성명"})
+            if fn is ui._detect_page_fields:
+                future.set_result(fn(src, page))
+            else:
+                calls.append((src, page))
+                future.set_result({args[0][0].id: "성명"})
             return future
 
         def shutdown(self, **kwargs):
@@ -200,13 +203,14 @@ def test_background_labels_are_shared_and_document_scoped(forms_dir, monkeypatch
     try:
         before = session.info()
         assert before["ocr_pages"] == [1]
-        assert warmup == ["preload"]
+        assert warmup == []
+        before = session.analyze_page(before["doc_id"], 1)
         result = session.recognize_labels(before["doc_id"], 1)
         assert result["labels"] and result == session.recognize_labels(before["doc_id"], 1)
         assert len(calls) == 1 and session.info() == before
         after = session.load_upload((forms_dir / "form04-scan-jpeg300-ocr.pdf").read_bytes())
         assert after["ocr_pages"] == []
-        assert warmup == ["preload", "cancel"]
+        assert warmup == []
         with pytest.raises(ui.UIError):
             session.recognize_labels(before["doc_id"], 1)
     finally:
@@ -215,6 +219,6 @@ def test_background_labels_are_shared_and_document_scoped(forms_dir, monkeypatch
     with_ocr_off = ui.Session(str(forms_dir / "form02-scan-jpeg300.pdf"), allow_ocr=False, defer_ocr=True)
     try:
         assert not with_ocr_off.info()["ocr_pages"]
-        assert warmup == ["preload", "cancel"]
+        assert warmup == []
     finally:
         with_ocr_off.close()

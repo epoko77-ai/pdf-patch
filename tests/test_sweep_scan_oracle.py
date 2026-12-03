@@ -82,7 +82,7 @@ def test_cover_requires_new_readable_ink(monkeypatch, fault, failure):
         # OCR is optional in CI. Exercise the crop-read result independently
         # of PDF extraction, including the case of a lying hidden layer.
         read = "Lost" if fault == "wrong paint" else "Test"
-        monkeypatch.setattr(ui, "_region_words", lambda pg, r: [{"text": read}])
+        monkeypatch.setattr("acceptance.fidelity._read_crop", lambda pg, r: [read])
         stats, errors = cover_typing(old, new, [box], (15, 29.5), "Test")
         if failure:
             assert any(failure in e for e in errors), (stats, errors)
@@ -141,3 +141,30 @@ def test_sweep_checks_pixels_and_text_in_expanded_scan_line(tmp_path, monkeypatc
         assert any(error in e for e in result["errors"]), result
     else:
         assert not result["errors"], result
+
+
+def test_blank_reference_is_source_only_and_rejects_oversized_print(monkeypatch):
+    from acceptance import fidelity
+    from pdf_patch import scanstyle
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("acceptance called a product reference selector")
+
+    for module, fn in ((ui, "blank_samples"), (ui, "blank_reference"), (ui, "native_blank_reference"),
+                       (ui, "blank_scan_words"), (scanstyle, "blank_reference")):
+        monkeypatch.setattr(module, fn, forbidden)
+    with pdf.open() as original, pdf.open() as output:
+        page = original.new_page(width=230, height=170)
+        page.insert_text((20, 38), "BODY", fontsize=12)
+        target = dict(route="native_text", at=[32, 82])
+        pinned = json.loads(json.dumps(fidelity.freeze_blank(page, target)))
+        assert pinned["primary"]["text"] == "BODY"
+        output.insert_pdf(original)
+        saved = output[0]
+        saved.insert_text((32, 90), "TEST", fontsize=30)
+        ref = pinned["primary"]
+        stats, errors = fidelity.compare_fidelity(page, saved, ref["rect"], [saved.get_text("words")[-1]],
+                                                  original_text=ref["text"], blank_at=target["at"],
+                                                  reference_words=pinned["peers"])
+        assert "fidelity: ink height" in errors
+        assert stats["words"][0]["height_ratio"] > 2

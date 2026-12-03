@@ -19,19 +19,19 @@ import numpy as np
 from PIL import Image
 import pymupdf as pdf
 
-from pdf_patch import fields, ocr, ui
+from pdf_patch import fields, ocr
 from pdf_patch.geometry import PixelRect, placements
 from pdf_patch.inspector import text_spans
 
 if __package__:
-    from .fidelity import compare_fidelity
+    from .fidelity import blank_reference, compare_fidelity
     from .layout_oracle import compare_native, compare_scan, edit_spec, paragraph_rows
 else:
     if __name__ == "__main__":
         # The runner uses python -I. Load the adjacent oracle from this checkout.
         sys.path.append(str(Path(__file__).resolve().parent))
     from layout_oracle import compare_native, compare_scan, edit_spec, paragraph_rows
-    from fidelity import compare_fidelity
+    from fidelity import blank_reference, compare_fidelity
 
 
 SCALE = 2  # 144 dpi. Allow one device sample for rounding / interpolation.
@@ -721,7 +721,7 @@ def verify(src: str, dest: str, targets: list[dict], directory: str) -> dict:
                     # exemplar, when the original sheet actually contains one.
                     candidates = pa.get_text("words") or (ocr.page_words(pa) if images else [])
                     point = ((box.tl+box.br)/2) * pa.rotation_matrix
-                    ref = ui.blank_reference(candidates, point, pa.rotation_matrix)
+                    ref = blank_reference(candidates, point, pa.rotation_matrix)
                     if ref:
                         source = pdf.Rect(ref[:4])
                         stat["fidelity"], failures = compare_fidelity(pa, pb, source,
