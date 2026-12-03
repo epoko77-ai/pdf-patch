@@ -5,6 +5,7 @@ from collections import OrderedDict
 from concurrent.futures import Executor, Future
 from email.message import Message
 from pathlib import Path
+from types import GeneratorType
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -22,14 +23,27 @@ class NeedsOCR(Exception):
     """The synchronous reader must wait for observations before committing its result."""
 
 
-class InlineExecutor(Executor):
-    """The worker already serializes requests. Keep the desktop label-result cache."""
+class InlineResult(Future):
+    """Run one serialized WebAssembly read when its caller leaves the edit lock."""
 
+    def __init__(self, fn, args, kwargs):
+        super().__init__()
+        self.call = lambda: fn(*args, **kwargs)
+
+    def result(self, timeout=None):
+        if not self.done() and self.set_running_or_notify_cancel():
+            try:
+                self.set_result(self.call())
+            except Exception as exc:
+                self.set_exception(exc)
+            finally:
+                self.call = None
+        return super().result(timeout)
+
+
+class InlineExecutor(Executor):
     def submit(self, fn, /, *args, **kwargs):
-        result = Future()
-        # A deferred observation escapes before the session can cache an incomplete job.
-        result.set_result(fn(*args, **kwargs))
-        return result
+        return InlineResult(fn, args, kwargs)
 
 
 class BrowserSession(ui.Session):
@@ -73,6 +87,34 @@ session = BrowserSession(defer_ocr=True, ocr_executor=InlineExecutor(),
 
 class Handler(ui.make_handler(session, "worker", 1)):
     """Capture the real handler's status, headers and body at the transport boundary."""
+
+    pending_style = None
+
+    def _line_style(self, body):
+        return ui._click_steps(*session._click_args(body))
+
+    def _json(self, obj, code=200):
+        if isinstance(obj, GeneratorType):
+            self.pending_style = obj
+        else:
+            super()._json(obj, code)
+
+    async def finish_style(self):
+        steps = self.pending_style
+        try:
+            while True:
+                await js.yield_worker_turn()
+                if js.style_superseded():
+                    self._json(ui.edit_error("edit_stale", ui.current_language()), 409)
+                    return
+                next(steps)
+        except StopIteration as done:
+            session._style_digest = session.preview, done.value["source_revision"]
+            self._json(done.value)
+        except Exception as exc:
+            self._json(ui.edit_error(ui._edit_error_code(exc), ui.current_language()), 400)
+        finally:
+            steps.close()
 
     def send_response(self, code, message=None):
         self.status = code
@@ -190,11 +232,14 @@ async def request(method, path, headers_json, payload):
     elif route.startswith("/api/review/"):
         with ui.language(ui.choose_language(headers.get("accept-language"), default="ko")):
             await review_request(req, route)
-    elif route in ("/api/words", "/api/read-region", "/api/ocr", "/api/verify", "/api/check", "/api/upload", "/api/sample", "/api/blank"):
+    elif route in ("/api/blank-words", "/api/words", "/api/read-region", "/api/ocr", "/api/verify", "/api/check", "/api/upload", "/api/sample"):
         await with_ocr(req)
     else:
         with observed_pages(None, {}):
             req.do_POST()
+    if req.pending_style is not None:
+        with ui.language(ui.choose_language(headers.get("accept-language"), default="ko")):
+            await req.finish_style()
     if review_document != session.doc_id:
         review_document, review_source, review_pages = None, None, {}
     return to_js({"status": req.status, "headers": req.response_headers, "body": req.wfile.getvalue()},
