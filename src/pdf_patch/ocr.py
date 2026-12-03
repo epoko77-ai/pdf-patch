@@ -1162,7 +1162,9 @@ def _refine_word_boxes_to_ink(
             cands = [
                 c for c in comps
                 if id(c) not in in_grp
+                and not _is_flat_rule_crumb(c)
                 and c[1] >= lo_lim and c[3] <= hi_lim
+                and (c[1] < uy0_v or c[3] > uy1_v)
                 and (c[3] - c[1]) <= 1.35 * lw_ink_v
                 and (c[2] - c[0]) <= 1.35 * lw_ink_v
                 and (ux0_v - 0.15 * lw_ink_v <= 0.5 * (c[0] + c[2]) <= ux1_v + 0.15 * lw_ink_v)
@@ -1848,7 +1850,7 @@ def region_words(
     return _extract_words_from_detections(
         page, padded, boxes, txts, word_results,
         scale=scale,
-        offset_x_px=disp.x0 * scale - pad,
-        offset_y_px=disp.y0 * scale - pad,
+        offset_x_px=float(pix.x) - pad,
+        offset_y_px=float(pix.y) - pad,
         clip_disp=disp,
     )
