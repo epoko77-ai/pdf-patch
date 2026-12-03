@@ -596,6 +596,15 @@ def _calibrated_scan_word(page: pymupdf.Page, op: TextEdit, layer_rect) -> dict 
             # Retain surviving glyphs and let the clone engine bound any
             # suffix push against independent lettering on the same baseline.
             return None
+    if not local and layer_rect is None and op.line_style:
+        source = op.line_style.get("text") or ""
+        samples = op.line_style.get("samples") or []
+        if (len(source) == len(op.value) >= 3 and source.isascii() and source.isalnum()
+                and sum(a != b for a, b in zip(source, op.value)) == 1 and samples
+                and samples[0]["stroke"] >= .15*samples[0]["height"]):
+            # Retain heavy ornamental print when only one letter changes.
+            # A whole-word font approximation discards its original outlines.
+            return None
     try:
         plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False, layer_rect=layer_rect)
     except (ValueError, RuntimeError, NotImplementedError):
@@ -797,6 +806,8 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                             box = pymupdf.Rect(edit_rect) * page.rotation_matrix
                             with _normalized_legacy_texttrace(page):
                                 layer_rect = _align_hidden_word(page, pymupdf.Rect(edit_rect), op.layer_rect)
+                                style = op.line_style or {}
+                                spelling = style.get("text") if style.get("rect") == list(edit_rect) else None
                                 result = _calibrated_scan_word(page, op, layer_rect)
                                 if result is None and op.scope == "word" and layer_rect is not None and box.width >= box.height:
                                     # The optical word and the hidden text strip have distinct
@@ -807,13 +818,14 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                                     if result.get("status") == "no_room" and not clone_edit.needs_local_scan_edit(page, edit_rect):
                                         before = page.get_displaylist()
                                         result = reflow.edit_scan_document(doc, op.page, edit_rect, op.value, use_ocr=False,
-                                                                           layer_rect=layer_rect, min_scale_x=clone_edit.MIN_CONDENSE_X)
+                                                                           layer_rect=layer_rect, min_scale_x=clone_edit.MIN_CONDENSE_X,
+                                                                           spelling=spelling)
                                         if result.get("status") != "no_room":
                                             reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
                                 elif result is None:
                                     result = clone_edit.edit_printed_document(
                                         doc, op.page, edit_rect, op.value, ocr=False, layer_rect=layer_rect,
-                                        reflow=op.scope == "word")
+                                        reflow=op.scope == "word", source_word=spelling)
                         else:
                             raise ValueError("unknown text edit")
                         if result.get("status") == "no_room":

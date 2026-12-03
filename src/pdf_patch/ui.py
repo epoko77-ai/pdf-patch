@@ -699,6 +699,38 @@ def _register_hidden_runs(page: pymupdf.Page, targets: list[dict], ink_boxes: li
                 target["rect"] = list((box + shift) & page.rect)
 
 
+def _conflicting_scan_target(page: pymupdf.Page, box: pymupdf.Rect, spelling: str, rows: list) -> bool:
+    """Recognize hidden OCR spanning distinct printed rows or a strip of framed pictures."""
+    if not spelling or not spelling.isascii():
+        return False
+    if not any(c.isalnum() for c in spelling):
+        lines = {row[5] for row in rows if box.intersects(row[:4])
+                 and box.height >= 2.5 * (row[3]-row[1])}
+        return len(lines) >= 3 or box.width > 4*box.height*len(spelling)
+    if not (spelling.isalnum() and len(spelling) > 1 and box.height >= 24
+            and 1.5*box.height <= box.width <= 4*box.height):
+        return False
+    import cv2
+    import numpy as np
+
+    zoom = min(3., 480/max(box.height, box.width))
+    pix = page.get_pixmap(clip=box, matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csGRAY)
+    gray = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width)
+    if not gray.size:
+        return False
+    _, dark = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    frames = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if .4*pix.height < h and .75*h < w < 1.5*h and cv2.contourArea(contour) > .92*w*h:
+            frames.append((x, y, w, h))
+    frames.sort()
+    return (len(frames) >= 3 and sum(f[2] for f in frames) >= .85*pix.width and
+            all(abs(a[1]-b[1]) < .1*a[3] and abs(a[3]-b[3]) < .1*a[3]
+                for a,b in zip(frames, frames[1:])))
+
+
 def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[dict]:
     rotation = page.rotation_matrix
     layer = page.get_text("words")
@@ -746,10 +778,16 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
             if run := _slanted_ink_word(page, word):
                 observed.insert(0, run)
     targets = []
+    disputed = [(w[4], pymupdf.Rect(w[:4])*rotation) for w in layer
+                if hidden and not visible and _conflicting_scan_target(page, pymupdf.Rect(w[:4])*rotation, w[4], ink)]
 
     def add(rect, value, line, layer_rect=None, *, native=False):
         rect = pymupdf.Rect(rect) & page.rect
         if rect.is_empty:
+            return
+        if not native and any(value == spelling and rect.intersects(region) for spelling, region in disputed):
+            return
+        if not native and hidden and value and not any(c.isalnum() for c in value) and rect.width > 4*rect.height*len(value):
             return
         item = {"rect": list(rect), "text": value, "line": line, "layer_rect": layer_rect}
         if native:
@@ -888,7 +926,24 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
             r = (box * page.rotation_matrix * matrix).irect & b.irect
             return changed[r.y0:r.y1, r.x0:r.x1]
         if not crop(selected).any():
-            raise native_edit.EditNotApplied("no saved pixels changed at the edit")
+            # A right-aligned prepend keeps every pixel of the clicked suffix.
+            # Verify that the complete saved change darkens only the adjacent
+            # prefix, and that the saved word spans both parts.
+            prefix = pymupdf.Rect(report.get("prefix_ink_rect") or (0, 0, 0, 0))
+            original = (edit.line_style or {}).get("text") or ""
+            saved_words = [pymupdf.Rect(w[:4]) for w in page.get_text("words") if w[4] == edit.value]
+            joins = (not prefix.is_empty and len(edit.value) > len(original) >= 4
+                     and edit.value.endswith(original) and abs(prefix.x1-selected.x0) <= .55*selected.height
+                     and prefix.x0 < selected.x0 and area.contains(prefix)
+                     and any(w.intersects(prefix) and w.intersects(selected) for w in saved_words))
+            if not joins:
+                raise native_edit.EditNotApplied("no saved pixels changed at the edit")
+            margin = 1/scale
+            prefix_changes = crop(prefix + (-margin, -margin, margin, margin))
+            if (int(prefix_changes.sum()) < 4 or prefix_changes.sum() != changed.sum()
+                    or np.any(rgb(b)[changed] > rgb(a)[changed])):
+                raise native_edit.EditNotApplied("saved prefix changed the original print or paper")
+
         if edit.kind != "edit_text" and any("DCTDecode" in im[8] for im in source.get_images()):
             # A JPEG edit may affect adjacent samples in the intersecting MCU.
             for pl in placements(source):

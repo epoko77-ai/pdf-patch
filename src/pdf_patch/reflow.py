@@ -4826,6 +4826,7 @@ class ScanShiftPlan:
     slanted_layer: tuple[float, float, float, float] | None = None
     original_text: str = ""
     alignment: str = "left"
+    capital_spelling: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -5123,6 +5124,8 @@ def _measure_scan_target_ink(
     uy0: int,
     ux1: int,
     uy1: int,
+    *,
+    capitals: bool = False,
 ) -> tuple[float, float, float, float, float, np.ndarray, np.ndarray]:
     """Return ``(baseline_px, cap_h_px, cjk_h_px, ink_x0, ink_x1, ink_color, paper_color)``."""
     crop = uimg.crop_upright(ux0, uy0, ux1, uy1)
@@ -5193,7 +5196,7 @@ def _measure_scan_target_ink(
         med_h = float(np.median([h for h, _ in tall]))
         med_bot = float(np.median([b for _, b in tall]))
         # Full-height Hangul glyphs span > 78 % of the bounding box height and drop slightly below the Latin baseline.
-        if med_h > 0.78 * rh:
+        if med_h > 0.78 * rh and not capitals:
             cjk_h = med_h
             cap_h = med_h * _CJK_TO_CAP
             base_y = med_bot - _HANGUL_BELOW_BASELINE * cjk_h
@@ -5354,6 +5357,7 @@ def plan_scan_line_shift(
     min_scale_x: float | None = None,
     font_class: str | None = None,
     use_ocr: bool = True,
+    spelling: str | None = None,
 ) -> ScanShiftPlan:
     """Plan a same-line ink-cluster shift on a scanned page (cell-bounded, no wrapping).
 
@@ -5460,7 +5464,9 @@ def plan_scan_line_shift(
         limit_right_px = max(ux1, img_w - page_pad_px)
 
     # Measure original target ink geometry.
-    base_px, cap_h_px, cjk_h_px, ink_x0, ink_x1, source_ink, paper = _measure_scan_target_ink(uimg, ux0, uy0, ux1, uy1)
+    capitals = bool(spelling and spelling.isascii() and spelling.isalpha() and spelling.isupper())
+    base_px, cap_h_px, cjk_h_px, ink_x0, ink_x1, source_ink, paper = _measure_scan_target_ink(
+        uimg, ux0, uy0, ux1, uy1, capitals=capitals)
     if blank_sample is None and not uimg.bilevel and len(paper) in (1, 3) and paper.max() < 96:
         ux0 = max(0, ux0 - 2)
         ux1 = min(img_w, ux1 + 2)
@@ -5800,6 +5806,7 @@ def plan_scan_line_shift(
         has_hidden_layer=has_hidden,
         blank_sample=sample_px, blur_sigma=blur_sigma, font_scale=font_scale, slanted_layer=slanted_layer, original_text=original,
         alignment=growth.align if growth else "left",
+        capital_spelling=spelling if capitals else None,
     )
 
 
@@ -5951,6 +5958,42 @@ def _reuse_dark_syllables(matte, outlines, source, plan, ink, paper):
             a, b = original[old.index(char)]
             result[:, l:r] = cv2.resize(src[:, a:b], (r-l, h), interpolation=cv2.INTER_AREA)
     return result, band_y0 - plan.baseline_px
+
+
+def _reuse_scan_capitals(matte, source, plan):
+    """Reuse the actual printed capitals when both runs have one connected body per letter."""
+    alpha, offset = matte
+    old, new = plan.capital_spelling, plan.new_text
+    if not new.isascii() or not new.isalpha() or not new.isupper() or plan.font_scale != 1:
+        return matte
+    source_mask, _, _ = _binarize_strip(source, True)
+
+    def boxes(mask, count):
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+        parts = sorted((tuple(p[:4]) + (i,) for i, p in enumerate(stats[1:], 1)
+                        if p[3] >= .65*plan.cap_h_px), key=lambda p: p[0])
+        return (labels, parts) if len(parts) == count else (labels, [])
+
+    labels, chars = boxes(source_mask, len(old))
+    _, slots = boxes(alpha >= .5, len(new))
+    if not chars or not slots:
+        return matte
+    # Keep the output's advances, but fit the surviving printed contour at
+    # its original vertical offset inside each new character cell.
+    y0 = min(int(plan.edit_box_px[1]-round(plan.baseline_px)), round(offset))
+    y1 = max(y0+source.shape[0], round(offset)+alpha.shape[0],
+             int(plan.edit_box_px[3]-round(plan.baseline_px)))
+    result = np.zeros((y1-y0, alpha.shape[1]), dtype=np.float32)
+    for ch, (x, top, width, height, _) in zip(new, slots):
+        if ch in old:
+            sx, sy, sw, sh, label = chars[old.index(ch)]
+            glyph = (labels[sy:sy+sh, sx:sx+sw] == label).astype(np.float32)
+            target = int(plan.edit_box_px[1]+sy-round(plan.baseline_px))-y0
+            result[target:target+sh, x:x+width] = cv2.resize(glyph, (width, sh), interpolation=cv2.INTER_AREA)
+        else:
+            target = round(offset)+top-y0
+            result[target:target+height, x:x+width] = alpha[top:top+height, x:x+width]
+    return result, y0
 
 
 def _render_scan_replacement_matte(
@@ -6199,6 +6242,8 @@ def apply_scan_line_shift(
         sx=uimg.sx,
         sy=uimg.sy, blur_sigma=plan.blur_sigma,
     )
+    if repl_matte is not None and plan.capital_spelling and uimg.bilevel:
+        repl_matte = _reuse_scan_capitals(repl_matte, uimg.crop_upright(*plan.edit_box_px), plan)
 
     if (repl_matte is not None and not uimg.bilevel and
             (plan.blank_sample is not None or not cmyk and dst_paper.max() < 96)):
@@ -6439,6 +6484,7 @@ def edit_scan_document(
     font_class: str | None = None,
     layer_rect=None,
     min_scale_x: float = MIN_HORIZONTAL_SCALE,
+    spelling: str | None = None,
 ) -> dict[str, Any]:
     """Plan and apply a single-line scan shift for ``rect`` on 1-based ``page`` of ``doc``."""
     if not 1 <= page <= doc.page_count:
@@ -6454,6 +6500,7 @@ def edit_scan_document(
         font_class=font_class,
         use_ocr=use_ocr,
         align=align,
+        spelling=spelling,
     )
     if not plan.ok:
         return {

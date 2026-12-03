@@ -4,6 +4,7 @@
 // "audit" rechecks historical downloads against the original verdicts and failure labels.
 // REPLAY_IDS optionally shards the 1-based report indices.
 // REPLAY_SCANS=1 replays all scan actions using the source planner's frozen targets.
+// REPLAY_NATIVE=1 includes native word clicks selected by REPLAY_IDS.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -39,12 +40,18 @@ async function web(site) {
   const requests = new Map();
   let sequence = 0;
   createInterface({input: proc.stdout}).on('line', line => {
-    const reply = JSON.parse(line);
+    let reply;
+    try { reply = JSON.parse(line); } catch {
+      for (const request of requests.values()) request.reject(Error('worker returned incomplete JSON'));
+      requests.clear();
+      proc.kill();
+      return;
+    }
     assert.ok(requests.has(reply.id), "unmatched worker response");
     requests.get(reply.id)?.resolve(reply);
     requests.delete(reply.id);
   });
-  const exited = new Promise(resolve => proc.once('exit', () => {
+  const exited = new Promise(resolve => proc.once('close', () => {
     for (const request of requests.values()) request.reject(Error('worker exited'));
     requests.clear();
     resolve();
@@ -89,7 +96,8 @@ if (edition === 'freeze') {
   process.exit(0);
 }
 const allScans = process.env.REPLAY_SCANS === '1' && ['web', 'desktop'].includes(edition);
-const frozen = allScans ? null : JSON.parse(await fs.readFile(manifest));
+const nativeWords = process.env.REPLAY_NATIVE === '1' && ['web', 'desktop'].includes(edition);
+const frozen = allScans || nativeWords ? null : JSON.parse(await fs.readFile(manifest));
 if (edition === 'audit') {
   const controls = [];
   const ids = process.env.REPLAY_IDS?.split(',');
@@ -189,7 +197,9 @@ async function renderSheet(size, png) {
 }
 async function replay() {
   for (const [i, old] of source.results.entries()) {
-    if (old.edition !== edition || (allScans ? !old.route.startsWith('scan_') : old.action !== 'blank')) continue;
+    if (old.edition !== edition) continue;
+    const native = nativeWords && old.route === 'native_text' && ['single', 'long'].includes(old.action);
+    if (!native && (allScans ? !old.route.startsWith('scan_') : nativeWords || old.action !== 'blank')) continue;
     const index = i + 1, record = path.join(directory, index + '.json');
     if (process.env.REPLAY_FILTER && !old.document.includes(process.env.REPLAY_FILTER)) continue;
     if (process.env.REPLAY_IDS && !process.env.REPLAY_IDS.split(',').includes(String(index))) continue;
@@ -204,6 +214,8 @@ async function replay() {
       assert.ok(target.source_style, 'missing frozen source evidence');
     }
     const api = edition === 'web' ? await web(site) : await desktop();
+    const requests = new Set();
+    let work, ui;
     try {
       trace('upload');
       const info = await api.call('upload', undefined, src);
@@ -213,7 +225,6 @@ async function replay() {
       trace('decode page');
       const sheet = await renderSheet(size, png);
       trace('bind editor');
-      const requests = new Set();
       const post = (route, body) => {
         trace(route);
         if (route === 'blank') {
@@ -225,7 +236,10 @@ async function replay() {
           if (!allScans) row.editorRect = target.allowed = row.finalEditorRect;
           row.requestRect = body.rect;
         }
-        if (route === 'edit-text' && !blank) row.scanEdit = target.scan_edit = body;
+        if (route === 'edit-text' && !blank) {
+          row.scanEdit = body;
+          if (!native) target.scan_edit = body;
+        }
         const call = api.call(route, {...body, doc_id: info.doc_id, version: info.version});
         if (route === 'line-style') {
           const start = performance.now();
@@ -235,10 +249,14 @@ async function replay() {
         call.finally(() => { requests.delete(call); trace('completed ' + route); }).catch(() => {});
         return call;
       };
-      let work, result, entered;
-      const ui = createPageEditor({state: () => ({info, mode: 1, busy: false}), post, t: key => key,
+      let result, entered;
+      ui = createPageEditor({state: () => ({info, mode: 1, busy: false}), post, t: key => key,
         lang: () => 'en', transport: () => edition === 'web' ? {} : null,
-        commitEditor: () => ui.commit(), openField: () => {}, action: fn => (work = Promise.resolve(fn())),
+        commitEditor: () => ui.commit(), openField: () => {}, action: fn => {
+          work = Promise.resolve(fn());
+          work.catch(() => {});  // The editor may start the read before its input is present.
+          return work;
+        },
         changed: state => {result = state;}, status: key => {
           if (entered && row.progressMs === undefined && key === 'ui.waitingEdit') row.progressMs = performance.now()-entered;
         }}, scan);
@@ -303,7 +321,14 @@ async function replay() {
       row.pdf = pdfProbe('verify', {src, dest, target, crops: row.crops}, edition);
       row.status = row.pdf.errors.length ? 'FAIL' : 'PASS';
     } catch (e) { row.status = 'FAIL'; row.error = e.message; }
-    finally { row.peakWasmBytes = api.peakBytes; await api.close(); }
+    finally {
+      // A mismatched prefill can end the action with a background read still
+      // outstanding. Settle it before retiring this cold worker.
+      ui?.close();
+      await Promise.allSettled([work, ...requests]);
+      row.peakWasmBytes = api.peakBytes;
+      await api.close();
+    }
     await fs.writeFile(record, JSON.stringify(row, null, 2));
     console.log(index, old.document, row.status, row.applyMs, row.error || row.pdf?.errors.join(', '));
   }

@@ -171,3 +171,45 @@ def test_rotated_blank_measures_neighbors_on_the_displayed_line():
                                          blank_at=(100, center.y+90))
         assert stats["same_line_neighbors"] == 1
         assert not errors, stats
+
+
+@pytest.mark.parametrize("mark_width, expected", [(1, True), (7, False)])
+def test_dust_on_unprinted_paper_is_distinct_from_a_body_sized_mark(monkeypatch, mark_width, expected):
+    from acceptance import fidelity
+
+    monkeypatch.setattr(fidelity.ocr, "page_words", lambda *args, **kwargs: [])
+    with pdf.open() as doc:
+        page = doc.new_page(width=140, height=80)
+        page.draw_rect(page.rect, color=None, fill=(.88, .85, .8))
+        page.draw_rect((50, 30, 50 + mark_width, 30.8), color=None, fill=(0, 0, 0))
+        match, flat = fidelity._regional_reference(page, (75, 40))
+        assert match is None
+        assert flat is expected
+
+
+@pytest.mark.parametrize("spelling", ["101", "1O1"])
+def test_sideways_folio_uses_transverse_cap_height(spelling):
+    from pdf_patch.scanstyle import _printed_blank_ink
+
+    with pdf.open() as doc:
+        page = doc.new_page(width=90, height=90)
+        page.insert_text((40, 65), spelling, fontsize=14, rotate=90)
+        box = pdf.Rect(29, 41, 42, 66)
+        zoom = 8
+        pix = page.get_pixmap(matrix=pdf.Matrix(zoom, zoom))
+        style = _printed_blank_ink(page, box, spelling, zoom, pix)
+        sample = _Render(page, None, page.rect, zoom).measure(box, spelling, ruled_reference=True)
+        assert 9 <= style["height"] <= 11
+        assert abs(style["height"] - sample.height) <= .5
+        assert abs(sample.bottom - ((box.y0 + box.y1 + sample.height) / 2)) < .01
+
+
+def test_hidden_text_over_pictures_or_several_lines_is_disputed():
+    with pdf.open() as doc:
+        page = doc.new_page(width=160, height=100)
+        for left in (10, 40, 70):
+            page.draw_rect((left, 24, left+28, 52), width=1)
+        assert ui._conflicting_scan_target(page, pdf.Rect(9, 16, 99, 60), "UUU", [])
+        rows = [(10, y, 120, y+6, "", n) for n, y in enumerate((63, 74, 85))]
+        assert ui._conflicting_scan_target(page, pdf.Rect(38, 63, 63, 91), ".,", rows)
+        assert not ui._conflicting_scan_target(page, pdf.Rect(38, 63, 42, 69), ".", rows)

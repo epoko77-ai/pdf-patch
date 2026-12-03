@@ -168,3 +168,127 @@ def test_blank_reference_is_source_only_and_rejects_oversized_print(monkeypatch)
                                                   reference_words=pinned["peers"])
         assert "fidelity: ink height" in errors
         assert stats["words"][0]["height_ratio"] > 2
+
+
+@pytest.mark.parametrize("fault", [None, "old stem", "missing stroke", "neighbor", "paper"])
+def test_single_cell_proof_checks_every_native_sample(tmp_path, fault):
+    from acceptance.fidelity import _exact_cell_substitution
+
+    original = np.zeros((30, 60), dtype=bool)
+    for x in (8, 20, 32):
+        original[9:22, x:x+3] = True
+    original[11, 29] = True  # scanner speck between the two unchanged letters
+    stencil = np.zeros_like(original)
+    stencil[9:22, 9:12] = True
+    stencil[13:16, 7:14] = True
+    saved = original.copy()
+    saved[8:23, 6:15] = stencil[8:23, 6:15]
+    if fault == "old stem":
+        saved[20, 8] = True
+    elif fault == "missing stroke":
+        saved[14, 7] = False
+    elif fault == "neighbor":
+        saved[17, 21] = False
+    elif fault == "paper":
+        saved[11, 29] = False
+    paths = []
+    for name, ink in (("source", original), ("saved", saved)):
+        paths.append(_make_bilevel_pdf(tmp_path/(name+".pdf"), (~ink).astype(np.uint8)*255,
+                                       page_w=60, page_h=30))
+    with pdf.open(paths[0]) as before, pdf.open(paths[1]) as after:
+        assert _exact_cell_substitution(before[0], after[0], pdf.Rect(6, 8, 35, 23), "III", "TII",
+                                        (stencil, placements(before[0])[0])) is (fault is None)
+
+
+@pytest.mark.parametrize("bars", [True, False])
+def test_number_group_edit_requires_a_barcode_and_preserves_both_neighbors(bars):
+    import io
+    from PIL import Image, ImageDraw
+    from pdf_patch import clone_edit
+    from test_scan_fixr24 import _pil_font
+
+    image = Image.new("RGB", (240, 120), (176, 169, 157))
+    draw = ImageDraw.Draw(image)
+    if bars:
+        for x in range(10, 230, 4):
+            draw.rectangle((x, 10, x+1, 59), fill=(30, 26, 22))
+    font = _pil_font(22)
+    for x, value in [(40, "3"), (70, "2044"), (149, "103")]:
+        draw.text((x, 82), value, anchor="ls", font=font, fill=(27, 23, 18))
+    png = io.BytesIO()
+    image.save(png, format="PNG")
+    with pdf.open() as doc:
+        page = doc.new_page(width=240, height=120)
+        page.insert_image(page.rect, stream=png.getvalue())
+        select = pdf.Rect(69, 62, 128, 83)
+        before = np.frombuffer(page.get_pixmap().samples, np.uint8).reshape(120, 240, 3)
+        result = clone_edit._fit_barcode_label(page, select, "2044", "X0442044")
+        with pdf.open(stream=doc.tobytes()) as saved:
+            after = np.frombuffer(saved[0].get_pixmap().samples, np.uint8).reshape(120, 240, 3)
+        if bars:
+            assert result and result["status"] == "ok"
+            assert page.get_text("words")[0][4] == "X0442044"
+            assert np.any(after[61:86, 59:146] != before[61:86, 59:146])
+            assert np.array_equal(after[:61], before[:61])
+            prefix_end = np.where(before[62:85, :65, 0] < 150)[1].max() + 3
+            suffix_start = 140 + np.where(before[62:85, 140:, 0] < 150)[1].min() - 2
+            assert np.array_equal(after[:, :prefix_end], before[:, :prefix_end])
+            assert np.array_equal(after[:, suffix_start:], before[:, suffix_start:])
+        else:
+            assert result is None
+            assert np.array_equal(after, before)
+
+
+@pytest.mark.parametrize("fault", [None, "ghost", "suffix", "grain", "gap", "unreadable"])
+def test_prefix_requires_an_adjacent_readable_addition_and_unchanged_page(tmp_path, monkeypatch, fault):
+    from acceptance import fidelity
+
+    original = np.zeros((32, 72), dtype=bool)
+    for x in (36, 43, 50, 57):
+        original[10:24, x:x+2] = True
+    original[12, 24] = True
+    prefix = np.zeros_like(original)
+    start = 10 if fault == "gap" else 27
+    for y in range(14):
+        prefix[10+y, start+y//2] = True
+        prefix[10+y, start+6-y//2] = True
+    saved = original | prefix
+    if fault == "ghost":
+        saved[18, start+7] = True
+    elif fault == "suffix":
+        saved[12, 43] = False
+    elif fault == "grain":
+        saved[12, 24] = False
+    paths = [_make_bilevel_pdf(tmp_path/(name+".pdf"), (~ink).astype(np.uint8)*255, page_w=72, page_h=32)
+             for name, ink in (("source", original), ("saved", saved))]
+    words = iter([["IIII"], ["XIIII" if fault != "unreadable" else "IIII"]])
+    monkeypatch.setattr(fidelity, "_read_crop", lambda *_: next(words))
+    with pdf.open(paths[0]) as before, pdf.open(paths[1]) as after:
+        proof = fidelity._exact_prefix(before[0], after[0], pdf.Rect(35, 9, 61, 24), "IIII", "XIIII",
+                                       pdf.Rect(start, 9, 61, 24), (prefix, placements(before[0])[0]))
+        assert proof is (fault is None)
+
+
+@pytest.mark.parametrize("movement", ["stationary", "shifted", "missing", "damaged"])
+def test_overwide_click_preserves_the_glyph_beyond_the_source_word(tmp_path, movement):
+    from acceptance import fidelity
+
+    original = np.zeros((36, 90), dtype=bool)
+    original[8:23, 9:12] = original[8:23, 20:24] = True
+    original[6:23, 33:44] = True
+    original[10:18, 36:40] = False
+    saved = original.copy()
+    if movement == "shifted":
+        saved[:, 33:44] = False
+        saved[:, 38:49] = original[:, 33:44]
+    elif movement == "missing":
+        saved[:, 33:44] = False
+    elif movement == "damaged":
+        saved[8, 35] = False
+    paths = [_make_bilevel_pdf(tmp_path/(name+".pdf"), (~ink).astype(np.uint8)*255, page_w=90, page_h=36)
+             for name, ink in (("source", original), ("saved", saved))]
+    with pdf.open(paths[0]) as before, pdf.open(paths[1]) as after:
+        missing = fidelity._lost_neighbor(before[0], after[0], pdf.Rect(8, 8, 27, 24),
+                                          pdf.Rect(8, 5, 46, 24), "16", "X6",
+                                          (original, placements(before[0])[0]))
+        assert missing is (movement in ("missing", "damaged"))

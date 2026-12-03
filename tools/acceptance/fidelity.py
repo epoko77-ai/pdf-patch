@@ -81,8 +81,18 @@ def _regional_reference(page, at):
                     words.append((*list(box*page.derotation_matrix), w[4]))
             match = blank_reference(words, at, page.rotation_matrix)
             if match:
-                return match, True
-    return None, bool(np.ptp(gray) < 3)
+                # A clipped stroke from a large illustration can read as a
+                # letter in isolation. It must still be a word in context.
+                body = pdf.Rect(match[:4]) * page.rotation_matrix
+                pad = max(body.width, body.height)
+                context = (body + (-pad, -pad, pad, pad)) & page.rect
+                if len(match[4]) > 1 or match[4] in _read_crop(page, context):
+                    return match, True
+    # Shading and a few dust pixels are common on unprinted flyleaves.
+    # Require the high-pass image to be free of even one body-sized mark.
+    _, _, marks, _ = cv2.connectedComponentsWithStats(ink)
+    flat = not any(h >= 2*scale or w >= 2*scale for _, _, w, h, _ in marks[1:])
+    return None, flat
 
 
 def freeze_blank(page, target, historical=None):
@@ -203,6 +213,159 @@ def stationary_hidden_swap(before, after, source, original, output):
         return False
     old = remaining(before, spans, pdf.Rect(min(candidates)[1]), original)
     return old is not None and old == remaining(after, inspector.text_spans(after), pdf.Rect(output[:4]), output[4])
+
+
+def _paired_bitmaps(before, after, stencil, *, canonical_decode=False):
+    """Decode comparable pages only when the image is their entire visible content."""
+    images, saved = placements(before), placements(after)
+    if len(images) != 1 or len(saved) != 1 or before.rotation or after.rotation:
+        return None
+    src, dst = images[0], saved[0]
+    def decode(page, image):
+        key = page.parent.xref_get_key(image.xref, "Decode")
+        if canonical_decode and key == ("null", "null"):
+            return ("array", "[0 1]")  # DeviceGray default
+        return key
+    if (src.matrix != dst.matrix or src.matrix != stencil[1].matrix or src.matrix.b or src.matrix.c or
+            src.matrix.a <= 0 or src.matrix.d <= 0 or not src.xref or not dst.xref or
+            any(p.parent.xref_get_key(im.xref, "BitsPerComponent")[1] != "1" or
+                p.parent.xref_get_key(im.xref, "ColorSpace")[1] != "/DeviceGray" or
+                any(p.parent.xref_get_key(im.xref, k)[0] != "null" for k in ("SMask", "Mask"))
+                for p, im in [(before, src), (after, dst)]) or
+            any(e[0] not in ("fill-image", "ignore-text") for e in before.get_bboxlog()) or
+            decode(before, src) != decode(after, dst) or
+            before.parent.xref_get_key(src.xref, "Interpolate") != after.parent.xref_get_key(dst.xref, "Interpolate") or
+            [entry for entry in before.get_bboxlog() if entry[0] != "ignore-text"] !=
+            [entry for entry in after.get_bboxlog() if entry[0] != "ignore-text"]):
+        return None
+    original = overlay.decode_pixels(before.parent, src.xref)[:, :, 0] < 128
+    final = overlay.decode_pixels(after.parent, dst.xref)[:, :, 0] < 128
+    if final.shape != original.shape or original.shape != stencil[0].shape:
+        return None
+    return src, original, final
+
+
+def _exact_cell_substitution(before, after, selected, old, value, stencil):
+    """Verify a whole one-bit page against an independently segmented character cell."""
+    if (len(old) != len(value) or len(old) < 3 or not old.isascii() or not old.isalnum()
+            or sum(a != b for a, b in zip(old, value)) != 1):
+        return False
+    pair = _paired_bitmaps(before, after, stencil)
+    if pair is None:
+        return False
+    src, original, final = pair
+    r = src.pixel_rect_for(selected)
+    mask = original[r.y0:r.y1, r.x0:r.x1]
+    if not mask.size:
+        return False
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    h = mask.shape[0]
+    letters = sorted((p for p in stats[1:] if p[3] >= .4*h and p[4] >= .035*h*h), key=lambda p:p[0])
+    if len(letters) != len(old) or any(a[0]+a[2] > b[0] for a,b in zip(letters,letters[1:])):
+        return False
+    i = next(i for i,(a,b) in enumerate(zip(old,value)) if a != b)
+    x, y, w, height, _ = letters[i]
+    left = r.x0+((letters[i-1][0]+letters[i-1][2]+x)//2 if i else 0)
+    right = r.x0+((x+w+letters[i+1][0])//2 if i+1<len(old) else mask.shape[1])
+    expected = original.copy()
+    cell = np.s_[r.y0:r.y1, left:right]
+    expected[cell] = stencil[0][cell].astype(bool)
+    return bool(np.any(original[cell] != expected[cell]) and np.array_equal(expected, final))
+
+
+def _exact_prefix(before, after, selected, old, value, output, stencil):
+    """Prove that only the adjoining prefix was added and the entire old page survived."""
+    if not (value.endswith(old) and len(value) > len(old) >= 4 and value.isascii()
+            and value.isalpha() and value.isupper()):
+        return False
+    pair = _paired_bitmaps(before, after, stencil, canonical_decode=True)
+    if pair is None:
+        return False
+    src, original, final = pair
+    word = src.pixel_rect_for(selected)
+    ink = stencil[0].astype(bool)
+    y, x = np.nonzero(ink)
+    if not x.size or not (word.x0-.55*word.height <= x.max()+1 <= word.x0
+                          and word.y0-1 <= y.min() < y.max() <= word.y1+1):
+        return False
+    # Preserve existing paper grain. Reject overwriting a distinct printed
+    # neighbour even if the new dark strokes would merely cover its ink.
+    field = original[y.min():y.max()+1, x.min():word.x0]
+    _, _, parts, _ = cv2.connectedComponentsWithStats(field.astype(np.uint8))
+    height = y.max()-y.min()+1
+    if any(part[3] >= .36*height or part[4] >= .055*height*height for part in parts[1:]):
+        return False
+    if np.count_nonzero(ink & ~original) < 4 or not np.array_equal(final, original | ink):
+        return False
+    return (_read_crop(before, selected*before.rotation_matrix) == [old]
+            and _read_crop(after, output*after.rotation_matrix) == [value])
+
+
+def _lost_neighbor(before, after, reference, selected, old, value, stencil):
+    """Check a complete body across the paper gap beyond a frozen word's right edge."""
+    if (len(old) != len(value) or not old.isascii() or not old.isalnum()
+            or abs(selected.x0-reference.x0) > .25*reference.height
+            or selected.x1-reference.x1 < .55*reference.height):
+        return False
+    pair = _paired_bitmaps(before, after, stencil, canonical_decode=True)
+    if pair is None:
+        return False
+    src, original, final = pair
+    word, submitted = (src.pixel_rect_for(r) for r in (reference, selected))
+    y0 = max(0, min(word.y0, submitted.y0)-1)
+    y1 = min(original.shape[0], max(word.y1, submitted.y1)+1)
+    tile = original[y0:y1, word.x1:submitted.x1+1]
+    if not tile.size:
+        return False
+    _, _, parts, _ = cv2.connectedComponentsWithStats(tile.astype(np.uint8))
+    for x, y, w, h, area in parts[1:]:
+        if (h < .65*word.height or area < .09*word.height**2 or x < max(2, .12*h)
+                or tile[:, :x].any() or y == 0 or y+h == tile.shape[0] or x+w >= tile.shape[1]):
+            continue
+        # A wider substitution may translate the neighbour on its baseline.
+        # Match the complete source sample grid, including its counters.
+        glyph = tile[y:y+h, x:x+w]
+        start = word.x1+x
+        band = final[y0+y:y0+y+h]
+        for left in range(max(0, start-word.height), min(band.shape[1]-w, start+word.height)+1):
+            if np.array_equal(band[:, left:left+w], glyph):
+                break
+        else:
+            return True
+    return False
+
+
+def _barcode_reference(render, box, token):
+    """Separate a printed number from parallel bars crossing its frozen reference."""
+    if len(token) < 2 or not token.isascii() or not token.isdigit():
+        return None
+    rows, cols = render.region(box)
+    rgb = render.rgb[rows, cols]
+    if min(rgb.shape[:2]) < 12:
+        return None
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    _, mask = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    # A long, fixed run of coincident black/white transitions is required above
+    # an uninterrupted paper gutter. The digits must belong to a separate row.
+    n = max(3, round(render.zoom))
+    vertical = cv2.erode(mask, np.ones((n, 1), np.uint8))
+    edges = np.count_nonzero(np.diff(vertical, axis=1), axis=1)
+    stripes = np.flatnonzero(edges >= max(12, 3*len(token)))
+    if stripes.size < n:
+        return None
+    gaps = np.flatnonzero(np.diff(np.pad(~mask.any(axis=1), 1))).reshape(-1, 2)
+    gutters = [(a,b) for a,b in gaps if b < .65*len(gray) and b-a >= .4*render.zoom
+               and np.count_nonzero(stripes < a) >= n and np.max(edges[:a], initial=0) >= 4*len(token)]
+    if not gutters:
+        return None
+    a,b = gutters[0]
+    labels = np.where(mask[b:].any(axis=1))[0]
+    if not labels.size or labels[-1]-labels[0] < 2*render.zoom:
+        return None
+    cut = (a+b)//2
+    ref = box*render.rotation
+    ref.y0 = (render.origin.y+rows.start+cut)/render.zoom
+    return ref*~render.rotation, (slice(rows.start, rows.start+cut), cols)
 
 
 def _knockout(page, stack):
@@ -585,6 +748,24 @@ class _Render:
         rgb = self.rgb[rows, cols]
         background = self.background[rows, cols] if self.background is not None else _rim_background(rgb)
         contrast = np.abs(rgb.astype(np.int16)-background).max(axis=2)
+        displayed = box*self.rotation
+        if (ruled_reference and text.isascii() and text.isalnum() and text.upper() == text and len(text) > 1
+                and displayed.height > 1.5*displayed.width):
+            # Sideways numerals have distinct bodies along y. Measure their
+            # cap height across x before centering horizontal text at the click.
+            bands = np.flatnonzero(np.diff(np.pad(mask.sum(axis=1) > .12*mask.shape[1], 1))).reshape(-1, 2)
+            bands = [(t,b) for t,b in bands if mask[t:b].sum() >= .015*mask.size]
+            if len(bands) == len(text):
+                letters = np.zeros_like(mask)
+                for top, end in bands:
+                    _, cc, stats, _ = cv2.connectedComponentsWithStats(mask[top:end].astype(np.uint8))
+                    letters[top:end] = cc == (1+stats[1:,4].argmax())
+                widths = [np.ptp(np.nonzero(letters[t:b])[1])+1 for t,b in bands]
+                if min(widths) >= .48*mask.shape[1]:
+                    h = float(np.median(widths))/self.zoom
+                    base = (displayed.y0+displayed.y1+h)/2
+                    return Ink(text, box, h, base, _stem(letters)/self.zoom, color, [], (0., 1.),
+                               base, displayed.x0, displayed.x1, "", 1., 1., None, None)
         if ruled_reference:
             # On a boxed label the two horizontal rules can dominate the rim.
             # Accept the interior paper estimate only with a distinct border
@@ -986,6 +1167,18 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
         zoom = min(12., math.sqrt(6_000_000/max(1., abs(clip))))
         with ExitStack() as stack:
             old, new = [_Render(p, None if scan else _knockout(p, stack), clip, zoom) for p in (before, after)]
+            numbered_label = False
+            if scan and scan_edit and len(words) == 1:
+                reference = _barcode_reference(old, src, original_text)
+                if reference:
+                    numbered_label = True
+                    src, bars = reference
+                    words = [(*src, original_text)]
+                    stats["printed_number_rect"] = list(src)
+                    changed = int(np.any(old.rgb[bars] != new.rgb[bars], axis=2).sum())
+                    stats["barcode_changed_px"] = changed
+                    if changed:
+                        errors.append("barcode bars changed")
             mrc = _mrc_paper(before, src, clip, old) if layered else None
             if mrc is not None and len(words) == 1:
                 box, adjacent = _separate_scan_row(pdf.Rect(words[0][:4]), old, mrc[0])
@@ -1165,7 +1358,8 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
             if scan_edit is not None:
                 selected = pdf.Rect(scan_edit["rect"]) * before.derotation_matrix
                 stencil = paint_stencil(before, selected, scan_edit["value"], scan_edit.get("layer_rect"),
-                                        original_text=original_text, rgb=lambda page: _rgb(page, clip, zoom))
+                                        original_text=original_text, spelling=(scan_edit.get("line_style") or {}).get("text"),
+                                        rgb=lambda page: _rgb(page, clip, zoom))
             if stencil is not None:
                 support = rasterize_stencil(stencil, before, clip, zoom)
                 stats["mask_source"] = "source glyph stencil"
@@ -1222,13 +1416,40 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                             stats["unexpected_ink_px"] = stats.get("unexpected_ink_px", 0) + extra
                             if extra and "unexpected ink on paper" not in errors:
                                 errors.append("unexpected ink on paper")
-                        residual += int((source_ink & ~support[region] & (surviving > threshold)).sum())
+                        residue = source_ink & ~support[region] & (surviving > threshold)
+                        if numbered_label and residue.any() and len(outputs) == 1:
+                            # A scan's colour gradient can trip the rim-distance test
+                            # on the unchanged paper above and below the printed row.
+                            gray = cv2.cvtColor(src_rgb.astype(np.uint8), cv2.COLOR_RGB2GRAY)
+                            _, dark = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+                            lines = np.flatnonzero(dark.any(axis=1))
+                            if lines.size:
+                                untouched = np.all(src_rgb == new.rgb[region], axis=(1, 2))
+                                untouched[lines[0]:lines[-1]+1] = False
+                                outlines, text = outputs[0]
+                                if untouched.any() and _read_crop(after, outlines*after.rotation_matrix) == [text]:
+                                    residue[untouched] = False
+                                    stats["unchanged_paper_rows"] = int(untouched.sum())
+                        residual += int(residue.sum())
                     elif scan:
                         raise ValueError("missing independent scan glyph stencil")
                     else:
                         residual = residual_pixels(before, after, words, outputs, clip, zoom)
                         stats["mask_source"] = "isolated native glyph paint"
                         break
+            if (scan_edit and stencil is not None and len(outputs) == 1 and
+                    _lost_neighbor(before, after, pdf.Rect(source_box), selected, original_text, outputs[0][1], stencil)):
+                errors.append("neighboring glyph outside the source word was lost")
+            if (residual and scan_edit and stencil is not None and len(outputs) == 1
+                    and _exact_cell_substitution(before, after, selected, original_text, outputs[0][1], stencil)):
+                # Every sample outside the substituted character, including
+                # the surviving letters and all paper marks, is identical.
+                stats["exact_cell_substitution"] = True
+                residual = 0
+            if (scan_edit and stencil is not None and len(outputs) == 1 and
+                    _exact_prefix(before, after, selected, original_text, outputs[0][1], outputs[0][0], stencil)):
+                stats["exact_prefix"] = True
+                residual = 0
             stats['residual_old_px'] = residual
             if residual:
                 errors.append('residual old ink')

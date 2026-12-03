@@ -199,4 +199,7 @@ for await (const line of readline.createInterface({input: process.stdin})) {
   } else await done;
 }
 await Promise.all(pending);
+// Some runtimes keep the worker alive after stdin closes. Flush the final
+// JSON line before exiting, including a large word list produced during teardown.
+await new Promise((resolve, reject) => process.stdout.write('', err => err ? reject(err) : resolve()));
 process.exit(0);

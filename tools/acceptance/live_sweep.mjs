@@ -33,6 +33,7 @@ from pdf_patch.geometry import page_box, placements
 sys.path.insert(0, sys.argv[1])
 from layout_oracle import paragraph_rows
 from fidelity import freeze_blank, cover_typing, stationary_hidden_swap
+from scan_stencil import source_word_edit
 from pdf_oracle import allowed_box, compare_fidelity, native_glyph_ink, pixels, raster, replacement_in_order
 from sweep_oracle import replacement
 
@@ -442,8 +443,8 @@ def exterior_text(pg, allowed=None):
 def scan_layout(old: pdf.Page, edit: dict, selected: pdf.Rect) -> tuple[pdf.Rect, np.ndarray, list]:
     """Replay the submitted word on the pristine input, before examining the download."""
     rect = pdf.Rect(edit["rect"]) * old.derotation_matrix
-    op = session.TextEdit(old.number+1, list(rect), edit["value"], "edit_printed",
-                          edit.get("layer_rect"), "word", edit.get("fit", "auto"))
+    op = source_word_edit(old, rect, edit["value"], edit.get("layer_rect"),
+                          (edit.get("line_style") or {}).get("text"), edit.get("fit", "auto"))
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "layout.pdf"
         report, = session.apply(old.parent.name, path, [op])
@@ -529,8 +530,6 @@ def verify(src, dest, target, crops=None):
                 # A perceptible change in the selected area, plus bit-exact exterior.
                 contrast = np.abs(before[roi].astype(np.int16) - after[roi])
                 stats["inside_px"] = int(np.any(contrast > 16, axis=2).sum())
-                if stats["inside_px"] < 4:
-                    errors.append("no visible edit at the target")
                 if layout is not None:
                     fixed, expected, neighbors = layout
                     wing = np.zeros_like(changed)
@@ -614,6 +613,20 @@ def verify(src, dest, target, crops=None):
                         scan=scan, original_text=source_label, paragraph=target["action"] == "paragraph",
                         blank_at=blank_at, scan_edit=scan_edit, reference_words=optical)
                 errors.extend(failures)
+                # Right-aligned extensions may preserve the complete clicked
+                # suffix. Require a contiguous, readable prefix proven across
+                # every sample of the saved page in this case.
+                if stats["inside_px"] < 4 and not stats["fidelity"].get("exact_prefix"):
+                    errors.append("no visible edit at the target")
+                if layout is not None and "printed_number_rect" in stats["fidelity"]:
+                    # A machine-readable label also needs an exact saved raster
+                    # inside the digit cell. A ghost can lie within a new
+                    # glyph's antialiased footprint and still leave readable OCR.
+                    number = pixels(allowed * old.rotation_matrix, changed.shape)
+                    mismatch = int(np.any(layout[1][number] != after[number], axis=2).sum())
+                    stats["number_layout_mismatch_px"] = mismatch
+                    if mismatch:
+                        errors.append(f"{mismatch} pixels differ from the source number layout")
             count = int(changed.sum())
             if count:
                 errors.append(f"page {i+1}: {count} changed pixels outside permitted area")

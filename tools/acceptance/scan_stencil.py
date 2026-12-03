@@ -7,14 +7,21 @@ from unittest.mock import patch
 import numpy as np
 import pymupdf as pdf
 
-from pdf_patch import clone_edit, inspector, overlay, reflow, session
+from pdf_patch import clone_edit, inspector, overlay, reflow, scanstyle, session
 
 
 class _Captured(Exception):
     pass
 
 
-def paint_stencil(page: pdf.Page, rect: pdf.Rect, value: str, layer_rect, *, original_text="", rgb=None) -> tuple:
+def source_word_edit(page, rect, value, layer_rect, spelling=None, fit="auto"):
+    """Reconstruct the editor's source measurement on the pristine page."""
+    style = (scanstyle.measure_line_style(page, rect, scanstyle.revision_id(page.parent), spelling)
+             if spelling else None)
+    return session.TextEdit(page.number+1, list(rect), value, "edit_printed", layer_rect, "word", fit, line_style=style)
+
+
+def paint_stencil(page: pdf.Page, rect: pdf.Rect, value: str, layer_rect, *, original_text="", spelling=None, rgb=None) -> tuple:
     """Only glyph paint changes between the two trials. Old ink and erasure cancel."""
     # MuPDF 1.27 and 1.28 give slightly different bounds to the same tilted
     # OCR show. Resolve that show in this renderer using its pristine text
@@ -27,7 +34,7 @@ def paint_stencil(page: pdf.Page, rect: pdf.Rect, value: str, layer_rect, *, ori
                      and abs(word.layer & band) > .7 * abs(word.layer | band)]
             if len(words) == 1:
                 layer_rect = list(words[0].layer)
-    op = session.TextEdit(page.number+1, list(rect), value, "edit_printed", layer_rect, "word")
+    op = source_word_edit(page, rect, value, layer_rect, spelling)
     original_encode = overlay.reencode_in_place
     composite = reflow._composite_matte
 

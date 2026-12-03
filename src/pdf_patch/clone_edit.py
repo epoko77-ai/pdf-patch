@@ -3626,6 +3626,121 @@ def _segment_optical_syllable(
     )
 
 
+def _recognized_word_slots(uimg: _UprightImage, bounds: tuple[int, int, int, int],
+                           text: str, value: str) -> _LocatedWordInk | None:
+    """Register a recognized horizontal word only if its ink separates into that many letters."""
+    if not (uimg.axis_aligned and text and text.isascii() and text.isalnum() and 2 <= len(text) <= 48):
+        return None
+    x, y, right, bottom = bounds
+    w, h = right-x, bottom-y
+    if w < h or h < 6 or w*h > 500_000:
+        return None
+    crop = uimg.upright[y:bottom,x:right]
+    paper = _estimate_paper(crop, crop.shape[2] == 4)
+    depth = np.abs(crop-paper).max(axis=2)
+    contrast = depth[depth > 12.]
+    if not len(contrast):
+        return None
+    peak = float(np.percentile(contrast, 95))
+    mask = (depth >= max(16., .5*peak)).astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    printed_top = 0
+    if text.isupper() and all(_glyph_height_class(ch) == "cap" for ch in text):
+        # A pen mark can touch one printed character from above. Restrict
+        # registration to the row shared by the remaining full-height glyphs.
+        aligned = [p for p in stats[1:] if .35*h <= p[3] < .75*h and
+                   p[1]+p[3] >= h-2 and p[4] >= .04*h*h]
+        if len(aligned) >= max(3, len(text)-1) and np.ptp([p[1] for p in aligned]) <= 2:
+            printed_top = min(p[1] for p in aligned)
+            mask[:printed_top] = 0
+            _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if len(value) > len(text):
+        # Two neighbouring capitals can touch at a serif. Require a common
+        # baseline among the other bodies and a narrow joint at the valley.
+        if not (uimg.bilevel and text.isalpha() and text.isupper() and value.endswith(text)):
+            return None
+        aligned = [part for part in stats[1:] if .46*h <= part[3] <= .86*h
+                   and part[1]+part[3] >= h-2 and part[4] >= .04*h*h]
+        if len(aligned) != len(text)-1 or np.ptp([part[1] for part in aligned]) > 2:
+            return None
+        top = min(part[1] for part in aligned)
+        typical = float(np.median([part[2] for part in aligned]))
+        touching = [part for part in aligned if part[2] > 1.7*typical]
+        if top <= .16*h or len(touching) != 1:
+            return None
+        left, _, width, _, _ = touching[0]
+        margin = max(2, round(.6*typical))
+        if width <= 2*margin:
+            return None
+        projection = mask[top:, left:left+width].sum(axis=0)
+        cut = margin + int(np.argmin(projection[margin:width-margin]))
+        if projection[cut] > .09*(h-top):
+            return None
+        printed_top = top
+        mask[:top] = 0
+        mask[top:, left+cut] = 0
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    # Ignore scanner dust when locating gutters. A detached dot above an i
+    # belongs to its stem and is restored from the same column below.
+    bodies = stats[1:]
+    eligible = (bodies[:, 3] >= max(3., .24*h)) & (bodies[:, 4] >= .035*h*h)
+    if not eligible.any():
+        return None
+    columns = np.zeros(w, dtype=bool)
+    for left, _, width, _, _ in bodies[eligible]:
+        columns[left:left+width] = True
+    runs = np.flatnonzero(np.diff(np.pad(columns, 1))).reshape(-1, 2)
+    groups = []
+    if len(runs) == len(text):
+        for char, (left, end) in zip(text, runs):
+            belongs = (bodies[:, 0] >= left) & (bodies[:, 0]+bodies[:, 2] <= end)
+            belongs &= eligible | ((char in "ij") & (bodies[:, 4] >= max(2., .012*h*h)))
+            groups.append(np.flatnonzero(belongs) + 1)
+    elif eligible.sum() == len(text) and text.isdigit():
+        # Sloping strokes can overlap the next digit's x interval while
+        # remaining disconnected. Require a common baseline and distinct centres.
+        ids = sorted(np.flatnonzero(eligible)+1, key=lambda i: stats[i, 0])
+        parts = stats[ids]
+        if np.ptp(parts[:, 1]+parts[:, 3]) > .18*np.median(parts[:, 3]):
+            return None
+        if any(a[0]+a[2]-b[0] > .4*min(a[2], b[2]) for a,b in zip(parts, parts[1:])):
+            return None
+        groups = [[i] for i in ids]
+    else:
+        return None
+    syllables = []
+    for ids in groups:
+        parts = stats[ids]
+        left = int(parts[:, 0].min())
+        end = int((parts[:, 0]+parts[:, 2]).max())
+        top = int(parts[:, 1].min())
+        base = int((parts[:, 1]+parts[:, 3]).max())
+        syllables.append(_OpticalSyllable(x+left, y+top, x+end, y+base, tuple(ids)))
+    top = min(s.y0 for s in syllables)
+    base = max(s.y1 for s in syllables)
+    if base-top < .50*h or syllables[-1].x1-syllables[0].x0 < .72*w:
+        return None
+    if base-top < .75*h and syllables[0].x0-x > .2*h and right-syllables[-1].x1 > .2*h:
+        return None
+    substitutions = [n for n, (a, b) in enumerate(zip(text, value)) if a != b]
+    if len(substitutions) == 1 and len(text) == len(value):
+        pos = substitutions[0]
+        slot = syllables[pos]
+        # Equal-tier letters with ordinary advances can use the existing
+        # compositor. Preserve the individual slots when its estimates would
+        # conflate distinct heights, a narrow bearing, or detached ink.
+        if (_glyph_height_class(text[pos]) == _glyph_height_class(value[pos]) and
+                slot.w >= .65*float(np.median([s.w for s in syllables])) and
+                not any(c in "ij" and len(s.comp_ids) > 1 for c,s in zip(text, syllables)) and
+                not printed_top and not mask[:max(0, top-y-2)].any()):
+            return None
+    # The click, including antialiasing at its edges, bounds the erase.
+    return _LocatedWordInk(syllables[0].x0, top, syllables[-1].x1, base,
+                           x, y+printed_top, right, bottom, x, y+printed_top, right, bottom, False, False,
+                           tuple(syllables), float(np.median([s.w for s in syllables])),
+                           base-top, base, None, None, x, y, labels, crop, depth, None, paper, peak)
+
+
 def _locate_target_word_ink(
     uimg: _UprightImage,
     ux0: int,
@@ -8567,6 +8682,7 @@ def _edit_printed_doc(
     vertical_upright_cjk: int = 0,
     is_vertical: bool = False,
     restore_rotation: int | None = None,
+    source_word: str | None = None,
 ) -> dict[str, Any]:
     if not 1 <= page_number <= doc.page_count:
         raise ValueError("page number outside document")
@@ -8709,7 +8825,22 @@ def _edit_printed_doc(
         min(img_w, int(math.ceil(raw_rx1 - 1e-4))),
         min(img_h, int(math.ceil(raw_ry1 - 1e-4))),
     )
-    located = (
+    # A single substitution can leave every other letter on its original
+    # pixels. A longer word needs the ordinary line-layout planner.
+    stationary = (source_word and new_text.isascii() and new_text.isalnum()
+                  and len(new_text) == len(source_word) >= 3
+                  and sum(a != b for a, b in zip(source_word, new_text)) == 1)
+    prepend = (source_word and len(new_text) > len(source_word) >= 4 and new_text.endswith(source_word)
+               and new_text.isascii() and new_text.isalpha() and new_text.isupper())
+    registered = (_recognized_word_slots(target_uimg, raw_px_bounds, source_word, new_text)
+                  if (stationary or prepend) and not is_vertical and not orig_in_rect else None)
+    if registered:
+        for char, slot in zip(source_word, registered.syllables):
+            box = target_uimg.upright_to_disp_rect(slot.x0, slot.y0, slot.x1, slot.y1)
+            cb = _CharBox(char, box, box.bl, box.width, False, "ocr", 1., -1, -1)
+            orig_in_rect.append((len(page_chars), cb))
+            page_chars.append(cb)
+    located = registered or (
         _locate_target_word_ink(
             target_uimg,
             ux0,
@@ -9649,7 +9780,7 @@ def _edit_printed_doc(
     same_slots = (
         len(new_text) > 0
         and len(new_text) == len(orig_segs)
-        and all(_char_category(a) == _char_category(cb.char) for a, (cb, _) in zip(new_text, orig_segs))
+        and (bool(registered) or all(_char_category(a) == _char_category(cb.char) for a, (cb, _) in zip(new_text, orig_segs)))
     )
     target_center = pymupdf.Point((rect_disp.x0 + rect_disp.x1) * 0.5, (rect_disp.y0 + rect_disp.y1) * 0.5)
 
@@ -9715,7 +9846,7 @@ def _edit_printed_doc(
                 if seg.core_w < max(2.5, 0.28 * seg.core_h):
                     continue
             selected_slots.setdefault(cb.char, []).append(seg)
-    prefer_slots_first = (same_slots and use_located_slots) or bool(alnum_slot_map)
+    prefer_slots_first = bool(registered) or (same_slots and use_located_slots) or bool(alnum_slot_map)
 
     def _plan_from_selected_slot(ch_s: str, ref_p: pymupdf.Point) -> _GlyphPlan | None:
         if ch_s not in selected_slots:
@@ -10020,6 +10151,13 @@ def _edit_printed_doc(
                 drop0 = float(located.syllables[0].y1) - target_baseline_px
                 slot_overrides[0] = (0.96 * s0_h, float(np.clip(drop0, 0.0, 0.25 * s0_h)))
 
+        if registered:
+            for pos, ch in pending_fallback:
+                if pos < len(orig_segs):
+                    old, seg = orig_segs[pos]
+                    if seg and _glyph_height_class(ch) == _glyph_height_class(old.char):
+                        slot_overrides[pos] = (seg.core_h, seg.core_y1-target_baseline_px)
+
         def _render_pending(extra_morph: float = 0.0) -> None:
             cls_cache: dict[tuple[str, int, str, int], tuple[ImageFont.FreeTypeFont, float]] = {}
             cur_i = 0
@@ -10261,14 +10399,36 @@ def _edit_printed_doc(
         cand_pos: list[tuple[int, int]] = []
         prev_r = -10**9
         collides = False
-        for g, (_, orig_s) in zip(plans, orig_segs):
+        for g, (old, orig_s) in zip(plans, orig_segs):
             assert orig_s is not None
+            if registered and g.source == "rendered" and g.core_w > orig_s.core_w and g.alpha is not None:
+                # Preserve each surviving letter's original position. Only the
+                # substituted glyph needs fitting to the space it replaces.
+                scale = orig_s.core_w/g.core_w
+                width = max(1, round(g.alpha.shape[1]*scale))
+                g.alpha = cv2.resize(g.alpha, (width, g.alpha.shape[0]), interpolation=cv2.INTER_AREA)
+                g.core_left = round(g.core_left*scale)
+                g.core_w = orig_s.core_w
+            if registered and target_uimg.bilevel and g.source == "rendered" and g.alpha is not None:
+                # Fit weight on the destination's native one-bit grid after
+                # horizontal scaling, while retaining the cap's ink bounds.
+                pen = _blank_pen(orig_s.alpha >= .5)
+                solid = (g.alpha >= .5).astype(np.uint8)
+                error = abs(_blank_pen(solid > 0)-pen)
+                for width in range(2, min(8, max(2, round(.13*g.core_w)))+1):
+                    heavy = cv2.dilate(solid, np.ones((1, width), np.uint8))
+                    distance = abs(_blank_pen(heavy > 0)-pen)
+                    if distance < error:
+                        g.alpha = heavy.astype(np.float32)
+                        error = distance
             slot_cx = 0.5 * (orig_s.core_x0 + orig_s.core_x1)
             px = int(round(slot_cx - 0.5 * g.core_w - g.core_left)) - ux0
             py = int(round(target_baseline_px + g.dy_top)) - work_uy0
+            if registered and g.char == old.char:
+                px, py = orig_s.gx0-ux0, orig_s.gy0-work_uy0
             c_l = px + g.core_left
             c_r = c_l + g.core_w
-            if c_l < prev_r - 2 or c_l < -2 or c_r > (work_ux1 - ux0) + 2:
+            if (not registered and c_l < prev_r - 2) or c_l < -2 or c_r > (work_ux1 - ux0) + 2:
                 collides = True
                 break
             prev_r = c_r
@@ -10867,6 +11027,7 @@ def _edit_printed_doc(
 
     # 5. Erase ONLY the original selected printed region (plus old positions of shifted clusters),
     #    then composite replacement glyphs and exact re-composited shifted clusters.
+    prefix_rect = None
     dirty_images: dict[int, tuple[np.ndarray, bool]] = {}
     mrc_fg_ink: np.ndarray | None = None
     if parent_xref is not None and any(g.alpha is not None for g in plans):
@@ -10949,10 +11110,38 @@ def _edit_printed_doc(
 
         region_f = target_uimg.upright[work_uy0:work_uy1, ux0:work_ux1].astype(np.float32)
         region_f[:, erase_start_x-ux0:erase_end_x-ux0] = erased_patch.astype(np.float32)
+        if registered and use_same_slots and target_uimg.bilevel:
+            # A stationary substitution owns only the original component
+            # pixels. Retain pen marks and scanner texture even in the gutters.
+            region_f = target_uimg.upright[work_uy0:work_uy1, ux0:work_ux1].astype(np.float32)
+            for i, (old, seg) in enumerate(orig_segs):
+                if old.char != new_text[i] and not target_uimg.is_mask:
+                    left = (orig_segs[i-1][1].core_x1+seg.core_x0)//2 if i else registered.work_x0
+                    right = (seg.core_x1+orig_segs[i+1][1].core_x0)//2 if i+1 < len(orig_segs) else registered.work_x1
+                    region_f[registered.work_y0-work_uy0:registered.work_y1-work_uy0, left-ux0:right-ux0] = 255
+                off_x, off_y = seg.gx0-ux0, seg.gy0-work_uy0
+                h, w = seg.alpha.shape
+                region_f[off_y:off_y+h, off_x:off_x+w][seg.alpha >= .5] = 255
+        paint_count = len(plans)
+        if prepend and registered and target_uimg.bilevel and not target_uimg.is_mask and not has_hidden_overlap:
+            # For a right-aligned extension that ends at the original first
+            # letter, keep the entire suffix and its paper samples in place.
+            count = len(new_text)-len(source_word)
+            last = plans[count-1]
+            end = ux0+paste_positions[count-1][0]+last.core_left+last.core_w
+            origin = registered.syllables[0].x0
+            if origin-.5*registered.line_med_syl_w <= end < origin and ux0 < origin:
+                field = target_uimg.upright[work_uy0:work_uy1, ux0:origin, 0] < 128
+                _, _, parts, _ = cv2.connectedComponentsWithStats(field.astype(np.uint8))
+                cap = registered.line_ink_h
+                if not any(part[3] >= .36*cap or part[4] >= .055*cap*cap for part in parts[1:]):
+                    region_f = target_uimg.upright[work_uy0:work_uy1, ux0:work_ux1].astype(np.float32)
+                    moved_mattes.clear()
+                    paint_count = count
         erased_region_u = region_f[..., 0].copy()
         cleared_upright = (before_roi[..., 0] < 128) & (erased_patch[..., 0] >= 128)
 
-        for g, (px, py) in zip(plans, paste_positions):
+        for g, (px, py) in zip(plans[:paint_count], paste_positions):
             _composite_glyph(
                 region_f, g, px, py,
                 bilevel=target_uimg.bilevel, cmyk=cmyk,
@@ -10960,6 +11149,11 @@ def _edit_printed_doc(
             )
 
         painted_upright = (region_f[..., 0] < 128) & (erased_region_u >= 128)
+        if paint_count < len(plans) and painted_upright.any():
+            ys, xs = np.nonzero(painted_upright)
+            prefix_rect = rect_from_displayed(page, target_uimg.upright_to_disp_rect(
+                ux0+int(xs.min()), work_uy0+int(ys.min()), ux0+int(xs.max())+1, work_uy0+int(ys.max())+1))
+            moved_clusters = ()
 
         for m_alpha, src_mx0, src_my0, m_ink in moved_mattes:
             _composite_moved_cluster(
@@ -10974,6 +11168,9 @@ def _edit_printed_doc(
             )
 
         out_roi = np.rint(region_f).clip(0, 255).astype(np.uint8)
+        if registered and use_same_slots and target_uimg.bilevel:
+            final = out_roi[:, erase_start_x-ux0:erase_end_x-ux0, 0]
+            cleared_upright = (before_roi[..., 0] < 128) & (final >= 128)
         target_uimg.upright[work_uy0:work_uy1, ux0:work_ux1] = out_roi
         # On 1-bit vertical CJK columns (세로쓰기), clear any isolated 1x1 scanner dust speck
         # grazing the 1-px outer rim of the selection where sub-pixel regional OCR rounding
@@ -11296,6 +11493,16 @@ def _edit_printed_doc(
         inset = min(0.4, h_base.width * 0.1, h_base.height * 0.1)
         redact_r = h_base + (inset, inset, -inset, -inset)
         _sync_hidden_text_in_order(page, [redact_r] + shifted_redact_rects, all_insertions, separate_words=use_sep_words)
+    elif registered and placed_boxes and len(all_insertions) == 1 and not shifted_insertions:
+        # Use the ink extent as the searchable word box. Font ascenders and
+        # descenders extend beyond painted letters in the invisible text font.
+        word, _ = all_insertions[0]
+        bounds = pl_disp | orig_rect_disp
+        font = pymupdf.Font("helv")
+        size = bounds.height / (font.ascender-font.descender)
+        origin = pymupdf.Point(bounds.x0, bounds.y0+size*font.ascender) * page.derotation_matrix
+        overlay.write_upright_text(page, origin, word, font, size,
+                                   scale_x=bounds.width/font.text_length(word, fontsize=size), render_mode=3)
     elif all_insertions:
         _sync_hidden_text_in_order(page, [], all_insertions, separate_words=use_sep_words)
 
@@ -11334,6 +11541,8 @@ def _edit_printed_doc(
         "scale_x": round(used_scale_x, 4),
         "size_scale": round(used_size_scale, 4),
     }
+    if prefix_rect is not None:
+        out_report["prefix_ink_rect"] = list(prefix_rect)
     if moved_clusters:
         moved_shift_px = max(cluster_shifts.values(), key=abs)
         out_report["clusters_shifted"] = len(moved_clusters)
@@ -11406,10 +11615,138 @@ def _clusters_are_only_speckles(page: pymupdf.Page, plan: Any) -> bool:
     return True
 
 
+def _fit_barcode_label(page: pymupdf.Page, rect: pymupdf.Rect, source: str | None, value: str) -> dict | None:
+    """Fit the human-readable digit group below a barcode between its untouched neighbours."""
+    if not (source and source.isascii() and source.isdigit() and value.isascii() and value.isalnum()
+            and len(source) < len(value) <= 32 and not page.get_text("words")):
+        return None
+    images = placements(page)
+    if (len(images) != 1 or not images[0].xref or not images[0].axis_aligned or not images[0].bbox.contains(rect)
+            or any(kind != "fill-image" for kind, _ in page.get_bboxlog())):
+        return None
+    doc, image = page.parent, images[0]
+    if doc.xref_get_key(image.xref, "SMask")[0] != "null" or doc.xref_get_key(image.xref, "Mask")[0] != "null":
+        return None
+    uimg = _build_upright_image(doc, page, image)
+    if uimg.upright is None or uimg.upright.shape[2] != 3:
+        return None
+    box = uimg.disp_to_upright(rect * page.rotation_matrix)
+    height = box[3] - box[1]
+    if height < 8 or height > 160 or box[2]-box[0] > 36*height:
+        return None
+    ih, iw = uimg.upright.shape[:2]
+    x, y = max(0, int(box[0]-2*height)), max(0, int(box[1]-1.4*height))
+    right = min(iw, math.ceil(box[2]+2*height))
+    bottom = min(ih, math.ceil(box[3]+.65*height))
+    tile = uimg.upright[y:bottom, x:right]
+    gray = tile.mean(axis=2)
+    target = gray[:, max(0, int(box[0]-x)):int(box[2]-x)+1]
+    if min(target.shape) < 8:
+        return None
+    low, high = np.percentile(target, [20, 80], axis=1)
+    dark = target < ((low+high)/2)[:, None]
+    edges = (dark[:, 1:] != dark[:, :-1]).sum(axis=1)
+    striped = (edges >= max(12, .35*target.shape[1])) & (high-low > 45)
+    striped[int((box[1]+box[3])/2)-y:] = False
+    bands = np.flatnonzero(np.diff(np.pad(striped, 1))).reshape(-1, 2)
+    ends = [end for top, end in bands if end-top >= .3*height]
+    if not ends:
+        return None
+    end = ends[-1]
+    sample = target[end+2:end+max(10, int(height))]
+    if not sample.size:
+        return None
+    low, high = np.percentile(sample, [8, 85])
+    cutoff = low + .38*(high-low)
+    ink = gray < cutoff
+    occupied = (target < cutoff).sum(axis=1) >= 2
+    occupied[:end] = False
+    runs = np.flatnonzero(np.diff(np.pad(occupied, 1))).reshape(-1, 2)
+    rows = [(t, b) for t, b in runs if .35*height <= b-t <= 1.25*height and t-end <= .4*height]
+    if len(rows) != 1:
+        return None
+    top, base = rows[0]
+    h = base-top
+    if top < 1 or base >= len(gray):
+        return None
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink[top:base].astype(np.uint8))
+    digits = sorted((p[:4] for p in stats[1:] if p[3] >= .72*h and p[4] >= .04*h*h), key=lambda p: p[0])
+    groups = []
+    for digit in digits:
+        if not groups or digit[0] - (groups[-1][-1][0]+groups[-1][-1][2]) > .42*h:
+            groups.append([])
+        groups[-1].append(digit)
+    center = (box[0]+box[2])/2-x
+    group_index = next((n for n, group in enumerate(groups)
+                        if group[0][0] <= center <= group[-1][0]+group[-1][2]), -1)
+    if not 0 < group_index < len(groups)-1:
+        return None
+    group = groups[group_index]
+    previous = groups[group_index-1][-1]
+    prev = previous[0]+previous[2]
+    first, last = group[0][0], group[-1][0]+group[-1][2]
+    if len(group) == len(source)-1 and len(groups[group_index-1]) == 1 and abs(prev-(box[0]-x)) < .3*h:
+        # Regional OCR may join the isolated prefix digit across its wide gutter.
+        source = source[1:]
+    if len(group) != len(source) or len(group) < 2:
+        return None
+    gutter = max(2, round(.23*h))
+    left, right = prev+gutter, groups[group_index+1][0][0]-gutter
+    if min(first-left, right-last) < 3 or right-left < 3*len(value):
+        return None
+    row = tile[top-1:base+1].astype(np.float32)
+    left_paper = np.median(row[:, max(left, first-4):first-1], axis=1)
+    right_paper = np.median(row[:, last+1:min(right, last+5)], axis=1)
+    if np.max(np.abs(left_paper-right_paper)) > 50:
+        return None
+    fraction = np.clip((np.arange(tile.shape[1])-first)/(last-first), 0, 1)
+    paper = left_paper[:,None,:] + (right_paper-left_paper)[:,None,:]*fraction[None,:,None]
+    printed = row[:,first:last].reshape(-1, 3)
+    pigment = np.median(printed[printed.mean(axis=1) <= np.percentile(printed.mean(axis=1), 8)], axis=0)
+    contrast = paper-pigment
+    alpha = np.clip(((paper-row)*contrast).sum(axis=2)/np.maximum(16., (contrast**2).sum(axis=2)), 0, 1)
+    atlas = {char: alpha[:, start:start+w].astype(np.float32) for char, (start, _, w, _) in zip(source, group)}
+    gap = max(1, round(np.median([b[0]-a[0]-a[2] for a,b in zip(group, group[1:])])))
+    from . import reflow
+    glyphs = []
+    for char in value:
+        glyph = atlas.get(char)
+        if glyph is None:
+            rendered = reflow._render_scan_replacement_matte(char, h, h/_CJK_TO_CAP, "sans", 1,
+                                                             bilevel=False, sx=uimg.sx, sy=uimg.sy)
+            if rendered is None:
+                return None
+            new = rendered[0]
+            w = max(1, round(new.shape[1]*h/new.shape[0]))
+            glyph = np.zeros((h+2, w), np.float32)
+            glyph[1:-1] = cv2.resize(new, (w, h), interpolation=cv2.INTER_AREA)
+        glyphs.extend((glyph, np.zeros((h+2, gap), np.float32)))
+    matte = np.concatenate(glyphs[:-1], axis=1)
+    width = min(matte.shape[1], right-left)
+    scale = width/matte.shape[1]
+    if scale < MIN_CONDENSE_X * .85:
+        return None
+    matte = cv2.resize(matte, (width, h+2), interpolation=cv2.INTER_AREA)
+    offset = int(np.clip(round((first+last-width)/2), left, right-width))
+    matte = reflow._match_scan_strokes(matte, tile[top-1:base+1, first:last])
+    row[:, first-1:last+1] = paper[:, first-1:last+1]
+    reflow._composite_matte(row, matte, offset, 0, pigment, bilevel=False, cmyk=False, dst_paper=left_paper.mean(axis=0))
+    tile[top-1:base+1, left:right] = np.rint(row[:, left:right]).clip(0, 255).astype(np.uint8)
+    uimg.sync_work_to_raw()
+    area = rect_from_displayed(page, uimg.upright_to_disp_rect(x+left, y+top-1, x+right, y+base+1))
+    word = rect_from_displayed(page, uimg.upright_to_disp_rect(x+offset, y+top, x+offset+width, y+base))
+    log = provenance.log_entry(page=page.number+1, rect=area, mode="edit-printed")
+    encoding = _reencode_dirty_images(doc, page, {image.xref: (uimg.raw, False)}, images, image, log)
+    overlay.insert_hidden_text(page, word, value)
+    overlay.write_raster_log(doc, [log])
+    return dict(page=page.number+1, mode="edit-printed", route="scan_image_only", status="ok", scale_x=float(scale),
+                rect=list(rect), affected_rect=list(area | rect), ink_rect=list(word), encoding=encoding)
+
+
 def edit_printed_document(
     doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
     ocr: bool = True, font_class: str | None = None, layer_rect=None, reflow: bool = False,
-    enforce_room: bool | None = None,
+    enforce_room: bool | None = None, source_word: str | None = None,
 ) -> dict[str, Any]:
     """Edit the scan pixels and synchronize the selected hidden run in the current document."""
     r = pymupdf.Rect(rect)
@@ -11475,10 +11812,13 @@ def edit_printed_document(
                 allow_push=True,
                 enforce_room=eff_enforce,
                 allow_blank_wrap=True,
+                source_word=source_word,
             )
     finally:
         if pg.rotation != rotation:
             pg.set_rotation(rotation)
+    if report.get("status") == "no_room" and not vertical and layer_rect is None and reflow:
+        report = _fit_barcode_label(pg, r, source_word, new_text) or report
     if report.get("status") == "no_room":
         return report
     if report.get("affected_rect"):

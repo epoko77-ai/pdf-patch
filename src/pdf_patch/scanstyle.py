@@ -421,6 +421,23 @@ def _printed_blank_ink(page, rect, text, zoom, pix):
         return None
     peak = np.percentile(signal, 95)
     raw = depth >= max(10., .5 * peak)
+    if (text and text.isascii() and text.isalnum() and text.upper() == text
+            and len(text) >= 2 and box.height > 1.5*box.width):
+        # A sideways folio is a whole word along y. The transverse extent
+        # of each digit is its cap height when setting a horizontal entry.
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(raw.astype(np.uint8))
+        parts = np.flatnonzero((stats[1:, 2] >= .48*raw.shape[1]) &
+                               (stats[1:, 4] >= .015*raw.size)) + 1
+        digits = sorted(stats[parts].tolist(), key=lambda part: part[1])
+        if len(digits) == len(text) and all(a[1]+a[3] <= b[1] for a,b in zip(digits, digits[1:])):
+            visible = np.isin(labels, parts)
+            h = float(np.median([part[2] for part in digits]))/zoom
+            baseline = (box.y0+box.y1+h)/2
+            pigment = np.percentile(depth[visible], 95)
+            return dict(height=h, bottom=baseline, stroke=_blank_pen(visible.T)/zoom,
+                        color=np.median(rgb[visible & (depth >= .94*pigment)], axis=0).tolist(),
+                        bodies=[], square_script=False, glyph_upright=None,
+                        vertical_stroke=None, horizontal_stroke=None)
     mask = _strip_blank_borders(raw, text)
     if text is None:
         # A ruled frame may sit wholly inside the sample. Remove only a thin
