@@ -5,7 +5,7 @@ function outlineMessage(lang) {
     : "This lettering is drawn as vector outlines. Choose another word or a blank area.";
 }
 
-export function createPrinted({ state, post, t, action, commitEditor, openField, changed, status, lang, blankEditor }) {
+export function createPrinted({ state, post, t, action, commitEditor, openField, changed, status, lang, blankEditor, allowHover = () => true }) {
   let draft = null, pendingClick = null;
   const pageEditors = new Map();
 
@@ -325,6 +325,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       return Math.hypot(Math.max(x - p[0], p[0] - r, 0), Math.max(y - p[1], p[1] - b, 0));
     }
     sheet.addEventListener("pointermove", e => {
+      if (!allowHover()) return;
       if (!enabled() || !interactive(e.target)) { hover.hidden = true; return; }
       last = point(e);
       if (start && e.buttons && Math.hypot(last[0] - start[0], last[1] - start[1]) > 2) dragging = true;
@@ -364,7 +365,8 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
   let click = null, opening = null, paperPress = null;
   // Word lists can arrive before the click, or after a slow desktop OCR job.
   // Share their geometry with the instant paper hit-test for this revision.
-  let wordRevision;
+  let wordRevision, interactionDoc;
+  const allowHover = () => interactionDoc === opts.state().info.doc_id;
   const pageWords = new Map();
   const desktopReads = new Map();
   const revision = () => opts.state().info.doc_id + "/" + opts.state().info.version;
@@ -415,14 +417,14 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
     };
   }
   const scan = createScan({
-    ...opts,
+    ...opts, allowHover,
     action: paperAction,
     post: scanPost,
     status: scanStatus,
     outlineCopy: () => outlineMessage(opts.lang),
     blankCopy: kind => (kind === "coarse-ocr" ? unrecognizedCopy() : null),
   });
-  const base = createPrinted({ ...opts, action: paperAction, post: scanPost,
+  const base = createPrinted({ ...opts, allowHover, action: paperAction, post: scanPost,
     blankEditor: (sheet, page, at, words, size) => scan.openBlank(sheet, page, at, blankRect(at, words, size), size, { words }),
   });
   const editor = scan.wrap(base);
@@ -464,7 +466,7 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
         if (wordRevision !== expected) pageWords.clear();
         wordRevision = expected;
         pageWords.set(body.page, result.words);
-        scan.cachePageWords?.(expected, body.page, result.words);
+        scan.cachePageWords(expected, body.page, result.words);
       }
       return result;
     }
@@ -556,6 +558,7 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
     const size = opts.state().info.sizes[page - 1];
     let down;
     sheet.addEventListener("pointerdown", e => {
+      if (e.button === 0) interactionDoc = opts.state().info.doc_id;
       down = [e.clientX, e.clientY];
       paperPress = null;
       if (e.button !== 0 || (e.target !== sheet && e.target.tagName !== "IMG") ||

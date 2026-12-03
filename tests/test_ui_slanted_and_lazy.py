@@ -87,6 +87,10 @@ class PausedExecutor:
         self.result = Future()
 
     def submit(self, fn, *args):
+        if args[-1] == 1:
+            first = Future()
+            first.set_result(fn(*args))
+            return first
         self.started.set()
         assert self.result.set_running_or_notify_cancel()
         return self.result
@@ -98,7 +102,7 @@ class PausedExecutor:
 @pytest.mark.parametrize("switch", [False, True])
 def test_lazy_analysis_does_not_block_or_replace_edits(monkeypatch, switch):
     def fields(doc, page):
-        assert page == 0  # Upload only analyzes fields on the opening page.
+        assert page == 0  # Only the first explicit request finishes immediately.
         return [Field("p1-f01", 1, "cell", [20, 20, 90, 60])]
 
     monkeypatch.setattr(ui, "detect_fields", fields)
@@ -109,6 +113,8 @@ def test_lazy_analysis_does_not_block_or_replace_edits(monkeypatch, switch):
         raw = source.tobytes()
     with closing(ui.Session(defer_ocr=True, allow_ocr=False, ocr_executor=pool)) as session:
         info = session.load_upload(raw)
+        assert info["pending_pages"] == [1, 2, 3] and not info["fields"]
+        info = session.analyze_page(info["doc_id"], 1)
         assert info["pending_pages"] == [2, 3] and len(info["fields"]) == 1
         with ThreadPoolExecutor(1) as requests:
             result = requests.submit(session.analyze_page, info["doc_id"], 2)
@@ -123,7 +129,7 @@ def test_lazy_analysis_does_not_block_or_replace_edits(monkeypatch, switch):
             if switch:
                 with pytest.raises(ui.UIError):
                     result.result()
-                assert len(session.fields) == 1 and session.info()["pending_pages"] == [2, 3]
+                assert not session.fields and session.info()["pending_pages"] == [1, 2, 3]
             else:
                 assert result.result()["values"] == {"p1-f01": "7"}
                 assert session.analyze_page(info["doc_id"], 2)["pending_pages"] == [3]

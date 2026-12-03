@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 import math
 
 import cv2
@@ -252,10 +252,21 @@ def _register_hint(gray, scale, hint):
 
 def blank_reference(page: pdf.Page, at, revision: str, *, cache=None) -> dict:
     """Resolve a displayed click on this source revision to one frozen optical observation."""
+    steps = blank_reference_steps(page, at, revision, cache=cache)
+    try:
+        while True:
+            next(steps)
+    except StopIteration as done:
+        return done.value
+
+
+def blank_reference_steps(page: pdf.Page, at, revision: str, *, cache=None) -> Generator[None, None, dict]:
+    """Yield between optical passes so an obsolete click can release its raster."""
     at = pdf.Point(at)
     scale = min(2., 3072/max(page.rect.width, page.rect.height))
     cache = cache or RasterCache()
     gray = cache.overview(page, revision, scale)
+    yield
     window = (pdf.Rect(at.x-150, at.y-110, at.x+150, at.y+110) * scale).irect
     window &= pdf.IRect(0, 0, gray.shape[1], gray.shape[0])
     details = {}
@@ -281,6 +292,7 @@ def blank_reference(page: pdf.Page, at, revision: str, *, cache=None) -> dict:
             nearby = search(gray[detail.y0:detail.y1, detail.x0:detail.x1], scale, detail.tl, detail/scale)
             pick = next(blank_samples(nearby, (broad.tl+broad.br)/2), broad)
             boxes = nearby or overview
+    yield
     optical_pick = pick
     layer = page.get_text("words")
     if len(layer) > 1024:
@@ -323,8 +335,10 @@ def blank_reference(page: pdf.Page, at, revision: str, *, cache=None) -> dict:
             peers.append((list((box & page.rect)*page.derotation_matrix), _source_word(page, box, layer)))
             if len(peers) == 4:
                 break
-    style = measure_line_style(page, pick*page.derotation_matrix, revision, label, peers,
-                               composite=cache.composite(page, revision))
+    yield
+    composite = cache.composite(page, revision)
+    yield
+    style = measure_line_style(page, pick*page.derotation_matrix, revision, label, peers, composite=composite)
     if optical_pick is not None and pick.intersects(optical_pick):
         body, _ = details[tuple(optical_pick)]
         aligned = [base for rect, (cap, base) in details.items()

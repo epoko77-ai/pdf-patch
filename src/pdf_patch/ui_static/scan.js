@@ -491,24 +491,23 @@ export function createScan({
   transport = () => (typeof window !== "undefined" ? window.pdfPatchTransport : null),
   stallTimeoutMs = STALL_TIMEOUT_MS,
   maxWaitMs = MAX_OCR_WAIT_MS,
+  allowHover = () => true,
   blankCopy = null,
   outlineCopy = () => t("ui.editSelection"),
 }) {
   let draft = null;
   let pendingClick = null;
   let latestProgress = null;
-  let preloadDoc = null;
+  let preloadDoc = null, measurementSequence = 0;
   const progressListeners = new Set();
   const pageEditors = new Map();
   const cachedWordsByPage = new Map();
-  let cachedWordsRev = "";
+  let cachedWordsRev;
 
-  function cachePageWords(rev, page, pageWordList) {
-    if (cachedWordsRev !== rev) {
-      cachedWordsByPage.clear();
-      cachedWordsRev = rev;
-    }
-    cachedWordsByPage.set(page, pageWordList);
+  function cachePageWords(rev, page, words) {
+    if (rev !== cachedWordsRev) cachedWordsByPage.clear();
+    cachedWordsRev = rev;
+    cachedWordsByPage.set(page, words);
   }
 
   function getTransport() {
@@ -633,7 +632,10 @@ export function createScan({
       layerRect: null, input, element: input, loading: false, original: "",
     };
     {
-      current.measurement = post("line-style", {page, x: at[0], y: at[1]}).then(style => {
+      const { doc_id, version } = state().info;
+      const request = { doc_id, version, request_id: ++measurementSequence };
+      current.cleanup = () => { post("cancel-line-style", request).catch(() => {}); };
+      current.measurement = post("line-style", { ...request, page, x: at[0], y: at[1] }).then(style => {
         if (draft !== current) return;
         current.lineStyle = style;
         const sample = style.samples?.[0];
@@ -655,7 +657,7 @@ export function createScan({
         input.style.paddingTop = Math.max(0, 2*(style.baseline_offset*scale-.35*fontPx)) + "px";
         input.style.color = "rgb(" + sample.color.join(",") + ")";
         input.style.fontWeight = sample.stroke > .18*cap ? "bold" : "normal";
-      }).catch(error => { current.measureError = error; });
+      }).catch(error => { current.measureError = error; }).finally(() => { current.cleanup = null; });
     }
     const isEnabled = () => state().mode === 1 && !state().info.issued &&
       !document.body.classList.contains("draw-mode") && sheet.isConnected;
@@ -987,8 +989,9 @@ export function createScan({
     function targets({ prefetch = false, hover: isHover = false } = {}) {
       if (key !== revision()) {
         key = revision();
-        words = [];
-        wordsLoaded = false;
+        const cached = key === cachedWordsRev && cachedWordsByPage.get(page);
+        words = cached || [];
+        wordsLoaded = !!cached;
         request = null;
         prefetchRequest = null;
         prefetchWasHover = false;
@@ -1007,7 +1010,6 @@ export function createScan({
           if (expected === revision() && !r?.stale && Array.isArray(r?.words)) {
             words = r.words;
             wordsLoaded = true;
-            cachePageWords(expected, page, words);
             cancelHoverProbe();
             if (last) highlight(last);
           } else if (expected === key && prefetchRequest === req) {
@@ -1035,7 +1037,6 @@ export function createScan({
           if (expected === revision()) {
             words = r.words;
             wordsLoaded = true;
-            cachePageWords(expected, page, words);
             cancelHoverProbe();
             if (last) highlight(last);
           }
@@ -1395,7 +1396,7 @@ export function createScan({
     }
 
     sheet.addEventListener("pointermove", e => {
-      if (!enabled() || !interactive(e.target)) { cancelHoverProbe(); hover.hidden = true; return; }
+      if (!allowHover() || !enabled() || !interactive(e.target)) { cancelHoverProbe(); hover.hidden = true; return; }
       last = point(e);
       if (start && e.buttons && Math.hypot(last[0] - start[0], last[1] - start[1]) > 2) dragging = true;
       if (key !== revision() || !wordsLoaded) {
@@ -1447,27 +1448,6 @@ export function createScan({
           bindPage(sheet, page);
         } else {
           basePrinted.bind(sheet, page);
-          // Prefetch words on backdrop-image design pages (e.g. cards/posters) so openBlank()
-          // knows the nearby heading/body line height even before the first click.
-          if (
-            page <= 2 &&
-            info?.backdrop_pages?.includes(page) &&
-            typeof sheet?.querySelector === "function" &&
-            sheet.querySelector("img")
-          ) {
-            const rev = info.doc_id + "/" + info.version;
-            if (rev !== cachedWordsRev) {
-              cachedWordsRev = rev;
-              cachedWordsByPage.clear();
-            }
-            if (!cachedWordsByPage.has(page)) {
-              post("words?prefetch=1", { page }).then(r => {
-                if (state().info && state().info.doc_id + "/" + state().info.version === rev && Array.isArray(r?.words)) {
-                  cachedWordsByPage.set(page, r.words);
-                }
-              }).catch(() => {});
-            }
-          }
         }
       },
       close() {

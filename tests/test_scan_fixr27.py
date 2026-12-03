@@ -252,7 +252,7 @@ def test_scan_js_blank_rect_ignores_tiny_unread_specks_and_tightens_pady():
     ];
     const r = blankRect([300, 400], words, [372, 576]);
     const h = r[3] - r[1];
-    // 2. wrap.bind prefetches words?prefetch=1 on backdrop_pages (page 1).
+    // 2. Binding a native backdrop must leave the word reader idle.
     const posts = [];
     const ctrl = createScan({{
       state: () => ({{ mode: 1, info: {{ doc_id: 1, version: 0, scanned_pages: [], backdrop_pages: [1], sizes: [[400, 600]] }} }}),
@@ -286,7 +286,5 @@ def test_scan_js_blank_rect_ignores_tiny_unread_specks_and_tightens_pady():
     proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
     data = json.loads(proc.stdout.strip())
     assert data["h"] > 35.0, f"expected ~40.7 pt blankRect ignoring 4.6 pt speck, got {data['h']}"
-    assert any(p["path"] == "words?prefetch=1" and p["body"]["page"] == 1 for p in data["posts"]), (
-        f"expected backdrop_pages prefetch, got {data['posts']}"
-    )
+    assert [p["path"] for p in data["posts"]] == ["line-style"]
     assert data["bdHeightPt"] >= 18.0, f"expected backdrop card blank height >= 18 pt (0.75*safe >= 13 pt), got {data['bdHeightPt']}"

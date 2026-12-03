@@ -360,9 +360,12 @@ test('flat scanned paper accepts typing before the first page-word request finis
       return { data };
     } }),
   };
-  sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 163, clientY: 12, buttons: 0 }));
+  const hover = () => sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 163, clientY: 12, buttons: 0 }));
+  hover();
+  assert.deepEqual(routes, []);
   click(163, 12);
   await delay(0);
+  hover();
   const input = sheet.querySelector('.printed-entry');
   assert.equal(input, document.activeElement);
   assert.equal(input.getAttribute('aria-label'), 'ui.blankText');
@@ -376,16 +379,17 @@ test('flat scanned paper accepts typing before the first page-word request finis
   app.close();
 });
 
-test('desktop reuses the outstanding page read when the user clicks a hovered word', async () => {
+test('the first word click starts a single foreground read after an idle hover', async () => {
   const response = deferred(), routes = [];
   const { app, sheet, click } = paper(async route => {
     routes.push(route);
     return response.promise;
   });
   sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 104, clientY: 98, buttons: 0 }));
+  assert.deepEqual(routes, []);
   click(104, 98);
   await delay(310);
-  assert.deepEqual(routes, ['words?prefetch=1&hover=1']);
+  assert.deepEqual(routes, ['words']);
   response.resolve({ words: [{ rect: [82, 90, 122, 105], text: 'word', line: 'text-1' }] });
   await delay(0);
   assert.equal(sheet.querySelector('.printed-entry').value, 'word');

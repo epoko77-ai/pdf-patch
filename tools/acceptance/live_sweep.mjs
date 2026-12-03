@@ -1138,7 +1138,7 @@ async function runAction(job) {
     // desktop upload copies here even when a crashed child cannot clean up.
     Object.assign(process.env, { TMPDIR: scratch, TMP: scratch, TEMP: scratch });
     const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
-    browser = await chromium.launch({ headless: true, ...(process.env.PW_CHANNEL ? { channel: process.env.PW_CHANNEL } : {}),
+    browser = await chromium.launch({ headless: true, ...(process.env.PW_EXECUTABLE ? { executablePath: process.env.PW_EXECUTABLE } : process.env.PW_CHANNEL ? { channel: process.env.PW_CHANNEL } : {}),
       args: pipe ? ['--single-process', '--in-process-gpu', '--disable-gpu'] : [] });
     row.browser = browser.version();
     context = await browser.newContext({ viewport, locale: 'ko-KR', acceptDownloads: true,
@@ -1174,11 +1174,16 @@ async function runAction(job) {
     const stage = row.stage;
     async function cleanup(name, work) {
       setStage(row, name);
-      try { await work(); }
-      catch (error) {
+      let timer;
+      try {
+        // System Chrome can hang closing a page whose WASM worker is busy. The action and its PDF were already
+        // verified above, so a teardown timeout is recorded as a harness note and the browser is abandoned.
+        await Promise.race([work(), new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(
+          Error(name + ' timed out after 30 s'), { teardownTimeout: true })), 30000); })]);
+      } catch (error) {
         row.reason += ' · ' + name + ': ' + reason(error);
-        row.status = 'FAIL';
-      }
+        if (!error?.teardownTimeout) row.status = 'FAIL';
+      } finally { clearTimeout(timer); }
     }
     await cleanup('page and video teardown', async () => {
       if (page && !page.isClosed()) await page.close();
@@ -1234,7 +1239,7 @@ async function main() {
   let activeDoc, action;
   const progress = next => { lastProgress = performance.now(); stage = next; };
   const watchdog = setInterval(() => {
-    if (performance.now() - lastProgress < 200000) return;
+    if (performance.now() - lastProgress < 600000) return; // per-action deadline (175 s) records slow actions; this only catches true hangs
     console.error('Global progress watchdog: hang at', stage, activeDoc, action || '');
     active?.kill();
     process.exit(1); // Last completed action is already in the atomic checkpoint.

@@ -110,7 +110,7 @@ def test_desktop_background_ocr_between_prefill_and_apply_never_rejects_edit(tmp
     class _InlinePool(Executor):
         def submit(self, fn, /, *args, **kwargs):
             fut: Future = Future()
-            fut.set_result({"f0": "Name"})
+            fut.set_result(fn(*args, **kwargs) if fn is ui._detect_page_fields else {"f0": "Name"})
             return fut
 
     session = ui.Session(allow_ocr=True, defer_ocr=True, ocr_executor=_InlinePool())
