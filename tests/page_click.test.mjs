@@ -65,7 +65,8 @@ function paper(post, changed = () => {}, busy = () => false, action = work => wo
   app.bind(sheet, 1);
   function click(x, y) {
     for (const name of ['pointerdown', 'click']) {
-      const event = Object.assign(new Event(name), { detail: 1, button: 0, clientX: x, clientY: y });
+      const [clientX, clientY] = name === 'click' ? [Math.floor(x), Math.floor(y)] : [x, y];
+      const event = Object.assign(new Event(name), { detail: 1, button: 0, clientX, clientY });
       sheet.dispatchEvent(event);
     }
   }
@@ -346,7 +347,7 @@ test('flat scanned paper accepts typing before the first page-word request finis
     routes.push(route);
     if (route === 'words?prefetch=1&hover=1') return words.promise;
     assert.equal(route, 'blank');
-    assert.deepEqual([body.x, body.y, body.value], [163, 12, 'Test 42']);
+    assert.deepEqual([body.x, body.y, body.value], [163.375, 12.75, 'Test 42']);
     return {};
   }, saved.resolve);
   const img = new Element('img');
@@ -363,7 +364,7 @@ test('flat scanned paper accepts typing before the first page-word request finis
   const hover = () => sheet.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 163, clientY: 12, buttons: 0 }));
   hover();
   assert.deepEqual(routes, []);
-  click(163, 12);
+  click(163.375, 12.75);
   await delay(0);
   hover();
   const input = sheet.querySelector('.printed-entry');

@@ -711,7 +711,13 @@ def _word_targets(page: pymupdf.Page, scanned: bool, allow_ocr: bool) -> list[di
                     for box in inspector.outline_boxes(page)]
         if not scanned:
             return outlines
-    spans = inspector.text_spans(page) if scanned else []
+    if scanned:
+        # Hit testing and the edit must address the same hidden character
+        # centres, including horizontally scaled text in older MuPDF builds.
+        with applicant._normalized_legacy_texttrace(page):
+            spans = inspector.text_spans(page)
+    else:
+        spans = []
     hidden = [s for s in spans if s.visibility != "visible"]
     visible = [s for s in spans if s.visibility == "visible"]
     ink = _ink_words(page) if scanned else []

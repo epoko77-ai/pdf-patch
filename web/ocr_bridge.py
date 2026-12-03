@@ -15,9 +15,9 @@ from pdf_patch import ocr
 from pdf_patch.geometry import page_box, rect_from_displayed
 
 _REGION_MAX_RENDER = 768
-_REGION_DET_LIMIT = 512
+_REGION_DET_LIMIT = 640
 _REGION_LOW_DET_LIMIT = 370
-_FULL_DET_LIMIT = 1280
+_FULL_DET_LIMIT = 1408
 _REGION_MAX_BOXES = 12
 _REGION_MAX_REC_W = 1024
 _CACHE_MAX = 8
@@ -76,6 +76,30 @@ def _corners(rect):
     return np.float32([tl, tr, br, bl])
 
 
+def _expanded_box(points, distance):
+    """Offset the four integer detector corners with the DB round-join tolerance."""
+    polygon = points.astype(np.int32)
+    edges = np.roll(polygon, -1, axis=0) - polygon
+    lengths = np.linalg.norm(edges, axis=1)
+    if not lengths.all():
+        return None
+    normals = np.column_stack((edges[:, 1], -edges[:, 0])) / lengths[:, None]
+    step = 2 * math.acos(1 - min(.25 / distance, .25))
+    boundary = []
+    for i, point in enumerate(polygon):
+        prev, curr = normals[i-1], normals[i]
+        start = math.atan2(prev[1], prev[0])
+        angle = math.atan2(prev[0]*curr[1] - prev[1]*curr[0], np.dot(prev, curr))
+        count = max(1, math.floor(angle / step + .5))
+        for n in range(count):
+            theta = start + n * step
+            boundary.append(point + distance * np.array([math.cos(theta), math.sin(theta)]))
+        boundary.append(point + distance * curr)
+    points = np.asarray(boundary)
+    rounded = (np.sign(points) * np.floor(np.abs(points) + .5)).astype(np.int32)
+    return cv2.minAreaRect(rounded)
+
+
 def _boxes(prob, width, height):
     bitmap = cv2.dilate(np.uint8(prob > .3), np.ones((2, 2), np.uint8))
     contours, _ = cv2.findContours(bitmap, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -93,11 +117,11 @@ def _boxes(prob, width, height):
         cv2.fillPoly(mask, [(points - lo).astype(np.int32)], 1)
         if cv2.mean(patch, mask)[0] < .5:
             continue
-        # Bounding rectangle of the DB round offset. Avoid Clipper's integer rounding.
-        grow = 1.5 * w * h / (2 * (w + h))
-        if min(w, h) + 2 * grow < 5:
+        grow = 1.6 * w * h / (2 * (w + h))
+        rect = _expanded_box(points, grow)
+        if rect is None or min(rect[1]) < 5:
             continue
-        quad = _corners((center, (w + 2 * grow, h + 2 * grow), angle))
+        quad = _corners(rect)
         quad = np.float32(np.clip(np.rint(quad * scale), [0, 0], [width-1, height-1]))
         if min(np.linalg.norm(quad[0] - quad[k]) for k in (1, 3)) >= 4:
             boxes.append(quad)
@@ -214,6 +238,59 @@ def _char_items_from_spans(quad, spans, total_steps, valid_steps):
     return items or None
 
 
+def _page_char_items(quad, spans, steps):
+    """Map first CTC columns back through the detector's perspective crop."""
+    if not spans or steps <= 0:
+        return None
+    upper = int(np.linalg.norm(quad[1] - quad[0]))
+    left = int(np.linalg.norm(quad[3] - quad[0]))
+    width = max(upper, int(np.linalg.norm(quad[3] - quad[2])))
+    height = max(left, int(np.linalg.norm(quad[1] - quad[2])))
+    if min(width, height, upper, left) == 0:
+        return None
+    vertical = height >= 1.5 * width
+    length, depth = (height, width) if vertical else (width, height)
+    entries, groups, group = [], [], []
+    previous = None
+    for token, score, start, _ in spans:
+        ideograph = "\u4e00" <= token <= "\u9fff"
+        if token.isspace() or previous != ideograph or group and start - group[-1] > 5:
+            if group:
+                groups.append(group)
+            group = []
+        if not token.isspace():
+            group.append(start)
+            entries.append((token, score, start))
+        previous = ideograph
+    groups.append(group)
+    pitch = [(g[-1]-g[0]) / (len(g)-1) * length / steps for g in groups if len(g) > 1]
+    # With no measurable pitch, a weak whitespace prediction in the padded
+    # end of a line must not squeeze the one visible glyph into a smaller box.
+    slots = sum(not token.isspace() or score >= .5 for token, score, _, _ in spans)
+    half = .5 * (sum(pitch)/len(pitch) if pitch else length/max(1, slots))
+    intervals = []
+    for _, _, col in entries:
+        mid = (col + .5) * length / steps
+        lo, hi = max(0, int(mid-half)), min(length, int(mid+half))
+        if intervals and lo < intervals[-1][1]:
+            lo = intervals[-1][1] = .5 * (lo + intervals[-1][1])
+        intervals.append([lo, hi])
+    offset = quad.min(axis=0)
+    corners = np.float32([[0,0], [upper,0], [upper,left], [0,left]])
+    try:
+        transform = np.linalg.inv(cv2.getPerspectiveTransform(quad - offset, corners))
+    except np.linalg.LinAlgError:
+        return None
+    items = []
+    for (token, score, _), (lo, hi) in zip(entries, intervals):
+        cell = np.float64([[lo,0], [hi,0], [hi,depth], [lo,depth]])
+        if vertical:
+            cell = np.column_stack((upper - cell[:,1], cell[:,0]))
+        cell = cv2.perspectiveTransform(cell[None], transform)[0] + offset
+        items.append((token, score, cell.astype(int).tolist()))
+    return items or None
+
+
 def _cache_key(page, dpi, confidence, region):
     doc = getattr(page, "parent", None)
     if doc is None or getattr(doc, "is_dirty", False):
@@ -257,7 +334,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         texts = partial["texts"]
         start_at = partial["next_start"]
     else:
-        max_render = _REGION_MAX_RENDER if region else 2048
+        max_render = _REGION_MAX_RENDER if region else ocr._MAX_RENDER_SIDE
         det_limit = _REGION_DET_LIMIT if region else _FULL_DET_LIMIT
         scale = min(dpi / 72, max_render / max(page.rect.width, page.rect.height, 1))
         if region:
@@ -273,8 +350,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         height, width = img.shape[:2]
         ratio = min(1, det_limit / max(height, width))
         w, h = (max(32, round(int(v * ratio) / 32) * 32) for v in (width, height))
-        interp = cv2.INTER_AREA if (w < width or h < height) else cv2.INTER_LINEAR
-        resized = cv2.resize(img, (w, h), interpolation=interp).astype(np.float32) * np.float32(1/255)
+        resized = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32) * np.float32(1/255)
         tensor = np.ascontiguousarray(((resized - .5) / .5).transpose(2, 0, 1)[None])
         output = await run_ocr_model("detector", tensor)
         prob = np.frombuffer(output.to_py(), np.float32).reshape(h, w)
@@ -302,7 +378,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
                         )
                     h_lo, w_lo = img_lo.shape[:2]
                     wl, hl = (max(32, round(v / 32) * 32) for v in (w_lo, h_lo))
-                    interp_lo = cv2.INTER_AREA if (wl < w_lo or hl < h_lo) else cv2.INTER_LINEAR
+                    interp_lo = cv2.INTER_AREA if wl < w_lo or hl < h_lo else cv2.INTER_LINEAR
                     res_lo = cv2.resize(img_lo, (wl, hl), interpolation=interp_lo).astype(np.float32) * np.float32(1/255)
                     ten_lo = np.ascontiguousarray(((res_lo - .5) / .5).transpose(2, 0, 1)[None])
                     out_lo = await run_ocr_model("detector", ten_lo)
@@ -322,47 +398,6 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
                             continue
                         boxes.append(q_hi)
                         existing_rects.append(rl)
-        if not region and dpi >= 180 and 0 < len(boxes) <= 2:
-            # Sparse cover pages (e.g. a single giant >36 pt display word at 200 dpi) can miss
-            # medium 12-34 pt body/cover lettering until retried at ~144 dpi (matching ocr.py).
-            has_body = any(
-                4.0 <= ((float(q[:, 1].max()) - float(q[:, 1].min())) / scale) <= 36.0
-                and (float(q[:, 0].max()) - float(q[:, 0].min())) >= 0.25 * (float(q[:, 1].max()) - float(q[:, 1].min()))
-                for q in boxes
-            )
-            low_scale = min(scale * 0.72, 144.0 / 72.0)
-            if not has_body and low_scale < scale - 0.15 and low_scale >= 1.0:
-                img_lo, left_lo, top_lo = ocr._page_image(page, low_scale)
-                h_lo, w_lo = img_lo.shape[:2]
-                pad_lo = 0
-                if h_lo <= 30 or w_lo > 8 * h_lo:
-                    pad_lo = abs(max(w_lo // 8, 30) * 2 - h_lo) // 2
-                    img_lo = cv2.copyMakeBorder(
-                        img_lo, pad_lo, pad_lo, 0, 0, cv2.BORDER_CONSTANT, value=_paper_border_color(img_lo),
-                    )
-                h_lo, w_lo = img_lo.shape[:2]
-                ratio_lo = min(1, _FULL_DET_LIMIT / max(h_lo, w_lo))
-                wl, hl = (max(32, round(int(v * ratio_lo) / 32) * 32) for v in (w_lo, h_lo))
-                interp_lo = cv2.INTER_AREA if (wl < w_lo or hl < h_lo) else cv2.INTER_LINEAR
-                res_lo = cv2.resize(img_lo, (wl, hl), interpolation=interp_lo).astype(np.float32) * np.float32(1/255)
-                ten_lo = np.ascontiguousarray(((res_lo - .5) / .5).transpose(2, 0, 1)[None])
-                out_lo = await run_ocr_model("detector", ten_lo)
-                prob_lo = np.frombuffer(out_lo.to_py(), np.float32).reshape(hl, wl)
-                existing_rects = [
-                    pymupdf.Rect(float(q[:, 0].min()), float(q[:, 1].min()),
-                                 float(q[:, 0].max()), float(q[:, 1].max()))
-                    for q in boxes
-                ]
-                for q_lo in _boxes(prob_lo, w_lo, h_lo):
-                    q_hi = np.empty_like(q_lo, dtype=np.float32)
-                    q_hi[:, 0] = np.clip(((q_lo[:, 0] + left_lo) / low_scale) * scale - left, 0.0, width - 1.0)
-                    q_hi[:, 1] = np.clip(((q_lo[:, 1] - pad_lo + top_lo) / low_scale) * scale - top + pad, 0.0, height - 1.0)
-                    rl = pymupdf.Rect(float(q_hi[:, 0].min()), float(q_hi[:, 1].min()),
-                                      float(q_hi[:, 0].max()), float(q_hi[:, 1].max()))
-                    if any(abs(rl & er) > 0.35 * max(abs(rl), 1e-6) for er in existing_rects):
-                        continue
-                    boxes.append(q_hi)
-                    existing_rects.append(rl)
         if region and len(boxes) > _REGION_MAX_BOXES:
             # Keep the boxes containing or nearest to the crop center so dense crops finish < 2 s.
             cx, cy = 0.5 * width, 0.5 * height
@@ -398,7 +433,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         texts = [("", [], None, 0, 0)] * len(boxes)
         start_at = 0
 
-    batch_size = 6 if region else 4
+    batch_size = 6
     rec_max_w = _REGION_MAX_REC_W if region else 2048
     for start in range(start_at, len(order), batch_size):
         if not region:
@@ -420,12 +455,10 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         widths = [48 * crops[i].shape[1] / crops[i].shape[0] for i in indices]
         # ORT materializes steps × alphabet scores. Bound wide lines before
         # allocation so a single detector box cannot exhaust the worker heap.
-        longest = min(rec_max_w, max(320, math.ceil(max(widths))))
+        longest = min(rec_max_w, max(320, int(max(widths))))
         batch = np.zeros((len(indices), 3, 48, longest), np.float32)
-        filled_widths = []
         for j, (i, ratio_width) in enumerate(zip(indices, widths)):
             n = min(longest, math.ceil(ratio_width))
-            filled_widths.append(n)
             patch = cv2.resize(crops[i], (n, 48)).astype(np.float32)
             batch[j, :, :, :n] = ((patch / 255 - .5) / .5).transpose(2, 0, 1)
         try:
@@ -433,10 +466,10 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         except TypeError:
             raw_lines = json.loads(await run_ocr_model("recognizer", batch, confidence))
             lines = [(ln[0], ln[1], None, 0) if confidence else (ln, [], None, 0) for ln in raw_lines]
-        for i, line, fill_w in zip(indices, lines, filled_widths):
+        for i, line in zip(indices, lines):
             if isinstance(line, (list, tuple)) and len(line) >= 4:
                 text, scores, spans, total_steps = line[0], line[1], line[2], int(line[3])
-                valid_steps = max(1, round(total_steps * (fill_w / float(longest)))) if total_steps > 0 else 0
+                valid_steps = total_steps * (48*crops[i].shape[1]/crops[i].shape[0]) / max(320, max(widths))
                 texts[i] = (text, scores, spans, total_steps, valid_steps)
             elif isinstance(line, (list, tuple)) and len(line) >= 2:
                 texts[i] = (line[0], line[1], None, 0, 0)
@@ -449,7 +482,9 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
     words = []
     for line, (quad, (text, char_scores, char_spans, total_steps, valid_steps)) in enumerate(rows):
         position = 0
-        char_items = _char_items_from_spans(quad, char_spans, total_steps, valid_steps)
+        char_items = _page_char_items(quad, char_spans, valid_steps)
+        if region and char_items is None:
+            char_items = _char_items_from_spans(quad, char_spans, total_steps, valid_steps)
         split = ocr._split_line_words(quad, text, char_items, img_bgr=img)
         if ocr._refine_word_boxes_to_ink is ocr._REFINE_WORD_BOXES_IMPL:
             split = ocr._refine_word_boxes_to_ink(img, quad, split, char_items=char_items)
@@ -470,6 +505,23 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
                 position = max(position, end)
             if not box.is_empty:
                 words.append(word)
+    if not region and dpi >= 180 and 0 < len(words) <= 2:
+        # Rank recognized, ink-refined words just as the native reader does.
+        # A detector box on a cover graphic can be body-sized but yield no text.
+        rects = [pymupdf.Rect(word[:4]) for word in words]
+        displayed = [rect * page.rotation_matrix for rect in rects]
+        low_scale = min(scale * .72, 2.)
+        has_body = any(4 <= r.height <= 36 and r.width >= .25*r.height for r in displayed)
+        if not has_body and 1 <= low_scale < scale - .15:
+            extra = await recognize(page, dpi=low_scale*72, confidence=confidence)
+            line = max(w[5] for w in words) + 1
+            for word in extra:
+                rect = pymupdf.Rect(word[:4])
+                if any(abs(rect & r) > .35*abs(rect) for r in rects):
+                    continue
+                words.append((*word[:5], line, 0, 0, *word[8:]))
+                rects.append(rect)
+                line += 1
     if key is not None:
         _CACHE[key] = list(words)
         _CACHE.move_to_end(key)

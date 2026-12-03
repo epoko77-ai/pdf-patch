@@ -2749,6 +2749,27 @@ def _contrast_mrc_foreground(
     dirty_images[parent_xref] = (foreground, False)
 
 
+def _interpolate_scan_paper(tile: np.ndarray, mask: np.ndarray, paper: np.ndarray) -> np.ndarray:
+    """Interpolate smooth paper across masked ink from the surrounding rows."""
+    # Median strip samples are stable in the presence of compression flecks.
+    # Use integer weights so host and WASM reconstruct identical gradients.
+    result = tile.copy()
+    height, width = mask.shape
+    for x in np.flatnonzero(mask.any(axis=0)):
+        columns = slice(max(0, x-3), min(width, x+4))
+        for start, end in np.flatnonzero(np.diff(np.pad(mask[:, x], 1))).reshape(-1, 2):
+            upper = np.s_[max(0, start-5):start, columns]
+            lower = np.s_[end:min(height, end+5), columns]
+            above = tile[upper][~mask[upper]]
+            below = tile[lower][~mask[lower]]
+            top = np.rint(np.median(above, axis=0) if len(above) else paper).astype(np.int32)
+            bottom = np.rint(np.median(below, axis=0) if len(below) else paper).astype(np.int32)
+            steps = end-start+1
+            weight = np.arange(1, steps)[:, None]
+            result[start:end, x] = (top*(steps-weight) + bottom*weight + steps//2) // steps
+    return result
+
+
 def _erase_mrc_backgrounds(
     doc: pymupdf.Document,
     page: pymupdf.Page,
@@ -2854,12 +2875,24 @@ def _erase_mrc_backgrounds(
                     ext_ghost = ext_collar & (np.max(tile_f - clean_paper_ref[None, None, :], axis=2) > max(12.0, 2.5 * sig_bg))
                 if ext_ghost.any():
                     tile_inp_src[ext_ghost] = clean_paper_ref
-            inpainted_t = cv2.inpaint(
-                np.rint(tile_inp_src).clip(0, 255).astype(np.uint8),
-                tmask.astype(np.uint8),
-                3,
-                cv2.INPAINT_NS,
-            ).astype(np.float32)
+            paper = np.rint(tile_inp_src).clip(0, 255).astype(np.uint8)
+            if doc.xref_get_key(bg.xref, "Filter")[1] == "/JPXDecode":
+                paper = cv2.medianBlur(paper, 3).reshape(tile_f.shape)
+            # Assess the surrounding paper where it actually borders the erased
+            # strokes. Unrelated artwork farther out in the tile can have a
+            # different colour even on a smooth backing layer.
+            adjacent = tile_f[ext_collar] if ext_collar.any() else ext_vals
+            tones = np.percentile(adjacent, [5, 95], axis=0)
+            if np.abs(tones-clean_paper_ref).max() <= 14 and sig_bg <= 2:
+                inpainted_t = _interpolate_scan_paper(paper, tmask, clean_paper_ref).astype(np.float32)
+            else:
+                holes = tmask.astype(np.uint8)
+                if paper.shape[2] == 4:
+                    inpainted_t = np.stack([cv2.inpaint(channel, holes, 3, cv2.INPAINT_NS)
+                                            for channel in cv2.split(paper)], axis=2)
+                else:
+                    inpainted_t = cv2.inpaint(paper, holes, 3, cv2.INPAINT_NS)
+                inpainted_t = inpainted_t.reshape(tile_f.shape).astype(np.float32)
             # Measure whether `footprint` has a real ghost/bleed deviation from inpainted paper.
             sub_orig_f = tile_f[by0_r:by0_r + bpr.height, bx0_r:bx0_r + bpr.width]
             sub_inp_f = inpainted_t[by0_r:by0_r + bpr.height, bx0_r:bx0_r + bpr.width]
@@ -6748,6 +6781,21 @@ def _matched_blank_line(page, uimg, sample, source_text, peers, value, max_width
                 hi = pen
         if best is None:
             return None
+        # Anchor shared letters to their measured bottoms. The last ink in a
+        # mixed word may belong to a different glyph from its first capital.
+        if (source_text and token.isascii() and token.isalnum()
+                and len(source_text) == len(source.bodies) and source_text.isalnum()):
+            solid = best >= .5 * best.max()
+            runs = np.flatnonzero(np.diff(np.pad(solid.any(axis=0), 1))).reshape(-1, 2)
+            anchors = []
+            if len(runs) == len(token):
+                for ch, (lo, hi) in zip(token, runs):
+                    reference = [b[2] for c, b in zip(source_text, source.bodies) if c == ch]
+                    if reference:
+                        end = np.flatnonzero(solid[:, lo:hi].any(axis=1))[-1] + 1
+                        anchors.append(np.median(reference)-center_y + (height-end)/uimg.sy)
+            if anchors and abs(np.median(anchors)-bottom) <= .15*h:
+                bottom = float(np.median(anchors))
         top = bottom * uimg.sy - height
         parts.append((x, top, token, best))
         x += width + max(1, round(gap * sx))
@@ -10530,6 +10578,15 @@ def _edit_printed_doc(
                         min_width = MIN_CONDENSE_X if expand_right else .50
                         min_size = MIN_SIZE_SCALE if expand_right else .65
                         floor_ratio = max(min_width * min_size, min_scale_x or 0.)
+                        if raw_ratio < floor_ratio and plans[-1].alpha is not None:
+                            # There is no following glyph to separate. Spend
+                            # only the tracking beyond the last painted pixel.
+                            last = plans[-1]
+                            painted_end = last.alpha.shape[1] - last.core_left
+                            if painted_end < min_advs[-1]:
+                                min_advs[-1] = painted_end
+                                min_tot = sum(min_advs)
+                                raw_ratio = avail_w / max(min_tot, 1.)
                         if raw_ratio < floor_ratio - 1e-6:
                             shortfall_pt = round((min_tot * floor_ratio - avail_w) / target_uimg.sx, 2)
                             return {

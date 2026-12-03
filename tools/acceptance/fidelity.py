@@ -607,6 +607,13 @@ class _Render:
         faint = contrast > max(8, .04*contrast.max())
         bounds = np.flatnonzero(np.diff(np.pad(faint.any(axis=0), 1))).reshape(-1, 2)
         letters = ''.join(text.split())
+        if len(bounds) == len(letters) and any(contrast[:, l:r].max() < 10 for l, r in bounds):
+            # A paper fleck below the measurement floor can look like an I
+            # while an equally faint bridge joins the actual I to its neighbour.
+            # Use the word's measured ink cores to locate the physical bodies.
+            bounds = np.flatnonzero(np.diff(np.pad(mask.any(axis=0), 1))).reshape(-1, 2)
+            if len(bounds) != len(letters):
+                raise ValueError("glyph bounds contain no visible ink")
         if glyphs and ''.join(c for c, _ in glyphs) == letters:
             for c, r in glyphs:
                 gy, gx = self.region(r + (-margin,-margin,margin,margin))
@@ -659,6 +666,8 @@ class _Render:
             if alpha is not None:
                 shape = alpha[yr, xr]
                 local = shape >= max(10, .5*shape.max())
+            if not local.any() or not core.any():
+                raise ValueError("glyph bounds contain no visible ink")
             h, base = extent(local, cols.start+xr.start, rows.start+yr.start)
             if c in "14BDEFHIKLMNPRTbdhiklmnpr":
                 width = _vertical_stem(local)

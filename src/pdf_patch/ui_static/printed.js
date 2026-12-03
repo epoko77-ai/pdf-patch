@@ -567,7 +567,10 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
       const at = [(e.clientX-b.left)*size[0]/b.width, (e.clientY-b.top)*size[1]/b.height];
       if (paperAt(sheet, at, size)) paperPress = page;
     }, true);
+    sheet.addEventListener("pointercancel", () => { down = null; });
     sheet.addEventListener("click", e => {
+      const press = down;
+      down = null;
       paperPress = null;
       if (e.target !== sheet && e.target.tagName !== "IMG" && !e.target.closest(".field-target")) return;
       click?.pending?.remove();
@@ -575,8 +578,12 @@ export function createPageEditor(opts, { createScan, blankRect, needsInkVerifica
       if (!e.detail || opts.state().mode !== 1 || opts.state().info.issued || document.body.classList.contains("draw-mode")) return;
       if (!editor.dirty()) editor.close();
       const b = sheet.getBoundingClientRect();
-      const at = [(e.clientX-b.left)*size[0]/b.width, (e.clientY-b.top)*size[1]/b.height];
-      const drag = down && Math.hypot((e.clientX-down[0])*size[0]/b.width, (e.clientY-down[1])*size[1]/b.height) > 2;
+      const drag = press && Math.hypot((e.clientX-press[0])*size[0]/b.width, (e.clientY-press[1])*size[1]/b.height) > 2;
+      // Chrome truncates click coordinates to CSS pixels. The corresponding
+      // stationary pointer press retains the subpixel position on the paper.
+      const [cx, cy] = press && !drag && Math.abs(e.clientX-press[0]) < 1 && Math.abs(e.clientY-press[1]) < 1
+        ? press : [e.clientX, e.clientY];
+      const at = [(cx-b.left)*size[0]/b.width, (cy-b.top)*size[1]/b.height];
       const words = wordRevision === revision() ? pageWords.get(page) || [] : [];
       const info = opts.state().info;
       const isNativeBackdrop = !info.scanned_pages.includes(page) && !!info.backdrop_pages?.includes(page);

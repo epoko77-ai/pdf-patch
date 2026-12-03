@@ -351,7 +351,12 @@ def blank_reference_steps(page: pdf.Page, at, revision: str, *, cache=None,
                                    and abs((b[1]+b[3]-box.y0-box.y1)/2) < .4*box.height)
                 spelling = by_box[tuple(hint)]
                 if len(fragments) > 1 and "".join(w for _, w in fragments).casefold() == spelling.casefold():
-                    rect, label, words = hint * page.derotation_matrix, spelling, layer
+                    # The layer establishes the spelling. Its em box can be
+                    # vertically displaced even when both ends match the print.
+                    printed = pdf.Rect()
+                    for bounds_, _ in fragments:
+                        printed |= pdf.Rect(bounds_)
+                    rect, label = printed * page.derotation_matrix, spelling
             peers = [(list(r), text) for r, text in _blank_peers(rect, words, page.rotation_matrix)
                      if bounds.contains(r)]
             composite = cache.composite(page, revision) if peers else None
@@ -538,7 +543,22 @@ def measure_line_style(page: pdf.Page, rect, revision: str, text=None, peers=(),
         # The pen of a wide word should not depend on the distance to a peer.
         # A cached native grid lets each word use its own bounded sampling scale.
         tile, zoom = _measurement_crop(page, [box], composite) if separate else (pix, scale)
-        measurements.append(_printed_blank_ink(page, box, label, zoom, tile) if tile else None)
+        observation = _printed_blank_ink(page, box, label, zoom, tile) if tile else None
+        if (observation and label and len(label.strip()) <= 2 and not observation["bodies"]
+                and tile is not None and composite is None and native is None and raster is None):
+            # A short label can have just one measurable stem. Its medial
+            # diameter can change by a whole sample as the print meets the
+            # device grid. Measure it at two neighboring scales as well.
+            area = (pdf.Rect(box)*page.rotation_matrix + (-2,-2,2,2)) & page.rect
+            pens = [observation["stroke"]]
+            for density in (zoom*5/6, zoom*7/6):
+                other = page.get_pixmap(clip=area, matrix=pdf.Matrix(density, density),
+                                        colorspace=pdf.csRGB, alpha=False)
+                ink = _printed_blank_ink(page, box, label, density, other)
+                if ink and abs(ink["height"]-observation["height"]) <= 2/density:
+                    pens.append(ink["stroke"])
+            observation["stroke"] = float(np.median(pens))
+        measurements.append(observation)
     primary = measurements[0] if measurements else None
     heights = dict.fromkeys(("cap", "x-height", "ascender", "descender", "t", "hangul"))
     baseline = None

@@ -6,7 +6,7 @@ import numpy as np
 import pymupdf as pdf
 import pytest
 
-from acceptance.fidelity import _unruled_body, compare_fidelity
+from acceptance.fidelity import _Render, _unruled_body, compare_fidelity
 from pdf_patch import ui
 
 
@@ -75,6 +75,24 @@ def test_cut_off_side_rules_require_a_complete_separated_word():
     assert _unruled_body(ink, "41-2") is None
     ink[22, :17] = True
     assert _unruled_body(ink, "4-2") is None
+
+
+@pytest.mark.parametrize("letter", ["I", "l", "1"])
+def test_thin_scan_body_beside_faint_bridge(letter):
+    with pdf.open() as doc:
+        page = doc.new_page(width=40, height=20)
+        render = _Render(page, None, page.rect, 1)
+        render.rgb = np.full((20, 40, 3), 250, np.uint8)
+        render.rgb[3:17, 3:8] = 54
+        render.rgb[4:16, 16] = 54
+        render.rgb[3:17, 25:32] = 54
+        render.rgb[9, 11] = 241       # speck on paper
+        render.rgb[9, 17:25] = 241   # faint bridge between the last two bodies
+        body = render.measure(page.rect, "R" + letter + "A").bodies[1]
+        assert (body.char, body.height, body.bottom) == (letter, 12, 16)
+        render.rgb[4:16, 16] = 250
+        with pytest.raises(ValueError, match="no visible ink"):
+            render.measure(page.rect, "R" + letter + "A")
 
 
 @pytest.mark.parametrize("fault", ["", "taller t", "heavier t"])

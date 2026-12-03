@@ -3,6 +3,7 @@
 // Run "freeze" first. Both editions and "audit" read that same source-only manifest.
 // "audit" rechecks historical downloads against the original verdicts and failure labels.
 // REPLAY_IDS optionally shards the 1-based report indices.
+// REPLAY_SCANS=1 replays all scan actions using the source planner's frozen targets.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -87,7 +88,8 @@ if (edition === 'freeze') {
   await fs.writeFile(manifest, JSON.stringify(frozen,null,2));
   process.exit(0);
 }
-const frozen = JSON.parse(await fs.readFile(manifest));
+const allScans = process.env.REPLAY_SCANS === '1' && ['web', 'desktop'].includes(edition);
+const frozen = allScans ? null : JSON.parse(await fs.readFile(manifest));
 if (edition === 'audit') {
   const controls = [];
   const ids = process.env.REPLAY_IDS?.split(',');
@@ -187,17 +189,20 @@ async function renderSheet(size, png) {
 }
 async function replay() {
   for (const [i, old] of source.results.entries()) {
-    if (old.action !== 'blank' || old.edition !== edition) continue;
+    if (old.edition !== edition || (allScans ? !old.route.startsWith('scan_') : old.action !== 'blank')) continue;
     const index = i + 1, record = path.join(directory, index + '.json');
     if (process.env.REPLAY_FILTER && !old.document.includes(process.env.REPLAY_FILTER)) continue;
     if (process.env.REPLAY_IDS && !process.env.REPLAY_IDS.split(',').includes(String(index))) continue;
-    const target = {...source.plans[old.document].actions.find(t => t.action === 'blank')};
+    const target = {...source.plans[old.document].actions.find(t => t.action === old.action && t.page === old.page)};
+    const blank = target.action === 'blank';
     const src = path.resolve(root, old.document), dest = path.join(directory, index + '.pdf');
-    const row = {index, edition, document: old.document, page: target.page, before: old.reason,
+    const row = {index, edition, action: target.action, document: old.document, page: target.page, before: old.reason,
       prefetch: 'click'};
     const trace = message => { if (process.env.REPLAY_TRACE) console.error(index, message); };
-    target.source_style = frozen[old.document + '#' + target.page];
-    assert.ok(target.source_style, 'missing frozen source evidence');
+    if (blank) {
+      if (frozen) target.source_style = frozen[old.document + '#' + target.page];
+      assert.ok(target.source_style, 'missing frozen source evidence');
+    }
     const api = edition === 'web' ? await web(site) : await desktop();
     try {
       trace('upload');
@@ -216,9 +221,11 @@ async function replay() {
           row.lineStyle = body.line_style;
           const box = sheet.querySelector('.printed-entry').style;
           const x = parseFloat(box.left)*size[0]/100, y = parseFloat(box.top)*size[1]/100;
-          row.editorRect = target.allowed = [x,y,x+parseFloat(box.width)*size[0]/100,y+parseFloat(box.height)*size[1]/100];
+          row.finalEditorRect = [x,y,x+parseFloat(box.width)*size[0]/100,y+parseFloat(box.height)*size[1]/100];
+          if (!allScans) row.editorRect = target.allowed = row.finalEditorRect;
           row.requestRect = body.rect;
         }
+        if (route === 'edit-text' && !blank) row.scanEdit = target.scan_edit = body;
         const call = api.call(route, {...body, doc_id: info.doc_id, version: info.version});
         if (route === 'line-style') {
           const start = performance.now();
@@ -236,8 +243,19 @@ async function replay() {
           if (entered && row.progressMs === undefined && key === 'ui.waitingEdit') row.progressMs = performance.now()-entered;
         }}, scan);
       ui.bind(sheet, target.page);
+      let click = target.at;
+      if (allScans && blank && old.editorRect) {
+        // Chrome dispatches the gesture at CSS pixel precision. Recover that
+        // sub-point position from the source editor before typing. Keep the
+        // planner's independent reference and verification anchor untouched.
+        const [x, top, , bottom] = old.editorRect;
+        const y = (top + bottom) / 2 + (top === 0 ? -1 : bottom === size[1] ? 1 : 0);
+        if (Math.abs(x-click[0]) < 1 && Math.abs(y-click[1]) < 1) click = [x, y];
+      }
+      row.click = click;
       function pointer(name) {
-        sheet.dispatchEvent(Object.assign(new Event(name), {clientX: target.at[0], clientY: target.at[1],
+        const at = name === 'pointerdown' ? target.at : click;
+        sheet.dispatchEvent(Object.assign(new Event(name), {clientX: at[0], clientY: at[1],
           detail: 1, button: 0, buttons: 0}));
       }
       const clicked = performance.now();
@@ -249,11 +267,25 @@ async function replay() {
         await delay(10);
         input = sheet.querySelector('.printed-entry');
       } while ((!input || input.readOnly) && performance.now()<until);
-      assert.ok(input && !input.readOnly && !input.value, 'click did not open an empty editable draft');
+      assert.ok(input && !input.readOnly, 'click did not open an editable draft');
+      assert.equal(input.getAttribute('aria-label') === 'ui.printedText', !blank, 'blank/printed hit-test mismatch');
+      assert.equal(input, document.activeElement, 'paper click did not focus the editor');
+      row.prefill = input.value;
       row.openMs = Math.round(performance.now() - clicked);
       const {left, top, width, height} = input.style;
       const x = parseFloat(left)*size[0]/100, y = parseFloat(top)*size[1]/100;
-      row.editorRect = target.allowed = [x, y, x+parseFloat(width)*size[0]/100, y+parseFloat(height)*size[1]/100];
+      if (blank) {
+        assert.equal(input.value, '');
+        row.editorRect = target.allowed = [x, y, x+parseFloat(width)*size[0]/100, y+parseFloat(height)*size[1]/100];
+      } else if (target.source === 'regional OCR in UI') {
+        assert.match(input.value, /^\S+$/u);
+        const chars = Array.from(input.value);
+        chars[0] = /[가-힣]/u.test(input.value) ? (chars[0] === '가' ? '나' : '가') : (chars[0] === 'X' ? 'Y' : 'X');
+        target.old = input.value;
+        target.value = chars.join('') + (target.action === 'long' ? input.value : '');
+      } else if (target.source !== 'offline OCR') {
+        assert.equal(input.value.trim(), target.old.trim(), 'prefill differs from source target');
+      }
       input.value = target.value;
       entered = performance.now();
       input.onkeydown({key: 'Enter', preventDefault() {}, stopPropagation() {}});
@@ -261,12 +293,14 @@ async function replay() {
       row.applyMs = Math.round(performance.now()-entered);
       row.lineMetrics = result?.line_metrics;
       assert.ok(result?.can_undo, 'no committed edit');
-      assert.ok(row.progressMs !== undefined, 'blank editor did not display progress');
+      if (blank) assert.ok(row.progressMs !== undefined, 'blank editor did not display progress');
+      else assert.equal(row.scanEdit?.value, target.value);
       ui.close();
       await fs.writeFile(dest, await api.call('download'));
       trace('verify PDF');
       row.source_style = target.source_style;
-      row.pdf = pdfProbe('verify', {src, dest, target}, edition);
+      if (allScans) row.crops = ['before', 'after'].map(side => path.join(directory, index + '-' + side + '.png'));
+      row.pdf = pdfProbe('verify', {src, dest, target, crops: row.crops}, edition);
       row.status = row.pdf.errors.length ? 'FAIL' : 'PASS';
     } catch (e) { row.status = 'FAIL'; row.error = e.message; }
     finally { row.peakWasmBytes = api.peakBytes; await api.close(); }

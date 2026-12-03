@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 import tempfile
 import threading
+import zlib
 
 import numpy as np
 import pymupdf
@@ -86,11 +87,8 @@ def _fix_tz_texttrace_spans(
             fixed.append(sp)
             continue
         dx, dy = sp.get("dir", (1.0, 0.0))
-        horiz = abs(dx) > 0.99
-        vert = abs(dy) > 0.99
-        if not horiz and not vert:
-            fixed.append(sp)
-            continue
+        horiz = abs(dy) < 1e-6
+        vert = abs(dx) < 1e-6
         font = str(sp.get("font") or "")
         changed = False
         new_chars = []
@@ -105,15 +103,27 @@ def _fix_tz_texttrace_spans(
                 rsize = by_pos.get((u, round(ox, 1), round(oy, 1)))
             if rsize is not None and rsize > 0.0:
                 ratio = (rsize / tsize) ** 2
-                if abs(ratio - 1.0) > (1e-4 if native else .05) and 0.02 <= ratio <= 20.0:
+                if abs(ratio - 1.0) > 1e-4 and 0.02 <= ratio <= 20.0:
                     if horiz:
                         ny0 = oy + (y0 - oy) * ratio
                         ny1 = oy + (y1 - oy) * ratio
                         y0, y1 = (ny0, ny1) if ny0 <= ny1 else (ny1, ny0)
-                    else:
+                    elif vert:
                         nx0 = ox + (x0 - ox) * ratio
                         nx1 = ox + (x1 - ox) * ratio
                         x0, x1 = (nx0, nx1) if nx0 <= nx1 else (nx1, nx0)
+                    else:
+                        # The traced box encloses a rotated em rectangle. Its
+                        # center projects onto the same normal as the glyph
+                        # center, even though its corners are page-aligned.
+                        nx, ny = -dy, dx
+                        center = ((x0+x1)/2-ox)*nx + ((y0+y1)/2-oy)*ny
+                        shift = center * (ratio-1)
+                        grow = .5 * tsize * (ratio-1)
+                        x0 += nx*shift - abs(nx)*grow
+                        x1 += nx*shift + abs(nx)*grow
+                        y0 += ny*shift - abs(ny)*grow
+                        y1 += ny*shift + abs(ny)*grow
                     changed = True
             nrc = (x0, y0, x1, y1)
             new_chars.append((u, gid, org, nrc))
@@ -165,7 +175,9 @@ def _normalized_legacy_texttrace(page: pymupdf.Page):
                 in_rawdict = False
             cache.clear()
             cache[sig] = rawdict
-        return _fix_tz_texttrace_spans(spans, rawdict, self.derotation_matrix)
+        # Both extractors report origins in unrotated crop-box space, even
+        # when the page is displayed at 90 or 270 degrees.
+        return _fix_tz_texttrace_spans(spans, rawdict)
 
     with _TEXTTRACE_LOCK:
         _TEXTTRACE_TARGETS[key] = _TEXTTRACE_TARGETS.get(key, 0) + 1
@@ -281,7 +293,7 @@ def _align_hidden_word(page: pymupdf.Page, rect: pymupdf.Rect, layer_rect):
     if band.height <= 1 or band.width <= 1:
         return layer_rect
     for word in slanted_hidden_words(inspector.text_spans(page), page.rotation_matrix):
-        if band != word.layer or not word.matches_print(rect, page.rotation_matrix):
+        if max(abs(a-b) for a, b in zip(band, word.layer)) > .001 or not word.matches_print(rect, page.rotation_matrix):
             continue
         # Select the entire original show together. Redacting one tilted glyph
         # at a time can also remove its overlapping neighbour on older MuPDF.
@@ -380,6 +392,13 @@ class _JpxWrite:
     def finish(self, doc: pymupdf.Document) -> None:
         # Both images use the original Do's CTM and full sample grid. A mask
         # also avoids renderer-dependent resampling of a clipped subimage.
+        if self.regions and doc.xref_get_key(self.image, "Filter")[1] == "/JPXDecode":
+            # JPEG 2000 decoders can discard resolution levels before applying
+            # the alpha mask. Use the full, lossless sample grid in both editions
+            # for the edited colors. The original codestream supplies the paper.
+            pixels = overlay.decode_pixels(doc, self.image)
+            doc.update_stream(self.image, zlib.compress(memoryview(np.ascontiguousarray(pixels))), compress=False)
+            doc.xref_set_key(self.image, "Filter", "/FlateDecode")
         if self.mask_key is not None and self.orig_mask and self.mask_work:
             if not self.regions and not self.mask_regions:
                 doc.xref_set_key(self.form, "Resources/XObject/PdfPatchOriginal", f"{self.original} 0 R")
@@ -437,6 +456,11 @@ class _JpxWrite:
             " /ColorSpace/DeviceGray /BitsPerComponent 1 >>",
             np.packbits(mask, axis=1).tobytes(), compress=True)
         doc.xref_set_key(self.image, "SMask", f"{alpha} 0 R")
+        # MuPDF interpolates magnified opaque JPX paper, but switches to
+        # nearest-neighbor for the masked Flate image unless asked explicitly.
+        # Keep the original paper gradient through an erased stroke.
+        if doc.xref_get_key(self.original, "Interpolate")[0] == "null":
+            doc.xref_set_key(self.image, "Interpolate", "true")
         doc.xref_set_key(self.form, "Resources/XObject/PdfPatchOriginal", f"{self.original} 0 R")
         doc.update_stream(self.form, _JPX_PAINT)
 
