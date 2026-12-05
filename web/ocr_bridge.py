@@ -310,7 +310,7 @@ def _cache_key(page, dpi, confidence, region):
     return (digest, len(raw), int(page.number), int(page.rotation), int(dpi), bool(confidence), bool(region))
 
 
-async def recognize(page, dpi=200, *, confidence=False, region=False):
+async def recognize(page, dpi=200, *, confidence=False, region=False, report_progress=False):
     key = _cache_key(page, dpi, confidence, region)
     if key is not None and key in _CACHE:
         _CACHE.move_to_end(key)
@@ -339,7 +339,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         scale = min(dpi / 72, max_render / max(page.rect.width, page.rect.height, 1))
         if region:
             scale = max(scale, min(dpi / 72, 1.5))
-        if region or not _is_background():
+        if report_progress or region or not _is_background():
             _emit_progress("detect", 0, 1)
         img, left, top = ocr._page_image(page, scale)
         height, width = img.shape[:2]
@@ -449,7 +449,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
                     while len(_PARTIAL_CACHE) > _PARTIAL_MAX:
                         _PARTIAL_CACHE.popitem(last=False)
                 raise OCRPreempted("preempted during recognition")
-        if region or not _is_background():
+        if report_progress or region or not _is_background():
             _emit_progress("recognize", start, len(order))
         indices = order[start:start + batch_size]
         widths = [48 * crops[i].shape[1] / crops[i].shape[0] for i in indices]
@@ -475,7 +475,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
                 texts[i] = (line[0], line[1], None, 0, 0)
             else:
                 texts[i] = (str(line), [], None, 0, 0)
-    if region or not _is_background():
+    if report_progress or region or not _is_background():
         _emit_progress("ready", len(order), len(order))
     rows = sorted(zip(boxes, texts), key=lambda pair: (
         round((pair[0][:, 1].mean() + top - pad) / max(6, .08 * scale * 72)), pair[0][:, 0].min()))
@@ -513,7 +513,7 @@ async def recognize(page, dpi=200, *, confidence=False, region=False):
         low_scale = min(scale * .72, 2.)
         has_body = any(4 <= r.height <= 36 and r.width >= .25*r.height for r in displayed)
         if not has_body and 1 <= low_scale < scale - .15:
-            extra = await recognize(page, dpi=low_scale*72, confidence=confidence)
+            extra = await recognize(page, dpi=low_scale*72, confidence=confidence, report_progress=report_progress)
             line = max(w[5] for w in words) + 1
             for word in extra:
                 rect = pymupdf.Rect(word[:4])

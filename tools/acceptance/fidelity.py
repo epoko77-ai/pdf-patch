@@ -18,9 +18,11 @@ from pdf_patch.geometry import placements
 
 if __package__:
     from .native_stencil import residual_pixels
+    from .scan_oracle import detect_vertical_column, isolate_vertical_column, segment_vertical_cells
     from .scan_stencil import paint_stencil, rasterize_stencil
 else:
     from native_stencil import residual_pixels
+    from scan_oracle import detect_vertical_column, isolate_vertical_column, segment_vertical_cells
     from scan_stencil import paint_stencil, rasterize_stencil
 
 
@@ -717,7 +719,58 @@ class _Render:
         peak = np.percentile(samples, 95)
         return diff >= max(10, .5*peak), np.median(rgb[diff >= max(10, .94*peak)], axis=0)
 
-    def measure(self, box, text, *, ruled_reference=False):
+    def _measure_vertical_column(self, box, text, displayed, rows, cols, rgb, contrast, mask, *, force_vertical):
+        """Measure per-glyph cells across an upright vertical column (G3)."""
+        letters = "".join(text.split())
+        if force_vertical:
+            iso = isolate_vertical_column(mask)
+            if iso is None or (len(letters) >= 2 and iso[2].shape[0] < 1.25 * iso[2].shape[1]):
+                raise ValueError("vertical column output is not vertically stacked")
+            row_slice, col_slice, col_mask = iso
+            cells = segment_vertical_cells(col_mask, expected_n=len(letters) if len(letters) >= 2 else None)
+            if not cells or (len(letters) >= 2 and len(cells) < 2):
+                raise ValueError("cannot segment vertical output glyph cells")
+        else:
+            vcol = detect_vertical_column(mask)
+            if vcol is None:
+                return None
+            row_slice, col_slice, col_mask, cells = vcol["rows"], vcol["cols"], vcol["col_mask"], vcol["cells"]
+
+        cell_heights, cell_cxs, cell_strokes, cell_colors = [], [], [], []
+        bodies = []
+        for t, b in cells:
+            yr = slice(row_slice.start + t, row_slice.start + b)
+            xr = col_slice
+            strength = contrast[yr, xr]
+            ink = strength[strength > 8]
+            if not ink.size:
+                raise ValueError("vertical glyph cell contains no visible ink")
+            peak = np.percentile(ink, 95)
+            local = strength >= max(10, .5 * peak)
+            core = strength >= max(10, .94 * peak)
+            if not local.any() or not core.any():
+                raise ValueError("vertical glyph cell contains no visible ink")
+            cys, cxs = np.nonzero(local)
+            ch = (np.ptp(cys) + 1) / self.zoom
+            ccx = (self.origin.x + cols.start + xr.start + (cxs.min() + cxs.max() + 1) / 2.0) / self.zoom
+            cstroke = _stem(local) / self.zoom
+            ccol = np.median(rgb[yr, xr][core], axis=0)
+            cell_heights.append(ch)
+            cell_cxs.append(ccx)
+            cell_strokes.append(cstroke)
+            cell_colors.append(ccol)
+            # Scan vertical columns use OCR text labels that may not match source
+            # glyphs 1-to-1; keep anonymous cell bodies for cell-count stats and
+            # per-cell colour checks rather than guessing character identity.
+            bodies.append(Glyph("", ch, ccx, ccol, cstroke))
+        height = float(np.median(cell_heights))
+        center_x = float(np.median(cell_cxs))
+        stroke = float(np.median(cell_strokes))
+        color = np.median(cell_colors, axis=0)
+        return Ink(text, box, height, center_x, stroke, color, bodies, (1., 0.),
+                   center_x, displayed.y0, displayed.y1, "", 1., 1., None, None)
+
+    def measure(self, box, text, *, ruled_reference=False, vertical_column=False):
         word_box = box
         glyphs = [(c, r) for c, r in self.glyphs if (r.tl+r.br)/2 in box]
         if glyphs:
@@ -749,6 +802,12 @@ class _Render:
         background = self.background[rows, cols] if self.background is not None else _rim_background(rgb)
         contrast = np.abs(rgb.astype(np.int16)-background).max(axis=2)
         displayed = box*self.rotation
+        if not self.native and not ruled_reference and (vertical_column or displayed.height > 1.5*displayed.width):
+            vertical_ink = self._measure_vertical_column(
+                box, text, displayed, rows, cols, rgb, contrast, mask, force_vertical=vertical_column
+            )
+            if vertical_ink is not None:
+                return vertical_ink
         if (ruled_reference and text.isascii() and text.isalnum() and text.upper() == text and len(text) > 1
                 and displayed.height > 1.5*displayed.width):
             # Sideways numerals have distinct bodies along y. Measure their
@@ -900,11 +959,15 @@ def _glyph_peers(refs: list[Ink], letter: str) -> list[tuple[Ink, Glyph]]:
 
 
 def _kind(text):
-    if any('가' <= c <= '힣' for c in text):
+    if any('가' <= c <= '힣' or '\u4e00' <= c <= '\u9fff' for c in text):
         return 'hangul'
-    if any(c in 'gjpqy' for c in text):
+    desc = any(c in 'gjpqy' for c in text)
+    tall = any(c.isupper() or c.isdigit() or c in 'bdfhkl' for c in text)
+    if desc and tall:
+        return 'cap_descenders'
+    if desc:
         return 'descenders'
-    if any(c.isupper() or c.isdigit() or c in 'bdfhklt' for c in text):
+    if tall:
         return 'cap'
     return 'lower'
 
@@ -1192,8 +1255,17 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                         errors.append("neighboring scan row changed")
             ruled = scan and blank_at is not None
             samples = [old.measure(pdf.Rect(w[:4]), w[4], ruled_reference=ruled) for w in words]
-            neighbors = [old.measure(r, text, ruled_reference=ruled) for r, text in near]
-            painted = [new.measure(r, text) for r, text in outputs]
+            vertical_column = bool(scan and blank_at is None and not paragraph
+                                   and len(samples) == 1 and samples[0].normal == (1., 0.))
+            neighbors = [] if vertical_column else [old.measure(r, text, ruled_reference=ruled) for r, text in near]
+            painted = [new.measure(r, text, vertical_column=vertical_column) for r, text in outputs]
+            if vertical_column:
+                stats["vertical_column"] = dict(
+                    source_cell_height_pt=round(float(samples[0].height), 4),
+                    output_cell_height_pt=round(float(painted[0].height), 4),
+                    source_cells=len(samples[0].bodies) or None,
+                    output_cells=len(painted[0].bodies) or None,
+                )
             stats.update(reference_words=len(samples), same_line_neighbors=len(neighbors), words=[])
             # Use only neighbours belonging to the source style. A slide often
             # places two independently coloured labels on the same baseline.
@@ -1230,7 +1302,8 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                               or [s for s in refs if _kind(s.text) == _kind(p.text)] or refs)
                 height = float(_median(comparable, 'height'))
                 stroke = float(_median(comparable, 'stroke'))
-                source_base = min((s.bottom + shift_y for s in comparable), key=lambda b: abs(b-p.bottom))
+                source_base = min((s.bottom + (0. if vertical_column else shift_y) for s in comparable),
+                                  key=lambda b: abs(b-p.bottom))
                 step = leading or (float(np.median(leads)) if len(leads) else None)
                 if paragraph:
                     source_base = expected + float(_median(comparable, 'bottom')) - row_base
@@ -1321,11 +1394,13 @@ def compare_fidelity(before: pdf.Page, after: pdf.Page, source_box, output_words
                     # A single short or discoloured letter can disappear in a
                     # word-wide median. Compare the same character when its
                     # source silhouette can be identified without guessing.
-                    peers = [(ref, g) for ref in direct for g in ref.bodies if g.char == letter]
-                    peers = peers or _glyph_peers(comparable, letter)
+                    peers = [(ref, g) for ref in direct for g in ref.bodies if letter and g.char == letter]
+                    peers = peers or (_glyph_peers(comparable, letter) if letter else [])
                     if not peers:
                         if delta_e2000(color, _median(comparable, 'color')) >= 12 and 'ink colour' not in errors:
                             errors.append('ink colour')
+                        if vertical_column and abs((bottom - source_base) / height) > .25 and 'baseline' not in errors:
+                            errors.append('baseline')
                         continue
                     h = float(np.median([g.height for _, g in peers]))
                     offset = np.median([g.bottom-ref.bottom for ref, g in peers])

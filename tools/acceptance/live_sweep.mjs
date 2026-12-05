@@ -23,18 +23,19 @@ const probe = String.raw`
 import json, math, sys
 from pathlib import Path
 from statistics import median
-from tempfile import TemporaryDirectory
 import cv2
 import numpy as np
 import pymupdf as pdf
-from pdf_patch import fields, inspector, ocr, reflow, session, ui
+from pdf_patch import fields, inspector, ocr, reflow, ui
 from pdf_patch.fill import is_scanned
 from pdf_patch.geometry import page_box, placements
 sys.path.insert(0, sys.argv[1])
 from layout_oracle import paragraph_rows
 from fidelity import freeze_blank, cover_typing, stationary_hidden_swap
-from scan_stencil import source_word_edit
 from pdf_oracle import allowed_box, compare_fidelity, native_glyph_ink, pixels, raster, replacement_in_order
+from scan_oracle import (corroborate_scan_target, crop_ocr_words,
+                         detect_vertical_column_on_page, locate_optical_word,
+                         optical_page_words, verify_scan_exterior)
 from sweep_oracle import replacement
 
 def center(r):
@@ -87,8 +88,8 @@ def blank_site(pg, image, words, classify, native=False):
                 return target
 
 def crop_words(pg, at):
-    crop = pdf.Rect(at.x-100, at.y-65, at.x+100, at.y+65) & pg.rect
-    return ui._region_words(pg, crop)
+    crop = pdf.Rect(at.x-40, at.y-25, at.x+40, at.y+25) & pg.rect
+    return [{"rect": list(r), "text": t} for r, t in crop_ocr_words(pg, crop, pad=12.0)]
 
 def layer_click(pg, word, layer, image):
     # A slanted or overlapping hidden OCR box can put its center on bare paper
@@ -240,19 +241,28 @@ def page_plan(pg, words_only=False, target_word=None):
                         min(pdf.Rect(w[:4]).width, pdf.Rect(w[:4]).height) >= 4 for w in runs)
             scan_textless = ocr_completed and not layer and not spans and (not runs or bool(edge_noise))
             notes.append(f"No word at {len(runs)} regional ink candidates")
-    valid.sort(key=lambda w: (not any(c.isalnum() for c in w[4]), not w[4].isalnum(),
-                              min(pdf.Rect(w[:4]).width, pdf.Rect(w[:4]).height) < 2,
-                              abs(len(w[4])-5), w[1], w[0]))
-    if valid and source == "offline OCR":
-        # Page OCR can turn stacked, rotated serial numbers into horizontal
-        # Latin words. Prefer a corroborated source token when that happens.
-        first = pdf.Rect(valid[0][:4]) * pg.rotation_matrix
-        if first.height > 1.5 * first.width and valid[0][4].isascii():
-            for i, w in enumerate(valid[:12]):
-                at = center(pdf.Rect(w[:4]) * pg.rotation_matrix)
-                if any(at in pdf.Rect(r["rect"]) and r["text"] == w[4] for r in crop_words(pg, at)):
-                    valid.insert(0, valid.pop(i))
-                    break
+    def sort_key(w):
+        return (not any(c.isalnum() for c in w[4]), not w[4].isalnum(),
+                min(pdf.Rect(w[:4]).width, pdf.Rect(w[:4]).height) < 2,
+                abs(len(w[4])-5), w[1], w[0])
+    valid.sort(key=sort_key)
+    if scan and target_word is None and source != "regional OCR in UI":
+        def pick_corroborated(candidates):
+            for w in candidates[:30]:
+                if corroborate_scan_target(pg, pdf.Rect(w[:4]) * pg.rotation_matrix, w[4]):
+                    return w
+            return None
+        chosen = pick_corroborated(valid) if valid else None
+        if chosen is None and source == "PDF words" and ocr.available():
+            try:
+                fallback = [w for w in ocr.page_words(pg) if usable(w, pg)]
+                fallback.sort(key=sort_key)
+                chosen = pick_corroborated(fallback)
+                if chosen is not None:
+                    source = "offline OCR"
+            except (OSError, RuntimeError, ValueError) as exc:
+                notes.append("fallback offline OCR: " + str(exc))
+        valid = [chosen] if chosen is not None else []
     blocks = []
     if route == inspector.NATIVE_TEXT:
         try:
@@ -281,9 +291,8 @@ def page_plan(pg, words_only=False, target_word=None):
         valid = [w for w in valid if w[4] == target_word]
         if not valid and scan and layer:
             # Tracked lettering may extract as one PDF word per character.
-            # Pick the complete word from the pristine optical/layer geometry.
-            valid = [(*(pdf.Rect(w["rect"])*pg.derotation_matrix), w["text"])
-                     for w in ui._word_targets(pg, True, True) if w["text"] == target_word]
+            # Pick the complete word from the pristine optical OCR geometry.
+            valid = [w for w in optical_page_words(pg) if w[4] == target_word]
             source = "source optical word"
     if valid:
         # Prefer an ordinary word over a footer or a single punctuation glyph.
@@ -440,22 +449,6 @@ def exterior_text(pg, allowed=None):
                   for ch, _, (x, y), rect in span["chars"] if not (0 <= ch <= 0x10ffff and chr(ch).isspace())
                   and (allowed is None or center(pdf.Rect(rect)) not in allowed))
 
-def scan_layout(old: pdf.Page, edit: dict, selected: pdf.Rect) -> tuple[pdf.Rect, np.ndarray, list]:
-    """Replay the submitted word on the pristine input, before examining the download."""
-    rect = pdf.Rect(edit["rect"]) * old.derotation_matrix
-    op = source_word_edit(old, rect, edit["value"], edit.get("layer_rect"),
-                          (edit.get("line_style") or {}).get("text"), edit.get("fit", "auto"))
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "layout.pdf"
-        report, = session.apply(old.parent.name, path, [op])
-        area = pdf.Rect(report.get("affected_rect") or report["rect"])
-        if (area.is_empty or not area.intersects(rect)
-                or not (page_box(old) + (-.01,-.01,.01,.01)).contains(area)):
-            raise ValueError("invalid scan layout extent")
-        with pdf.open(path) as replay:
-            page = replay[old.number]
-            return area, raster(page), exterior_text(page, selected)
-
 def verify(src, dest, target, crops=None):
     errors = []
     with pdf.open(src) as a, pdf.open(dest) as b:
@@ -469,6 +462,11 @@ def verify(src, dest, target, crops=None):
         for i in range(min(len(a), len(b))):
             old, new = a[i], b[i]
             stats["pages_checked"] += 1
+            if old.rect != new.rect or old.rotation != new.rotation or old.cropbox != new.cropbox:
+                errors.append(f"page {i+1} geometry changed")
+                continue
+            before, after = raster(old), raster(new)
+            changed = np.any(before != after, axis=2)
             allowed = None
             if i+1 == target["page"]:
                 box, outer = pdf.Rect(target["rect"]), pdf.Rect(target["allowed"])
@@ -477,75 +475,54 @@ def verify(src, dest, target, crops=None):
                 reference = anchor
                 scan = target["route"].startswith("scan_") and not target.get("native_blank")
                 optical = None
-                layout = None
                 scan_edit = target.get("scan_edit")
                 source_label = target["old"]
+                value = target["value"]
+                pre_found = None
+                fidelity_pre = None
                 if scan and target["action"] != "blank" and target["route"] == inspector.SCAN_WITH_TEXT_LAYER:
-                    optical = [(*(pdf.Rect(w["rect"])*old.derotation_matrix), w["text"])
-                               for w in ui._word_targets(old, True, True) if w["text"]]
-                    matches = [pdf.Rect(w[:4]) for w in optical if w[4] == source_label and
-                               pdf.Rect(w[:4]).intersects(anchor)]
-                    if matches:
-                        reference = min(matches, key=lambda r: abs(center(r)-center(anchor)))
+                    optical = optical_page_words(old) or None
+                    opt_box = locate_optical_word(old, anchor, source_label, page_words=optical)
+                    if opt_box is not None:
+                        reference = opt_box
                 if scan and target["action"] in ("single", "long"):
                     if scan_edit is None:
-                        run = ui._hidden_run(inspector.text_spans(old), reference, target["old"], old.rotation_matrix)
-                        scan_edit = dict(rect=list(reference*old.rotation_matrix), value=target["value"],
-                                         layer_rect=run[1] if run else None)
-                    try:
-                        selected = reference
-                        shift = reflow.plan_scan_line_shift(old, selected, target["value"], use_ocr=False)
-                        if shift.ok:
-                            if target["action"] == "single":
-                                unrot |= pdf.Rect(shift.affected_rect_unrot)
-                            if shift.slanted_layer is not None:
-                                reference = pdf.Rect(shift.rect)
-                    except (ValueError, RuntimeError, NotImplementedError) as exc:
-                        stats["scan_plan_note"] = str(exc)
-                    if target["action"] == "long":
-                        # The clone path can grow left and shift a bounded group
-                        # of neighbors. A font advance from the reflow planner
-                        # is not the geometry executed for this gesture.
-                        fixed = allowed_box(old, unrot, placements(old))
-                        try:
-                            area, expected, neighbors = scan_layout(old, scan_edit, fixed)
-                        except (ValueError, RuntimeError, NotImplementedError) as exc:
-                            errors.append(f"cannot establish source line layout: {exc}")
-                        else:
-                            layout = fixed, expected, neighbors
-                            unrot |= area
-                            stats["scan_layout_rect"] = list(area)
-                allowed = allowed_box(old, unrot, placements(old) if scan else [])
+                        scan_edit = dict(rect=list(reference * old.rotation_matrix), value=value, layer_rect=None)
+                    word_anchor = anchor | reference
+                    pre_found = occurrences(new.get_text("words"), value, word_anchor)
+                    fidelity_pre = compare_fidelity(
+                        old, new, reference, pre_found[0] if pre_found else [],
+                        scan=True, original_text=source_label, paragraph=False,
+                        blank_at=None, scan_edit=scan_edit, reference_words=optical,
+                    )
+                    ext_ref = pdf.Rect(
+                        fidelity_pre[0].get("printed_number_rect")
+                        or fidelity_pre[0].get("source_row_rect")
+                        or reference
+                    )
+                    vertical = detect_vertical_column_on_page(old, ext_ref)
+                    allowed, ext_stats, ext_errors = verify_scan_exterior(
+                        old, new, ext_ref, pre_found[0] if pre_found else [],
+                        action=target["action"], vertical=vertical,
+                        before_rgb=before, after_rgb=after, anchor_unrot=anchor,
+                    )
+                    stats["scan_exterior"] = ext_stats
+                    errors.extend(ext_errors)
+                    unrot = allowed
+                else:
+                    allowed = allowed_box(old, unrot, placements(old) if scan else [])
                 stats["allowed_display_pt"] = list(allowed * old.rotation_matrix)
                 if crops:
                     for pg, filename in zip((old, new), crops, strict=True):
                         pg.get_pixmap(dpi=200, clip=pdf.Rect(stats["allowed_display_pt"])).save(filename)
-            if old.rect != new.rect or old.rotation != new.rotation or old.cropbox != new.cropbox:
-                errors.append(f"page {i+1} geometry changed")
-                continue
-            before, after = raster(old), raster(new)
-            changed = np.any(before != after, axis=2)
-            if allowed is not None:
                 roi = pixels(box, changed.shape)
                 # A perceptible change in the selected area, plus bit-exact exterior.
                 contrast = np.abs(before[roi].astype(np.int16) - after[roi])
                 stats["inside_px"] = int(np.any(contrast > 16, axis=2).sum())
-                if layout is not None:
-                    fixed, expected, neighbors = layout
-                    wing = np.zeros_like(changed)
-                    wing[pixels(allowed * old.rotation_matrix, changed.shape)] = True
-                    wing[pixels(fixed * old.rotation_matrix, changed.shape)] = False
-                    mismatch = int(np.any(expected[wing] != after[wing], axis=1).sum())
-                    stats["scan_layout_mismatch_px"] = mismatch
-                    if mismatch:
-                        errors.append(f"{mismatch} pixels differ from the source line layout outside the selection")
-                    if exterior_text(new, fixed) != neighbors:
-                        errors.append("text outside the selection differs from the source line layout")
                 changed[pixels(allowed * old.rotation_matrix, changed.shape)] = False
                 source_words, saved_words = (local_words(pg, unrot) for pg in (old, new))
                 rows = reading_rows(saved_words)
                 physical = [w for row in rows for w in row]
-                value = target["value"]
                 fidelity_words = []
                 blank_at = None
                 cover = False
@@ -577,14 +554,15 @@ def verify(src, dest, target, crops=None):
                     if target["action"] == "blank":
                         x, y = target["at"]
                         anchor = pdf.Rect(x-2, y-8, x+7, y+8) * old.derotation_matrix
+                    match_anchor = (anchor | reference) if (scan and target["action"] in ("single", "long")) else anchor
                     def matches(pg, words):
-                        runs = occurrences(words, value, anchor)
+                        runs = occurrences(words, value, match_anchor)
                         if runs:
                             return runs
                         # Hancom also encodes inter-word spaces by positioning.
                         positioned = [w for w in ui._native_words(pg) if center(pdf.Rect(w[:4])) in unrot]
-                        return occurrences(positioned, value, anchor)
-                    found = matches(new, saved_words)
+                        return occurrences(positioned, value, match_anchor)
+                    found = pre_found if pre_found else matches(new, saved_words)
                     fidelity_words = found[0] if found else []
                     if target["action"] == "blank":
                         blank_at = target["at"]
@@ -604,10 +582,12 @@ def verify(src, dest, target, crops=None):
                                  for group in found):
                         errors.append("searchable replacement has no matching visible ink")
                     if target["old"] and any(w[4] == target["old"] and
-                            center(pdf.Rect(w[:4])) in anchor for w in saved_words):
+                            center(pdf.Rect(w[:4])) in match_anchor for w in saved_words):
                         errors.append("old word still present at the click")
                 if cover:
                     stats["fidelity"], failures = cover_typing(old, new, fidelity_words, blank_at, value)
+                elif fidelity_pre is not None and fidelity_words == (pre_found[0] if pre_found else []):
+                    stats["fidelity"], failures = fidelity_pre
                 else:
                     stats["fidelity"], failures = compare_fidelity(old, new, reference, fidelity_words,
                         scan=scan, original_text=source_label, paragraph=target["action"] == "paragraph",
@@ -618,15 +598,6 @@ def verify(src, dest, target, crops=None):
                 # every sample of the saved page in this case.
                 if stats["inside_px"] < 4 and not stats["fidelity"].get("exact_prefix"):
                     errors.append("no visible edit at the target")
-                if layout is not None and "printed_number_rect" in stats["fidelity"]:
-                    # A machine-readable label also needs an exact saved raster
-                    # inside the digit cell. A ghost can lie within a new
-                    # glyph's antialiased footprint and still leave readable OCR.
-                    number = pixels(allowed * old.rotation_matrix, changed.shape)
-                    mismatch = int(np.any(layout[1][number] != after[number], axis=2).sum())
-                    stats["number_layout_mismatch_px"] = mismatch
-                    if mismatch:
-                        errors.append(f"{mismatch} pixels differ from the source number layout")
             count = int(changed.sum())
             if count:
                 errors.append(f"page {i+1}: {count} changed pixels outside permitted area")
@@ -634,7 +605,10 @@ def verify(src, dest, target, crops=None):
                 # A displaced OCR glyph can sit outside its printed pixels.
                 # Account for its exact identity at the old location, without
                 # enlarging the pixel mask or exempting neighbouring glyphs.
-                if (allowed is not None and scan and target["action"] == "single" and len(fidelity_words) == 1
+                if (allowed is not None and scan
+                        and (target["action"] == "single"
+                             or not stats.get("scan_exterior", {}).get("moved_segments"))
+                        and len(fidelity_words) == 1
                         and stationary_hidden_swap(old, new, reference, source_label, fidelity_words[0])):
                     stats["hidden_text_check"] = "exact word swap with every other glyph stationary"
                 else:

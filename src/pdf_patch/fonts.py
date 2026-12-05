@@ -376,21 +376,61 @@ def _distinct_glyph_ids(tt: TTFont) -> None:
     tt.setGlyphOrder(order)
 
 
+def _builtin_cff(face, chars: str) -> TTFont:
+    """Wrap a stock CFF with its original advances and an unambiguous Unicode cmap."""
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.ttLib import newTable
+
+    # Standard PDF faces use 1000 design units. The standalone CFF has no
+    # Unicode cmap, and glyph names alone map e.g. hyphen to soft hyphen.
+    units = 1000
+    builder = FontBuilder(units, isTTF=False)
+    tt = builder.font
+    tt.sfntVersion = "OTTO"
+    tt.recalcBBoxes = tt.recalcTimestamp = False
+    tt["head"].created = tt["head"].modified = 2082844800  # 1970 in SFNT time.
+    cff = tt["CFF "] = newTable("CFF ")
+    cff.decompile(face.buffer, tt)
+    order = cff.cff.topDictIndex[0].charset
+    cmap = {ord(ch): order[gid] for ch in chars if (gid := face.has_glyph(ord(ch)))}
+    builder.setupGlyphOrder(order)
+    builder.setupCharacterMap(cmap)
+    metrics = dict.fromkeys(order, (0, 0))
+    for code, glyph in cmap.items():
+        metrics[glyph] = (round(units * face.glyph_advance(code)), 0)
+    builder.setupHorizontalMetrics(metrics)
+    ascent, descent = round(units * face.ascender), round(units * face.descender)
+    builder.setupHorizontalHeader(ascent=ascent, descent=descent)
+    builder.setupOS2(sTypoAscender=ascent, sTypoDescender=descent,
+                     usWinAscent=ascent, usWinDescent=-descent)
+    builder.setupNameTable({"familyName": face.name, "fullName": face.name,
+                            "psName": face.name.replace(" ", "")})
+    builder.setupPost()
+    builder.setupMaxp()
+    return tt
+
+
 @lru_cache(maxsize=64)
 def _subset(source: str, chars: str):
     import pymupdf
     from fontTools import subset
 
     logging.getLogger("fontTools.subset").setLevel(logging.ERROR)
-    data = _source(source) if os.path.exists(source) else io.BytesIO(pymupdf.Font(source).buffer)
-    with TTFont(data, fontNumber=0, recalcTimestamp=False) as tt:
-        opts = subset.Options()
-        opts.layout_features = []
-        opts.hinting = False
-        opts.notdef_outline = True
-        opts.name_IDs = ["*"]
-        opts.name_languages = ["*"]
-        sub = subset.Subsetter(opts)
+    opts = subset.Options()
+    opts.layout_features = []
+    opts.hinting = False
+    opts.notdef_outline = True
+    opts.name_IDs = ["*"]
+    opts.name_languages = ["*"]
+    sub = subset.Subsetter(opts)
+    if os.path.exists(source):
+        font = TTFont(_source(source), fontNumber=0, recalcTimestamp=False)
+    else:
+        face = pymupdf.Font(source)
+        raw = face.buffer
+        font = (_builtin_cff(face, chars) if raw.startswith(b"\x01\x00")
+                else TTFont(io.BytesIO(raw), fontNumber=0, recalcTimestamp=False))
+    with font as tt:
         sub.populate(unicodes=[ord(c) for c in chars])
         sub.subset(tt)
         _distinct_glyph_ids(tt)

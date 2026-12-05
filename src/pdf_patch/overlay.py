@@ -1514,6 +1514,12 @@ def _materialize_page_resources(page: pymupdf.Page) -> None:
 def write_upright_text(page: pymupdf.Page, origin: pymupdf.Point, text: str, font: pymupdf.Font,
                        size: float, *, scale_x: float = 1.0, color=None, render_mode: int = 0) -> None:
     """Write display-horizontal text at an unrotated, crop-relative baseline origin."""
+    if (render_mode == 3 and text.isascii() and font.name == "Helvetica"
+            and font.buffer == pymupdf.Font("helv").buffer):
+        # TextWriter embeds even a standard face. Subset the built-in program
+        # before appending it; a supplied document font retains its own metrics.
+        from .fonts import subset_font
+        font = subset_font("helv", text)
     # TextWriter translates by the top crop margin in PDF's y-up space.
     # Offset the unrotated pen so the effective translation is the bottom margin.
     crop = page.cropbox

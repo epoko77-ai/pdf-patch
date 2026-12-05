@@ -721,12 +721,38 @@ export function createScan({
     if (dirty()) {
       const current = draft;
       const { page, input, layerRect, scope, at, fit } = current;
-      const waiting = scope === "blank" ? null : setTimeout(() => {
-        if (draft?.input === input) status(t("ui.waitingEdit"));
-      }, 4500);
+      const message = t("ui.waitingEdit");
+      const sheet = current.element.parentNode;
+      const progress = sheet ? createInlineProgress(message) : null;
+      const showReading = info => progress?.update(
+        info?.stage === "ready" ? message : formatOcrProgress(info, getLang(), t("ui.readingText")), info);
+      if (progress && sheet) {
+        const el = progress.el;
+        Object.assign(el.style, { position: "absolute", zIndex: "6", left: current.element.style.left,
+          top: current.element.style.top, transform: "translateY(-100%)", pointerEvents: "none" });
+        const pageBox = sheet.getBoundingClientRect?.();
+        const entryBox = current.element.getBoundingClientRect?.();
+        if (pageBox?.width && entryBox?.width) {
+          const right = Math.min(pageBox.right, document.documentElement?.clientWidth || pageBox.right);
+          const width = right - Math.max(0, pageBox.left);
+          if (width > 0) {
+            // Translate by the label's actual width when it grows past the
+            // visible page edge, including when a new OCR message arrives.
+            const room = Math.max(0, right - entryBox.left);
+            Object.assign(el.style, { width: "max-content", maxWidth: width + "px", boxSizing: "border-box",
+              whiteSpace: "normal", transform: `translate(min(0px, calc(${room}px - 100%)), -100%)` });
+          }
+        }
+        sheet.append(el);
+      }
+      status(message);
       try {
-        if (scope === "blank") status(t("ui.waitingEdit"));
-        if (current.measurement) await current.measurement;
+        if (current.measurement) {
+          progressListeners.add(showReading);
+          await current.measurement;
+          progressListeners.delete(showReading);
+          progress?.update(message);
+        }
         if (draft !== current) return;
         if (current.measureError) throw current.measureError;
         if (current.field && await applyBlankField(current.field, input.value)) return;
@@ -779,7 +805,8 @@ export function createScan({
         recovery(options);
         throw error;
       } finally {
-        clearTimeout(waiting);
+        progressListeners.delete(showReading);
+        progress?.remove();
       }
     } else close();
   }

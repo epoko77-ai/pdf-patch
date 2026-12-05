@@ -117,7 +117,9 @@ class Handler(ui.make_handler(session, "worker", 1)):
                     from ocr_bridge import OCRPreempted, recognize
 
                     try:
-                        words = await recognize(page)
+                        # The click runs on the preemptible style queue. It still
+                        # has an active editor awaiting these recognition batches.
+                        words = await recognize(page, report_progress=True)
                     except OCRPreempted:
                         self._json(ui.edit_error("edit_stale", ui.current_language()), 409)
                         return

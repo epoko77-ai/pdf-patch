@@ -75,3 +75,31 @@ The manual fixture directory is supplied only to this runner. To exercise the PD
 .venv/bin/python -BI -m pytest -q tools/acceptance
 node --experimental-vm-modules --test tools/acceptance/*.test.mjs
 ```
+
+### Known-bad oracle guard
+
+Run the known-bad guard before accepting any change to the acceptance oracle (`live_sweep.mjs`, `fidelity.py`, `pdf_oracle.py`, `scan_stencil.py`, …). It enforces the "never loosen an oracle" rule by re-grading archived `FAIL` scan downloads (deduplicated by SHA-256) with the target worktree's own `live_sweep.mjs` `pdfProbe` and `.venv`:
+
+```sh
+node tools/acceptance/known_bad.mjs \
+  --oracle /path/to/candidate-worktree \
+  --reports 'out/live-sweep/*/report.json' \
+  --sources out/collab/replay-source.json \
+  --jobs 4 \
+  --output out/known-bad/candidate \
+  --allow allow.json
+```
+
+`--oracle` defaults to the current worktree; `--reports` defaults to `out/live-sweep/*/report.json`; `--limit N` caps the number of distinct PDFs graded. When `--sources` is supplied, any blank action whose click point `at` matches uses its corrected `source_style` instead of freezing from the historical PDF. Results stream into `<output>/known_bad.jsonl` (re-running with the same `--output` skips already-graded SHA-256 rows) and produce `<output>/summary.md` with verdict counts (`STILL_FAILS`, `NOW_PASSES`, `ERROR`) and a table of every `NOW_PASSES` output. The guard exits `0` only if there are no `ERROR` rows and every `NOW_PASSES` SHA-256 is listed in `--allow` with a reviewer `reason` and `evidence` crop path (`[{ "sha256": "…", "reason": "…", "evidence": "…" }]`); otherwise it exits `1`.
+
+To re-grade **every** scan row (both `PASS` and `FAIL`) of a single sweep report and establish a new baseline with old-vs-new counts per route/edition and a full table of flipped rows and crops, run:
+
+```sh
+node tools/acceptance/known_bad.mjs --all-rows \
+  --report out/live-sweep/<run-dir> \
+  --sources out/collab/replay-source.json \
+  --jobs 4 \
+  --output out/all-rows/candidate
+```
+
+Results stream into `<output>/all_rows.jsonl` (resumable by 1-based row index) and write `<output>/summary.md`.

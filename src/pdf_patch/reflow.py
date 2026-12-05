@@ -4717,6 +4717,27 @@ def reflow_text(
 
 
 # ------------------------------------------------------------------ scan line shift models & helpers
+def _nearest_samples(source: np.ndarray, inverse: pymupdf.Matrix, width: int, height: int,
+                     destination: np.ndarray | None = None) -> np.ndarray:
+    """Pull one-bit samples at destination pixel centres, with identical ties on WASM and desktop."""
+    if destination is None:
+        result = np.empty((height, width, *source.shape[2:]), source.dtype)
+    else:
+        result = destination.copy()
+    x = np.arange(width, dtype=np.float64) + .5
+    for top in range(0, height, 128):
+        y = np.arange(top, min(top + 128, height), dtype=np.float64)[:, None] + .5
+        sx = np.floor(inverse.a*x + inverse.c*y + inverse.e).astype(np.intp)
+        sy = np.floor(inverse.b*x + inverse.d*y + inverse.f).astype(np.intp)
+        tile = result[top:top+len(y)]
+        if destination is None:
+            tile[:] = source[sy.clip(0, source.shape[0]-1), sx.clip(0, source.shape[1]-1)]
+        else:
+            valid = (sx >= 0) & (sy >= 0) & (sx < source.shape[1]) & (sy < source.shape[0])
+            tile[valid] = source[sy[valid], sx[valid]]
+    return result
+
+
 @dataclass
 class _UprightImage:
     """View of one decoded page image aligned to displayed reading order."""
@@ -4759,7 +4780,9 @@ class _UprightImage:
         mc = pixel_center_matrix(m_patch)
         m23 = np.array([[mc.a, mc.c, mc.e], [mc.b, mc.d, mc.f]], dtype=np.float64)
         w, h = max(1, x1 - x0), max(1, y1 - y0)
-        flags = (cv2.INTER_NEAREST if self.bilevel else cv2.INTER_LINEAR) | cv2.WARP_INVERSE_MAP
+        if self.bilevel:
+            return _nearest_samples(self.work, m_patch, w, h)
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
         warped = cv2.warpAffine(
             self.work, m23, (w, h), flags=flags, borderMode=cv2.BORDER_REPLICATE
         )
@@ -6377,14 +6400,13 @@ def apply_scan_line_shift(
         m_p2r = pymupdf.Matrix(1, 0, 0, 1, work_x0, band_y0) * m_u2i * pymupdf.Matrix(1, 0, 0, 1, -pr.x0, -pr.y0)
         mc = pixel_center_matrix(m_p2r)
         m23 = np.array([[mc.a, mc.c, mc.e], [mc.b, mc.d, mc.f]], dtype=np.float64)
-        warped = cv2.warpAffine(
-            np.rint(canvas).clip(0, 255).astype(np.uint8),
-            m23,
-            (pr.width, pr.height),
-            flags=(cv2.INTER_NEAREST if uimg.bilevel else cv2.INTER_LINEAR),
-            borderMode=cv2.BORDER_TRANSPARENT,
-            dst=uimg.work[pr.y0:pr.y1, pr.x0:pr.x1].copy(),
-        )
+        source = np.rint(canvas).clip(0, 255).astype(np.uint8)
+        dest = uimg.work[pr.y0:pr.y1, pr.x0:pr.x1]
+        if uimg.bilevel:
+            warped = _nearest_samples(source, ~m_p2r, pr.width, pr.height, dest)
+        else:
+            warped = cv2.warpAffine(source, m23, (pr.width, pr.height), flags=cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_TRANSPARENT, dst=dest.copy())
         if warped.ndim == 2:
             warped = warped[..., None]
         if quad is not None:
