@@ -17,9 +17,10 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
-from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec, scanstyle, scan_writer
+from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec, scancheck, scanstyle, scan_writer
 from .fields import Field
 from .geometry import PixelRect, placements
+from .scan_types import Failure, REFUSAL_CODES, ScanRefusal
 
 
 def _has_legacy_tz_texttrace_bug() -> bool:
@@ -666,7 +667,148 @@ def _paint_native_blank(doc, field, value):
     return [report], [entry]
 
 
-def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) -> list[dict]:
+def _failure_to_refusal_code(failure: Failure) -> str:
+    if failure.code in REFUSAL_CODES:
+        return failure.code
+    return {
+        "exterior": "neighbour_risk",
+        "moved": "neighbour_risk",
+        "moved_colour": "neighbour_risk",
+        "hidden_text": "neighbour_risk",
+        "foreign": "inseparable_ink",
+        "residual": "inseparable_ink",
+        "height": "unverified_style",
+        "baseline": "unverified_style",
+        "stroke": "unverified_style",
+        "colour": "unverified_style",
+    }.get(failure.metric, "unverified_style")
+
+
+def _touches_jpx_write(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    rect,
+    jpx_writes: list[_JpxWrite],
+    gate_inputs,
+) -> bool:
+    if not jpx_writes:
+        return False
+    page_forms = {x[0] for x in page.get_xobjects()}
+    page_jpx = [w for w in jpx_writes if w.form in page_forms]
+    if not page_jpx:
+        return False
+    jpx_xrefs = {
+        x
+        for w in page_jpx
+        for x in (w.form, w.original, w.image, w.orig_mask, w.mask_work)
+        if x
+    }
+    if gate_inputs:
+        return any(src[0] in jpx_xrefs for gi in gate_inputs for src in gi.before.sources)
+    box = pymupdf.Rect(rect)
+    if any(pl.bbox.intersects(box) and pl.xref in jpx_xrefs for pl in placements(page)):
+        return True
+    return any(
+        bool(overlay.changed_region(w.image, doc=doc))
+        or bool(w.mask_work and overlay.changed_region(w.mask_work, doc=doc))
+        for w in page_jpx
+    )
+
+
+def _run_scan_gate(
+    doc: pymupdf.Document,
+    page_no: int,
+    rect,
+    result: dict,
+    jpx_writes: list[_JpxWrite],
+    *,
+    enforce: bool,
+) -> None:
+    """Evaluate the M5 gate per operation on the open staged document and drop GateInput."""
+    gate_inputs = result.pop("scan_gate", None)
+    if result.get("status") == "no_room":
+        return
+    page = doc[page_no - 1]
+    if _touches_jpx_write(doc, page, rect, jpx_writes, gate_inputs):
+        result["scan_gate"] = {
+            "status": "unchecked",
+            "ok": None,
+            "failures": [],
+            "unchecked": ["jpx"],
+            "retry_knob": None,
+        }
+        return
+    if not gate_inputs:
+        result["scan_gate"] = {
+            "status": "no_plan",
+            "ok": None,
+            "failures": [],
+            "unchecked": ["no_plan"],
+            "retry_knob": None,
+        }
+        return
+    reopen = getattr(clone_edit, "reopen_window", None)
+    if reopen is None:
+        result["scan_gate"] = {
+            "status": "unchecked",
+            "ok": None,
+            "failures": [],
+            "unchecked": ["reopen_window"],
+            "retry_knob": None,
+        }
+        return
+
+    verdicts = []
+    for gi in gate_inputs:
+        after = reopen(doc, gi.before)
+        verdicts.append(scancheck.check(gi.before, after, gi.plan))
+        del after
+
+    all_failures = [f for v in verdicts for f in v.failures]
+    all_unchecked = list(dict.fromkeys(u for v in verdicts for u in v.unchecked))
+    retry_knob = next((v.retry_knob for v in verdicts if v.retry_knob is not None), None)
+    ok = len(all_failures) == 0
+    status = "failed" if not ok else ("unchecked" if all_unchecked else "ok")
+    serialized_failures = [
+        {
+            "code": f.code,
+            "metric": f.metric,
+            "measured": None if f.measured is None else float(f.measured),
+            "expected": None if f.expected is None else float(f.expected),
+            "tolerance": None if f.tolerance is None else float(f.tolerance),
+        }
+        for f in all_failures
+    ]
+    result["scan_gate"] = {
+        "status": status,
+        "ok": ok,
+        "failures": serialized_failures,
+        "unchecked": all_unchecked,
+        "retry_knob": retry_knob,
+    }
+    if enforce and not ok:
+        f0 = all_failures[0]
+        first = serialized_failures[0]
+        raise ScanRefusal(
+            _failure_to_refusal_code(f0),
+            {
+                "metric": f0.metric,
+                "failure_code": f0.code,
+                "measured": first["measured"],
+                "expected": first["expected"],
+                "tolerance": first["tolerance"],
+                "failures": serialized_failures,
+            },
+        )
+
+
+def apply(
+    src: str | Path,
+    dst: str | Path,
+    ops: list[Entry | Mark | TextEdit],
+    *,
+    enforce: bool = False,
+) -> list[dict]:
     """Replay active operations in paint order and publish one complete revision."""
     src, dst = Path(src), Path(dst)
     if dst.exists() and src.samefile(dst):
@@ -676,10 +818,10 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
     with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
         staged = Path(tmp) / "applicant.pdf"
         permission = pdfsec.OP_FILL
-        for op in ops:
-            if isinstance(op, TextEdit) and op.kind != "type_scan":
-                permission = pdfsec.OP_EDIT_PRINTED if op.kind == "edit_printed" else pdfsec.OP_EDIT_TEXT
-                break
+        if any(isinstance(op, TextEdit) and op.kind == "edit_printed" for op in ops):
+            permission = pdfsec.OP_EDIT_PRINTED
+        elif any(isinstance(op, TextEdit) and op.kind != "type_scan" for op in ops):
+            permission = pdfsec.OP_EDIT_TEXT
         with overlay.open_copy(str(src), str(staged), operation=permission) as doc:
             jpx = _stage_jpx(doc, ops)
             stencils: set[int] = set()
@@ -717,6 +859,7 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                     else:
                         report, entries = fill.fill_document(doc, values, fields, erased, overrides=overrides)
                     for item in report:
+                        item.pop("scan_gate", None)
                         if item.get("field") in field_metrics:
                             measurements.append((item, *field_metrics[item["field"]]))
                     reports.extend(report)
@@ -754,14 +897,22 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                                                                     reflow=op.scope == "word")
                         elif op.kind == "type_scan":
                             result = _type_scan(doc[op.page-1], op)
+                            _run_scan_gate(doc, op.page, op.blank_bounds or op.rect, result, jpx, enforce=enforce)
                         elif op.kind == "edit_printed":
                             page = doc[op.page-1]
                             edit_rect = op.rect
                             with _normalized_legacy_texttrace(page):
                                 layer_rect = _align_hidden_word(page, pymupdf.Rect(edit_rect), op.layer_rect)
                                 style = op.line_style or {}
-                                spelling = style.get("text") if style.get("rect") == list(edit_rect) else None
+                                style_rect = style.get("rect")
+                                same_rect = (
+                                    isinstance(style_rect, (list, tuple))
+                                    and len(style_rect) == 4
+                                    and max(abs(a - b) for a, b in zip(style_rect, edit_rect)) < 0.05
+                                )
+                                spelling = style.get("text") if same_rect else None
                                 result = scan_writer.edit_scan(doc, op, layer_rect, spelling)
+                            _run_scan_gate(doc, op.page, edit_rect, result, jpx, enforce=enforce)
                         else:
                             raise ValueError("unknown text edit")
                         if result.get("status") == "no_room":

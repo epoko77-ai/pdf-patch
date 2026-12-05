@@ -197,8 +197,43 @@ function isDocumentSwitch(data) {
   return route === '/api/upload' || route === '/api/sample';
 }
 
+const REFUSAL_MESSAGES = Object.freeze({
+  ko: {
+    foreign_ink: ['글자가 손글씨나 다른 선과 붙어 있어 글자만 분리할 수 없으므로 저장하지 않았습니다.', '겹치지 않은 다른 인쇄 단어를 선택하거나 빈 곳에 입력을 사용하세요.'],
+    inseparable_ink: ['글자와 취소선·괘선이 겹쳐 글자만 지우면 선이 훼손되므로 저장하지 않았습니다.', '선과 겹치지 않은 다른 단어를 선택하세요.'],
+    not_print: ['선택한 부분은 활자 인쇄가 아니라 손글씨나 그림이어서 저장하지 않았습니다.', '인쇄된 단어를 선택하거나 빈 곳에 입력을 사용하세요.'],
+    no_room: ['같은 줄이나 세로 단에 입력한 문구를 넣을 여유 공간이 부족하여 저장하지 않았습니다.', '문구를 더 짧게 줄여 다시 적용하세요.'],
+    direction_unknown: ['주변 글자 간격만으로 가로쓰기인지 세로쓰기인지 판별할 수 없어 저장하지 않았습니다.', '같은 줄의 이웃 단어가 함께 보이도록 단어를 다시 선택하세요.'],
+    no_matching_typeface: ['이 줄의 인쇄 서체(명조·고딕·타자체)와 일치하는 내장 글꼴이 없어 저장하지 않았습니다.', '같은 페이지에 이미 인쇄된 글자만 조합하거나 다른 영역을 선택하세요.'],
+    too_coarse: ['스캔 해상도가 너무 낮아 글자 획과 크기를 원본과 맞춰 그릴 수 없으므로 저장하지 않았습니다.', '더 높은 해상도(200 dpi 이상)로 스캔한 원본 PDF를 여세요.'],
+    neighbour_risk: ['다음 단어의 쉼표나 획이 이동 중 잘리거나 번질 위험이 있어 저장하지 않았습니다.', '문구를 줄여 뒤쪽 단어가 밀리지 않게 하세요.'],
+    ambiguous_target: ['클릭한 위치가 여러 줄이나 서로 다른 단어에 걸쳐 있어 대상을 하나로 정할 수 없으므로 저장하지 않았습니다.', '편집하려는 단어 한가운데를 다시 클릭하세요.'],
+    unverified_style: ['새로 그린 글자의 크기·굵기·색상을 원본 줄과 대조해 검증하지 못하여 저장하지 않았습니다.', '같은 줄에 기준이 될 인쇄 글자가 있는 단어를 다시 선택하세요.'],
+  },
+  en: {
+    foreign_ink: ['The word is fused with handwriting or another mark and could not be separated, so nothing was saved.', 'Select an isolated printed word or use Type here instead.'],
+    inseparable_ink: ['Erasing this word would damage a crossing rule or strike-through, so nothing was saved.', 'Select a word that does not cross a protected line.'],
+    not_print: ['The selected mark is handwriting or a drawing rather than typeset print, so nothing was saved.', 'Select printed text or use Type here instead.'],
+    no_room: ['There is not enough room on this line or column for the replacement, so nothing was saved.', 'Shorten the text and apply again.'],
+    direction_unknown: ['The writing direction (horizontal or vertical) could not be determined from the pixels, so nothing was saved.', 'Select a word clearly aligned with a horizontal line or vertical column.'],
+    no_matching_typeface: ["No bundled typeface matches this line's printed style closely enough, so nothing was saved.", 'Use characters already printed on this page or select another region.'],
+    too_coarse: ['The scan resolution is too low to reproduce this print cleanly, so nothing was saved.', 'Open a higher-resolution scan (200 dpi or above).'],
+    neighbour_risk: ['Moving the following words risked clipping punctuation or strokes, so nothing was saved.', 'Shorten the replacement so the following words do not need to move.'],
+    ambiguous_target: ['The selection spans multiple runs or lines and does not identify a single printed word, so nothing was saved.', 'Click directly on the centre of a single word.'],
+    unverified_style: ["The replacement's size, stroke weight or colour could not be verified against the printed line, so nothing was saved.", 'Select a word on a printed line with clear neighbouring characters.'],
+  },
+});
+
 function replyStale(stale) {
-  const bytes = new TextEncoder().encode(JSON.stringify({ error: 'Document changed', code: 'edit_stale' })).buffer;
+  const korean = !String(stale?.headers?.['accept-language'] ?? stale?.headers?.['Accept-Language'] ?? 'ko').startsWith('en');
+  const message_ko = '문서가 변경되었습니다. 현재 페이지에서 단어를 다시 선택하세요.';
+  const message_en = 'The document has changed. Select the word again on the current page.';
+  const bytes = new TextEncoder().encode(JSON.stringify({
+    error: korean ? message_ko : message_en,
+    code: 'edit_stale',
+    message_ko,
+    message_en,
+  })).buffer;
   self.postMessage({ id: stale.id, status: 409, headers: { 'Content-Type': 'application/json' }, bytes }, [bytes]);
 }
 
@@ -263,10 +298,25 @@ async function pumpQueue() {
         if (data.op === 'request' && ['/api/edit-text', '/api/blank', '/api/line-style', '/api/words', '/api/read-region'].includes(data.path.split('?')[0])) {
           // Native/WASM failures can escape Python's handler entirely. Preserve the
           // HTTP contract so the open input can display the failure in its language.
+          const korean = !String(data.headers?.['accept-language'] ?? data.headers?.['Accept-Language'] ?? 'ko').startsWith('en');
+          const refusalCode = e?.code && Object.hasOwn(REFUSAL_MESSAGES.ko, e.code) ? e.code : null;
+          if (refusalCode) {
+            const [message_ko, sug_ko] = REFUSAL_MESSAGES.ko[refusalCode];
+            const [message_en, sug_en] = REFUSAL_MESSAGES.en[refusalCode];
+            const suggestion = korean ? sug_ko : sug_en;
+            const bytes = new TextEncoder().encode(JSON.stringify({
+              code: refusalCode,
+              message_ko,
+              message_en,
+              suggestion,
+              error: (korean ? message_ko : message_en) + ' ' + suggestion,
+            })).buffer;
+            self.postMessage({ id: data.id, status: 400, headers: { 'Content-Type': 'application/json' }, bytes }, [bytes]);
+            continue;
+          }
           const memory = /out of memory|allocation|memory access/i.test(String(e.message ?? e));
           const message_ko = memory ? '페이지를 처리할 메모리가 부족합니다.' : '편집 요청을 처리하지 못했습니다.';
           const message_en = memory ? 'Insufficient memory to process the page.' : 'The edit request failed.';
-          const korean = !String(data.headers?.['accept-language'] ?? data.headers?.['Accept-Language'] ?? 'ko').startsWith('en');
           const suggestion = korean ? 'PDF를 다시 열거나 데스크톱 버전을 사용하세요.' : 'Reopen the PDF or use the desktop edition.';
           const bytes = new TextEncoder().encode(JSON.stringify({ code: memory ? 'edit_memory' : 'edit_failed',
             message_ko, message_en, suggestion, error: (korean ? message_ko : message_en) + ' ' + suggestion })).buffer;

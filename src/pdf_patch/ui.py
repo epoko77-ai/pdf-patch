@@ -43,6 +43,7 @@ from . import ocr as local_ocr
 from .fields import fix_mojibake, font_class
 from .fields import VALID_PURPOSES, Field, detect_applicant_fields as detect_fields, guess_label, infer_style_at, row_context, unit_after
 from .scanstyle import blank_samples
+from .scan_types import REFUSAL_CODES, ScanRefusal
 from .geometry import PixelRect, page_box, placements
 from .i18n import LANGUAGES, current_language, catalog, choose_language, diagnostic, language, tr
 
@@ -95,6 +96,12 @@ class PayloadTooLargeError(UIError):
     """Raised when an uploaded payload exceeds the configured byte limit."""
 
 
+_SAFE_DETAIL_KEYS = frozenset({
+    "metric", "failure_code", "measured", "expected", "tolerance",
+    "extra_width_pt", "extra_height_pt", "max_chars",
+})
+
+
 def edit_error(code: str, lang: str) -> dict:
     ko, en = (catalog(loc)["ui." + code] for loc in ("ko", "en"))
     suggestion = catalog(lang)["ui." + code + "Hint"]
@@ -102,7 +109,23 @@ def edit_error(code: str, lang: str) -> dict:
                 error=(ko if lang == "ko" else en) + " " + suggestion)
 
 
+def scan_refusal_error(exc: ScanRefusal, lang: str) -> dict:
+    payload = edit_error(exc.code, lang)
+    safe_detail = {
+        k: v for k, v in exc.detail.items()
+        if k in _SAFE_DETAIL_KEYS and isinstance(v, (int, float, str)) or v is None and k in _SAFE_DETAIL_KEYS
+    }
+    if safe_detail:
+        payload["detail"] = safe_detail
+    if exc.code == "no_room":
+        payload["extra_width_pt"] = float(exc.detail.get("extra_width_pt", 0.0))
+        payload["extra_height_pt"] = float(exc.detail.get("extra_height_pt", 0.0))
+    return payload
+
+
 def _edit_error_code(exc: Exception) -> str:
+    if isinstance(exc, ScanRefusal):
+        return exc.code
     if isinstance(exc, native_edit.EditNotApplied):
         return "edit_not_applied"
     if isinstance(exc, MemoryError):
@@ -988,8 +1011,10 @@ class Session:
         defer_ocr: bool = False,
         ocr_executor: Executor | None = None,
         analysis_progress: Callable[[int, int], None] | None = None,
+        enforce_scan_gate: bool = False,
     ):
         self.batch_sheet: _BatchSheet | None = None
+        self.enforce_scan_gate = bool(enforce_scan_gate)
         self.ocr = bool(ocr)
         self.allow_ocr = allow_ocr
         self._defer_fields = defer_ocr
@@ -1892,6 +1917,10 @@ class Session:
     def type_blank(self, body: dict) -> dict:
         """Insert at a paper click. Only a successful write enters the undo stack."""
         self._allow_design()
+        if (body.get("doc_id", self.doc_id), body.get("version", self.version)) != (self.doc_id, self.version):
+            raise StaleRequest(tr("err.stale"))
+        if body.get("source_revision") not in (None, self._style_revision()):
+            raise StaleRequest(tr("err.stale"))
         value = body["value"]
         if not isinstance(value, str) or not value.strip() or len(value) > 4096 or any(ord(c) < 32 for c in value):
             raise UIError(tr("err.request"))
@@ -1911,7 +1940,7 @@ class Session:
             if style is not None:
                 scanstyle.validate(style, page, pg.rect*inv)
                 if style["source_revision"] != self._style_revision() or style["rotation"] != pg.rotation:
-                    raise UIError(tr("err.stale"))
+                    raise StaleRequest(tr("err.stale"))
             if page in self.printed_scans and route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
                 if style is None:
                     # Older controllers may supply an explicitly selected rectangle.
@@ -1976,6 +2005,8 @@ class Session:
         result = self._info_unlocked()
         if self.report and "line_metrics" in self.report[-1]:
             result["line_metrics"] = self.report[-1]["line_metrics"]
+        if self.report and "scan_gate" in self.report[-1]:
+            result["scan_gate"] = self.report[-1]["scan_gate"]
         return result
 
     def _append_text(self, edit: applicant.TextEdit):
@@ -2020,11 +2051,17 @@ class Session:
         if body.get("blank_fallback") and body.get("line_style") is not None:
             return self.type_blank(body)
         self._allow_design()
+        if (body.get("doc_id", self.doc_id), body.get("version", self.version)) != (self.doc_id, self.version):
+            raise StaleRequest(tr("err.stale"))
+        if body.get("source_revision") not in (None, self._style_revision()):
+            raise StaleRequest(tr("err.stale"))
         page = body["page"]
         display = self._box(page, body["rect"], displayed=True)
         rect = display * ~self.rotations[page - 1]
         with pymupdf.open(self.preview) as doc:
-            route = inspector.classify_region(doc, doc[page - 1], rect).route
+            pg = doc[page - 1]
+            route = inspector.classify_region(doc, pg, rect).route
+            page_rot = pg.rotation
         if route == inspector.NATIVE_TEXT:
             kind = "edit_text"
         elif route in (inspector.SCAN_IMAGE_ONLY, inspector.SCAN_WITH_TEXT_LAYER):
@@ -2032,8 +2069,9 @@ class Session:
         else:
             raise UIError(tr("ui.editSelection"))
         style = body.get("line_style") if kind == "edit_printed" else None
-        if style is not None and style.get("source_revision") != self._style_revision():
-            raise UIError(tr("err.stale"))
+        if style is not None and (style.get("source_revision") != self._style_revision()
+                                  or style.get("rotation", page_rot) != page_rot):
+            raise StaleRequest(tr("err.stale"))
         edit = self._text_record(kind, page, list(rect), body["value"], body.get("layer_rect"),
                                  body.get("scope", "word"), body.get("fit", "auto"), line_style=style)
         with self._edit(edit):
@@ -2041,6 +2079,8 @@ class Session:
         result = self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
         if kind == "edit_printed":
             result["line_metrics"] = self.report[-1]["line_metrics"]
+            if "scan_gate" in self.report[-1]:
+                result["scan_gate"] = self.report[-1]["scan_gate"]
         return result
 
     def _operations(self, page: int | None = None) -> list[applicant.Entry | applicant.Mark | applicant.TextEdit]:
@@ -2080,7 +2120,10 @@ class Session:
             return
         dst = self._next_preview()
         try:
-            report = applicant.apply(self.src, dst, self._operations())
+            if self.enforce_scan_gate:
+                report = applicant.apply(self.src, dst, self._operations(), enforce=True)
+            else:
+                report = applicant.apply(self.src, dst, self._operations())
             if text_edit is not None:
                 displayed = self._displayed_scan
                 old = (displayed[2] if displayed and
@@ -3391,11 +3434,11 @@ def make_handler(session: Session, token: str, port: int):
                     return self._json(session.recognize_labels(body["doc_id"], body["page"]))
                 with session.lock:
                     if body.get("doc_id", session.doc_id) != session.doc_id:
-                        return self._json({"error": tr("err.stale")}, 409)
+                        return self._json({"error": tr("err.stale"), "code": "edit_stale"}, 409)
                     if body.get("version", session.version) != session.version:
                         if u.path == "/api/words" and q.get("prefetch") == ["1"]:
                             return self._json({"words": [], "stale": True})
-                        return self._json({"error": tr("err.stale")}, 409)
+                        return self._json({"error": tr("err.stale"), "code": "edit_stale"}, 409)
                     if u.path.startswith("/api/batch/"):
                         return self._batch_action(u.path.rsplit("/", 1)[1], body)
                     if u.path == "/api/review/scan":
@@ -3470,6 +3513,8 @@ def make_handler(session: Session, token: str, port: int):
             except Exception as ex:  # noqa: BLE001
                 if isinstance(ex, StaleRequest):
                     return self._json(edit_error("edit_stale", current_language()), 409)
+                if isinstance(ex, ScanRefusal):
+                    return self._json(scan_refusal_error(ex, current_language()), 400)
                 if isinstance(ex, applicant.NoRoom):
                     message = tr("ui.noRoom")
                     distance = max(ex.extra_width_pt, ex.extra_height_pt)

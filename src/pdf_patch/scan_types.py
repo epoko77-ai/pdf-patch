@@ -35,6 +35,8 @@ REFUSAL_CODES = frozenset({
     "neighbour_risk",        # moving the following words would damage them
     "ambiguous_target",      # the click does not identify one printed run
     "unverified_style",      # a required measurement is missing, so the result cannot be verified
+    "exterior_damage",       # the self-check found pixels changed outside the planned edit
+    "style_mismatch",        # the self-check found new ink off in height, stroke, colour or face class
 })
 
 

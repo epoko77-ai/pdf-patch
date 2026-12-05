@@ -24,6 +24,68 @@ const FALLBACK_SAFE_HALF_H = 10;
 const STALL_TIMEOUT_MS = 8000;
 const MAX_OCR_WAIT_MS = 60000;
 
+export const SCAN_REFUSAL_CODES = Object.freeze([
+  "foreign_ink",
+  "inseparable_ink",
+  "not_print",
+  "no_room",
+  "direction_unknown",
+  "no_matching_typeface",
+  "too_coarse",
+  "neighbour_risk",
+  "ambiguous_target",
+  "unverified_style",
+]);
+
+export const SCAN_REFUSAL_MESSAGES = Object.freeze({
+  ko: Object.freeze({
+    foreign_ink: "글자가 손글씨나 다른 선과 붙어 있어 글자만 분리할 수 없으므로 저장하지 않았습니다.",
+    inseparable_ink: "글자와 취소선·괘선이 겹쳐 글자만 지우면 선이 훼손되므로 저장하지 않았습니다.",
+    not_print: "선택한 부분은 활자 인쇄가 아니라 손글씨나 그림이어서 저장하지 않았습니다.",
+    no_room: "같은 줄이나 세로 단에 입력한 문구를 넣을 여유 공간이 부족하여 저장하지 않았습니다.",
+    direction_unknown: "주변 글자 간격만으로 가로쓰기인지 세로쓰기인지 판별할 수 없어 저장하지 않았습니다.",
+    no_matching_typeface: "이 줄의 인쇄 서체(명조·고딕·타자체)와 일치하는 내장 글꼴이 없어 저장하지 않았습니다.",
+    too_coarse: "스캔 해상도가 너무 낮아 글자 획과 크기를 원본과 맞춰 그릴 수 없으므로 저장하지 않았습니다.",
+    neighbour_risk: "다음 단어의 쉼표나 획이 이동 중 잘리거나 번질 위험이 있어 저장하지 않았습니다.",
+    ambiguous_target: "클릭한 위치가 여러 줄이나 서로 다른 단어에 걸쳐 있어 대상을 하나로 정할 수 없으므로 저장하지 않았습니다.",
+    unverified_style: "새로 그린 글자의 크기·굵기·색상을 원본 줄과 대조해 검증하지 못하여 저장하지 않았습니다.",
+  }),
+  en: Object.freeze({
+    foreign_ink: "The word is fused with handwriting or another mark and could not be separated, so nothing was saved.",
+    inseparable_ink: "Erasing this word would damage a crossing rule or strike-through, so nothing was saved.",
+    not_print: "The selected mark is handwriting or a drawing rather than typeset print, so nothing was saved.",
+    no_room: "There is not enough room on this line or column for the replacement, so nothing was saved.",
+    direction_unknown: "The writing direction (horizontal or vertical) could not be determined from the pixels, so nothing was saved.",
+    no_matching_typeface: "No bundled typeface matches this line's printed style closely enough, so nothing was saved.",
+    too_coarse: "The scan resolution is too low to reproduce this print cleanly, so nothing was saved.",
+    neighbour_risk: "Moving the following words risked clipping punctuation or strokes, so nothing was saved.",
+    ambiguous_target: "The selection spans multiple runs or lines and does not identify a single printed word, so nothing was saved.",
+    unverified_style: "The replacement's size, stroke weight or colour could not be verified against the printed line, so nothing was saved.",
+  }),
+});
+
+export function refusalMessage(error, lang = "ko", translate = null) {
+  const code = error?.code;
+  const isEn = String(lang || "ko").toLowerCase().startsWith("en");
+  if (code && SCAN_REFUSAL_CODES.includes(code)) {
+    const raw = typeof error?.message === "string" ? error.message.trim() : "";
+    if (raw && raw !== code && !raw.startsWith("ui.")) return raw;
+    if (typeof translate === "function") {
+      try {
+        const key = "ui." + code;
+        const main = translate(key);
+        if (main && main !== key) {
+          const hintKey = key + "Hint";
+          const hint = translate(hintKey);
+          return hint && hint !== hintKey ? `${main} ${hint}` : main;
+        }
+      } catch {}
+    }
+    return SCAN_REFUSAL_MESSAGES[isEn ? "en" : "ko"][code];
+  }
+  return error?.message || "";
+}
+
 export function bounds(rects) {
   return [
     Math.min(...rects.map(r => r[0])),
@@ -793,14 +855,29 @@ export function createScan({
         changed(result, page);
         status(t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
       } catch (error) {
-        const options = [[error.code === "no_room" ? "ui.editShorter" : "ui.chooseWord", () => {
-          if (error.code === "no_room") { input.focus(); input.select(); clearActions(); }
-          else close();
-        }]];
-        if (error.code === "no_room" && ["paragraph", "page"].includes(scope)) {
-          for (const mode of ["shrink", "extend"])
-            options.push(["ui." + mode, () => { draft.fit = mode; return commit(); }]);
-          options.push(["ui.cancel", close]);
+        if (error?.code && SCAN_REFUSAL_CODES.includes(error.code)) {
+          const msg = refusalMessage(error, getLang(), t);
+          if (msg) {
+            error.message = msg;
+            status(msg, true);
+          }
+        }
+        const options = [];
+        if (error?.code === "no_room") {
+          options.push(["ui.editShorter", () => { input.focus(); input.select(); clearActions(); }]);
+          if (["paragraph", "page"].includes(scope)) {
+            for (const mode of ["shrink", "extend"])
+              options.push(["ui." + mode, () => { draft.fit = mode; return commit(); }]);
+            options.push(["ui.cancel", close]);
+          }
+        } else {
+          if (error?.code === "not_print" && sheet) {
+            const pageSize = state().info?.sizes?.[page - 1];
+            if (pageSize) {
+              options.push(["ui.blankText", () => openBlank(sheet, page, at, blankRect(at, [], pageSize), pageSize)]);
+            }
+          }
+          options.push(["ui.chooseWord", () => close()]);
         }
         recovery(options);
         throw error;
@@ -1019,7 +1096,7 @@ export function createScan({
       current.original = input.value = picked.text;
       onSized?.();
     }).catch(error => {
-      readError = error.message || t("ui.retryRead");
+      readError = refusalMessage(error, getLang(), t) || t("ui.retryRead");
     }).finally(() => {
       cleanup();
       progressUi?.remove();

@@ -128,6 +128,8 @@ class Handler(ui.make_handler(session, "worker", 1)):
         except StopIteration as done:
             session._style_digest = session.preview, done.value["source_revision"]
             self._json(done.value)
+        except ui.ScanRefusal as exc:
+            self._json(ui.scan_refusal_error(exc, ui.current_language()), 400)
         except Exception as exc:
             self._json(ui.edit_error(ui._edit_error_code(exc), ui.current_language()), 400)
         finally:

@@ -207,7 +207,7 @@ def test_mrc_background_edge_cliff_and_deep_ghost_cleaned_without_exterior_bleed
 
 
 def test_vertical_jpeg_restores_rotation_for_reencode_and_fills_full_span(tmp_path: Path):
-    """Vertical edits restore page.rotation during reencode_in_place and fill full original vertical span."""
+    """Vertical edits restore page.rotation during raster serialization and fill full original vertical span."""
     dpi = 96
     w, h = 240, 360
     img = np.full((h, w, 3), 255, dtype=np.uint8)
@@ -228,18 +228,21 @@ def test_vertical_jpeg_restores_rotation_for_reencode_and_fills_full_span(tmp_pa
     _make_jpeg_scan_pdf(src, arr, dpi=dpi, quality=85)
 
     observed_rotations: list[int] = []
-    orig_reencode = overlay.reencode_in_place
+    orig_reencode = clone_edit._reencode_dirty_images
 
-    def spy_reencode(doc, xref, pixels, **kwargs):
+    def spy_reencode(doc, *args, **kwargs):
         observed_rotations.append(doc[0].rotation)
-        return orig_reencode(doc, xref, pixels, **kwargs)
+        return orig_reencode(doc, *args, **kwargs)
 
-    with pymupdf.open(str(src)) as doc, patch.object(overlay, "reencode_in_place", spy_reencode):
+    with pymupdf.open(str(src)) as doc, patch.object(clone_edit, "_reencode_dirty_images", spy_reencode):
         # Replace 8-char column with 4-char column: should span full original vertical height!
+        pl = placements(doc[0])[0]
+        before = doc[0].get_pixmap(dpi=dpi).samples
         clone_edit.edit_printed_document(doc, 1, rect, "사나다라", ocr=False, reflow=True)
         assert observed_rotations and all(r == 0 for r in observed_rotations)
-        pl = placements(doc[0])[0]
-        after = overlay.decode_pixels(doc, pl.xref)
+        pix = doc[0].get_pixmap(dpi=dpi)
+        assert pix.samples != before
+        after = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)
         pr = pl.pixel_rect_for(rect)
         new_ys = np.where(after[pr.y0:pr.y1, pr.x0:pr.x1, 0] < 180)[0]
         assert new_ys.size > 0
@@ -345,7 +348,8 @@ def test_cap_top_clamp_ignores_faint_aa_fringe_rows(monkeypatch, tmp_path: Path)
         _make_jpeg_scan_pdf(src, arr, dpi=dpi, quality=92)
         clone_edit.edit_printed(str(src), str(dst), 1, rect, "Xarch", ocr=False, reflow=True)
         with pymupdf.open(str(dst)) as doc:
-            after = overlay.decode_pixels(doc, placements(doc[0])[0].xref)[..., 0]
+            pix = doc[0].get_pixmap(dpi=dpi)
+            after = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)[..., 0]
         new_ys = np.where(after[ys.min() - 4:ys.max() + 6, xs.min() - 2:xs.max() + 4] < 180)[0] + (ys.min() - 4)
         assert new_ys.size > 0
         # Baseline bottom of replacement 'Xarch' must stay aligned within 1 px of original 'March'.

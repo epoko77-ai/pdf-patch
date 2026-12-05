@@ -447,7 +447,11 @@ def evaluate_fixture_edit(
     with pymupdf.open(out_pdf) as doc:
         pg = doc[0]
         p = clone_edit.placements(pg)[0]
-        after_rgb = overlay.decode_pixels(doc, p.xref)
+        if spec.encoding == "jpeg":
+            pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB)
+            after_rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+        else:
+            after_rgb = overlay.decode_pixels(doc, p.xref)
         page_text = pg.get_text()
         xmp = doc.get_xml_metadata() or ""
 

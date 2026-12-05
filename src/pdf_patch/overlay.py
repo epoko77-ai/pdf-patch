@@ -1127,6 +1127,90 @@ def _repoint_owner(
     return any_changed
 
 
+def jpeg_surfaces(page):
+    """Map a lossless editing surface to its original JPEG and enclosing Form."""
+    forms = {}
+    for info in page.get_images(full=True):
+        if info[9] and info[7] in ("PdfPatchStock", "PdfPatchSurface"):
+            forms.setdefault(info[9], {})[info[7]] = info[0]
+    return {parts["PdfPatchSurface"]: (parts["PdfPatchStock"], form)
+            for form, parts in forms.items() if len(parts) == 2}
+
+
+def local_jpeg_form(doc, stock, surface, samples):
+    """Retain the original JPEG renderer outside changed native sample runs."""
+    original = decode_pixels(doc, stock)
+    mask = np.any(samples != original, axis=2)
+    h, w = mask.shape
+    # Use an integer-coordinate clip; disjoint edits on later lines leave the
+    # stock renderer and its native JPEG downsampling active between the lines.
+    chunks = [f"/PdfPatchStock Do\nq {1/w:.12g} 0 0 {1/h:.12g} 0 0 cm\n"]
+    active = {}
+    for y in range(h+1):
+        runs = set() if y == h else set(map(tuple, np.flatnonzero(np.diff(np.pad(mask[y], 1))).reshape(-1, 2)))
+        for left, right in active.keys()-runs:
+            top = active.pop((left, right))
+            chunks.append(f"{left} {h-y} {right-left} {y-top} re\n")
+        for run in runs-active.keys():
+            active[run] = y
+    chunks.append(f"W n {w} 0 0 {h} 0 0 cm /PdfPatchSurface Do Q")
+    return new_stream_object(doc, "<< /Type/XObject /Subtype/Form /BBox[0 0 1 1] "
+                             f"/Resources<< /XObject<< /PdfPatchStock {stock} 0 R /PdfPatchSurface {surface} 0 R >> >> >>",
+                             "".join(chunks).encode(), compress=True)
+
+
+def image_calls(page):
+    """Yield one content-stream path per painted image, including repeated Forms."""
+    from . import reflow
+
+    doc = page.parent
+
+    def walk(owner, data, resources, path, seen):
+        info = _read_xobject_dict(doc, *resources)
+        if info is None:
+            return
+        refs = {name: val[1] for name, val in info[2] if isinstance(val, tuple) and val[0] == "ref"}
+        for op, args, _ in reflow._operators(page, data, None if owner == page.xref else owner):
+            if op != "Do" or not args:
+                continue
+            _, raw, start = args[-1]
+            xref = refs.get(raw.decode("latin-1"))
+            if not xref:
+                continue
+            step = (owner, data, resources, start, len(raw))
+            subtype = doc.xref_get_key(xref, "Subtype")[1]
+            if subtype == "/Image":
+                yield xref, (*path, step)
+            elif subtype == "/Form" and xref not in seen:
+                nested = _find_resources(doc, xref, inherit=False)
+                yield from walk(xref, doc.xref_stream(xref), resources if nested[0] == "null" else nested,
+                                (*path, step), seen | {xref})
+    yield from walk(page.xref, page.read_contents(), _find_resources(doc, page.xref, inherit=True), (), set())
+
+
+def repoint_image_call(page, path, new_xref):
+    """Give only one Do invocation its own resource, cloning its containing Forms."""
+    doc = page.parent
+    for owner, data, resources, start, length in reversed(path):
+        name = f"/PdfPatchPaint{new_xref}"
+        entries = _read_xobject_dict(doc, *resources)[2]
+        while any(key == name for key, _ in entries):
+            name += "_"
+        xobj = _serialize_pdf_value(("dict", [*entries, (name, ("ref", new_xref))]))
+        rt, rv = resources
+        private = doc.get_new_xref()
+        doc.update_object(private, doc.xref_object(int(rv.split()[0])) if rt == "xref" else rv)
+        doc.xref_set_key(private, "XObject", xobj)
+        edited = data[:start] + name.encode() + data[start+length:]
+        if owner == page.xref:
+            doc.xref_set_key(owner, "Resources", f"{private} 0 R")
+            page.set_contents(new_stream_object(doc, "<<>>", edited, compress=True))
+        else:
+            new_xref = clone_stream_object(doc, owner)
+            doc.xref_set_key(new_xref, "Resources", f"{private} 0 R")
+            doc.update_stream(new_xref, edited)
+
+
 def repoint_page_image(doc: pymupdf.Document, page: pymupdf.Page, old_xref: int, new_xref: int) -> bool:
     """Re-point `page` from image `old_xref` to `new_xref` without affecting other pages.
 
@@ -1252,6 +1336,7 @@ def reencode_in_place(
     *,
     target_xref: int | None = None,
     patches: list[PixelRect] | None = None,
+    exact_samples: bool = False,
 ) -> str:
     """Replace the samples of image `xref` (or write a copy into `target_xref`) with `pixels`
     (decoded values, Decode already applied), re-encoded with parameters matched to `xref`:
@@ -1266,7 +1351,7 @@ def reencode_in_place(
     """
     dst_xref = xref if target_xref is None else target_xref
     regions = []
-    encoding = _write_image(doc, xref, dst_xref, pixels, patches, regions)
+    encoding = _write_image(doc, xref, dst_xref, pixels, patches, regions, exact_samples)
     if not hasattr(doc, "_pdf_patch_changes"):
         doc._pdf_patch_changes = {}
     doc._pdf_patch_changes[dst_xref] = regions
@@ -1275,7 +1360,7 @@ def reencode_in_place(
 
 
 def _write_image(doc: pymupdf.Document, xref: int, dst_xref: int, pixels: np.ndarray,
-                 patches: list[PixelRect] | None, regions: list[PixelRect]) -> str:
+                 patches: list[PixelRect] | None, regions: list[PixelRect], exact_samples: bool) -> str:
     _, im_v = doc.xref_get_key(xref, "ImageMask")
     imagemask = im_v == "true"
     filters = []
@@ -1332,7 +1417,10 @@ def _write_image(doc: pymupdf.Document, xref: int, dst_xref: int, pixels: np.nda
         doc.xref_set_key(dst_xref, "DecodeParms", f"<< /K -1 /Columns {w} /Rows {h} >>")
         return "ccitt-g4"
     cs = colorspace_entry(doc, xref, n)
-    if filters and filters[-1] == "DCTDecode":
+    # A translated glyph rarely occupies a whole JPEG block. Even one quantized
+    # coefficient can alter a stationary exterior sample. Store the edited decode
+    # reversibly for a rigid move; the original JPEG remains in the prior revision.
+    if filters and filters[-1] == "DCTDecode" and not exact_samples:
         if boxes:
             raw = doc.xref_stream_raw(xref)
             for wrapper in filters[:-1]:
@@ -1398,17 +1486,18 @@ def reencode_for_page(
     page: pymupdf.Page,
     xref: int,
     pixels: np.ndarray,
-    *, patches: list[PixelRect] | None = None,
+    *, patches: list[PixelRect] | None = None, exact_samples: bool = False,
 ) -> tuple[int, str]:
     """Re-encode `xref` for `page`, cloning and re-pointing only `page` if `xref` is shared."""
+    options = {"exact_samples": True} if exact_samples else {}
     users = image_users(doc, xref)
     if len(users) > 1 or (users and any(u != page.number for u in users)):
         new_xref = doc.get_new_xref()
-        enc = reencode_in_place(doc, xref, pixels, target_xref=new_xref, patches=patches)
+        enc = reencode_in_place(doc, xref, pixels, target_xref=new_xref, patches=patches, **options)
         if not repoint_page_image(doc, page, xref, new_xref):
             raise RuntimeError(f"failed to re-point shared image xref {xref} on page {page.number + 1}")
         return new_xref, enc
-    return xref, reencode_in_place(doc, xref, pixels, patches=patches)
+    return xref, reencode_in_place(doc, xref, pixels, patches=patches, **options)
 
 
 def place_image(doc: pymupdf.Document, page: pymupdf.Page, img_xref: int, m_page: pymupdf.Matrix) -> None:

@@ -12,6 +12,7 @@ import pymupdf
 
 from . import inspector
 from .i18n import LANGUAGES, catalog, cli_language, current_language, diagnostic, language, tr
+from .scan_types import ScanRefusal
 
 
 def _yes_no(value: bool | None) -> str:
@@ -26,7 +27,8 @@ def _kind(kind: str) -> str:
 
 
 def _failed(command: str, exc: Exception) -> int:
-    print(tr("cli.failed", command=command, reason=diagnostic(exc)), file=sys.stderr)
+    reason = tr(".".join(("ui", exc.code))) if isinstance(exc, ScanRefusal) else diagnostic(exc)
+    print(tr("cli.failed", command=command, reason=reason), file=sys.stderr)
     return 1
 
 

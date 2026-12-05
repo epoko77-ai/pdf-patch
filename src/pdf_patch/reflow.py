@@ -53,7 +53,7 @@ import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 from pymupdf import mupdf
 
-from . import erase, fields, fonts, inspector, overlay, pdfsec, provenance
+from . import clone_edit, erase, fields, fonts, inspector, overlay, pdfsec, provenance
 from .geometry import (
     Placement,
     displayed_to_pixel_matrix,
@@ -61,7 +61,6 @@ from .geometry import (
     page_box,
     pdf_to_page_matrix,
     pixel_center_matrix,
-    placements,
     rect_from_displayed,
     rect_to_displayed,
 )
@@ -4738,63 +4737,7 @@ def _nearest_samples(source: np.ndarray, inverse: pymupdf.Matrix, width: int, he
     return result
 
 
-@dataclass
-class _UprightImage:
-    """View of one decoded page image aligned to displayed reading order."""
-
-    placement: Placement
-    raw: np.ndarray
-    work: np.ndarray
-    upright: np.ndarray | None
-    m_d2i: pymupdf.Matrix
-    m_d2u: pymupdf.Matrix
-    sx: float
-    sy: float
-    bilevel: bool
-    inverted_mask: bool
-    axis_aligned: bool
-    is_mask: bool = False
-
-    def disp_to_upright(self, rect_disp: pymupdf.Rect) -> tuple[float, float, float, float]:
-        p0 = pymupdf.Point(rect_disp.x0, rect_disp.y0) * self.m_d2u
-        p1 = pymupdf.Point(rect_disp.x1, rect_disp.y1) * self.m_d2u
-        return min(p0.x, p1.x), min(p0.y, p1.y), max(p0.x, p1.x), max(p0.y, p1.y)
-
-    def upright_to_disp_rect(self, x0: float, y0: float, x1: float, y1: float) -> pymupdf.Rect:
-        inv = ~self.m_d2u
-        p0 = pymupdf.Point(x0, y0) * inv
-        p1 = pymupdf.Point(x1, y1) * inv
-        return pymupdf.Rect(min(p0.x, p1.x), min(p0.y, p1.y), max(p0.x, p1.x), max(p0.y, p1.y))
-
-    def upright_size(self) -> tuple[int, int]:
-        if self.upright is not None:
-            return self.upright.shape[1], self.upright.shape[0]
-        h, w = self.work.shape[:2]
-        return w, h
-
-    def crop_upright(self, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
-        if self.upright is not None:
-            return self.upright[y0:y1, x0:x1].copy()
-        m_u2i = ~self.m_d2u * self.m_d2i
-        m_patch = pymupdf.Matrix(1, 0, 0, 1, x0, y0) * m_u2i
-        mc = pixel_center_matrix(m_patch)
-        m23 = np.array([[mc.a, mc.c, mc.e], [mc.b, mc.d, mc.f]], dtype=np.float64)
-        w, h = max(1, x1 - x0), max(1, y1 - y0)
-        if self.bilevel:
-            return _nearest_samples(self.work, m_patch, w, h)
-        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
-        warped = cv2.warpAffine(
-            self.work, m23, (w, h), flags=flags, borderMode=cv2.BORDER_REPLICATE
-        )
-        if warped.ndim == 2:
-            warped = warped[..., None]
-        return warped
-
-    def sync_work_to_raw(self) -> None:
-        if self.inverted_mask:
-            self.raw[...] = (255 - self.work).astype(np.uint8)
-        elif self.work is not self.raw:
-            self.raw[...] = self.work
+_UprightImage = clone_edit._UprightImage
 
 
 @dataclass(frozen=True)
@@ -4856,114 +4799,14 @@ class ScanShiftPlan:
         return self.status in ("ok", "condensed")
 
 
-def _mrc_mask_info(doc: pymupdf.Document, xref: int) -> tuple[str | None, int | None]:
-    sm_t, sm_v = doc.xref_get_key(xref, "SMask")
-    if sm_t == "xref":
-        return "smask", int(sm_v.split()[0])
-    m_t, m_v = doc.xref_get_key(xref, "Mask")
-    if m_t == "xref":
-        return "mask", int(m_v.split()[0])
-    _, im_v = doc.xref_get_key(xref, "ImageMask")
-    if im_v == "true":
-        return "imagemask", xref
-    return None, None
+_build_upright_image = clone_edit._build_upright_image
 
 
-def _build_upright_image(
-    doc: pymupdf.Document,
-    page: pymupdf.Page,
-    placement: Placement,
-    *,
-    is_mask: bool = False,
-    inverted_mask: bool = False,
-) -> _UprightImage:
-    _, bpc = doc.xref_get_key(placement.xref, "BitsPerComponent")
-    _, imask = doc.xref_get_key(placement.xref, "ImageMask")
-    raw = overlay.decode_pixels(doc, placement.xref)
-    bilevel = bpc == "1" or imask == "true"
-    work = (255 - raw).astype(np.uint8) if inverted_mask else raw
-    m = displayed_to_pixel_matrix(page, placement)
-    h, w = work.shape[:2]
-
-    if abs(m.b) < 1e-6 and abs(m.c) < 1e-6:
-        view = work
-        if m.d < 0:
-            view = view[::-1, :]
-            ey = h - m.f
-        else:
-            ey = m.f
-        if m.a < 0:
-            view = view[:, ::-1]
-            ex = w - m.e
-        else:
-            ex = m.e
-        sx, sy = abs(m.a), abs(m.d)
-        m_d2u = pymupdf.Matrix(sx, 0, 0, sy, ex, ey)
-        return _UprightImage(
-            placement=placement, raw=raw, work=work, upright=view,
-            m_d2i=m, m_d2u=m_d2u, sx=sx, sy=sy,
-            bilevel=bilevel, inverted_mask=inverted_mask, axis_aligned=True, is_mask=is_mask,
-        )
-
-    if abs(m.a) < 1e-6 and abs(m.d) < 1e-6:
-        view = work.swapaxes(0, 1)
-        if m.c < 0:
-            view = view[::-1, :]
-            ey = w - m.e
-        else:
-            ey = m.e
-        if m.b < 0:
-            view = view[:, ::-1]
-            ex = h - m.f
-        else:
-            ex = m.f
-        sx, sy = abs(m.b), abs(m.c)
-        m_d2u = pymupdf.Matrix(sx, 0, 0, sy, ex, ey)
-        return _UprightImage(
-            placement=placement, raw=raw, work=work, upright=view,
-            m_d2i=m, m_d2u=m_d2u, sx=sx, sy=sy,
-            bilevel=bilevel, inverted_mask=inverted_mask, axis_aligned=True, is_mask=is_mask,
-        )
-
-    sx = math.hypot(m.a, m.b)
-    sy = math.hypot(m.c, m.d)
-    m_d2u = pymupdf.Matrix(sx, 0, 0, sy, 0.0, 0.0)
-    return _UprightImage(
-        placement=placement, raw=raw, work=work, upright=None,
-        m_d2i=m, m_d2u=m_d2u, sx=sx, sy=sy,
-        bilevel=bilevel, inverted_mask=inverted_mask, axis_aligned=False, is_mask=is_mask,
-    )
-
-
-def _resolve_scan_target(
-    doc: pymupdf.Document,
-    page: pymupdf.Page,
-    rect: pymupdf.Rect,
-) -> tuple[Placement, Placement, int | None, str | None, bool, bool, list[Placement]]:
-    """Resolve the scan image (or MRC mask) placement underlying ``rect``."""
-    all_pl = placements(page)
-    imgs = [p for p in all_pl if p.bbox.intersects(rect) and p.xref]
+def _resolve_scan_target(doc, page, rect):
+    imgs = clone_edit._clicked_stack(clone_edit.placements(page), rect)
     if not imgs:
         raise ValueError("no embedded image XObject under selected region")
-    top_p = imgs[-1]
-    mask_kind, mask_xref = _mrc_mask_info(doc, top_p.xref)
-    if mask_kind is not None and mask_xref is not None:
-        m_raw = overlay.decode_pixels(doc, mask_xref)
-        mh, mw = m_raw.shape[:2]
-        target_p = Placement(
-            xref=mask_xref, width=mw, height=mh, matrix=top_p.matrix, bbox=top_p.bbox, seq=top_p.seq
-        )
-        parent_xref = top_p.xref if mask_kind in ("smask", "mask") else None
-        inverted_mask = mask_kind == "smask"
-        bgs = [q for q in imgs[:-1] if q.xref not in (mask_xref, parent_xref)]
-        is_mask = mask_kind in ("smask", "mask")
-    else:
-        target_p = top_p
-        parent_xref = None
-        inverted_mask = False
-        bgs = []
-        is_mask = False
-    return top_p, target_p, parent_xref, mask_kind, inverted_mask, is_mask, bgs
+    return clone_edit._resolve_scan_placement(doc, imgs)
 
 
 def _estimate_paper(crop: np.ndarray, cmyk: bool) -> np.ndarray:
@@ -5365,6 +5208,7 @@ def _scan_face_and_blur(crop: np.ndarray, bilevel: bool) -> tuple[str, float]:
     return ("serif" if contrast > 1.65 else "sans"), (0. if bilevel else max(0., sigma))
 
 
+@clone_edit._scan_operation
 def plan_scan_line_shift(
     page: pymupdf.Page,
     rect,
@@ -5396,7 +5240,7 @@ def plan_scan_line_shift(
 
     doc = doc or page.parent
     bboxlog = page.get_bboxlog()
-    all_pl = placements(page)
+    all_pl = clone_edit.placements(page)
     spans = inspector.text_spans(page, bboxlog)
     info = inspector.classify_region(doc, page, r, spans=spans, plc=all_pl, bboxlog=bboxlog)
     slanted_layer = None
@@ -5562,8 +5406,6 @@ def plan_scan_line_shift(
     directional_moves = {}
     if (align != "left" and uimg.axis_aligned and blank_bounds is None and blank_sample is None and right_margin is None
             and not fixed_slot and new_w_px > old_ink_w):
-        from . import clone_edit
-
         style = dict(target_bg=paper, target_ink_color=source_ink,
                      target_contrast=float(np.max(np.abs(source_ink-paper))),
                      target_em_px=max(line_h, cjk_h_px/.85, cap_h_px/.72),
@@ -5607,7 +5449,6 @@ def plan_scan_line_shift(
     if growth is not None:
         free_right_px = 0.
         available = old_ink_w
-    suffix_scale = 1.
     if growth is None and layer_fit and new_w_px * min_scale_x > available:
         # A right-aligned entry can expand left on the same baseline. Stop
         # at the first ink sample, even for rules and very narrow punctuation.
@@ -5623,15 +5464,6 @@ def plan_scan_line_shift(
             ink_x0 -= move
             old_ink_w += move
             available += move
-        if cluster_boxes and new_w_px * min_scale_x > available:
-            # Share horizontal compression across the remaining ink and its
-            # word gaps. Keep all baselines, colours and relative offsets.
-            extent = last_ink_x1 - cluster_boxes[0][0]
-            if extent > 0:
-                suffix_scale = max(min_scale_x, 1 - (new_w_px * min_scale_x - available) / extent)
-                saved = math.floor(extent * (1 - suffix_scale))
-                free_right_px += saved
-                available += saved
     font_scale = 1.
     if layer_fit and new_w_px * min_scale_x > available:
         sizes = (.975, .95, .925, .90)
@@ -5693,10 +5525,8 @@ def plan_scan_line_shift(
     for bx0, by0, bx1, by1 in cluster_boxes:
         d_src = uimg.upright_to_disp_rect(bx0, by0, bx1, by1)
         u_src = rect_from_displayed(page, d_src)
-        pivot = cluster_boxes[0][0]
         dx = directional_moves.get((bx0, by0, bx1, by1), shift_int)
-        dx0 = pivot + dx + round((bx0-pivot)*suffix_scale)
-        dx1 = max(dx0+1, pivot + dx + round((bx1-pivot)*suffix_scale))
+        dx0, dx1 = bx0+dx, bx1+dx
         d_dst = uimg.upright_to_disp_rect(dx0, by0, dx1, by1)
         u_dst = rect_from_displayed(page, d_dst)
         scan_clusters.append(
@@ -5745,8 +5575,8 @@ def plan_scan_line_shift(
                     if not moves:
                         continue
                     dx = moves[0] / uimg.sx
-                dst_d = pymupdf.Rect(shift_src_x0_d + dx + (hr_d.x0-shift_src_x0_d)*suffix_scale,
-                                     hr_d.y0, shift_src_x0_d + dx + (hr_d.x1-shift_src_x0_d)*suffix_scale,
+                dst_d = pymupdf.Rect(hr_d.x0 + dx,
+                                     hr_d.y0, hr_d.x1 + dx,
                                      hr_d.y1)
                 dst_u = rect_from_displayed(page, dst_d)
                 shifted_hidden.append(
@@ -5831,52 +5661,6 @@ def plan_scan_line_shift(
         alignment=growth.align if growth else "left",
         capital_spelling=spelling if capitals else None,
     )
-
-
-def _extract_cluster_matte(
-    uimg: _UprightImage,
-    box_px: tuple[int, int, int, int],
-) -> tuple[np.ndarray, int, int, np.ndarray] | None:
-    """Extract an ephemeral soft alpha matte and ink color for one scan ink cluster."""
-    bx0, by0, bx1, by1 = box_px
-    img_w, img_h = uimg.upright_size()
-    pad = 2 if not uimg.bilevel else 0
-    px0 = max(0, bx0 - pad)
-    py0 = max(0, by0 - pad)
-    px1 = min(img_w, bx1 + pad)
-    py1 = min(img_h, by1 + pad)
-    if px1 <= px0 or py1 <= py0:
-        return None
-    crop = uimg.crop_upright(px0, py0, px1, py1)
-    n_ch = crop.shape[2]
-    ink, dark, paper = _binarize_strip(crop, uimg.bilevel)
-    if not ink.any():
-        return None
-    if uimg.bilevel:
-        alpha = ink.astype(np.float32)
-        return alpha, px0, py0, np.zeros(n_ch, np.float32)
-
-    dil = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    clean = ~(cv2.dilate(ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
-    crop_f = crop.astype(np.float32)
-    src_paper = np.median(crop_f[clean], axis=0).astype(np.float32) if int(clean.sum()) >= 8 else paper
-
-    core_d = dark[ink]
-    cut = float(np.percentile(core_d, 75))
-    dark_core = ink & (dark >= cut)
-    src_ink = np.median(crop_f[dark_core if dark_core.any() else ink], axis=0).astype(np.float32)
-
-    vec = src_ink - src_paper
-    denom = float(np.dot(vec, vec))
-    if denom < 16.0:
-        return None
-    proj = np.tensordot(crop_f - src_paper[None, None, :], vec, axes=([2], [0])) / denom
-    lo = 0.08
-    alpha = np.clip((proj - lo) / max(1.0 - lo, 0.25), 0.0, 1.0).astype(np.float32)
-    alpha[~dil] = 0.0
-    if not (alpha > 0.02).any():
-        return None
-    return alpha, px0, py0, src_ink
 
 
 def _composite_matte(
@@ -6030,6 +5814,7 @@ def _render_scan_replacement_matte(
     sx: float,
     sy: float,
     blur_sigma: float | None = None,
+    advances: list | None = None,
 ) -> tuple[np.ndarray, float] | None:
     """Render ``text`` into an antialiased (or bilevel) alpha matte and baseline offset ``dy_top``."""
     if not text:
@@ -6083,6 +5868,21 @@ def _render_scan_replacement_matte(
         sub = cv2.resize(sub, (nw, sub.shape[0]), interpolation=interp)
         if bilevel:
             sub = (sub >= 0.5).astype(np.float32)
+    if advances is not None:
+        cur = ox
+        for run, font, width in run_fonts:
+            import unicodedata
+            clusters = []
+            for ch in run:
+                if clusters and (unicodedata.combining(ch) or ch in ("\ufe0f", "\u200d") or clusters[-1].endswith("\u200d")):
+                    clusters[-1] += ch
+                else:
+                    clusters.append(ch)
+            start = 0
+            for cluster in clusters:
+                start += len(cluster)
+                advances.append((cluster, (cur+font.getlength(run[:start])-sx0)/(sx1-sx0)))
+            cur += width
     dy_top = float(sy0) - oy
     return sub, dy_top
 
@@ -6211,6 +6011,7 @@ def _replace_hidden_run(page, regions, insertions, *, separate_words=False):
     page.set_contents(overlay.new_stream_object(doc, "<<>>", combined, compress=True))
 
 
+@clone_edit._scan_operation
 def apply_scan_line_shift(
     doc: pymupdf.Document,
     plan: ScanShiftPlan,
@@ -6240,21 +6041,9 @@ def apply_scan_line_shift(
     band_y0, band_y1 = plan.band_y_px
     _, _, _, _, _, dst_ink, dst_paper = _measure_scan_target_ink(uimg, *(plan.blank_sample or plan.edit_box_px))
 
-    # 1. Extract ephemeral alpha mattes for all shifted ink clusters BEFORE erasing.
-    cluster_mattes: list[tuple[np.ndarray, int, int, np.ndarray]] = []
-    for cl in plan.clusters:
-        m = _extract_cluster_matte(uimg, cl.bbox_px)
-        if m is not None:
-            alpha, gx0, gy0, c_ink = m
-            ratio = (cl.dst_bbox_px[2]-cl.dst_bbox_px[0]) / (cl.bbox_px[2]-cl.bbox_px[0])
-            if ratio != 1:
-                alpha = cv2.resize(alpha, (max(1, round(alpha.shape[1]*ratio)), alpha.shape[0]),
-                                   interpolation=cv2.INTER_AREA)
-            x = cl.dst_bbox_px[0] + round((gx0-cl.bbox_px[0])*ratio)
-            cluster_mattes.append((alpha, x, gy0, c_ink))
-
     # 2. Render replacement text matte (with horizontal scale_x).
     fclass = font_class or plan.font_class or "sans"
+    advances = []
     repl_matte = _render_scan_replacement_matte(
         plan.new_text.strip(),
         plan.cap_h_px,
@@ -6263,7 +6052,7 @@ def apply_scan_line_shift(
         plan.scale_x,
         bilevel=uimg.bilevel,
         sx=uimg.sx,
-        sy=uimg.sy, blur_sigma=plan.blur_sigma,
+        sy=uimg.sy, blur_sigma=plan.blur_sigma, advances=advances,
     )
     if repl_matte is not None and plan.capital_spelling and uimg.bilevel:
         repl_matte = _reuse_scan_capitals(repl_matte, uimg.crop_upright(*plan.edit_box_px), plan)
@@ -6285,164 +6074,82 @@ def apply_scan_line_shift(
             alpha = cv2.resize(alpha, (width, alpha.shape[0]), interpolation=method)
             repl_matte = np.clip(alpha, 0., 1.), top
 
-    # 3. Erase ONLY the old edit region + old cluster source regions (keep destination paper intact!).
-    fringe_pad = 2 if not uimg.bilevel else 0
-    erase_x0 = ux0
-    erase_x1 = ux1
-    if plan.clusters:
-        erase_x0 = max(0, min(erase_x0, *(c.bbox_px[0]-fringe_pad for c in plan.clusters)))
-        erase_x1 = max(erase_x1, *(c.bbox_px[2] + fringe_pad for c in plan.clusters))
-    if plan.alignment == "left" and plan.right_margin_px > ux1:
-        erase_x1 = min(erase_x1, int(plan.right_margin_px))
-    erase_x1 = min(img_w, erase_x1)
+    from . import clone_edit, scan_move
 
-    work_x0 = min(erase_x0, plan.new_box_px[0])
-    work_x1 = max(erase_x1, plan.new_box_px[2])
-    if plan.clusters:
-        work_x0 = max(0, min(work_x0, *(c.dst_bbox_px[0] - fringe_pad for c in plan.clusters)))
-        work_x1 = max(work_x1, *(c.dst_bbox_px[2] + 2 for c in plan.clusters))
-    work_x1 = min(img_w, work_x1)
-
-    seed = zlib.crc32(f"{plan.page_number}|{r.x0:.2f},{r.y0:.2f},{r.x1:.2f},{r.y1:.2f}".encode())
-    dirty_images: dict[int, tuple[np.ndarray, bool]] = {}
-
-    if uimg.axis_aligned and uimg.upright is not None:
-        canvas = uimg.crop_upright(work_x0, band_y0, work_x1, band_y1).astype(np.float32)
-        if plan.blank_sample is None:
-            erased_full = erase.erase_region(np.ascontiguousarray(uimg.upright),
-                (erase_x0, band_y0, erase_x1, band_y1), protect_lines=True, seed=seed)
-            erased = erased_full[band_y0:band_y1, erase_x0:erase_x1]
-            # Inpainting can leave a one-level grey impression even over
-            # uniform paper. Restore its sampled RGB when the surrounding rows
-            # agree on a solid colour. Keep contrasting rules intact.
-            if not uimg.bilevel and band_y0 > 0 and band_y1 < img_h:
-                rim = uimg.upright[[band_y0-1, band_y1], erase_x0:erase_x1].reshape(-1, n_ch)
-                solid = np.median(rim, axis=0)
-                far = uimg.upright[[max(0, band_y0-8), min(img_h-1, band_y1+7)], erase_x0:erase_x1]
-                if np.mean(np.all(far == solid, axis=2)) >= .96 and np.percentile(np.abs(rim-solid), 95) < 5:
-                    erased[np.max(np.abs(erased-solid), axis=2) <= 16] = solid
-            canvas[:, erase_x0-work_x0:erase_x1-work_x0] = erased
-
-        # Composite replacement text.
-        if repl_matte is not None:
-            r_alpha, dy_top = repl_matte
-            px = int(round(plan.ink_x0_px)) - work_x0
-            py = int(round(plan.baseline_px + dy_top)) - band_y0
-            # Clip vertically if antialiasing slightly exceeds band_y.
-            gh, gw = r_alpha.shape
-            py = int(np.clip(py, 0, max(0, (band_y1 - band_y0) - gh)))
-            px = int(np.clip(px, 0, max(0, (work_x1 - work_x0) - gw)))
-            _composite_matte(
-                canvas, r_alpha, px, py, dst_ink, bilevel=uimg.bilevel, cmyk=cmyk, dst_paper=dst_paper
-            )
-
-        # Composite shifted ink clusters onto the preserved background.
-        for alpha, dst_x0, dst_y0, c_ink in cluster_mattes:
-            _composite_matte(
-                canvas,
-                alpha,
-                dst_x0 - work_x0,
-                dst_y0 - band_y0,
-                c_ink,
-                bilevel=uimg.bilevel,
-                cmyk=cmyk,
-                dst_paper=dst_paper,
-            )
-
-        # Suffix matte fringes can extend past the planned line. Keep complete
-        # source samples inside the authorized band, including resampling edges.
-        pr = overlay.inward_pixels(target_p, pymupdf.Rect(plan.affected_rect_unrot))
-        if not pr.is_empty():
-            safe = rect_to_displayed(page, target_p.page_rect_of(pr))
-            x0, y0, x1, y1 = uimg.disp_to_upright(safe)
-            x0, x1 = max(work_x0, round(x0)), min(work_x1, round(x1))
-            y0, y1 = max(band_y0, round(y0)), min(band_y1, round(y1))
-            if x1 > x0 and y1 > y0:
-                part = canvas[y0-band_y0:y1-band_y0, x0-work_x0:x1-work_x0]
-                uimg.upright[y0:y1, x0:x1] = np.rint(part).clip(0, 255).astype(np.uint8)
-        uimg.sync_work_to_raw()
-        dirty_images[target_p.xref] = (uimg.raw, uimg.is_mask)
-    else:
-        # Oblique placement fallback.
-        aff_r = pymupdf.Rect(plan.affected_rect_unrot)
-        pr = overlay.inward_pixels(target_p, aff_r)
-        quad = overlay.inward_mask(target_p, aff_r, pr)
-        canvas = uimg.crop_upright(work_x0, band_y0, work_x1, band_y1).astype(np.float32)
-        if plan.blank_sample is None:
-            er_sub = erase.erase_region(
-                canvas.astype(np.uint8),
-                (erase_x0 - work_x0, 0, erase_x1 - work_x0, band_y1 - band_y0),
-                protect_lines=True,
-                seed=seed,
-            )
-            canvas[:, erase_x0 - work_x0:erase_x1 - work_x0] = er_sub[:, erase_x0 - work_x0:erase_x1 - work_x0].astype(
-                np.float32
-            )
-        if repl_matte is not None:
-            r_alpha, dy_top = repl_matte
-            px = int(round(plan.ink_x0_px)) - work_x0
-            py = int(round(plan.baseline_px + dy_top)) - band_y0
-            _composite_matte(
-                canvas, r_alpha, px, py, dst_ink, bilevel=uimg.bilevel, cmyk=cmyk, dst_paper=dst_paper
-            )
-        for alpha, dst_x0, dst_y0, c_ink in cluster_mattes:
-            _composite_matte(
-                canvas,
-                alpha,
-                dst_x0 - work_x0,
-                dst_y0 - band_y0,
-                c_ink,
-                bilevel=uimg.bilevel,
-                cmyk=cmyk,
-                dst_paper=dst_paper,
-            )
-        m_u2i = ~uimg.m_d2u * uimg.m_d2i
-        m_p2r = pymupdf.Matrix(1, 0, 0, 1, work_x0, band_y0) * m_u2i * pymupdf.Matrix(1, 0, 0, 1, -pr.x0, -pr.y0)
-        mc = pixel_center_matrix(m_p2r)
-        m23 = np.array([[mc.a, mc.c, mc.e], [mc.b, mc.d, mc.f]], dtype=np.float64)
-        source = np.rint(canvas).clip(0, 255).astype(np.uint8)
-        dest = uimg.work[pr.y0:pr.y1, pr.x0:pr.x1]
-        if uimg.bilevel:
-            warped = _nearest_samples(source, ~m_p2r, pr.width, pr.height, dest)
-        else:
-            warped = cv2.warpAffine(source, m23, (pr.width, pr.height), flags=cv2.INTER_LINEAR,
-                                    borderMode=cv2.BORDER_TRANSPARENT, dst=dest.copy())
-        if warped.ndim == 2:
-            warped = warped[..., None]
-        if quad is not None:
-            np.copyto(uimg.work[pr.y0:pr.y1, pr.x0:pr.x1], warped, where=quad[..., None])
-        else:
-            uimg.work[pr.y0:pr.y1, pr.x0:pr.x1] = warped
-        uimg.sync_work_to_raw()
-        dirty_images[target_p.xref] = (uimg.raw, uimg.is_mask)
-
-    # Ensure MRC foreground image carrying an SMask/Mask is dark under new ink.
     aff_rect = pymupdf.Rect(plan.affected_rect_unrot)
-    if parent_xref is not None and (repl_matte is not None or cluster_mattes):
-        fg_full = overlay.decode_pixels(doc, parent_xref)
-        fpr = overlay.inward_pixels(top_p, aff_rect)
-        if not fpr.is_empty():
-            fg_sub = fg_full[fpr.y0:fpr.y1, fpr.x0:fpr.x1]
-            fg_n = fg_sub.shape[2]
-            luma = (255.0 - fg_sub[..., 3]) if fg_n == 4 else fg_sub.mean(axis=2)
-            if float(np.percentile(luma, 50)) > 155.0:
-                color = [0, 0, 0, 225] if fg_n == 4 else [30] * fg_n
-                quad = overlay.inward_mask(top_p, aff_rect, fpr)
-                np.copyto(fg_sub, np.array(color, np.uint8), where=True if quad is None else quad[..., None])
-                dirty_images[parent_xref] = (fg_full, False)
+    imgs = [pl for pl in clone_edit.placements(page) if pl.xref]
+    dirty_images = {}
+    glyphs = []
+    if repl_matte is not None:
+        alpha, dy_top = repl_matte
+        py = int(np.clip(round(plan.baseline_px + dy_top), band_y0, max(band_y0, band_y1-alpha.shape[0])))
+        px = max(0, min(img_w-alpha.shape[1], round(plan.ink_x0_px)))
+        glyphs.append((plan.new_text.strip(), alpha, px, py))
+    shifts = [(c.bbox_px, c.dst_bbox_px[0]-c.bbox_px[0]) for c in plan.clusters
+              if c.dst_bbox_px != c.bbox_px]
+    gate = clone_edit._make_gate(doc, page, uimg, r, plan.edit_box_px, aff_rect, shifts,
+                                 plan.alignment, plan.new_text, glyphs, blank=plan.blank_sample is not None)
+    if glyphs and advances:
+        _, alpha, x, y = glyphs[0]
+        matrix = ~uimg.m_d2u * page.derotation_matrix * ~pymupdf.Matrix(gate.before.to_page)
+        left = 0
+        cells = []
+        for i, (char, end) in enumerate(advances):
+            right = alpha.shape[1] if i+1 == len(advances) else int(np.clip(round(end*alpha.shape[1]), left, alpha.shape[1]))
+            if right > left:
+                cells.append((char, clone_edit._window_boxes((x+left, y, x+right, y+alpha.shape[0]), matrix, gate.before.shape)))
+            left = right
+        gate = replace(gate, plan=replace(gate.plan, placements=tuple(cells)))
+    clone_edit._apply_transplant(doc, page, gate, uimg, dirty_images, imgs)
+    if gate.plan.permitted.any():
+        aff_rect |= pymupdf.Rect(scan_move._bounds(gate.plan.permitted)) * pymupdf.Matrix(gate.before.to_page)
+    for _, alpha, px, py in glyphs:
+        if uimg.upright is not None:
+            canvas = uimg.upright[py:py+alpha.shape[0], px:px+alpha.shape[1]]
+        else:
+            # Project ONLY the new glyph alpha. Moved and stationary source samples
+            # have already been handled on the native grid and never go through a warp.
+            matrix = pymupdf.Matrix(1, 0, 0, 1, px, py) * ~uimg.m_d2u * uimg.m_d2i
+            box = clone_edit._window_boxes((0, 0, alpha.shape[1], alpha.shape[0]), matrix, uimg.work.shape[:2])
+            l, t, right, bottom = box
+            canvas = uimg.work[t:bottom, l:right]
+            mc = pixel_center_matrix(matrix * pymupdf.Matrix(1, 0, 0, 1, -l, -t))
+            alpha = cv2.warpAffine(alpha, np.array([[mc.a, mc.c, mc.e], [mc.b, mc.d, mc.f]]),
+                                   (right-l, bottom-t),
+                                   flags=cv2.INTER_NEAREST if uimg.bilevel else cv2.INTER_LINEAR)
+        painted = canvas.astype(np.float32)
+        _composite_matte(painted, alpha, 0, 0, dst_ink, bilevel=uimg.bilevel, cmyk=cmyk, dst_paper=dst_paper)
+        canvas[:] = np.rint(painted).clip(0, 255).astype(np.uint8)
+    uimg.sync_work_to_raw()
+    dirty_images[target_p.xref] = (uimg.raw, is_mask)
+    if parent_xref and glyphs:
+        old = gate.before
+        own = gate.plan.registration.own
+        fg = old.layers["fg"]
+        if own.any():
+            iy, ix = scan_move.layer_indices(old, "fg", *np.nonzero(own))
+            color = np.median(fg[iy, ix], axis=0)
+            # Only recolour FG cells actually used by new ink. Moved FG cells
+            # have already received the corresponding samples from their source.
+            painted = (uimg.work[..., 0] < 128)
+            mask = np.zeros_like(painted)
+            for _, a, x, y in glyphs:
+                to_raw = pymupdf.Matrix(1, 0, 0, 1, x, y) * ~uimg.m_d2u * uimg.m_d2i
+                mc = pixel_center_matrix(to_raw)
+                mask |= cv2.warpAffine((a > 0).astype(np.uint8),
+                    np.array([[mc.a, mc.c, mc.e], [mc.b, mc.d, mc.f]]),
+                    (mask.shape[1], mask.shape[0]), flags=cv2.INTER_NEAREST).astype(bool)
+            clone_edit._contrast_mrc_foreground(doc, page, parent_xref, top_p, aff_rect, dirty_images,
+                target_ink=color, paint_mask_raw=painted & mask, mask_placement=target_p)
+
+    if gate.plan.moves:
+        clone_edit._protect_transplant(doc, gate, uimg, dirty_images)
 
     # 4. Re-encode modified page image(s) in place.
     mode = "fill" if plan.blank_sample is not None else SCAN_MODE_NAME
     log = provenance.log_entry(page=plan.page_number, rect=aff_rect, mode=mode)
     log["selections"] = [aff_rect]
-    encoding_used = ""
-    all_imgs = [p for p in placements(page) if p.xref]
-    for xref, (pix_arr, _) in sorted(dirty_images.items(), key=lambda kv: kv[1][1]):
-        dest, enc = overlay.reencode_for_page(doc, page, xref, pix_arr)
-        pl = target_p if xref == target_p.xref else next(p for p in all_imgs if p.xref == xref)
-        overlay.log_image_changes(doc, dest, pl, [log])
-        if xref == target_p.xref:
-            encoding_used = enc
+    encoding_used = clone_edit._reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log, gate=gate)
 
     # 5. Keep searchable hidden OCR text layer in sync (standard fonts only).
     redact_rects: list[pymupdf.Rect] = []
@@ -6452,7 +6159,9 @@ def apply_scan_line_shift(
         rr = pymupdf.Rect(tr)
         ins = min(0.4, rr.width * 0.12, rr.height * 0.12)
         redact_rects.append(rr + (ins, ins, -ins, -ins))
-    for _, old_r, _ in plan.shifted_hidden_words:
+    shifted = [(text, old, clone_edit._moved_hidden_rect(gate, old, new))
+               for text, old, new in plan.shifted_hidden_words]
+    for _, old_r, _ in shifted:
         rr = pymupdf.Rect(old_r)
         ins = min(0.4, rr.width * 0.12, rr.height * 0.12)
         redact_rects.append(rr + (ins, ins, -ins, -ins))
@@ -6463,9 +6172,9 @@ def apply_scan_line_shift(
         if any(probe.intersects(box) for span in inspector.text_spans(page) if span.visibility != "visible"
                for _, _, box in span.chars):
             redact_rects.append(probe)
-    insertions = ([(plan.new_text.strip(), pymupdf.Rect(plan.new_rect_unrot))]
+    replacement = ([(plan.new_text.strip(), pymupdf.Rect(plan.new_rect_unrot))]
                   if plan.new_text.strip() else [])
-    insertions.extend((txt, pymupdf.Rect(box)) for txt, _, box in plan.shifted_hidden_words if txt.strip())
+    insertions = replacement + [(txt, box) for txt, _, box in shifted if txt.strip()]
     insertions.sort(key=lambda item: rect_to_displayed(page, item[1]).x0)
     # A tall OCR box can overlap a shorter glyph on another baseline.
     # Only centres inside the band whose pixels moved belong to this edit.
@@ -6476,12 +6185,14 @@ def apply_scan_line_shift(
     overlay.write_raster_log(doc, [log])
 
     return {
+        "scan_gate": clone_edit._gate_hidden(gate, replacement,
+            ([tuple(layer_rect)] if layer_rect is not None else plan.target_hidden_rects), shifted),
         "page": plan.page_number,
         "status": plan.status,
         "mode": mode,
         "encoding": encoding_used,
-        "shift_px": plan.shift_px,
-        "shift_pt": plan.shift_pt,
+        "shift_px": max((m.shift[0] for m in gate.plan.moves), key=abs, default=0),
+        "shift_pt": max((m.shift[0] for m in gate.plan.moves), key=abs, default=0)/uimg.sx,
         "scale_x": plan.scale_x,
         "clusters_shifted": len(plan.clusters),
         "hidden_words_shifted": len(plan.shifted_hidden_words),
@@ -6491,10 +6202,11 @@ def apply_scan_line_shift(
         "overflow": False,
         "extra_width_pt": 0.0,
         "suggestion": "",
-        "rect": list(plan.affected_rect_unrot),
+        "rect": list(aff_rect),
     }
 
 
+@clone_edit._scan_operation
 def edit_scan_document(
     doc: pymupdf.Document,
     page: int,
@@ -6526,6 +6238,7 @@ def edit_scan_document(
     )
     if not plan.ok:
         return {
+            "scan_gate": (),
             "page": page,
             "status": plan.status,
             "mode": SCAN_MODE_NAME,
@@ -6567,6 +6280,8 @@ def reflow_scan_line(
             )
             if report.get("status") == "no_room":
                 return report
+            from .clone_edit import _direct_gate
+            _direct_gate(doc, report)
             overlay.save_incremental(doc)
         os.replace(staged, dst)
     return report

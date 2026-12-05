@@ -534,9 +534,12 @@ def evaluate_drift_edit(case: DriftCase, src: Path, dst: Path, meta: dict[str, A
 
     with pymupdf.open(src) as doc_a, pymupdf.open(dst) as doc_b:
         pl_a = placements(doc_a[0])[-1]
-        pl_b = placements(doc_b[0])[-1]
         img_a = overlay.decode_pixels(doc_a, pl_a.xref)
-        img_b = overlay.decode_pixels(doc_b, pl_b.xref)
+        if case.jpeg:
+            pix = doc_b[0].get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB)
+            img_b = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+        else:
+            img_b = overlay.decode_pixels(doc_b, placements(doc_b[0])[-1].xref)
         words_b = doc_b[0].get_text("words")
         xmp_b = doc_b.get_xml_metadata() or ""
 
