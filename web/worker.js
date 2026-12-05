@@ -209,6 +209,8 @@ const REFUSAL_MESSAGES = Object.freeze({
     neighbour_risk: ['다음 단어의 쉼표나 획이 이동 중 잘리거나 번질 위험이 있어 저장하지 않았습니다.', '문구를 줄여 뒤쪽 단어가 밀리지 않게 하세요.'],
     ambiguous_target: ['클릭한 위치가 여러 줄이나 서로 다른 단어에 걸쳐 있어 대상을 하나로 정할 수 없으므로 저장하지 않았습니다.', '편집하려는 단어 한가운데를 다시 클릭하세요.'],
     unverified_style: ['새로 그린 글자의 크기·굵기·색상을 원본 줄과 대조해 검증하지 못하여 저장하지 않았습니다.', '같은 줄에 기준이 될 인쇄 글자가 있는 단어를 다시 선택하세요.'],
+    exterior_damage: ['편집 영역 밖의 기존 글자나 배경이 변경된 것이 확인되어 저장하지 않았습니다.', '편집하려는 단어 하나만 다시 선택해 적용하세요.'],
+    style_mismatch: ['새로 그린 글자의 크기·획 굵기·색상 또는 서체가 원본 줄과 맞지 않아 저장하지 않았습니다.', '같은 페이지에 이미 인쇄된 글자를 활용하거나 다른 단어를 선택하세요.'],
   },
   en: {
     foreign_ink: ['The word is fused with handwriting or another mark and could not be separated, so nothing was saved.', 'Select an isolated printed word or use Type here instead.'],
@@ -221,8 +223,19 @@ const REFUSAL_MESSAGES = Object.freeze({
     neighbour_risk: ['Moving the following words risked clipping punctuation or strokes, so nothing was saved.', 'Shorten the replacement so the following words do not need to move.'],
     ambiguous_target: ['The selection spans multiple runs or lines and does not identify a single printed word, so nothing was saved.', 'Click directly on the centre of a single word.'],
     unverified_style: ["The replacement's size, stroke weight or colour could not be verified against the printed line, so nothing was saved.", 'Select a word on a printed line with clear neighbouring characters.'],
+    exterior_damage: ['Pixels or text outside the planned edit region changed during verification, so nothing was saved.', 'Select a single printed word and apply again.'],
+    style_mismatch: ["The replacement's height, stroke weight, colour or typeface did not match the printed line, so nothing was saved.", 'Use characters already printed on this page or select another word.'],
   },
 });
+
+function extractRefusalCode(err) {
+  const direct = typeof err?.code === 'string' ? err.code : null;
+  if (direct && Object.hasOwn(REFUSAL_MESSAGES.ko, direct)) return direct;
+  const text = String(err?.message ?? err ?? '');
+  const match = /\bScanRefusal:\s*([a-z_]+)\b/.exec(text);
+  if (match && Object.hasOwn(REFUSAL_MESSAGES.ko, match[1])) return match[1];
+  return null;
+}
 
 function replyStale(stale) {
   const korean = !String(stale?.headers?.['accept-language'] ?? stale?.headers?.['Accept-Language'] ?? 'ko').startsWith('en');
@@ -299,7 +312,7 @@ async function pumpQueue() {
           // Native/WASM failures can escape Python's handler entirely. Preserve the
           // HTTP contract so the open input can display the failure in its language.
           const korean = !String(data.headers?.['accept-language'] ?? data.headers?.['Accept-Language'] ?? 'ko').startsWith('en');
-          const refusalCode = e?.code && Object.hasOwn(REFUSAL_MESSAGES.ko, e.code) ? e.code : null;
+          const refusalCode = extractRefusalCode(e);
           if (refusalCode) {
             const [message_ko, sug_ko] = REFUSAL_MESSAGES.ko[refusalCode];
             const [message_en, sug_en] = REFUSAL_MESSAGES.en[refusalCode];

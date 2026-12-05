@@ -671,17 +671,32 @@ def _failure_to_refusal_code(failure: Failure) -> str:
     if failure.code in REFUSAL_CODES:
         return failure.code
     return {
-        "exterior": "neighbour_risk",
+        "exterior": "exterior_damage",
+        "permitted": "exterior_damage",
+        "hidden_text": "exterior_damage",
         "moved": "neighbour_risk",
         "moved_colour": "neighbour_risk",
-        "hidden_text": "neighbour_risk",
+        "vacated": "neighbour_risk",
+        "cluster_mask": "neighbour_risk",
         "foreign": "inseparable_ink",
         "residual": "inseparable_ink",
-        "height": "unverified_style",
-        "baseline": "unverified_style",
-        "stroke": "unverified_style",
-        "colour": "unverified_style",
+        "height": "style_mismatch",
+        "baseline": "style_mismatch",
+        "stroke": "style_mismatch",
+        "colour": "style_mismatch",
+        "face": "style_mismatch",
+        "pitch": "style_mismatch",
     }.get(failure.metric, "unverified_style")
+
+
+def _scan_writer_name(result: dict, op_kind: str) -> str:
+    if "font_scale" in result:
+        return "reflow"
+    if "ink_rect" in result:
+        return "barcode"
+    if op_kind == "type_scan":
+        return "type_blank"
+    return "clone"
 
 
 def _touches_jpx_write(
@@ -691,6 +706,13 @@ def _touches_jpx_write(
     jpx_writes: list[_JpxWrite],
     gate_inputs,
 ) -> bool:
+    if gate_inputs:
+        for gi in gate_inputs:
+            if gi.before.revision.startswith("jpx-"):
+                return True
+            for src in gi.before.sources:
+                if src[0] and "JPXDecode" in doc.xref_get_key(src[0], "Filter")[1]:
+                    return True
     if not jpx_writes:
         return False
     page_forms = {x[0] for x in page.get_xobjects()}
@@ -730,63 +752,43 @@ def _run_scan_gate(
         return
     page = doc[page_no - 1]
     if _touches_jpx_write(doc, page, rect, jpx_writes, gate_inputs):
-        result["scan_gate"] = {
-            "status": "unchecked",
-            "ok": None,
-            "failures": [],
-            "unchecked": ["jpx"],
-            "retry_knob": None,
-        }
+        result["scan_gate"] = scancheck.verdict_dict(None, status="unchecked", unchecked=("jpx",))
         return
     if not gate_inputs:
-        result["scan_gate"] = {
-            "status": "no_plan",
-            "ok": None,
-            "failures": [],
-            "unchecked": ["no_plan"],
-            "retry_knob": None,
-        }
+        result["scan_gate"] = scancheck.verdict_dict(None, status="no_plan", unchecked=("no_plan",))
         return
     reopen = getattr(clone_edit, "reopen_window", None)
     if reopen is None:
-        result["scan_gate"] = {
-            "status": "unchecked",
-            "ok": None,
-            "failures": [],
-            "unchecked": ["reopen_window"],
-            "retry_knob": None,
-        }
+        result["scan_gate"] = scancheck.verdict_dict(None, status="unchecked", unchecked=("reopen_window",))
         return
 
     verdicts = []
-    for gi in gate_inputs:
-        after = reopen(doc, gi.before)
-        verdicts.append(scancheck.check(gi.before, after, gi.plan))
-        del after
+    try:
+        for gi in gate_inputs:
+            after = reopen(doc, gi.before)
+            verdicts.append(scancheck.check(gi.before, after, gi.plan))
+            del after
+    except Exception as exc:
+        if enforce:
+            if isinstance(exc, ScanRefusal):
+                raise
+            raise ScanRefusal(
+                "unverified_style",
+                {"reason": "gate_error", "error": type(exc).__name__},
+            ) from exc
+        result["scan_gate"] = scancheck.verdict_dict(
+            None,
+            status="error",
+            unchecked=("gate_error",),
+            error=type(exc).__name__,
+        )
+        return
 
-    all_failures = [f for v in verdicts for f in v.failures]
-    all_unchecked = list(dict.fromkeys(u for v in verdicts for u in v.unchecked))
-    retry_knob = next((v.retry_knob for v in verdicts if v.retry_knob is not None), None)
-    ok = len(all_failures) == 0
-    status = "failed" if not ok else ("unchecked" if all_unchecked else "ok")
-    serialized_failures = [
-        {
-            "code": f.code,
-            "metric": f.metric,
-            "measured": None if f.measured is None else float(f.measured),
-            "expected": None if f.expected is None else float(f.expected),
-            "tolerance": None if f.tolerance is None else float(f.tolerance),
-        }
-        for f in all_failures
-    ]
-    result["scan_gate"] = {
-        "status": status,
-        "ok": ok,
-        "failures": serialized_failures,
-        "unchecked": all_unchecked,
-        "retry_knob": retry_knob,
-    }
-    if enforce and not ok:
+    gate_dict = scancheck.verdict_dict(verdicts)
+    result["scan_gate"] = gate_dict
+    if enforce and gate_dict["ok"] is False:
+        all_failures = [f for v in verdicts for f in v.failures]
+        serialized_failures = gate_dict["failures"]
         f0 = all_failures[0]
         first = serialized_failures[0]
         raise ScanRefusal(
@@ -897,6 +899,7 @@ def apply(
                                                                     reflow=op.scope == "word")
                         elif op.kind == "type_scan":
                             result = _type_scan(doc[op.page-1], op)
+                            result.setdefault("writer", _scan_writer_name(result, op.kind))
                             _run_scan_gate(doc, op.page, op.blank_bounds or op.rect, result, jpx, enforce=enforce)
                         elif op.kind == "edit_printed":
                             page = doc[op.page-1]
@@ -904,14 +907,10 @@ def apply(
                             with _normalized_legacy_texttrace(page):
                                 layer_rect = _align_hidden_word(page, pymupdf.Rect(edit_rect), op.layer_rect)
                                 style = op.line_style or {}
-                                style_rect = style.get("rect")
-                                same_rect = (
-                                    isinstance(style_rect, (list, tuple))
-                                    and len(style_rect) == 4
-                                    and max(abs(a - b) for a, b in zip(style_rect, edit_rect)) < 0.05
-                                )
+                                same_rect = style.get("rect") == list(edit_rect)
                                 spelling = style.get("text") if same_rect else None
                                 result = scan_writer.edit_scan(doc, op, layer_rect, spelling)
+                            result.setdefault("writer", _scan_writer_name(result, op.kind))
                             _run_scan_gate(doc, op.page, edit_rect, result, jpx, enforce=enforce)
                         else:
                             raise ValueError("unknown text edit")

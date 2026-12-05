@@ -98,7 +98,7 @@ class PayloadTooLargeError(UIError):
 
 _SAFE_DETAIL_KEYS = frozenset({
     "metric", "failure_code", "measured", "expected", "tolerance",
-    "extra_width_pt", "extra_height_pt", "max_chars",
+    "extra_width_pt", "extra_height_pt", "max_chars", "reason", "error",
 })
 
 
@@ -2007,6 +2007,8 @@ class Session:
             result["line_metrics"] = self.report[-1]["line_metrics"]
         if self.report and "scan_gate" in self.report[-1]:
             result["scan_gate"] = self.report[-1]["scan_gate"]
+        if self.report and "writer" in self.report[-1]:
+            result["writer"] = self.report[-1]["writer"]
         return result
 
     def _append_text(self, edit: applicant.TextEdit):
@@ -2081,6 +2083,8 @@ class Session:
             result["line_metrics"] = self.report[-1]["line_metrics"]
             if "scan_gate" in self.report[-1]:
                 result["scan_gate"] = self.report[-1]["scan_gate"]
+            if "writer" in self.report[-1]:
+                result["writer"] = self.report[-1]["writer"]
         return result
 
     def _operations(self, page: int | None = None) -> list[applicant.Entry | applicant.Mark | applicant.TextEdit]:

@@ -35,6 +35,8 @@ export const SCAN_REFUSAL_CODES = Object.freeze([
   "neighbour_risk",
   "ambiguous_target",
   "unverified_style",
+  "exterior_damage",
+  "style_mismatch",
 ]);
 
 export const SCAN_REFUSAL_MESSAGES = Object.freeze({
@@ -49,6 +51,8 @@ export const SCAN_REFUSAL_MESSAGES = Object.freeze({
     neighbour_risk: "다음 단어의 쉼표나 획이 이동 중 잘리거나 번질 위험이 있어 저장하지 않았습니다.",
     ambiguous_target: "클릭한 위치가 여러 줄이나 서로 다른 단어에 걸쳐 있어 대상을 하나로 정할 수 없으므로 저장하지 않았습니다.",
     unverified_style: "새로 그린 글자의 크기·굵기·색상을 원본 줄과 대조해 검증하지 못하여 저장하지 않았습니다.",
+    exterior_damage: "편집 영역 밖의 기존 글자나 배경이 변경된 것이 확인되어 저장하지 않았습니다.",
+    style_mismatch: "새로 그린 글자의 크기·획 굵기·색상 또는 서체가 원본 줄과 맞지 않아 저장하지 않았습니다.",
   }),
   en: Object.freeze({
     foreign_ink: "The word is fused with handwriting or another mark and could not be separated, so nothing was saved.",
@@ -61,6 +65,8 @@ export const SCAN_REFUSAL_MESSAGES = Object.freeze({
     neighbour_risk: "Moving the following words risked clipping punctuation or strokes, so nothing was saved.",
     ambiguous_target: "The selection spans multiple runs or lines and does not identify a single printed word, so nothing was saved.",
     unverified_style: "The replacement's size, stroke weight or colour could not be verified against the printed line, so nothing was saved.",
+    exterior_damage: "Pixels or text outside the planned edit region changed during verification, so nothing was saved.",
+    style_mismatch: "The replacement's height, stroke weight, colour or typeface did not match the printed line, so nothing was saved.",
   }),
 });
 
