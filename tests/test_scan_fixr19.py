@@ -28,6 +28,7 @@ from __future__ import annotations
 import io
 import sys
 import tempfile
+from os.path import commonprefix
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +37,7 @@ import pymupdf
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
+from acceptance import fidelity
 from acceptance.fidelity import compare_fidelity
 from pdf_patch import clone_edit, fonts, overlay, reflow, session
 
@@ -97,12 +99,78 @@ def _make_bg(kind: str, w: int, h: int) -> np.ndarray:
     raise ValueError(f"unknown bg kind: {kind}")
 
 
+def _fixture_ink(paper: np.ndarray, origin: tuple[int, int], text: str, style: dict) -> tuple:
+    """Draw the fixture's retained run independently, including subpixel edge samples."""
+    probe = ImageDraw.Draw(Image.new("L", (1, 1)))
+    x, y, r, b = probe.textbbox(origin, text, font=style["font"], anchor=style["anchor"],
+                                stroke_width=style.get("stroke_width", 0))
+    run = Image.fromarray(paper[y:b, x:r].copy())
+    ImageDraw.Draw(run).text((origin[0]-x, origin[1]-y), text, **style)
+    a = np.asarray(run)
+    mask = np.any(a != paper[y:b, x:r], axis=2)
+    yy, xx = np.nonzero(mask)
+    l, t, rr, bb = xx.min(), yy.min(), xx.max()+1, yy.max()+1
+    return (x+l, y+t, a[t:bb, l:rr].copy(), paper[y+t:y+bb].copy())
+
+
+def _include_verified_ink(
+    stencil: tuple, before: pymupdf.Page, after: pymupdf.Page, fixture: tuple, output_box: tuple,
+    *, edge: str = "left",
+) -> tuple:
+    """Admit exactly the source samples proved present at the specified edge of the replacement."""
+    sx, sy, reference, paper = fixture
+    h, w = reference.shape[:2]
+    background = paper[:, sx:sx+w]
+    ink = (reference != background).any(axis=2)
+    placement = stencil[1]
+    a = overlay.decode_pixels(before.parent, placement.xref)
+    b = overlay.decode_pixels(after.parent, placement.xref)
+    np.testing.assert_array_equal(a[sy:sy+h, sx:sx+w], reference)
+    assert a.shape == b.shape and a.shape[:2] == stencil[0].shape
+    output = placement.pixel_rect_for(pymupdf.Rect(output_box))
+    residual = reference.astype(np.int16)-background
+    depth = np.abs(residual).max(axis=2)
+    core = depth >= .5*depth.max()
+    matches = []
+    assert edge in ("left", "right")
+    start = output.x0 if edge == "left" else output.x1-w
+    for x in range(max(0, start-h//2), min(b.shape[1]-w, start+h//2)+1):
+        target = b[sy:sy+h, x:x+w]
+        stock = paper[:, x:x+w]
+        # M3 copies native core and translates fringe contrast over the new stock.
+        # Both equalities are exact; interior paper and counters must also survive.
+        same = np.all(target == reference, axis=2)
+        relative = np.all(target == np.clip(stock.astype(np.int16)+residual, 0, 255), axis=2)
+        if (same[core].all() and relative[~ink].all() and (same | relative)[ink].all()):
+            matches.append(x)
+    assert len(matches) == 1, f"expected one intact source run, found {len(matches)}"
+    x, = matches
+    full = stencil[0].copy()
+    full[sy:sy+h, x:x+w] |= ink
+    return full, *stencil[1:]
+
+
+def _compare_retained_fixture(before, after, box, outputs, *, fixture, edge="left", **kwargs):
+    """Run the complete session oracle with independent coverage for a known retained run."""
+    if fixture is None:
+        return compare_fidelity(before, after, box, outputs, **kwargs)
+    replay = fidelity.paint_stencil
+    def verified(*args, **options):
+        # The existing paint replay yields coverage for the synthesized letters.
+        # Source-to-destination native sample proof supplies the transplanted ones.
+        return _include_verified_ink(replay(*args, **options), before, after,
+                                     fixture, outputs[0][:4], edge=edge)
+    with patch.object(fidelity, "paint_stencil", verified):
+        return compare_fidelity(before, after, box, outputs, **kwargs)
+
+
 def _draw_words_on_bg(
     bg_arr: np.ndarray,
     lines: list[tuple[int, int, list[str], int, tuple[int, int, int], int]],
     *,
     scale: float,
     font_class: str = "sans",
+    record_prefix: dict[str, tuple[str, list]] | None = None,
 ) -> tuple[Image.Image, list[list[tuple[pymupdf.Rect, str]]]]:
     """Render lines of words onto ``bg_arr`` and return ``(PIL image, per-line [(opt_rect_pt, word)])``."""
     img = Image.fromarray(bg_arr.copy(), mode="RGB")
@@ -132,6 +200,10 @@ def _draw_words_on_bg(
             ys, xs = np.where(m_arr)
             assert ys.size > 0 and xs.size > 0, f"failed to render {word!r}"
             draw.text((cur_x, y_base), word, **kw)
+            if record_prefix and word in record_prefix:
+                prefix, samples = record_prefix[word]
+                if prefix:
+                    samples.append(_fixture_ink(bg_arr, (cur_x, y_base), prefix, kw))
             opt_rect = pymupdf.Rect(
                 (float(xs.min()) - 1.5) / scale,
                 (float(ys.min()) - 1.5) / scale,
@@ -243,6 +315,43 @@ def _direct_clone_stencil(
         return (cov, pl, None, interp)
 
 
+@pytest.mark.parametrize("damage", ["erase", "darken", "fringe"])
+def test_retained_fixture_witness_rejects_one_corrupted_ink_sample(tmp_path, damage):
+    from pdf_patch.geometry import placements
+
+    paper = np.full((65, 165, 3), 245, np.uint8)
+    style = dict(font=_pil_font(32), anchor="ls", fill=(34, 34, 34))
+    fixture = _fixture_ink(paper, (16, 45), "pq", style)
+    sx, sy, reference, _ = fixture
+    h, w = reference.shape[:2]
+    original = paper.copy()
+    original[sy:sy+h, sx:sx+w] = reference
+    x = sx+24
+    shifted = paper.copy()
+    shifted[sy:sy+h, x:x+w] = reference
+    box = (x, sy, x+w, sy+h)
+
+    def save(name, pixels):
+        return _make_scan_pdf(tmp_path/name, Image.fromarray(pixels), page_w=165, page_h=65)
+
+    with pymupdf.open(save("source.pdf", original)) as before:
+        placement, = placements(before[0])
+        stencil = np.zeros(paper.shape[:2], np.uint8), placement, None, False
+        with pymupdf.open(save("intact.pdf", shifted)) as after:
+            full = _include_verified_ink(stencil, before[0], after[0], fixture, box)
+        expected = np.any(shifted != paper, axis=2)
+        np.testing.assert_array_equal(full[0], expected)
+        if damage == "fringe":
+            y, xx = np.argwhere((shifted[..., 0] > 34) & (shifted[..., 0] < 245))[0]
+            shifted[y, xx] -= 1
+        else:
+            y, xx = np.argwhere(np.all(shifted == style["fill"], axis=2))[0]
+            shifted[y, xx] = 245 if damage == "erase" else 33
+        with pymupdf.open(save("damaged.pdf", shifted)) as after:
+            with pytest.raises(AssertionError, match="expected one intact source run"):
+                _include_verified_ink(stencil, before[0], after[0], fixture, box)
+
+
 def _find_output_word_boxes(page: pymupdf.Page, new_text: str) -> list[tuple]:
     toks = new_text.split()
     words = page.get_text("words")
@@ -291,10 +400,11 @@ def test_last_word_long_edit_full_size_and_fidelity(
     bg_arr = _make_bg(bg_kind, int(page_w * scale), int(page_h * scale))
     font_px = 54 if any("가" <= c <= "힣" for c in new_text) else 48
     stroke_w = 1 if bg_kind.startswith("dark") else 0
+    prefix = []
     img, lines = _draw_words_on_bg(
         bg_arr,
         [(100, 240, line_words, font_px, ink_rgb, stroke_w)],
-        scale=scale,
+        scale=scale, record_prefix={line_words[-1]: (commonprefix((line_words[-1], new_text)), prefix)},
     )
     hidden = lines[0] if with_ocr else None
     src = _make_scan_pdf(
@@ -319,6 +429,7 @@ def test_last_word_long_edit_full_size_and_fidelity(
     with pymupdf.open(str(src)) as d_before, pymupdf.open(str(dst)) as d_after:
         out_words = _find_output_word_boxes(d_after[0], new_text)
         if with_ocr:
+            stencil = _include_verified_ink(stencil, d_before[0], d_after[0], prefix[-1], out_words[0][:4])
             got_order = [w[4] for w in d_after[0].get_text("words")]
             assert got_order == line_words[:-1] + new_text.split()
         stats, errs = compare_fidelity(
@@ -384,13 +495,15 @@ def test_mid_line_long_edit_pushes_rest_of_line_and_fidelity(
     stroke_w = 1 if bg_kind.startswith("dark") else 0
     # Include a close adjacent headline above (32 pt gap) to verify zero cross-line ghosting!
     top_line_words = ["개인정보", "유출", "대응체계", "전환"]
+    prefix = []
+    target = line_words[edit_idx]
     img, lines = _draw_words_on_bg(
         bg_arr,
         [
             (90, 200, top_line_words, 54, ink_rgb, stroke_w),
             (90, 315, line_words, 54, ink_rgb, stroke_w),
         ],
-        scale=scale,
+        scale=scale, record_prefix={target: (commonprefix((target, new_text)), prefix)},
     )
     all_hidden = lines[0] + lines[1]
     src = _make_scan_pdf(
@@ -427,6 +540,7 @@ def test_mid_line_long_edit_pushes_rest_of_line_and_fidelity(
         all_after_words = d_after[0].get_text("words")
         start_i = len(top_line_words) + edit_idx
         out_words = all_after_words[start_i : start_i + len(new_text.split())]
+        stencil = _include_verified_ink(stencil, d_before[0], d_after[0], prefix[-1], out_words[0][:4])
         moved_words = all_after_words[start_i + len(new_text.split()) :]
         assert [w[4] for w in out_words] == new_text.split()
         assert [w[4] for w in moved_words] == line_words[edit_idx + 1 :]
@@ -614,13 +728,14 @@ def test_session_apply_scan_stencil_fidelity_and_patent_guardrails(tmp_path: Pat
     scale = 3.0
     page_w, page_h = 600.0, 180.0
     bg = _make_bg("dark_flat", int(page_w * scale), int(page_h * scale))
+    retained = {word: (word, []) for word in ("전환", "사고")}
     img, lines = _draw_words_on_bg(
         bg,
         [
             (90, 190, ["개인정보", "대응체계", "전환"], 54, (248, 248, 248), 1),
             (90, 305, ["사고", "이후에서", "예방으로"], 54, (248, 248, 248), 1),
         ],
-        scale=scale,
+        scale=scale, record_prefix=retained,
     )
     src = _make_scan_pdf(
         tmp_path / "session_dark.pdf",
@@ -652,12 +767,12 @@ def test_session_apply_scan_stencil_fidelity_and_patent_guardrails(tmp_path: Pat
             assert "edit-printed" in (d_a.get_xml_metadata() or "")
             assert all(f[1] != "Type3" for f in d_a[0].get_fonts(full=True))
             out_words = _find_output_word_boxes(d_a[0], new_w)
-            stats, errs = compare_fidelity(
+            stats, errs = _compare_retained_fixture(
                 d_b[0],
                 d_a[0],
                 rect,
                 out_words,
-                scan=True,
+                fixture=retained[orig_w][1][0], scan=True,
                 original_text=orig_w,
                 scan_edit={"rect": list(rect), "value": new_w, "layer_rect": None},
                 reference_words=[],

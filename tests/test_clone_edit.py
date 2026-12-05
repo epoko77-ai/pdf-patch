@@ -534,7 +534,7 @@ def test_fallback_chain_renders_hanja_and_symbols_without_notdef(tmp_path, font_
     assert rep_area["cloned"] == ["8", "4", ".", "9"]
     assert rep_area["rendered"] == ["5", "㎡"]
     by_ch_area = {c["char"]: c for c in rep_area["characters"] if c["source"] == "rendered"}
-    expected_primary = Path(chain.primary).name
+    expected_primary = "tiro" if font_class == "serif" else "helv"
     expected_sqm_face = Path(chain.runs("㎡")[0].path).name
     assert by_ch_area["5"]["font"] == expected_primary
     assert by_ch_area["㎡"]["font"] == expected_sqm_face

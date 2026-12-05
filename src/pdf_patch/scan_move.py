@@ -73,13 +73,13 @@ def footprints(reg: Registration, moves: tuple[Move, ...]) -> tuple[np.ndarray, 
     return clear, dest
 
 
-def fit_word_gaps(reg: Registration, moves: tuple[Move, ...]) -> tuple[Move, ...]:
+def fit_word_gaps(reg: Registration, moves: tuple[Move, ...], *, minimum_gap: int | None = None) -> tuple[Move, ...]:
     """Spend available word gaps to clear stationary ink before committing the moves."""
     try:
         footprints(reg, moves)
         return moves
     except ScanRefusal as exc:
-        if exc.detail.get("reason") != "stationary_ink_collision" or reg.frame.advance != "x":
+        if exc.detail.get("reason") not in ("stationary_ink_collision", "moving_peers_overlap") or reg.frame.advance != "x":
             raise
         refusal = exc
 
@@ -88,6 +88,7 @@ def fit_word_gaps(reg: Registration, moves: tuple[Move, ...]) -> tuple[Move, ...
         ys, xs, _, _ = _indices(reg, move)
         fixed[ys, xs] = False
     fixed |= reg.foreign
+    gap_floor = math.ceil(.3*(reg.band[1]-reg.band[0])) if minimum_gap is None else minimum_gap
 
     def clears(ys, xs, advance):
         dx, dy = _shift(reg.frame, advance)
@@ -108,7 +109,7 @@ def fit_word_gaps(reg: Registration, moves: tuple[Move, ...]) -> tuple[Move, ...
             limit = abs(move.shift[0])
             if next_edge is not None:
                 gap = max(0, next_source-outer)
-                min_gap = min(gap, math.ceil(.3*(reg.band[1]-reg.band[0])))
+                min_gap = min(gap, gap_floor)
                 limit = next_edge-min_gap-outer
             ys, xs, _, _ = _indices(reg, move)
 
@@ -125,11 +126,13 @@ def fit_word_gaps(reg: Registration, moves: tuple[Move, ...]) -> tuple[Move, ...
             minimum = 1
             if previous_edge is not None:
                 gap = max(0, inner-previous_source)
-                min_gap = min(gap, math.ceil(.3*(reg.band[1]-reg.band[0])))
+                min_gap = min(gap, gap_floor)
                 minimum = max(1, previous_edge+min_gap-inner)
             planned = abs(move.shift[0])
             choices = sorted(range(minimum, maximum+1), key=lambda s: (abs(s-planned), s))
-            step = next(s for s in choices if clears(ys, xs, sign*s))
+            step = next((s for s in choices if clears(ys, xs, sign*s)), None)
+            if step is None:
+                raise refusal
             fitted[move.cluster] = Move(move.cluster, _shift(reg.frame, sign*step))
             previous_source, previous_edge = outer, outer+step
     result = tuple(fitted[m.cluster] for m in moves)
@@ -210,8 +213,94 @@ def _peer_skew(points, height: int, fallback: float) -> float:
     return math.atan(float(np.polyfit(xs, ys, 1)[0]))
 
 
+def _diagonal_strike(ink, hint):
+    """Find a straight pen crossing printed cells and continuing beyond the word."""
+    l, t, r, b = hint
+    height = max(1, b-t)
+    left, right = max(0, l-4*height), min(ink.shape[1], r+4*height)
+    top, bottom = max(0, t-height), min(ink.shape[0], b+height)
+    roi = np.ascontiguousarray(ink[top:bottom, left:right], np.uint8)
+    length = max(2, math.ceil(3*height))
+    if roi.shape[1] < length or not roi.any():
+        return None
+    lines = cv2.HoughLinesP(roi, 1, np.pi/360, length//2, minLineLength=length, maxLineGap=1)
+    if lines is None:
+        return None
+    lines = sorted(lines.reshape(-1,4), key=lambda p: -abs(int(p[2])-int(p[0])))
+    for x, y, ex, ey in lines:
+        if ex <= x:
+            continue
+        slope = (ey-y)/(ex-x)
+        offset = y-slope*x
+        start, end = max(l-left, x), min(r-left, ex)
+        if (end-start < height or min(x+left-l, r-ex-left) > -.4*height
+                or min(offset+slope*start, offset+slope*end) > b-top
+                or max(offset+slope*start, offset+slope*end) < t-top):
+            continue
+        # Ink columns containing just the pen give an independent estimate
+        # of its centre and thickness. A junction with a glyph widens them.
+        columns, centres, widths = [], [], []
+        for col in range(int(x), int(ex)+1):
+            row = round(offset+slope*col)
+            if not (0 <= row < roi.shape[0] and roi[row,col]):
+                continue
+            a = row
+            while a and roi[a-1,col]:
+                a -= 1
+            z = row+1
+            while z < roi.shape[0] and roi[z,col]:
+                z += 1
+            if 0 < a and z < roi.shape[0] and z-a <= math.ceil(height*.3):
+                columns.append(col)
+                centres.append((a+z-1)/2)
+                widths.append(z-a)
+        if len(columns) < max(2, .25*(ex-x)) or np.ptp(columns) < 2*height:
+            continue
+        columns, centres, widths = map(np.asarray, (columns, centres, widths))
+        thin = widths <= np.median(widths)
+        if np.ptp(columns[thin]) < 2*height:
+            continue
+        slope, offset = np.polyfit(columns[thin], centres[thin], 1)
+        if np.percentile(abs(centres[thin]-(slope*columns[thin]+offset)), 90) > 1:
+            continue
+        yy, xx = np.ogrid[:roi.shape[0], :roi.shape[1]]
+        pen = float(np.median(widths[thin]))
+        clear = ((widths == pen) & (columns > x+height/2) & (columns < ex-height/2)
+                 & (abs(centres-(slope*columns+offset)) <= .75))
+        if clear.sum() < 2 or np.ptp(columns[clear]) < height:
+            continue
+        # A digitised straight stroke steps one row at a time. Fit the
+        # narrowest parallel strip containing its measured row centres.
+        # Both limits come from the uncertainty of one native raster sample.
+        axis = columns[clear]-np.mean(columns[clear])
+        ys = centres[clear]
+        uncertainty = 1.5/np.ptp(axis)
+        low, high = slope-uncertainty, slope+uncertainty
+        for _ in range(24):
+            first, last = (2*low+high)/3, (low+2*high)/3
+            if np.ptp(ys-first*axis) <= np.ptp(ys-last*axis):
+                high = last
+            else:
+                low = first
+        fitted = (low+high)/2
+        ends = ys-fitted*axis
+        centre = fitted*(xx-np.mean(columns[clear]))+(ends.min()+ends.max())/2
+        upper = np.floor(centre-(pen-1)/2+.5)
+        lower = np.floor(centre+(pen-1)/2+.5)
+        stripe = (yy >= upper) & (yy <= lower)
+        occupied = (stripe & roi).any(axis=0).astype(np.uint8)
+        runs = np.flatnonzero(np.diff(np.pad(occupied, 1))).reshape(-1,2)
+        for first, last in runs:
+            if first <= x+1 and last >= ex:
+                protected = np.zeros_like(ink)
+                protected[top:bottom,left+first:left+last] = (stripe & roi)[:,first:last]
+                return protected
+    return None
+
+
 def register_clusters(window: Window, hint: Box, peers: list[Box], alignment: str,
-                      *, blank: bool = False, placement_skew: float = 0.) -> Registration:
+                      *, blank: bool = False, placement_skew: float = 0., struck: bool = False,
+                      column_peers: bool = False) -> Registration:
     """T1 adapter. Existing layout boxes seed labels in a larger, unclipped native window."""
     h, w = window.shape
     boxes = [hint, *peers]
@@ -232,6 +321,9 @@ def register_clusters(window: Window, hint: Box, peers: list[Box], alignment: st
         # Grow only real fringe adjacent to a visible core. JPEG ringing elsewhere is stock.
         collar = cv2.dilate(core.astype(np.uint8), np.ones((3, 3), np.uint8))
         ink = core | ((collar != 0) & (depth > 2*noise))
+    strike = _diagonal_strike(ink, hint) if struck and not blank else None
+    if strike is not None:
+        ink = ink & ~strike
     _, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
     sets = [[] for _ in boxes]
     height = max(1, hint[3]-hint[1])
@@ -272,6 +364,12 @@ def register_clusters(window: Window, hint: Box, peers: list[Box], alignment: st
                 if not np.any(hits == label):
                     continue
                 candidate = 1 + overlap
+            elif (i and column_peers and ox >= .6*min(width, right-l)
+                  and width <= 1.25*height and tall < .4*height and -oy <= .20*height
+                  and max(b, bot)-min(y, t) <= 1.25*height):
+                # A detached jamo can project across the body of its own
+                # upright syllable, with a gutter before its other strokes.
+                candidate = 1-max(0, -oy)/(height+1)
             elif i and max(tall, width) < height/2:
                 # A trailing comma on a tilted baseline can miss the seed
                 # in both axes. Use its two-dimensional gap to the word.
@@ -314,9 +412,14 @@ def register_clusters(window: Window, hint: Box, peers: list[Box], alignment: st
                     feet = np.flatnonzero(labels[bottom-1, left:left+width] == label)
                     baselines.append((left+float(np.median(feet))+.5, bottom, index))
     skew = _peer_skew(baselines, height, placement_skew)
+    if strike is not None:
+        foreign |= strike
+    confidence = {"ownership": "inferred"}
+    if strike is not None:
+        confidence["strike"] = "measured"
     return Registration(Frame("x", 1, 0, skew), (line[1], line[3]), labels, own, foreign,
                         tuple(clusters), _bounds(own) if own.any() else hint, False, (),
-                        "centre" if alignment == "center" else alignment, {"ownership": "inferred"})
+                        "centre" if alignment == "center" else alignment, confidence)
 
 
 def transplant(window: Window, moves: tuple[Move, ...], reg: Registration) -> Window:
@@ -334,8 +437,22 @@ def transplant(window: Window, moves: tuple[Move, ...], reg: Registration) -> Wi
         out[clear] = 255 if np.median(source) >= 128 else 0
     elif clear.any():
         tile = source.reshape(*window.shape, -1)
-        paper = _paper_model(tile, _bounds(clear | dest)).reshape(source.shape)
+        # Retained source ink still occupies the stock-sampling collar when
+        # only part of the word is vacated. Exclude the entire registered word.
+        l, t, r, b = _bounds(clear | dest)
+        x, y, right, bottom = reg.snapped
+        box = min(l, x), min(t, y), max(r, right), max(b, bottom)
+        paper = _paper_model(tile, box).reshape(source.shape)
         out[clear] = paper[clear]
+        # A dark strike through the stock-sampling collar can tint an
+        # interpolated paper estimate. Preserve exact native paper samples
+        # independently supported by a broad plateau in both dimensions.
+        if reg.confidence.get("strike") == "measured":
+            stock = np.median(tile.reshape(-1, tile.shape[-1]), axis=0)
+            flat = (tile == stock).all(axis=2)
+            if flat.mean(axis=0).min() > .5 and flat.mean(axis=1).min() > .35:
+                native_paper = clear & flat
+                out[native_paper] = source[native_paper]
 
     if "fg" in layers:
         fg = layers["fg"]
@@ -400,3 +517,37 @@ def transplant(window: Window, moves: tuple[Move, ...], reg: Registration) -> Wi
                 np.copyto(new_bg[_slice(box)], rebuilt, where=bleed[..., None])
                 layers[key] = new_bg.reshape(bg.shape)
     return replace(window, layers=layers)
+
+
+def retain(reg: Registration, pieces, moves):
+    """Remove stationary source letters from the erase mask and schedule rigid translations."""
+    own = reg.own.copy()
+    clusters = list(reg.clusters)
+    translations = list(moves)
+    fixed = np.zeros_like(own)
+    cells = []
+    for char, cluster, shift in pieces:
+        box = cluster.bbox
+        sl = _slice(box)
+        mask = cluster.mask
+        if not mask.any() or (mask & reg.foreign[sl]).any():
+            raise ScanRefusal("ambiguous_target", {"reason": "retained_ink_unregistered"})
+        dx, dy = shift
+        cells.append((char, (box[0]+dx, box[1]+dy, box[2]+dx, box[3]+dy)))
+        own[sl] &= ~mask
+        if dx or dy:
+            translations.append(Move(len(clusters), shift))
+            clusters.append(replace(cluster, mask=mask))
+        else:
+            fixed[sl] |= mask
+    for i, cluster in enumerate(reg.clusters):
+        if cluster.kind == "own":
+            rest = cluster.mask & own[_slice(cluster.bbox)]
+            bbox = cluster.bbox
+            if rest.any():
+                l, t, r, b = _bounds(rest)
+                x, y = bbox[:2]
+                bbox = x+l, y+t, x+r, y+b
+                rest = rest[t:b,l:r]
+            clusters[i] = replace(cluster, bbox=bbox, mask=rest)
+    return replace(reg, own=own, clusters=tuple(clusters)), tuple(translations), fixed, cells

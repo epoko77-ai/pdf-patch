@@ -6,34 +6,30 @@ import pymupdf
 from . import clone_edit, reflow
 
 
-def _calibrated_scan_word(page: pymupdf.Page, op, layer_rect) -> dict | None:
-    """Use the stationary JPEG fitter on a uniform, light writing surface."""
-    if op.scope != "word" or not op.value.strip():
-        return None
-    box = pymupdf.Rect(op.rect) * page.rotation_matrix
-    imgs = clone_edit._clicked_stack(clone_edit.placements(page), op.rect)
-    if not imgs or box.width < box.height:
-        return None
-    _, target, _, _, _, is_mask, _ = clone_edit._resolve_scan_placement(page.parent, imgs)
-    stock = clone_edit._jpeg_parts(page.parent, target.xref)
-    xref = stock[0] if stock else target.xref
-    if (is_mask or clone_edit.needs_local_scan_edit(page, op.rect)
-            or "DCTDecode" not in page.parent.xref_get_key(xref, "Filter")[1]):
+def full_size_line(doc, page_number, rect, value, source_word, layer_rect, font_class, use_ocr):
+    """Preflight a complete line move before condensing a retained word."""
+    page = doc[page_number-1]
+    if clone_edit.needs_local_scan_edit(page, rect):
         return None
     try:
-        plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False, layer_rect=layer_rect)
-    except clone_edit.ScanRefusal:
-        raise
-    except (ValueError, RuntimeError, NotImplementedError):
+        plan = reflow.plan_scan_line_shift(page, rect, value, use_ocr=use_ocr,
+                                           layer_rect=layer_rect, font_class=font_class,
+                                           min_scale_x=1., spelling=source_word)
+        if not plan.ok or plan.font_scale < 1. or plan.scale_x < 1.:
+            return None
+        # A proposed word box can still collide with a connected source stroke.
+        # Exercise the native compositor and read back the trial before touching
+        # the caller's incremental revision, which may contain earlier edits.
+        with pymupdf.open(stream=doc.tobytes(), filetype="pdf") as trial:
+            before = trial[page_number-1].get_displaylist()
+            result = reflow.apply_scan_line_shift(trial, plan, layer_rect=layer_rect)
+            reflow.verify_reflow(before, trial[page_number-1], result, value, refresh_images=True)
+            clone_edit._direct_gate(trial, result)
+            if result["scan_gate"]["failures"]:
+                return None
+    except ValueError:
         return None
-    if not plan.ok or plan.font_scale != 1:
-        return None
-    if plan.shift_px or plan.clusters:
-        return None
-    before = page.get_displaylist()
-    result = reflow.apply_scan_line_shift(page.parent, plan, layer_rect=layer_rect)
-    reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
-    return result
+    return reflow.apply_scan_line_shift(doc, plan, layer_rect=layer_rect)
 
 
 @clone_edit._scan_operation
@@ -41,20 +37,17 @@ def edit_scan(doc: pymupdf.Document, op, layer_rect, spelling: str | None) -> di
     """Edit printed text on a scan for one ``edit_printed`` operation; returns the writer report."""
     page = doc[op.page-1]
     edit_rect = op.rect
-    result = _calibrated_scan_word(page, op, layer_rect)
-    if result is not None:
-        return result
     preflight_failed = False
     if op.scope == "word" and not clone_edit.needs_local_scan_edit(page, edit_rect):
         try:
             plan = reflow.plan_scan_line_shift(page, edit_rect, op.value, use_ocr=False, layer_rect=layer_rect,
-                                               min_scale_x=clone_edit.MIN_CONDENSE_X, spelling=spelling)
+                                               min_scale_x=clone_edit.MIN_CONDENSE_X, spelling=spelling, ruled_only=True)
         except clone_edit.ScanRefusal:
             raise
         except ValueError:
             preflight_failed = True
             plan = None
-        if plan is not None and plan.ok and plan.right_bound_kind == "cell_rule" and plan.font_scale < 1:
+        if plan is not None and plan.ok and plan.right_bound_kind == "cell_rule" and (plan.font_scale < 1 or plan.retained_room):
             before = page.get_displaylist()
             report = reflow.apply_scan_line_shift(doc, plan, layer_rect=layer_rect)
             reflow.verify_reflow(before, page, report, op.value, refresh_images=True)

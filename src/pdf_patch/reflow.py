@@ -4790,9 +4790,10 @@ class ScanShiftPlan:
 
     font_scale: float = 1.0
     slanted_layer: tuple[float, float, float, float] | None = None
-    original_text: str = ""
     alignment: str = "left"
-    capital_spelling: str | None = None
+    spelling: str | None = None
+    use_ocr: bool = False
+    retained_room: bool = False
 
     @property
     def ok(self) -> bool:
@@ -5208,6 +5209,152 @@ def _scan_face_and_blur(crop: np.ndarray, bilevel: bool) -> tuple[str, float]:
     return ("serif" if contrast > 1.65 else "sans"), (0. if bilevel else max(0., sigma))
 
 
+def _ruled_print_alignment(uimg: _UprightImage, line: tuple[int, int, int, int], rule: int) -> str:
+    """Prove a shared right edge or centre from other, different-width printed rows."""
+    left, top, right, bottom = line
+    height = bottom-top
+    l, t = max(0, left-4*height), max(0, top-5*height)
+    r, b = min(rule, uimg.upright.shape[1]), min(uimg.upright.shape[0], bottom+5*height)
+    ink, _, _ = _binarize_strip(uimg.crop_upright(l, t, r, b), uimg.bilevel)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8))
+    # Keep body-size components. A cell rule can join consecutive baselines.
+    keep = ((stats[:, 3] >= .25*height) & (stats[:, 3] <= 1.6*height) &
+            (stats[:, 2] <= 4*height))
+    keep[0] = False
+    print_mask = keep[labels]
+    bands = np.flatnonzero(np.diff(np.pad(print_mask.any(axis=1).astype(int), 1))).reshape(-1, 2)
+    rows = []
+    for y0, y1 in bands:
+        if y1-y0 < .55*height or t+y0 < bottom and t+y1 > top:
+            continue
+        xs = np.flatnonzero(print_mask[y0:y1].any(axis=0))
+        for run in np.split(xs, np.flatnonzero(np.diff(xs) > 1.8*height)+1):
+            if run.size and l+run[0] < right and l+run[-1] >= left:
+                rows.append((l+int(run[0]), l+int(run[-1])+1))
+    for alignment in ("right", "center"):
+        # A justified paragraph can indent its first line. Identical widths on
+        # subsequent rows do not prove a right-anchored or centred block.
+        peers = [end-start for start, end in rows
+                 if abs((end-start)-(right-left)) >= height and
+                 (abs(end-right) if alignment == "right" else abs(start+end-left-right)/2) <= .4*height]
+        if peers and max(peers)-min(peers) >= height:
+            return alignment
+    return "left"
+
+
+def _ruled_retained_room(
+    uimg: _UprightImage, page: pymupdf.Page, run: dict, old_edges: tuple[int, int], right_rule: int,
+    ink: np.ndarray, paper: np.ndarray, fixed: tuple, align: str,
+) -> tuple[clone_edit._AlignedGrowth, Callable[[float], int], int] | None:
+    """Reserve an intact source run and spend same-line word gaps inside its cell."""
+    if not uimg.axis_aligned or uimg.upright is None:
+        return None
+    plans = run["plans"]
+    retained = [g for g in plans if g.retained]
+    if not retained or len(retained) == len(plans):
+        return None
+    contiguous = all(b.source_index == a.source_index + len(clone_edit.scan_synth.graphemes(a.char))
+                     for a, b in zip(retained, retained[1:]))
+    if not contiguous:
+        return None
+    # For a retained whole word, its immutable samples locate the physical row
+    # more precisely than a padded OCR rectangle that overlaps the next row.
+    left = round(retained[0].source_xy[0])
+    right = round(retained[-1].source_xy[0]) + retained[-1].core_w
+    top = min(round(g.source_xy[1]) for g in retained)
+    bottom = max(round(g.source_xy[1])+g.alpha.shape[0] for g in retained)
+    height = max(1, bottom-top)
+    if max(abs(left-old_edges[0]), abs(right-old_edges[1])) > .30*height:
+        return None
+    width = uimg.upright.shape[1]
+    mirrored = replace(uimg, upright=uimg.upright[:, ::-1],
+                       m_d2u=uimg.m_d2u * pymupdf.Matrix(-1, 0, 0, 1, width, 0))
+    style = dict(target_bg=paper, target_ink_color=ink, target_contrast=float(np.max(np.abs(ink-paper))),
+                 target_em_px=height, target_full_h_px=height, fixed_boxes=fixed)
+    before = clone_edit._scan_line_right_layout(mirrored, page, width-right, top, width-left, bottom,
+                                                orig_ink_x1=width-left, **style)
+    after = clone_edit._scan_line_right_layout(uimg, page, left, top, right, bottom, orig_ink_x1=right, **style)
+    # A group of paper specks can have the *envelope* of a word. Require its
+    # disconnected marks to scatter across the line with similar speckles on
+    # adjacent paper. A period or a short run of punctuation remains a boundary.
+    def without_dust(side, image):
+        if not side.clusters:
+            return side
+        for c in side.clusters:
+            t, b = max(0, c.y0-height), min(image.upright.shape[0], c.y1+height)
+            mask, _, _ = _binarize_strip(image.crop_upright(c.x0, t, c.x1, b), image.bilevel)
+            lo, hi = c.y0-t, c.y1-t
+            band = mask[lo:hi]
+            stats = cv2.connectedComponentsWithStats(band.astype(np.uint8))[2][1:]
+            adjacent = np.concatenate((mask[:lo], mask[hi:]))
+            if (len(stats) < 3 or not adjacent.size or
+                    stats[:, 2:4].max() >= .25*height or
+                    np.ptp(stats[:, 1]+stats[:, 3]/2) < .65*height or
+                    adjacent.mean() < .4*band.mean()):
+                return side
+        return replace(side, clusters=(), direct_free_x=side.hard_limit_x)
+    before, after = without_dust(before, mirrored), without_dust(after, uimg)
+    # A full native component can extend beyond a tight selected rectangle.
+    # A page-edge or excluded component remains an immovable boundary.
+    limit = min(after.hard_limit_x, right_rule-2)
+    if not after.clusters:
+        limit = min(limit, after.direct_free_x)
+    left_limit = before.hard_limit_x if before.clusters else min(before.hard_limit_x, before.direct_free_x)
+    # Keep a visible paper gutter of at least a narrow Latin sidebearing
+    # between independent words even when spending their original tracking.
+    gap = max(2, round(.18*height))
+
+    def available(edge, clusters, bound):
+        cursor = bound-1
+        for i in range(len(clusters)-1, -1, -1):
+            c = clusters[i]
+            previous = clusters[i-1].x1 if i else edge
+            keep_gap = max(0, min(gap, c.x0-previous))
+            cursor = max(c.x0, cursor-(c.x1-c.x0))-keep_gap
+        return max(0, cursor-edge)
+
+    def push(edge, clusters, growth, backward):
+        moves = []
+        occupied = edge+growth
+        for c in clusters:
+            keep_gap = max(0, min(gap, c.x0-edge))
+            shift = max(0, occupied+keep_gap-c.x0)
+            if not shift:
+                break
+            if backward:
+                moves.append((clone_edit._RightCluster(width-c.x1, c.y0, width-c.x0, c.y1), -shift))
+            else:
+                moves.append((c, shift))
+            edge, occupied = c.x1, c.x1+shift
+        return moves
+
+    line_left = width-before.clusters[-1].x1 if before.clusters else left
+    line_right = after.clusters[-1].x1 if after.clusters else right
+    alignment = (_ruled_print_alignment(uimg, (line_left, top, line_right, bottom), right_rule)
+                 if before.clusters else align)
+    if before.clusters and alignment not in ("right", "center"):
+        # The source does not establish a right-aligned/centred line. The
+        # previous word and its body samples stay at their original positions.
+        left_limit = min(left_limit, before.clusters[0].x0-gap+1)
+        before = replace(before, clusters=())
+    room_left = available(width-left, before.clusters, left_limit)
+    room_right = available(right, after.clusters, limit)
+    extra = max(0, math.ceil(run["width"])-(right-left))
+    grow_right = min(room_right, extra)
+    grow_left = min(room_left, extra-grow_right)
+    shifted = push(width-left, before.clusters, grow_left, True) + push(right, after.clusters, grow_right, False)
+    growth = clone_edit._AlignedGrowth(alignment if alignment != "auto" else "left", left-grow_left, right+grow_right,
+                                       tuple(sorted(shifted, key=lambda item: item[0].x0)))
+    # Retained tracking is rigid. Only the new bodies can shrink, always
+    # proportionally. Use the actual masks, including their edge samples.
+    mutable = [g for g in plans if not g.retained]
+    slot = growth.x1-growth.x0
+    def body_width(scale):
+        return right-left + sum(max(1, round(g.alpha.shape[1]*scale)) if g.alpha is not None
+                                else max(1, round(g.advance_px*scale)) for g in mutable)
+    return growth, body_width, slot
+
+
 @clone_edit._scan_operation
 def plan_scan_line_shift(
     page: pymupdf.Page,
@@ -5225,7 +5372,8 @@ def plan_scan_line_shift(
     font_class: str | None = None,
     use_ocr: bool = True,
     spelling: str | None = None,
-) -> ScanShiftPlan:
+    ruled_only: bool = False,
+) -> ScanShiftPlan | None:
     """Plan a same-line ink-cluster shift on a scanned page (cell-bounded, no wrapping).
 
     Pure and read-only: does not modify ``page`` or ``doc``.
@@ -5272,9 +5420,9 @@ def plan_scan_line_shift(
 
     if align not in ("auto", "center", "right", "left"):
         raise ValueError("unknown alignment")
-    layer_fit = info.route == inspector.SCAN_WITH_TEXT_LAYER and blank_sample is None and new_width_pt is None
+    printed_fit = blank_sample is None and new_width_pt is None
     if min_scale_x is None:
-        min_scale_x = .8 if layer_fit else MIN_HORIZONTAL_SCALE
+        min_scale_x = .8 if printed_fit else MIN_HORIZONTAL_SCALE
 
     _, target_p, _, _, inverted_mask, is_mask, _ = _resolve_scan_target(doc, page, r)
     uimg = _build_upright_image(doc, page, target_p, is_mask=is_mask, inverted_mask=inverted_mask)
@@ -5289,12 +5437,37 @@ def plan_scan_line_shift(
     if ux1 <= ux0 or uy1 <= uy0:
         raise ValueError("selected region lies outside the scanned image")
 
+    hidden_words = [] if blank_sample is not None else _hidden_words_in_display(page, layer_rect)
+    # A later edit may select the previous (shorter) rectangle. A single
+    # intersecting word is a spelling hint; only measured ink can extend the run.
+    candidates = [(word, box) for word, box, _ in hidden_words
+                  if rect_disp.contains((box.tl+box.br)/2) and box.intersects(rect_disp)]
+    if len(candidates) == 1:
+        word, box = candidates[0]
+        spelling = spelling or word
+        if spelling == word and (box.x0 < rect_disp.x0 or box.x1 > rect_disp.x1):
+            left, _, right, _ = uimg.disp_to_upright(box)
+            probe = max(0, min(ux0, math.floor(left))), uy0, min(img_w, max(ux1, math.ceil(right))), uy1
+            located = clone_edit._recognized_word_slots(uimg, probe, spelling)
+            if located and (located.ink_x0 < ux0 or located.ink_x1 > ux1):
+                ux0, ux1 = min(ux0, located.ink_x0), max(ux1, located.ink_x1)
+                rect_disp = uimg.upright_to_disp_rect(ux0, uy0, ux1, uy1)
+                r = rect_from_displayed(page, rect_disp)
+
     # OCR boxes sometimes include the foot of a barcode above its
     # human-readable number. Stop at the clear horizontal gutter; moving
     # those independent bars with the digits would corrupt the barcode.
     adjacent_top = 0
-    if layer_fit and uy1-uy0 >= 12:
+    if printed_fit:
         ink, _, _ = _binarize_strip(uimg.crop_upright(ux0, uy0, ux1, uy1), uimg.bilevel)
+        if ruled_only and ink.any():
+            # Horizontal cell fitting cannot measure a column of stacked
+            # bodies. Read its gutters on the selected ink before planning.
+            x, y, w, h = cv2.boundingRect(ink.astype(np.uint8))
+            rows = ink[y:y+h, x:x+w].any(axis=1)
+            bands = np.flatnonzero(np.diff(np.pad(rows, 1))).reshape(-1, 2)
+            if h > w and sum(b-a >= .35*w for a,b in bands) >= 2:
+                return None
         top = ink[0]
         bars = np.count_nonzero(top[1:] & ~top[:-1])
         if bars >= 5:
@@ -5304,6 +5477,8 @@ def plan_scan_line_shift(
                 uy0 = adjacent_top
     line_h = max(8, uy1 - uy0)
     right_rule, top_rule, bot_rule = _detect_scan_cell_rules(uimg, page, ux0, uy0, ux1, uy1)
+    if ruled_only and right_rule is None:
+        return None
 
     # Line vertical band padded slightly, clamped strictly away from horizontal rules.
     v_pad = max(2, int(round(0.18 * line_h)))
@@ -5375,30 +5550,24 @@ def plan_scan_line_shift(
         if cluster_boxes:
             limit_right_px = min(limit_right_px, cluster_boxes[0][0] - 1)
         cluster_boxes = []
+    measured = None
+    if blank_sample is None:
+        measured = clone_edit._edit_printed_doc(doc, page.number+1, r, new_text.strip(), use_ocr=use_ocr,
+                font_class=font_class, layer_rect=layer_rect, source_word=spelling, measure_only=True)
+        fclass = "serif" if measured["metrics"][0].serif else "sans"
     if new_width_pt is not None:
         new_w_px = float(new_width_pt) * uimg.sx
+    elif measured is not None:
+        new_w_px = measured["width"]
     else:
         new_w_px = _measure_scan_text_px(new_text.strip(), cap_h_px, cjk_h_px, fclass)
 
-    # Equal-width Hangul syllables and tabular digits occupy an existing
-    # printed slot. Match its measured ink width before moving any neighbours.
-    fixed_slot = False
-    original = ""
-    if layer_rect is not None:
-        band = pymupdf.Rect(layer_rect)
-        original = "".join(ch for s in spans if s.visibility != "visible" for ch, _, box in s.chars
-                           if band.intersects(box) and not ch.isspace())
-        fixed_slot = (len(original) == len(new_text) and bool(re.fullmatch(r"[가-힣]+|[0-9]+", original))
-                      and all(_is_cjk(a) == _is_cjk(b) for a, b in zip(original, new_text))
-                      and min_scale_x * new_w_px <= old_ink_w)
+    # A measured fixed-pitch substitution keeps the neighbouring words in place
+    # when the new ink fits the original cell span at native scale.
+    fixed_slot = (measured is not None and measured["metrics"][0].mono and spelling
+                  and len(spelling) == len(new_text) and new_w_px <= old_ink_w+1)
     if fixed_slot:
         cluster_boxes = []
-        if uimg.bilevel:
-            band_y0, band_y1 = uy0, uy1
-        elif len(paper) == 4 or paper.max() >= 96:
-            # Include the antialiased ends of the old strokes at the slot edges.
-            band_y0, band_y1 = max(band_y0, uy0-2), min(band_y1, uy1+2)
-        limit_right_px = min(limit_right_px, ink_x1)
 
     # A right-anchored run grows toward the preceding margin. Use the same
     # background, element and gap checks as the printed-word compositor.
@@ -5419,9 +5588,7 @@ def plan_scan_line_shift(
         if growth and new_width_pt is None:
             # The clone compositor uses the print's own advances and bearings.
             # Measure those on the pristine page before choosing destinations.
-            metrics = clone_edit._edit_printed_doc(doc, page.number+1, r, new_text, use_ocr=use_ocr,
-                                                   font_class=font_class, layer_rect=layer_rect,
-                                                   measure_only=True)
+            metrics = measured
             right = clone_edit._scan_line_right_layout(uimg, page, *metrics["bounds"],
                                                        orig_ink_x1=metrics["ink_right"], **style)
             growth = clone_edit._aligned_growth(uimg, page, metrics["bounds"], metrics["ink_left"],
@@ -5449,7 +5616,22 @@ def plan_scan_line_shift(
     if growth is not None:
         free_right_px = 0.
         available = old_ink_w
-    if growth is None and layer_fit and new_w_px * min_scale_x > available:
+    retained_room = None
+    if align != "left" and printed_fit and measured is not None and right_rule is not None and new_w_px > available:
+        fixed = tuple(pymupdf.Rect(span.bbox)*page.rotation_matrix for span in spans if span.visibility == "visible")
+        retained_room = _ruled_retained_room(uimg, page, measured, (measured["ink_left"], measured["ink_right"]),
+                                             right_rule, source_ink, paper, fixed, align)
+    if retained_room:
+        growth, body_width, available = retained_room
+        directional_moves = {(c.x0, c.y0, c.x1, c.y1): dx for c, dx in growth.shifts}
+        cluster_boxes = list(directional_moves)
+        for l, t, rgt, b in cluster_boxes:
+            band_y0, band_y1 = min(band_y0, t), max(band_y1, b)
+        ink_x0 = growth.x0
+        limit_right_px = growth.x1
+        old_ink_w = available
+        free_right_px = 0.
+    if growth is None and printed_fit and new_w_px * min_scale_x > available:
         # A right-aligned entry can expand left on the same baseline. Stop
         # at the first ink sample, even for rules and very narrow punctuation.
         left = max(0, ux0 - math.ceil(new_w_px - available) - 2)
@@ -5465,19 +5647,28 @@ def plan_scan_line_shift(
             old_ink_w += move
             available += move
     font_scale = 1.
-    if layer_fit and new_w_px * min_scale_x > available:
+    if not retained_room and printed_fit and new_w_px * min_scale_x > available:
         sizes = (.975, .95, .925, .90)
         if min_scale_x <= .70:
             sizes += (.875, .85)
         for factor in sizes:
-            wanted = _measure_scan_text_px(new_text.strip(), cap_h_px*factor, cjk_h_px*factor, fclass)
+            wanted = measured["width"]*factor if measured else _measure_scan_text_px(
+                new_text.strip(), cap_h_px*factor, cjk_h_px*factor, fclass)
             if wanted*min_scale_x <= available or factor == sizes[-1]:
                 cap_h_px *= factor
                 cjk_h_px *= factor
                 new_w_px, font_scale = wanted, factor
                 break
 
-    if growth is not None:
+    if retained_room:
+        minimum = .85 if min_scale_x <= .70 else .90
+        font_scale = next((s for s in (1., .975, .95, .925, .90, .875, .85)
+                           if s >= minimum and body_width(s) <= available), minimum)
+        overflow_px = max(0, body_width(font_scale)-available)
+        scale_x = min(1., available/max(1., new_w_px))
+        status = "no_room" if overflow_px else "condensed" if scale_x < 1 else "ok"
+        shift_px = max(directional_moves.values(), key=abs, default=0)
+    elif growth is not None:
         scale_x = min(1., available / new_w_px)
         status = "ok" if scale_x == 1 else ("condensed" if scale_x >= min_scale_x else "no_room")
         shift_px = max(directional_moves.values(), key=abs, default=0)
@@ -5548,7 +5739,6 @@ def plan_scan_line_shift(
     new_unrot = rect_from_displayed(page, new_disp)
 
     # Match hidden OCR words (both replaced target word(s) and shifted right-side words).
-    hidden_words = [] if blank_sample is not None else _hidden_words_in_display(page, layer_rect)
     has_hidden = bool(hidden_words)
     target_hidden: list[tuple[float, float, float, float]] = []
     shifted_hidden: list[tuple[str, tuple[float, float, float, float], tuple[float, float, float, float]]] = []
@@ -5606,7 +5796,8 @@ def plan_scan_line_shift(
         lo, hi = 0, len(new_text)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            w_try = _measure_scan_text_px(new_text[:mid].strip(), cap_h_px, cjk_h_px, fclass) * min_scale_x
+            w_try = (sum(measured["advances"][:mid])*font_scale if measured else
+                     _measure_scan_text_px(new_text[:mid].strip(), cap_h_px, cjk_h_px, fclass)) * min_scale_x
             if w_try <= avail_for_text + 1e-4:
                 lo = mid
             else:
@@ -5614,7 +5805,12 @@ def plan_scan_line_shift(
         max_chars = lo
         pct = int(round(min_scale_x * 100))
         where = "cell" if bound_kind == "cell_rule" else ("column" if bound_kind == "column" else "line")
-        if max_chars > 0:
+        if retained_room:
+            suggestion = (
+                f"The retained print and new letters exceed the available {where} by {overflow_pt:.1f} pt "
+                f"at {font_scale:.0%} type size with the letter gaps removed. Use a shorter replacement."
+            )
+        elif max_chars > 0:
             preview = new_text[:max_chars].strip()
             suggestion = (
                 f"Replacement exceeds available {where} width on scan by {overflow_pt:.1f} pt even at {pct}% width "
@@ -5637,7 +5833,7 @@ def plan_scan_line_shift(
         scale_x=round(scale_x, 6),
         free_right_px=round(free_right_px, 2),
         free_right_pt=round(free_right_px / uimg.sx, 2),
-        right_margin_px=float(right.hard_limit_x if growth else limit_right_px),
+        right_margin_px=float(right_rule-2 if retained_room else right.hard_limit_x if growth else limit_right_px),
         right_bound_kind=bound_kind,
         band_y_px=(band_y0, band_y1),
         edit_box_px=(ux0, uy0, ux1, uy1),
@@ -5657,9 +5853,9 @@ def plan_scan_line_shift(
         ink_x0_px=ink_x0,
         ink_x1_px=ink_x1,
         has_hidden_layer=has_hidden,
-        blank_sample=sample_px, blur_sigma=blur_sigma, font_scale=font_scale, slanted_layer=slanted_layer, original_text=original,
+        blank_sample=sample_px, blur_sigma=blur_sigma, font_scale=font_scale, slanted_layer=slanted_layer,
         alignment=growth.align if growth else "left",
-        capital_spelling=spelling if capitals else None,
+        spelling=spelling, use_ocr=use_ocr, retained_room=bool(retained_room),
     )
 
 
@@ -5722,85 +5918,6 @@ def _match_scan_strokes(alpha: np.ndarray, source: np.ndarray) -> np.ndarray:
     delta = float(np.clip((reference-current)/2, -.5, .5))
     edge = (cv2.dilate if delta > 0 else cv2.erode)(alpha, np.ones((3, 3), np.uint8))
     return alpha + abs(delta)*(edge-alpha)
-
-
-def _reuse_dark_syllables(matte, outlines, source, plan, ink, paper):
-    """Keep surviving syllables on their original printed baseline on solid slides."""
-    alpha, top = matte
-    old, new = plan.original_text, plan.new_text
-    if not re.fullmatch(r"[가-힣]+", old) or not re.fullmatch(r"[가-힣]+", new):
-        return matte
-    src = np.max(np.abs(source.astype(np.float32)-paper), axis=2) / max(1., np.max(np.abs(ink-paper)))
-    src = np.clip(src, 0, 1)
-
-    def cells(a, count):
-        # Split in the clear vertical gutter nearest each full-width advance.
-        indices = np.flatnonzero((a > .08).any(axis=0))
-        if not indices.size:
-            return []
-        left, right = indices[0], indices[-1]+1
-        pitch = (right-left)/count
-        stops = [left]
-        gutters = np.flatnonzero(~(a > .04).any(axis=0))
-        for number in range(1, count):
-            split = left + number*pitch
-            inside = gutters[np.abs(gutters-split) < pitch*.25]
-            if not inside.size:
-                return []
-            stops.append(int(inside[np.argmin(np.abs(inside-split))]))
-        return list(zip(stops, [*stops[1:], right]))
-
-    original, replacement = cells(src, len(old)), cells(outlines, len(new))
-    if not original or not replacement:
-        return matte
-    band_y0, band_y1 = plan.band_y_px
-    h = band_y1-band_y0
-    if alpha.shape[0] > h:
-        return matte
-    result = np.zeros((h, alpha.shape[1]), np.float32)
-    y = int(np.clip(round(plan.baseline_px + top)-band_y0, 0, h-alpha.shape[0]))
-    result[y:y+alpha.shape[0]] = alpha
-    for char, (l, r) in zip(new, replacement):
-        if char in old:
-            a, b = original[old.index(char)]
-            result[:, l:r] = cv2.resize(src[:, a:b], (r-l, h), interpolation=cv2.INTER_AREA)
-    return result, band_y0 - plan.baseline_px
-
-
-def _reuse_scan_capitals(matte, source, plan):
-    """Reuse the actual printed capitals when both runs have one connected body per letter."""
-    alpha, offset = matte
-    old, new = plan.capital_spelling, plan.new_text
-    if not new.isascii() or not new.isalpha() or not new.isupper() or plan.font_scale != 1:
-        return matte
-    source_mask, _, _ = _binarize_strip(source, True)
-
-    def boxes(mask, count):
-        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
-        parts = sorted((tuple(p[:4]) + (i,) for i, p in enumerate(stats[1:], 1)
-                        if p[3] >= .65*plan.cap_h_px), key=lambda p: p[0])
-        return (labels, parts) if len(parts) == count else (labels, [])
-
-    labels, chars = boxes(source_mask, len(old))
-    _, slots = boxes(alpha >= .5, len(new))
-    if not chars or not slots:
-        return matte
-    # Keep the output's advances, but fit the surviving printed contour at
-    # its original vertical offset inside each new character cell.
-    y0 = min(int(plan.edit_box_px[1]-round(plan.baseline_px)), round(offset))
-    y1 = max(y0+source.shape[0], round(offset)+alpha.shape[0],
-             int(plan.edit_box_px[3]-round(plan.baseline_px)))
-    result = np.zeros((y1-y0, alpha.shape[1]), dtype=np.float32)
-    for ch, (x, top, width, height, _) in zip(new, slots):
-        if ch in old:
-            sx, sy, sw, sh, label = chars[old.index(ch)]
-            glyph = (labels[sy:sy+sh, sx:sx+sw] == label).astype(np.float32)
-            target = int(plan.edit_box_px[1]+sy-round(plan.baseline_px))-y0
-            result[target:target+sh, x:x+width] = cv2.resize(glyph, (width, sh), interpolation=cv2.INTER_AREA)
-        else:
-            target = round(offset)+top-y0
-            result[target:target+height, x:x+width] = alpha[top:top+height, x:x+width]
-    return result, y0
 
 
 def _render_scan_replacement_matte(
@@ -6041,54 +6158,122 @@ def apply_scan_line_shift(
     band_y0, band_y1 = plan.band_y_px
     _, _, _, _, _, dst_ink, dst_paper = _measure_scan_target_ink(uimg, *(plan.blank_sample or plan.edit_box_px))
 
-    # 2. Render replacement text matte (with horizontal scale_x).
-    fclass = font_class or plan.font_class or "sans"
-    advances = []
-    repl_matte = _render_scan_replacement_matte(
-        plan.new_text.strip(),
-        plan.cap_h_px,
-        plan.cjk_h_px,
-        fclass,
-        plan.scale_x,
-        bilevel=uimg.bilevel,
-        sx=uimg.sx,
-        sy=uimg.sy, blur_sigma=plan.blur_sigma, advances=advances,
-    )
-    if repl_matte is not None and plan.capital_spelling and uimg.bilevel:
-        repl_matte = _reuse_scan_capitals(repl_matte, uimg.crop_upright(*plan.edit_box_px), plan)
-
-    if (repl_matte is not None and not uimg.bilevel and
-            (plan.blank_sample is not None or not cmyk and dst_paper.max() < 96)):
-        alpha, top = repl_matte
-        sample = uimg.crop_upright(*(plan.blank_sample or plan.edit_box_px))
-        repl_matte = _match_scan_strokes(alpha, sample), top
-        if plan.blank_sample is None:
-            source = uimg.crop_upright(ux0, band_y0, ux1, band_y1)
-            repl_matte = _reuse_dark_syllables(repl_matte, alpha, source, plan, dst_ink, dst_paper)
-
-    if plan.alignment in ("right", "center") and repl_matte is not None:
-        alpha, top = repl_matte
-        width = plan.new_box_px[2] - plan.new_box_px[0]
-        if alpha.shape[1] != width:
-            method = cv2.INTER_NEAREST if uimg.bilevel else cv2.INTER_CUBIC
-            alpha = cv2.resize(alpha, (width, alpha.shape[0]), interpolation=method)
-            repl_matte = np.clip(alpha, 0., 1.), top
-
     from . import clone_edit, scan_move
 
     aff_rect = pymupdf.Rect(plan.affected_rect_unrot)
     imgs = [pl for pl in clone_edit.placements(page) if pl.xref]
     dirty_images = {}
-    glyphs = []
-    if repl_matte is not None:
-        alpha, dy_top = repl_matte
-        py = int(np.clip(round(plan.baseline_px + dy_top), band_y0, max(band_y0, band_y1-alpha.shape[0])))
-        px = max(0, min(img_w-alpha.shape[1], round(plan.ink_x0_px)))
-        glyphs.append((plan.new_text.strip(), alpha, px, py))
+    glyphs, retained, advances = [], [], []
+    pigments = []
+    replacement = []
+    metrics = None
     shifts = [(c.bbox_px, c.dst_bbox_px[0]-c.bbox_px[0]) for c in plan.clusters
               if c.dst_bbox_px != c.bbox_px]
+    actual_size = plan.font_scale
+    if plan.blank_sample is None:
+        run = clone_edit._edit_printed_doc(
+            doc, plan.page_number, r, plan.new_text.strip(), use_ocr=plan.use_ocr,
+            font_class=font_class or plan.font_class, layer_rect=layer_rect,
+            source_word=plan.spelling, measure_only=True,
+        )
+        metrics = run["metrics"]
+        pen = plan.ink_x0_px
+        # Keep consecutive retained bearings and tracking in their source frame.
+        # The measured plan provides destinations for the neighbouring words.
+        positions = []
+        baseline = run["baseline"]
+        if plan.retained_room:
+            # The unchanged Latin bodies record the actual common baseline.
+            # An OCR crop on speckled paper can extend several samples below it.
+            bottoms = [g.source_xy[1]+g.alpha.shape[0] for g in run["plans"]
+                       if g.retained and all(clone_edit.scan_synth.glyph_class(c) in ("cap", "digit", "x", "asc")
+                                             for c in g.char)]
+            if len(bottoms) >= 2:
+                baseline = float(np.median(bottoms))
+        has_retained = any(g.retained for g in run["plans"])
+        originals = [(g.alpha.shape[0], g.dy_top) if g.alpha is not None and not g.retained else None
+                     for g in run["plans"]]
+        for g, advance in zip(run["plans"], run["advances"]):
+            # For mixed runs the native fit spends inter-letter tracking first.
+            # Applying the width ratio to the glyphs here would shrink them twice.
+            factor = plan.font_scale if has_retained else plan.font_scale*plan.scale_x
+            if g.retained:
+                factor = 1.
+            if g.alpha is not None and factor < 1:
+                g.alpha = cv2.resize(g.alpha, (max(1, round(g.alpha.shape[1]*factor)),
+                    max(1, round(g.alpha.shape[0]*factor))), interpolation=cv2.INTER_AREA)
+            positions.append((round(pen+(g.bearing-g.core_left)*factor), round(baseline+g.dy_top*factor)))
+            pen += advance*factor
+        if has_retained:
+            left, right = plan.new_box_px[0], plan.new_box_px[2]
+            if shifts:
+                # Registration reserves whole components. A neighbouring word
+                # can have less room than its provisional optical rectangle.
+                # Fit the replacement to the native destinations before painting.
+                reserve = clone_edit._make_gate(doc, page, uimg, r, plan.edit_box_px, aff_rect,
+                                                shifts, plan.alignment, plan.new_text, (), metrics=metrics)
+                left, right = clone_edit._native_slot(reserve, uimg, page, plan.edit_box_px, left, right)
+            fixed_indices = ()
+            if plan.retained_room and run["plans"][-1].retained:
+                # A prefix typed into free leading stock can leave the entire
+                # old suffix at its original phase on the native grid.
+                first = next(i for i, g in enumerate(run["plans"]) if g.retained)
+                suffix = run["plans"][first:]
+                if all(g.retained for g in suffix):
+                    old_left = round(suffix[0].source_xy[0])
+                    old_right = round(suffix[-1].source_xy[0])+suffix[-1].core_w
+                    prefix_width = sum(g.alpha.shape[1] if g.alpha is not None else round(g.advance_px)
+                                       for g in run["plans"][:first])
+                    if old_left-left >= prefix_width and abs(right-old_right) <= 2:
+                        fixed_indices = (suffix[0].source_index,)
+                        right = max(right, old_right)
+            positions = clone_edit._fit_retained_run(run["plans"], positions, left, right, plan.alignment,
+                                                     run["observation"], fixed_indices=fixed_indices)
+            for i, (g, original) in enumerate(zip(run["plans"], originals)):
+                if original is None:
+                    continue
+                height, bearing_y = original
+                native_height = g.alpha.shape[0]
+                if native_height+.5 < height*clone_edit.MIN_SIZE_SCALE*clone_edit.MIN_CONDENSE_X:
+                    raise clone_edit.ScanRefusal("no_room", {"reason": "intact_letters_exceed_run"})
+                if native_height < round(height*plan.font_scale)-1:
+                    actual_size = min(actual_size, native_height/height)
+                positions[i] = (positions[i][0], round(baseline+bearing_y*native_height/height))
+        # Collect replacement words from the actual destination bodies. The
+        # searchable layer must not inherit the padded peer movement band.
+        word = []
+        word_box = pymupdf.Rect()
+        for g, (px, py) in zip(run["plans"], positions):
+            if g.char.isspace():
+                if word:
+                    replacement.append(("".join(word), rect_from_displayed(page, word_box)))
+                    word, word_box = [], pymupdf.Rect()
+                continue
+            word.append(g.char)
+            if g.retained:
+                retained.append((g, px, py))
+            elif g.alpha is not None:
+                glyphs.append((g.char, g.alpha, px, py))
+                pigments.append(g.ink_color if g.ink_color is not None else dst_ink)
+            if g.alpha is not None:
+                gh, gw = g.alpha.shape
+                word_box |= uimg.upright_to_disp_rect(px, py, px+gw, py+gh)
+        if word:
+            replacement.append(("".join(word), rect_from_displayed(page, word_box)))
+    else:
+        repl_matte = _render_scan_replacement_matte(plan.new_text.strip(), plan.cap_h_px, plan.cjk_h_px,
+            font_class or plan.font_class or "sans", plan.scale_x, bilevel=uimg.bilevel, sx=uimg.sx,
+            sy=uimg.sy, blur_sigma=plan.blur_sigma, advances=advances)
+        if repl_matte is not None:
+            alpha, top = repl_matte
+            alpha = _match_scan_strokes(alpha, uimg.crop_upright(*plan.blank_sample))
+            py = int(np.clip(round(plan.baseline_px+top), band_y0, max(band_y0, band_y1-alpha.shape[0])))
+            glyphs.append((plan.new_text.strip(), alpha, round(plan.ink_x0_px), py))
+            pigments.append(dst_ink)
+            replacement.append((plan.new_text.strip(), pymupdf.Rect(plan.new_rect_unrot)))
     gate = clone_edit._make_gate(doc, page, uimg, r, plan.edit_box_px, aff_rect, shifts,
-                                 plan.alignment, plan.new_text, glyphs, blank=plan.blank_sample is not None)
+                                 plan.alignment, plan.new_text, glyphs, blank=plan.blank_sample is not None,
+                                 retained=retained, metrics=metrics)
     if glyphs and advances:
         _, alpha, x, y = glyphs[0]
         matrix = ~uimg.m_d2u * page.derotation_matrix * ~pymupdf.Matrix(gate.before.to_page)
@@ -6103,9 +6288,11 @@ def apply_scan_line_shift(
     clone_edit._apply_transplant(doc, page, gate, uimg, dirty_images, imgs)
     if gate.plan.permitted.any():
         aff_rect |= pymupdf.Rect(scan_move._bounds(gate.plan.permitted)) * pymupdf.Matrix(gate.before.to_page)
-    for _, alpha, px, py in glyphs:
+    for (_, alpha, px, py), pigment in zip(glyphs, pigments):
         if uimg.upright is not None:
-            canvas = uimg.upright[py:py+alpha.shape[0], px:px+alpha.shape[1]]
+            l, t = max(0, px), max(0, py)
+            canvas = uimg.upright[t:py+alpha.shape[0], l:px+alpha.shape[1]]
+            alpha = alpha[t-py:t-py+canvas.shape[0], l-px:l-px+canvas.shape[1]]
         else:
             # Project ONLY the new glyph alpha. Moved and stationary source samples
             # have already been handled on the native grid and never go through a warp.
@@ -6118,7 +6305,7 @@ def apply_scan_line_shift(
                                    (right-l, bottom-t),
                                    flags=cv2.INTER_NEAREST if uimg.bilevel else cv2.INTER_LINEAR)
         painted = canvas.astype(np.float32)
-        _composite_matte(painted, alpha, 0, 0, dst_ink, bilevel=uimg.bilevel, cmyk=cmyk, dst_paper=dst_paper)
+        _composite_matte(painted, alpha, 0, 0, pigment, bilevel=uimg.bilevel, cmyk=cmyk, dst_paper=dst_paper)
         canvas[:] = np.rint(painted).clip(0, 255).astype(np.uint8)
     uimg.sync_work_to_raw()
     dirty_images[target_p.xref] = (uimg.raw, is_mask)
@@ -6129,6 +6316,8 @@ def apply_scan_line_shift(
         if own.any():
             iy, ix = scan_move.layer_indices(old, "fg", *np.nonzero(own))
             color = np.median(fg[iy, ix], axis=0)
+            if metrics and len(metrics[0].color) == len(color):
+                color = np.asarray(metrics[0].color)
             # Only recolour FG cells actually used by new ink. Moved FG cells
             # have already received the corresponding samples from their source.
             painted = (uimg.work[..., 0] < 128)
@@ -6142,14 +6331,15 @@ def apply_scan_line_shift(
             clone_edit._contrast_mrc_foreground(doc, page, parent_xref, top_p, aff_rect, dirty_images,
                 target_ink=color, paint_mask_raw=painted & mask, mask_placement=target_p)
 
-    if gate.plan.moves:
+    if plan.blank_sample is None or gate.plan.moves:
         clone_edit._protect_transplant(doc, gate, uimg, dirty_images)
 
     # 4. Re-encode modified page image(s) in place.
     mode = "fill" if plan.blank_sample is not None else SCAN_MODE_NAME
     log = provenance.log_entry(page=plan.page_number, rect=aff_rect, mode=mode)
     log["selections"] = [aff_rect]
-    encoding_used = clone_edit._reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log, gate=gate)
+    encoding_used = clone_edit._reencode_dirty_images(doc, page, dirty_images, imgs, target_p, log,
+                                                     gate=gate, exact_target=plan.blank_sample is None)
 
     # 5. Keep searchable hidden OCR text layer in sync (standard fonts only).
     redact_rects: list[pymupdf.Rect] = []
@@ -6172,14 +6362,12 @@ def apply_scan_line_shift(
         if any(probe.intersects(box) for span in inspector.text_spans(page) if span.visibility != "visible"
                for _, _, box in span.chars):
             redact_rects.append(probe)
-    replacement = ([(plan.new_text.strip(), pymupdf.Rect(plan.new_rect_unrot))]
-                  if plan.new_text.strip() else [])
     insertions = replacement + [(txt, box) for txt, _, box in shifted if txt.strip()]
     insertions.sort(key=lambda item: rect_to_displayed(page, item[1]).x0)
     # A tall OCR box can overlap a shorter glyph on another baseline.
     # Only centres inside the band whose pixels moved belong to this edit.
     redact_rects = [box & aff_rect for box in redact_rects if box.intersects(aff_rect)]
-    _replace_hidden_run(page, redact_rects, insertions, separate_words=bool(plan.shifted_hidden_words) or (not cmyk and dst_paper.max() < 96))
+    _replace_hidden_run(page, redact_rects, insertions, separate_words=len(insertions) > 1 or (not cmyk and dst_paper.max() < 96))
 
     # 6. Mandatory provenance log (never records old/new strings; mode is always "edit-printed").
     overlay.write_raster_log(doc, [log])
@@ -6196,8 +6384,8 @@ def apply_scan_line_shift(
         "scale_x": plan.scale_x,
         "clusters_shifted": len(plan.clusters),
         "hidden_words_shifted": len(plan.shifted_hidden_words),
-        "font_scale": plan.font_scale,
-        "size_scale": plan.font_scale,
+        "font_scale": actual_size,
+        "size_scale": actual_size,
         "right_bound_kind": plan.right_bound_kind,
         "overflow": False,
         "extra_width_pt": 0.0,

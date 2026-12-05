@@ -26,6 +26,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from acceptance.fidelity import compare_fidelity
+from test_scan_fixr19 import _compare_retained_fixture
 from pdf_patch import clone_edit, erase, fonts, overlay, ui
 
 
@@ -360,7 +361,24 @@ def test_bilevel_1bit_single_and_long_pass_strict_fidelity(tmp_path: Path):
         hidden_words=[(word_rect, "SPACE")],
     )
 
+    # Reproduce the first glyph independently. Its natural advance falls on a
+    # full-height white column separating its ink from the four-letter suffix.
+    first = Image.new("L", im.size, 255)
+    ImageDraw.Draw(first).text((x_start, base_y), "S", font=f, fill=0, anchor="ls",
+                               stroke_width=2, stroke_fill=0)
+    first_ink = np.asarray(first) < 128
+    cut = x_start + round(f.getlength("S"))
+    assert not (arr[:, cut] < 128).any()
+    np.testing.assert_array_equal(arr[:, :cut] < 128, first_ink[:, :cut])
+    assert not first_ink[:, cut:].any()
     for new_val in ("XPACE", "XPACESPACE"):
+        start = cut if new_val == "XPACE" else 0
+        cols = np.flatnonzero((arr[:, start:] < 128).any(axis=0)) + start
+        left, right = cols[0], cols[-1]+1
+        yy = np.nonzero((arr[:, left:right] < 128).any(axis=1))[0]
+        top, bottom = yy[0], yy[-1]+1
+        reference = arr[top:bottom, left:right, None]
+        fixture = (left, top, reference, np.full((bottom-top, im_w, 1), 255, np.uint8))
         dst = tmp_path / f"bilevel_{new_val}.pdf"
         rep = clone_edit.edit_printed(str(src), str(dst), 1, word_rect, new_val, ocr=False, reflow=True)
         assert rep.get("status") != "no_room"
@@ -372,13 +390,67 @@ def test_bilevel_1bit_single_and_long_pass_strict_fidelity(tmp_path: Path):
         with pymupdf.open(str(src)) as da, pymupdf.open(str(dst)) as db:
             saved = [w for w in db[0].get_text("words") if w[4] == new_val]
             assert len(saved) == 1
-            stats, errs = compare_fidelity(
-                da[0], db[0], pymupdf.Rect(word_rect), saved,
+            stats, errs = _compare_retained_fixture(
+                da[0], db[0], pymupdf.Rect(word_rect), saved, fixture=fixture, edge="right",
                 scan=True, original_text="SPACE",
                 scan_edit={"rect": list(word_rect), "value": new_val, "layer_rect": list(word_rect)},
             )
             assert errs == [], f"{new_val}: errs={errs} stats={stats}"
             assert stats["residual_old_px"] == 0, stats
+
+            if new_val == "XPACE":
+                # Restore one removed S sample at its original position. It lies
+                # in neither the intended new X nor the independently proved PACE.
+                xref, = [im[0] for im in db[0].get_images()]
+                raster = overlay.decode_pixels(db, xref)[..., 0].copy()
+                yy, xx = np.nonzero(first_ink & (raster == 255))
+                assert len(yy) > 0
+                raster[yy[len(yy)//2], xx[len(xx)//2]] = 0
+                db.update_stream(xref, np.packbits(raster >= 128, axis=1).tobytes())
+                pymupdf.TOOLS.store_shrink(100)
+                damaged, errors = _compare_retained_fixture(
+                    da[0], db[0], pymupdf.Rect(word_rect), saved, fixture=fixture, edge="right",
+                    scan=True, original_text="SPACE",
+                    scan_edit={"rect": list(word_rect), "value": new_val, "layer_rect": list(word_rect)},
+                )
+                assert "fidelity: residual old ink" in errors
+                assert damaged["residual_old_px"] > 0
+
+
+def test_capital_transplant_leaves_detached_marks_in_place_while_pushing_peer(tmp_path):
+    scale = 4
+    canvas = Image.new("L", (1200, 320), 255)
+    font = _pil_font(44)
+    draw = ImageDraw.Draw(canvas)
+    draw.text((120, 165), "RICHARD", fill=0, font=font, anchor="ls")
+    yy, xx = np.where(np.asarray(canvas) < 128)
+    l, t, r, b = xx.min(), yy.min(), xx.max()+1, yy.max()+1
+    draw.text((r+12, 165), "COLUMN", fill=0, font=font, anchor="ls")
+    py, px = np.where(np.asarray(canvas)[:, r:] < 128)
+    pl, pt, pr, pb = r+px.min(), py.min(), r+px.max()+1, py.max()+1
+    # Paper speckles across the padded selection are separated from every
+    # printed body by a white row. Use independent mask bytes before and after.
+    for x in np.linspace(l+3, r-8, 6, dtype=int):
+        draw.rectangle((x, t-9, x+3, t-5), fill=0)
+    raster = np.where(np.asarray(canvas) < 128, 0, 255).astype(np.uint8)
+    box = tuple(v/scale for v in (l-1, t-10, r+1, b+1))
+    peer = tuple(v/scale for v in (pl, pt, pr, pb))
+    src = _make_bilevel_pdf(tmp_path/"speckled.pdf", raster, page_w=300, page_h=80,
+                            hidden_words=[(box, "RICHARD"), (peer, "COLUMN")])
+    dst = tmp_path/"moved.pdf"
+    report = clone_edit.edit_printed(src, dst, 1, box, "XRICHARD", align="left", ocr=False, reflow=True)
+    assert report["clusters_shifted"] > 0
+    assert not report["scan_gate"]["failures"]
+    _assert_patent_and_prefix_invariants(src.read_bytes(), dst.read_bytes(), ["RICHARD", "XRICHARD"])
+    with pymupdf.open(dst) as doc:
+        assert [w[4] for w in doc[0].get_text("words")] == ["XRICHARD", "COLUMN"]
+        xref = doc[0].get_images()[0][0]
+        saved = overlay.decode_pixels(doc, xref)[:, :, 0]
+    np.testing.assert_array_equal(saved[:t], raster[:t])
+    for l, t, r, b in ((l, t, r, b), (pl, pt, pr, pb)):
+        source = raster[t:b, l:r]
+        matches = [x for x in range(l+1, r+1) if np.array_equal(saved[t:b, x:x+r-l], source)]
+        assert len(matches) == 1
 
 
 # ---------------------------------------------------------------------------

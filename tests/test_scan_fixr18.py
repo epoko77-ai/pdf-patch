@@ -513,8 +513,29 @@ def build_drift_fixture(case: DriftCase, out_pdf: Path) -> dict[str, Any]:
                 target_ink_pt.y1 + case.drift_dy_pt,
             )
 
+    # The bottom of a word containing a descender is below the writing baseline.
+    # Print the fixture's new spelling on its original baseline when that class changes.
+    source_word = case.words_line1[case.target_idx]
+    descenders = set("gjpqy")
+    expected_body = None
+    if source_word.isascii() and case.new_word.isascii() and (
+        bool(descenders.intersection(source_word)) != bool(descenders.intersection(case.new_word))
+    ):
+        left, top, right, bottom = font.getbbox(case.new_word, stroke_width=case.stroke_px)
+        x = target_ink_px[0]
+        stock = bg_arr[y1_px + top:y1_px + bottom, x + left:x + right]
+        reference = Image.fromarray(stock.copy())
+        ImageDraw.Draw(reference).text(
+            (-left, -top), case.new_word, font=font, fill=case.fg_rgb,
+            stroke_width=case.stroke_px, stroke_fill=case.fg_rgb,
+        )
+        body = _measure_word_ink(np.asarray(reference), stock, (0, 0, right-left, bottom-top))
+        expected_body = (body["h"], y1_px + top + body["y1"])
+
     return {
         "input_rect": input_rect,
+        "expected_body": expected_body,
+        "target_pen_y": y1_px,
         "target_ink_px": target_ink_px,
         "target_ink_pt": target_ink_pt,
         "line1_boxes_px": line1_boxes_px,
@@ -558,9 +579,10 @@ def evaluate_drift_edit(case: DriftCase, src: Path, dst: Path, meta: dict[str, A
     m1 = _measure_word_ink(img_b, bg_arr, meas_box)
     assert not m0["empty"] and not m1["empty"], f"empty ink on {case.name}"
 
-    h_err_pct = (m1["h"] - m0["h"]) / max(1.0, float(m0["h"])) * 100.0
+    expected_height, expected_bottom = meta["expected_body"] or (m0["h"], m0["y1"])
+    h_err_pct = (m1["h"] - expected_height) / max(1.0, float(expected_height)) * 100.0
     sw_err_pct = (m1["sw"] - m0["sw"]) / max(1e-3, float(m0["sw"])) * 100.0
-    baseline_dy_px = int(m1["y1"] - m0["y1"])
+    baseline_dy_px = int(m1["y1"] - expected_bottom)
     color_de = _delta_e(m0["color"], m1["color"])
 
     # Residual old-ink check: any pixel inside the original ink mask that lies OUTSIDE the new word's
@@ -609,6 +631,7 @@ def evaluate_drift_edit(case: DriftCase, src: Path, dst: Path, meta: dict[str, A
         "rendered": rep["rendered"],
         "fallback_font": rep.get("fallback_font"),
         "h_before": m0["h"],
+        "h_expected": expected_height,
         "h_after": m1["h"],
         "h_err_pct": round(h_err_pct, 2),
         "sw_before": round(m0["sw"], 2),
@@ -674,6 +697,36 @@ def test_drift_fixture_family(tmp_path: Path, case: DriftCase):
             for wi, w_orig in enumerate(case.words_line1):
                 if wi != case.target_idx:
                     assert w_orig in txt_line1, f"{case.name}: neighbour {w_orig!r} lost from hidden text"
+
+
+def test_fixture_print_rejects_a_capital_aligned_to_the_old_descender(tmp_path: Path):
+    case = next(c for c in DRIFT_CASES if c.name == "drift_up_6pt_light_latin_reg")
+    src = tmp_path / "source.pdf"
+    meta = build_drift_fixture(case, src)
+    x, top, right, bottom = meta["target_ink_px"]
+    expected_height, expected_bottom = meta["expected_body"]
+    old = _measure_word_ink(meta["before_img"], meta["bg_arr"], (x, top, right, bottom))
+    wrong_shift = old["y1"] - expected_bottom
+    tolerance = max(3, int(round(1.25 * case.dpi_scale)))
+    assert wrong_shift > tolerance
+    for shift in (0, wrong_shift):
+        pixels = meta["before_img"].copy()
+        pixels[top:bottom, x:right] = meta["bg_arr"][top:bottom, x:right]
+        image = Image.fromarray(pixels)
+        ImageDraw.Draw(image).text(
+            (x, meta["target_pen_y"] + shift), case.new_word,
+            font=_bundled_font(round(case.font_pt * case.dpi_scale)), fill=case.fg_rgb,
+            stroke_width=case.stroke_px, stroke_fill=case.fg_rgb,
+        )
+        dst = tmp_path / f"shift-{shift}.pdf"
+        with overlay.open_copy(str(src), str(dst)) as doc:
+            overlay.reencode_in_place(doc, placements(doc[0])[-1].xref, np.asarray(image))
+            overlay.save_incremental(doc)
+        measured = evaluate_drift_edit(case, src, dst, meta, {"cloned": [], "rendered": []})
+        assert measured["h_after"] == expected_height and measured["h_err_pct"] == 0
+        assert measured["residual_old_px"] == measured["nb_changed_px"] == 0
+        assert measured["baseline_dy_px"] == shift
+        assert (abs(measured["baseline_dy_px"]) <= tolerance) == (shift == 0)
 
 
 def test_partial_clone_source_rejected_falls_back_to_render(tmp_path: Path):

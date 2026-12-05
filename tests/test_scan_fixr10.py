@@ -524,9 +524,8 @@ def test_session_stages_masked_mrc_jpx_for_blank_and_printed_edits(tmp_path: Pat
 def test_session_aligns_hidden_word_and_falls_back_on_tight_cell(tmp_path: Path):
     """When `edit_printed` receives an optical ink rect offset from a hidden PDF word box,
     `session.py` edits at the printed ink rect (keeping the hidden layer in sync via `layer_rect`)
-    so misaligned hidden boxes never spill onto neighboring ink, and if `reflow.edit_scan_document`
-    refuses at 80% scale it falls back cleanly to `clone_edit`'s condense/size chain inside the box
-    (while extreme strings still raise `session.NoRoom`)."""
+    so misaligned hidden boxes never spill onto neighboring ink. Longer runs fit when
+    tracking permits. A full retained word plus a second run must fit at real body size."""
     src = tmp_path / "tight_scan.pdf"
     canvas = Image.new("RGB", (640, 300), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
@@ -556,22 +555,56 @@ def test_session_aligns_hidden_word_and_falls_back_on_tight_cell(tmp_path: Path)
         float(int(ys_08.max()) + 1) / 2.0,
     ]
 
-    # 2x longer replacement inside tight table column: reflow refuses at 80%, clone_edit fallback fits cleanly!
+    # Six glyphs fit inside the original five-digit cell: the narrow ones leave
+    # room for an intact five between the new digits. Preserve the original pixel checks.
     dst = tmp_path / "tight_out.pdf"
-    op = sess_mod.TextEdit(1, ocr_rect, "X858908589", "edit_printed", layer_rect=layer_rect, scope="word")
+    op = sess_mod.TextEdit(1, ocr_rect, "115111", "edit_printed", layer_rect=layer_rect, scope="word")
     rep = sess_mod.apply(src, dst, [op])
     assert rep and rep[0].get("status") != "no_room"
     assert rep[0].get("size_scale") is not None and rep[0].get("overflow") is False
+    assert dst.read_bytes().startswith(src.read_bytes())
     with pymupdf.open(src) as a, pymupdf.open(dst) as b:
-        assert b[0].search_for("X858908589")
-        assert [w[4] for w in b[0].get_text("words")] == ["X858908589"]
+        assert b.version_count == a.version_count+1
+        assert b[0].search_for("115111")
+        assert [w[4] for w in b[0].get_text("words")] == ["115111"]
         pa = np.frombuffer(a[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False).samples, np.uint8).reshape(300, 640, 3)
         pb = np.frombuffer(b[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False).samples, np.uint8).reshape(300, 640, 3)
         diff = np.any(pa != pb, axis=2)
         r2 = (pymupdf.Rect(ocr_rect) * pymupdf.Matrix(2, 2)).irect
+        tile = np.s_[r2.y0-2:r2.y1+2, r2.x0-2:r2.x1+2]
+        source = (pa[tile][..., 0] < 130).astype(np.uint8)
+        output = (pb[tile][..., 0] < 130).astype(np.uint8)
+        old_bodies = sorted(cv2.connectedComponentsWithStats(source)[2][1:], key=lambda box: box[0])
+        new_bodies = sorted(cv2.connectedComponentsWithStats(output)[2][1:], key=lambda box: box[0])
+        assert len(old_bodies) == 5 and len(new_bodies) == 6
+        source_height = np.median([body[3] for body in old_bodies])
+        assert all(abs(body[3]-source_height) <= .08*source_height for body in new_bodies)
+        # The old and new spelling share the third glyph, a five.
+        ox, oy, w, h, _ = old_bodies[2]
+        nx, ny, nw, nh, _ = new_bodies[2]
+        assert (w, h, oy) == (nw, nh, ny)
+        np.testing.assert_array_equal(pa[tile][oy:oy+h, ox:ox+w], pb[tile][ny:ny+nh, nx:nx+nw])
         assert diff[r2.y0:r2.y1, r2.x0:r2.x1].any()
         diff[max(0, r2.y0 - 2):r2.y1 + 2, max(0, r2.x0 - 2):r2.x1 + 2] = False
         assert int(diff.sum()) == 0
+
+    # M3 retains every separated printed digit. The former double-length case
+    # exceeds this fixed cell even if every inter-letter gap were removed and
+    # the four added donor digits took only the historical minimum width. This
+    # lower bound excludes the added X entirely.
+    columns = (arr_c[:, 70:160].min(axis=2) < 245).any(axis=0)
+    spans = np.flatnonzero(np.diff(np.pad(columns.astype(int), 1))).reshape(-1, 2)
+    widths = spans[:, 1]-spans[:, 0]
+    assert len(widths) == len("08589")
+    width_with_exterior_tolerance = spans[-1, 1]-spans[0, 0]+4
+    assert widths.sum() + widths[1:].sum() * clone_edit.MIN_CONDENSE_X * clone_edit.MIN_SIZE_SCALE > width_with_exterior_tolerance
+    original = src.read_bytes()
+    with pytest.raises(sess_mod.NoRoom):
+        sess_mod.apply(src, tmp_path / "retained_overflow.pdf", [
+            sess_mod.TextEdit(1, ocr_rect, "X858908589", "edit_printed", layer_rect=layer_rect, scope="word"),
+        ])
+    assert src.read_bytes() == original
+    assert not (tmp_path / "retained_overflow.pdf").exists()
 
     # Extreme 200-char string still raises NoRoom cleanly.
     with pytest.raises(sess_mod.NoRoom):
@@ -580,6 +613,79 @@ def test_session_aligns_hidden_word_and_falls_back_on_tight_cell(tmp_path: Path)
             tmp_path / "impossible.pdf",
             [sess_mod.TextEdit(1, ocr_rect, "X" * 200, "edit_printed", layer_rect=layer_rect, scope="word")],
         )
+
+
+def test_ruled_word_growth_moves_same_line_print_at_native_size(tmp_path):
+    from pdf_patch import reflow
+    from pdf_patch.geometry import placements
+    from test_reflow import _make_scan_pdf
+
+    src, boxes = _make_scan_pdf(
+        tmp_path/"ruled.pdf", words_line=[("Data", 40), ("from", 78), ("labels", 118), ("about", 160)],
+        extra_lines=[("Different line with", 93, 117), ("Short", 163, 82)], right_border_pt=200, top_border_pt=72,
+        bot_border_pt=132, encoding="ccitt",
+    )
+    dst = tmp_path/"edited.pdf"
+    with overlay.open_copy(src, dst) as doc:
+        plan = reflow.plan_scan_line_shift(doc[0], boxes["about"], "Xboutabout", spelling="about")
+        assert plan.ok and plan.scale_x == plan.font_scale == 1
+        assert sum(c.dst_bbox_px[0] < c.bbox_px[0] for c in plan.clusters) >= 2
+        reflow.apply_scan_line_shift(doc, plan)
+        overlay.save_incremental(doc)
+    assert dst.read_bytes().startswith(src.read_bytes())
+    with pymupdf.open(src) as before, pymupdf.open(dst) as after:
+        assert after.version_count == before.version_count+1
+        placement, = placements(before[0])
+        saved, = placements(after[0])
+        old = overlay.decode_pixels(before, placement.xref)[:, :, 0]
+        new = overlay.decode_pixels(after, saved.xref)[:, :, 0]
+        assert [w[4] for w in after[0].get_text("words")] == [
+            "Data", "from", "labels", "Xboutabout", "Different", "line", "with", "Short"]
+        for c in plan.clusters:
+            l, t, r, b = c.bbox_px
+            dx = c.dst_bbox_px[0]-l
+            np.testing.assert_array_equal(old[t:b, l:r], new[t:b, l+dx:r+dx])
+        target = placement.pixel_rect_for(boxes["about"])
+        tile = old[target.y0:target.y1, target.x0:target.x1]
+        yy, xx = np.where(tile < 128)
+        t, b = target.y0+yy.min(), target.y0+yy.max()+1
+        l, r = target.x0+xx.min(), target.x0+xx.max()+1
+        out = saved.pixel_rect_for(after[0].search_for("Xboutabout")[0])
+        # The five-letter suffix and all its counters travel in a single rigid copy.
+        matches = [x for x in range(out.x0, out.x1-(r-l)+2)
+                   if np.array_equal(new[t:b, x:x+r-l], old[t:b, l:r])]
+        assert len(matches) == 1
+        np.testing.assert_array_equal(old[target.y1+3:], new[target.y1+3:])
+
+
+def test_ruled_paragraph_indent_preserves_preceding_words(tmp_path):
+    from pdf_patch import reflow
+    from pdf_patch.geometry import placements
+    from test_reflow import _make_scan_pdf
+
+    src, boxes = _make_scan_pdf(
+        tmp_path/"indent.pdf", words_line=[("Data", 40), ("from", 78), ("labels", 118), ("about", 160)],
+        extra_lines=[("Text with the same margins", 25, 117), ("Text with the same margins", 25, 82)],
+        right_border_pt=200, top_border_pt=72, bot_border_pt=132, encoding="ccitt",
+    )
+    with pymupdf.open(src) as doc:
+        plan = reflow.plan_scan_line_shift(doc[0], boxes["about"], "Xboutabout", spelling="about")
+        assert not plan.ok
+        assert all(c.dst_bbox_px == c.bbox_px or c.bbox_px[0] >= plan.edit_box_px[2] for c in plan.clusters)
+    dst = tmp_path/"add-suffix.pdf"
+    with overlay.open_copy(src, dst) as doc:
+        plan = reflow.plan_scan_line_shift(doc[0], boxes["about"], "abouts", spelling="about")
+        assert plan.ok
+        reflow.apply_scan_line_shift(doc, plan)
+        overlay.save_incremental(doc)
+    with pymupdf.open(src) as a, pymupdf.open(dst) as b:
+        assert b[0].search_for("abouts")
+        original, = placements(a[0])
+        saved, = placements(b[0])
+        predecessor = original.pixel_rect_for(boxes["labels"])
+        old = overlay.decode_pixels(a, original.xref)[:, :predecessor.x1+1]
+        new = overlay.decode_pixels(b, saved.xref)[:, :predecessor.x1+1]
+        np.testing.assert_array_equal(new, old)
 
 
 # ------------------------------------------------------------------ 4. OCR split & refinement regressions

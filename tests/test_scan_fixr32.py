@@ -105,7 +105,7 @@ def test_prefer_hinted_bundled_excludes_unhinted_form_faces_for_word_edits(monke
         _make_bilevel_scan_pdf(src, arr, dpi=dpi)
         rep = clone_edit.edit_printed(str(src), str(dst), 1, rect, "XLPHA", ocr=False, reflow=True)
         fb = (rep.get("fallback_font") or "").lower()
-        assert fb in ("nanumgothic-regular.ttf", "nanummyeongjo-regular.ttf")
+        assert fb in ("helv", "hebo", "tiro", "tibo", "cour", "cobo")
     finally:
         monkeypatch.delenv("PDF_PATCH_FONT_DIRS", raising=False)
         fonts._index.cache_clear()

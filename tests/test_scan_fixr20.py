@@ -30,6 +30,7 @@ import pymupdf
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
+from test_scan_fixr19 import _compare_retained_fixture, _fixture_ink, _include_verified_ink
 from acceptance.fidelity import compare_fidelity
 from pdf_patch import clone_edit, fonts, overlay, reflow, ui
 
@@ -131,6 +132,7 @@ def _make_footer_slide(
         start_x = big_px_box[0] - int(round(gap_pt * scale)) - tot_w
     cur_x = start_x
     word_rects: list[tuple[pymupdf.Rect, str]] = []
+    first_ink = None
     for word, (l_off, _ww) in zip(footer_words, word_widths):
         mm = Image.new("L", (im_w, im_h), 0)
         ImageDraw.Draw(mm).text((cur_x - l_off, y_base), word, fill=255, **small_style)
@@ -142,6 +144,8 @@ def _make_footer_slide(
             (float(xs.max()) + 2.5) / scale,
             (float(ys.max()) + 2.5) / scale,
         )
+        if not word_rects:
+            first_ink = _fixture_ink(bg, (cur_x-l_off, y_base), word, dict(small_style, fill=small_rgb))
         word_rects.append((r, word))
         cur_x = int(xs.max()) + 1 + sp_px
 
@@ -169,6 +173,7 @@ def _make_footer_slide(
         "im_w": im_w,
         "im_h": im_h,
         "word_rects": word_rects,
+        "first_ink": first_ink,
         "big_rect": big_rect,
         "big_px_box": big_px_box,
         "big_text": big_text,
@@ -619,6 +624,7 @@ def test_mid_line_push_respects_separate_element_and_safe_gap(
         if expect_full_size:
             stencil = _direct_clone_stencil(src, 1, sel_r, new_text, reflow_flag=True, align="left")
             out_words = [w for w in db[0].get_text("words") if w[4] == new_text]
+            stencil = _include_verified_ink(stencil, da[0], db[0], fx["first_ink"], out_words[0][:4])
             stats, errs = compare_fidelity(
                 da[0],
                 db[0],
@@ -633,9 +639,51 @@ def test_mid_line_push_respects_separate_element_and_safe_gap(
             assert stats["residual_old_px"] == 0
 
 
+def _assert_full_size_footer_expansion(fx, dest, value):
+    """Prove exact retained print and measure each new Korean body on the saved native grid."""
+    from pdf_patch.geometry import placements
+
+    with pymupdf.open(fx["path"]) as before, pymupdf.open(dest) as after:
+        original, = placements(before[0])
+        saved, = placements(after[0])
+        assert original.matrix == saved.matrix
+        words = after[0].get_text("words")
+        tokens = value.split()
+        assert [w[4] for w in words[:len(tokens)]] == tokens
+        coverage = np.zeros((original.height, original.width), bool), original, None, False
+        retained = _include_verified_ink(coverage, before[0], after[0], fx["first_ink"], words[0][:4])[0]
+        yy, xx = np.where(retained)
+        assert xx.min() < fx["first_ink"][0]
+        rect = saved.pixel_rect_for(pymupdf.Rect(words[len(tokens)-1][:4]))
+        pixels = overlay.decode_pixels(after, saved.xref)
+        left = max(rect.x0, int(xx.max())+1)
+        native = pixels[rect.y0:rect.y1, left:rect.x1].astype(np.int16)
+        paper = pixels[0, 0]
+        reference = fx["first_ink"][2].astype(np.int16)
+        peak = np.abs(reference-paper).max()
+        ink = np.abs(native-paper).max(axis=2) >= .5*peak
+        cols = np.flatnonzero(ink.any(axis=0))
+        assert cols.size
+        ink = ink[:, cols[0]:cols[-1]+1]
+        font = _pil_font(round(12*fx["scale"]))
+        shapes = []
+        for char in value[-2:]:
+            matte = font.getmask(char, mode="L")
+            gy, gx = np.where(np.asarray(matte).reshape(matte.size[::-1]) >= 128)
+            shapes.append((np.ptp(gy)+1, np.ptp(gx)+1))
+        # Each half contains one full printing cell. A single oversized letter
+        # or two miniature additions cannot satisfy both independent body checks.
+        cut = round(ink.shape[1]*shapes[0][1]/sum(w for _, w in shapes))
+        for cell, (height, width) in zip((ink[:, :cut], ink[:, cut:]), shapes):
+            cy, cx = np.where(cell)
+            assert cy.size
+            assert abs((np.ptp(cy)+1)-height) <= .08*height
+            assert abs((np.ptp(cx)+1)-width) <= .08*width
+
+
 def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp_path: Path):
     """Verify each non-run boundary criterion independently (size-only, colour-only,
-    large-gap-only), tight gap (< 0.6 em -> no push, condense >= 70% then shrink >= 85%),
+    large-gap-only), tight gap (< 0.6 em -> no push, grow into verified leading paper),
     and patent guardrails."""
     # 1) Size-only (same grey colour, modest 15 pt gap < col_gutter, larger 22 pt "02").
     fx_size = _make_footer_slide(
@@ -683,7 +731,7 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
     assert rep_gap["size_scale"] >= clone_edit.MIN_SIZE_SCALE
     _assert_zero_element_diff_and_safe_gap(fx_gap["path"], dst_gap, fx_gap)
 
-    # 4) Tight gap (< 0.6 em): zero push, condense first (>= 70%) then shrink (>= 85%), "02" untouched.
+    # 4) Leading blank paper accommodates the complete word without moving the close trailing run.
     fx_tight = _make_footer_slide(
         tmp_path / "tight_gap.pdf",
         x02_pt=905.0,
@@ -694,16 +742,16 @@ def test_separate_element_criteria_isolated_size_color_gap_and_tight_cascade(tmp
     rep_tc = clone_edit.edit_printed(str(fx_tight["path"]), str(dst_tight_c), 1, fx_tight["word_rects"][0][0], "CPO포럼포럼", ocr=False, reflow=True, align="left")
     assert rep_tc.get("status") != "no_room"
     assert not rep_tc.get("clusters_shifted"), f"Should not push when gap < 0.6 em: {rep_tc}"
-    assert clone_edit.MIN_CONDENSE_X <= rep_tc["scale_x"] < 1.0
-    assert rep_tc["size_scale"] == 1.0
+    assert rep_tc["scale_x"] == rep_tc["size_scale"] == 1.0
+    _assert_full_size_footer_expansion(fx_tight, dst_tight_c, "CPO포럼포럼")
     _assert_zero_element_diff_and_safe_gap(fx_tight["path"], dst_tight_c, fx_tight, min_gap_em=0.50)
 
     dst_tight_s = tmp_path / "tight_shrink.pdf"
     rep_ts = clone_edit.edit_printed(str(fx_tight["path"]), str(dst_tight_s), 1, fx_tight["word_rects"][0][0], "CPO포럼 총회", ocr=False, reflow=True, align="left")
     assert rep_ts.get("status") != "no_room"
     assert not rep_ts.get("clusters_shifted")
-    assert rep_ts["scale_x"] == pytest.approx(clone_edit.MIN_CONDENSE_X, abs=0.01)
-    assert clone_edit.MIN_SIZE_SCALE <= rep_ts["size_scale"] < 1.0
+    assert rep_ts["scale_x"] == rep_ts["size_scale"] == 1.0
+    _assert_full_size_footer_expansion(fx_tight, dst_tight_s, "CPO포럼 총회")
     _assert_zero_element_diff_and_safe_gap(fx_tight["path"], dst_tight_s, fx_tight, min_gap_em=0.50)
 
     # 5) Patent guardrails: no fontTools in clone_edit, XMP edit-printed log, no Type3 fonts.
@@ -829,7 +877,8 @@ def test_ui_bold_footer_preserves_weight_and_separate_number(tmp_path, web_edito
         assert [w[4] for w in saved] == value.split()
         if action == "long":
             assert [w[4] for w in new] == [value if w[4] == "CPO포럼" else w[4] for w in old]
-        metrics, errors = compare_fidelity(before[0], after[0], box, saved, scan=True,
+        metrics, errors = _compare_retained_fixture(before[0], after[0], box, saved, scan=True,
+                                           fixture=fx["first_ink"] if action == "long" else None, edge="right",
                                            original_text=target["text"], scan_edit=edit,
                                            blank_at=point if action == "blank" else None,
                                            reference_words=[(*r, text) for r, text in fx["word_rects"]])

@@ -303,6 +303,31 @@ def test_planner_skew_alignment_and_collision(tmp_path):
         scan_move.transplant(window, scan_move.plan_shifts(reg, None, 900), reg)
 
 
+def test_upright_column_moves_the_detached_stroke_of_its_following_syllable():
+    from pdf_patch import scan_move
+    from pdf_patch.scan_types import Window
+
+    # The local layout view is quarter-turned. A detached upright stroke
+    # projects across its syllable, just outside the locator's main body box.
+    samples = np.full((48, 100, 1), 255, np.uint8)
+    samples[12:34, 6:19] = 0
+    samples[20:33, 38:51] = 0
+    samples[15:18, 35:55] = 0
+    samples[7:9, 26:74] = 0
+    identity = (1., 0., 0., 1., 0., 0.)
+    window = Window(1, samples.shape[:2], (), {"image": samples}, "image", {"image": identity},
+                    "bilevel", False, identity, (0, 0), "source", ())
+    reg = scan_move.register_clusters(window, (6, 12, 19, 34), [(38, 20, 51, 33)],
+                                      "left", column_peers=True)
+    peer, = (c for c in reg.clusters if c.kind == "peer")
+    assert peer.bbox == (35, 15, 55, 33)
+    moves = scan_move.plan_shifts(reg, None, 25)
+    result = scan_move.transplant(window, moves, reg).layers["image"]
+    np.testing.assert_array_equal(result[15:33, 60:80], samples[15:33, 35:55])
+    assert (result[15:33, 35:55] == 255).all()
+    np.testing.assert_array_equal(result[:12], samples[:12])
+
+
 def test_foreground_opacity_is_transplanted_without_thresholding(tmp_path):
     source = tmp_path/"soft.pdf"
     _, words, _ = _fixture(source, "mrc")
@@ -631,3 +656,362 @@ def test_lossy_mrc_colour_and_unaligned_conflict(tmp_path):
             orig = gate.before.layers["fg"][scan_move.layer_indices(gate.before, "fg", sy, sx)]
             result = saved.layers["fg"][scan_move.layer_indices(saved, "fg", dy, dx)]
             np.testing.assert_array_equal(result, orig)
+
+
+def _matched_fixture(path, font, word, encoding, layer, *, fuse_first_pair=False):
+    """Track each source letter independently of the writer, on a native 1:1 grid."""
+    import io
+    source = (Path(__file__).resolve().parents[1]/"src/pdf_patch/assets/fonts"/font
+              if font.endswith(".ttf") else io.BytesIO(pdf.Font(font).buffer))
+    face = ImageFont.truetype(source, 44)
+    size = (830, 110)
+    stock = Image.new("L", size, 249)
+    draw = ImageDraw.Draw(stock)
+    masks = []
+    peer = "필요한 서류" if font.endswith(".ttf") else "Hill milk MIDE"
+    for pen, token in ((36, word), (285, peer)):
+        for ch in token:
+            glyph = Image.new("L", size)
+            ImageDraw.Draw(glyph).text((round(pen), 73), ch, font=face, anchor="ls", fill=255)
+            if token == word:
+                masks.append(np.asarray(glyph).copy())
+            draw.text((round(pen), 73), ch, font=face, anchor="ls", fill=20)
+            pen += face.getlength(ch)
+    if fuse_first_pair:
+        a, b = masks[:2]
+        ys = np.flatnonzero((a > 160).any(axis=1) & (b > 160).any(axis=1))
+        y = ys[len(ys)//2]
+        draw.line((np.flatnonzero(a[y] > 160)[-1], y, np.flatnonzero(b[y] > 160)[0], y), fill=20)
+    target = pdf.Rect(Image.fromarray(np.max(masks, axis=0)).getbbox())
+    with pdf.open() as doc:
+        page = doc.new_page(width=size[0], height=size[1])
+        matrix = pdf.Matrix(size[0], 0, 0, size[1], 0, 0)
+        if encoding == "mrc":
+            bg = Image.new("RGB", (size[0]//2, size[1]//2), (249,246,244))
+            overlay.place_image(doc, page, xobject(doc, bg, "flate"), matrix)
+            mask = xobject(doc, stock.point(lambda v: 255 if v < 134 else 0), "flate")
+            y, x = np.indices((size[1]//2, size[0]//2))
+            pigment = np.stack((45+x%13, 29+y%5, 50+(x+y)%9), axis=-1).astype(np.uint8)
+            xref = xobject(doc, Image.fromarray(pigment), "flate")
+            doc.xref_set_key(xref, "SMask", f"{mask} 0 R")
+        else:
+            bitmap = stock.point(lambda v: 255 if v >= 134 else 0).convert("1") if encoding == "ccitt" else stock
+            xref = xobject(doc, bitmap, encoding, q=95)
+        overlay.place_image(doc, page, xref, matrix)
+        if layer:
+            overlay.insert_hidden_text(page, target, word)
+            for token in peer.split():
+                left = 285 + face.getlength(peer[:peer.index(token)])
+                overlay.insert_hidden_text(page, pdf.Rect(draw.textbbox((left,73), token, font=face, anchor="ls")), token)
+        doc.save(path)
+    return target, masks, face
+
+
+def _face_shape(mask, template):
+    """Intersection over union after isotropic height normalization and centre alignment."""
+    def normalized(image):
+        x,y,w,h = cv2.boundingRect(image.astype(np.uint8))
+        glyph = cv2.resize(image[y:y+h, x:x+w].astype(np.uint8),
+                           (max(1, round(w*72/h)), 72), interpolation=cv2.INTER_NEAREST)
+        canvas = np.zeros((72, 200), bool)
+        left = (200-glyph.shape[1])//2
+        canvas[:,left:left+glyph.shape[1]] = glyph
+        return canvas
+    a, b = normalized(mask), normalized(template)
+    return np.count_nonzero(a & b)/np.count_nonzero(a | b)
+
+
+@pytest.mark.parametrize("font,old,new", [
+    ("tiro", "group", "Xroup"), ("helv", "mouse", "house"),
+    ("helv", "ink", "Wnk"), ("cour", "group", "Xroup"),
+    ("NanumGothic-Regular.ttf", "신청서", "민청서")])
+@pytest.mark.parametrize("encoding,layer", [("ccitt", False), ("jpeg", True)])
+def test_matched_edit_keeps_real_letters_and_class(tmp_path, monkeypatch, font, old, new, encoding, layer):
+    from pdf_patch import fonts
+    import io
+    path = tmp_path/"source.pdf"
+    target, source, face = _matched_fixture(path, font, old, encoding, layer)
+    samples = []
+    for mode in (None, str(Path(fonts.__file__).with_name("assets")/"fonts")):
+        if mode:
+            monkeypatch.setenv("PDF_PATCH_FONT_DIRS", mode)
+        else:
+            monkeypatch.delenv("PDF_PATCH_FONT_DIRS", raising=False)
+        dst = tmp_path/("bundle.pdf" if mode else "desktop.pdf")
+        with overlay.open_copy(path, dst) as doc:
+            before, = _samples(doc, encoding)
+            result = clone_edit.edit_printed_document(doc, 1, target, new, ocr=False, reflow=True, source_word=old)
+            overlay.save_incremental(doc)
+        with pdf.open(dst) as doc:
+            after, = _samples(doc, encoding)
+            assert new in doc[0].get_text()
+        assert dst.read_bytes().startswith(path.read_bytes())
+        samples.append(after)
+        # Use only fixture pixels to identify the old letters. A single translation
+        # must recover both the black strokes and the white counters of each letter.
+        shifts = []
+        for i in range(1,len(old)):
+            x,y,w,h = cv2.boundingRect((source[i] >= 128).astype(np.uint8))
+            tile = before[y:y+h,x:x+w].astype(float)
+            errors = [np.abs(after[y:y+h,x+d:x+d+w]-tile).mean() for d in range(-25,66)]
+            shift = int(np.argmin(errors))-25
+            assert min(errors) <= (0 if encoding == "ccitt" else 2), (old[i], min(errors))
+            shifts.append(shift)
+        assert len(set(shifts)) == 1
+        x1 = cv2.boundingRect((source[1] >= 128).astype(np.uint8))[0]+shifts[0]
+        new_ink = after[:, :x1] < 128
+        _, top, width, height = cv2.boundingRect(new_ink.astype(np.uint8))
+        template = Image.new("L", (100,100))
+        ImageDraw.Draw(template).text((5,73), new[0], font=face, anchor="ls", fill=255)
+        expected = np.asarray(template) >= 128
+        _, etop, ew, eh = cv2.boundingRect(expected.astype(np.uint8))
+        assert abs(height-eh) <= max(1., .08*eh)
+        assert abs(top+height-etop-eh) <= 1
+        if new[0] == "W":
+            assert width >= .9*ew
+        if font == "cour":
+            sans = ImageFont.truetype(io.BytesIO(pdf.Font("helv").buffer),44)
+            wrong = Image.new("L", (100,100))
+            ImageDraw.Draw(wrong).text((5,73), "X", font=sans, anchor="ls", fill=255)
+            wrong = np.asarray(wrong) >= 128
+            def typewriter(ink):
+                return _face_shape(ink,expected) > _face_shape(ink,wrong)
+            assert typewriter(new_ink)
+            assert not typewriter(wrong)
+        assert result["rendered"] == [new[0]]
+    np.testing.assert_array_equal(*samples)
+
+
+def test_ordered_grapheme_alignment_and_physical_fusion():
+    from pdf_patch import scan_synth
+    from pdf_patch.scan_types import Window
+    from pdf_patch import scan_move
+
+    old = scan_synth.graphemes("A가e\u0301CC")
+    new = scan_synth.graphemes("X가éC")
+    assert scan_synth.alignment(old,new) == {1:1, 2:2, 3:3}
+    assert scan_synth.alignment(list("ABCD"), list("BBCD")) == {1:1, 2:2, 3:3}
+    mask = np.full((28,65,1), 255, np.uint8)
+    for left in (8,22,36):
+        mask[6:23,left:left+8] = 0
+    mask[16,15:23] = 0
+    window = Window(1,mask.shape[:2],(),{"image":mask},"image",{"image":(1,0,0,1,0,0)},
+                    "bilevel",False,(1,0,0,1,0,0),(0,0),"sample",())
+    box = (8,6,44,23)
+    reg = scan_move.register_clusters(window,box,[],"left")
+    parts = scan_synth.source_parts(window,reg,list("ABC"),[(8,6,16,23),(22,6,30,23),(36,6,44,23)])
+    assert set(parts) == {(0,1),(2,)}
+    # With the joined pair on the right, the default tie picks C, physically
+    # joined to changed B. The equally long A match can travel intact.
+    right_joined = {(0,):parts[(2,)], (1,2):parts[(0,1)]}
+    assert scan_synth.alignment(list("ABC"), list("CDA")) == {0:2}
+    assert clone_edit._align_physical_runs(list("ABC"), list("CDA"), right_joined) == {2:0}
+
+def test_retained_mrc_suffix_carries_its_coarse_foreground(tmp_path):
+    path, dst = tmp_path/"source.pdf", tmp_path/"edited.pdf"
+    target, letters, _ = _matched_fixture(path, "helv", "ink", "mrc", True)
+    with overlay.open_copy(path, dst) as doc:
+        before, fg, bg = _samples(doc, "mrc")
+        clone_edit.edit_printed_document(doc, 1, target, "Wnk", ocr=False, reflow=True, source_word="ink")
+        overlay.save_incremental(doc)
+    with pdf.open(dst) as doc:
+        after, paint, paper = _samples(doc, "mrc")
+    yy, xx = np.where(np.maximum(letters[1], letters[2]) >= 128)
+    x,y,w,h = cv2.boundingRect((np.maximum(letters[1], letters[2]) >= 128).astype(np.uint8))
+    shifts = [d for d in range(0, 60) if np.array_equal(after[y:y+h,x+d:x+d+w], before[y:y+h,x:x+w])]
+    assert len(shifts) == 1 and shifts[0] > 0
+    np.testing.assert_array_equal(paint[yy//2, (xx+shifts[0])//2], fg[yy//2,xx//2])
+    np.testing.assert_array_equal(paper, bg)
+
+
+def test_only_retained_letters_physically_joined_to_replaced_ink_are_synthesized(tmp_path):
+    path, dst = tmp_path/"source.pdf", tmp_path/"edited.pdf"
+    target, letters, _ = _matched_fixture(path, "cour", "FIB", "ccitt", True, fuse_first_pair=True)
+    with overlay.open_copy(path, dst) as doc:
+        before, = _samples(doc, "ccitt")
+        result = clone_edit.edit_printed_document(doc, 1, target, "XIB", ocr=False, reflow=True, source_word="FIB")
+        overlay.save_incremental(doc)
+    assert result["cloned"] == ["B"]
+    assert result["rendered"] == ["X", "I"]
+    with pdf.open(dst) as doc:
+        after, = _samples(doc, "ccitt")
+    x,y,w,h = cv2.boundingRect((letters[-1] >= 128).astype(np.uint8))
+    assert sum(np.array_equal(after[y:y+h,x+d:x+d+w], before[y:y+h,x:x+w]) for d in range(-25,50)) == 1
+
+
+def test_joined_print_travels_whole_and_cannot_supply_a_single_letter_donor(tmp_path):
+    src, dst = tmp_path/"source.pdf", tmp_path/"edited.pdf"
+    target, letters, _ = _matched_fixture(src, "cour", "FIB", "ccitt", True, fuse_first_pair=True)
+    with overlay.open_copy(src, dst) as doc:
+        before, = _samples(doc, "ccitt")
+        result = clone_edit.edit_printed_document(doc, 1, target, "FFIB", ocr=False, reflow=True, source_word="FIB")
+        overlay.save_incremental(doc)
+    assert result["rendered"] == ["F"]
+    with pdf.open(dst) as doc:
+        after, = _samples(doc, "ccitt")
+    x,y,w,h = cv2.boundingRect((np.maximum(letters[0], letters[1]) >= 128).astype(np.uint8))
+    pair = before[y:y+h, x:x+w]
+    assert cv2.connectedComponents((pair == 0).astype(np.uint8))[0] == 2
+    assert sum(np.array_equal(after[y:y+h, left:left+w], pair) for left in range(0, 285-w)) == 1
+
+
+@pytest.mark.parametrize("family", ["cour", "tiro", "helv"])
+def test_jpeg_x_uses_the_measured_line_family(tmp_path, family):
+    """Check the actual selected stock resource independently of X's optical similarity."""
+    source, output = tmp_path/"source.pdf", tmp_path/"output.pdf"
+    rect, _, _ = _matched_fixture(source, family, "group", "jpeg", True)
+    with overlay.open_copy(source, output) as doc:
+        report = clone_edit.edit_printed_document(doc, 1, rect, "Xroup", ocr=False,
+                                                  reflow=True, source_word="group")
+        overlay.save_incremental(doc)
+    assert report["fallback_font"] == family
+
+
+def test_visible_stem_control_uses_untouched_peer_pixels_and_rejects_thick_ink():
+    from dataclasses import replace
+    from pdf_patch import scan_move, scan_synth, scancheck
+    from pdf_patch.scan_types import EditPlan, Window
+
+    # The physical vertical pen has three dark samples and a visible gray
+    # shoulder on either side. Measure both contours independently.
+    core = np.zeros((64, 160), np.uint8)
+    boxes = []
+    for x in (12, 67, 120):
+        core[15:45, x:x+3] = 1
+        core[15:45, x+15:x+18] = 1
+        core[28:31, x:x+18] = 1
+        boxes.append((x-1, 15, x+19, 45))
+    def samples(ink):
+        fringe = cv2.dilate(ink, np.ones((1,3), np.uint8))
+        return np.where(ink, 15, np.where(fringe, 196, 245)).astype(np.uint8)[..., None]
+
+    hints = tuple(("H", box) for box in boxes)
+    window = Window(1, core.shape, (), {"image": samples(core)}, "image", {"image": (1,0,0,1,0,0)},
+                    "gray", False, (1,0,0,1,0,0), (0,0), "sample", ())
+    reg = scan_move.register_clusters(window, boxes[0], boxes[1:], "left")
+    _, physical = scan_synth._adapter(window, reg, hints)
+    checked = scan_synth.control_metrics(window, reg, physical, "H", hints=hints)
+    assert physical.stroke_v == 3 and checked.stroke_v == 5
+    assert checked.class_source["cap"] == "peer" and checked.class_heights["cap"] == 30
+
+    # The checker must accept the genuine source and reject an overprinted
+    # target using precisely the same frozen source evidence and permitted area.
+    damaged = core.copy()
+    damaged[:, :40] = cv2.dilate(core[:, :40], np.ones((1,5), np.uint8))
+    changed = replace(window, layers={"image": samples(damaged)})
+    permitted = reg.own | np.any(window.layers["image"] != changed.layers["image"], axis=2)
+    plan = EditPlan(reg, checked, "H", (("H", (8,15,34,45)),), (), permitted, ())
+    assert not scancheck.check(window, window, plan).failures
+    failures = scancheck.check(window, changed, plan).failures
+    assert any(f.metric == "stroke" and f.measured - f.expected > f.tolerance for f in failures)
+
+
+def test_vertical_source_word_with_an_omitted_ocr_syllable():
+    from dataclasses import replace
+    from pdf_patch import scan_move, scan_synth
+    from pdf_patch.scan_types import Window
+
+    # The printed fourth cell is absent from the OCR spelling. The fifth
+    # cell's ink must remain 니 without inheriting a single sample from 읍.
+    printed, label = "드리겠읍니다", "드리겠니다"
+    face = ImageFont.truetype(str(Path(__file__).resolve().parents[1] /
+                                  "src/pdf_patch/assets/fonts/NanumMyeongjo-Regular.ttf"), 48)
+    tiles = []
+    for i, ch in enumerate(printed):
+        image = Image.new("L", (75, 345))
+        ImageDraw.Draw(image).text((35, 29+55*i), ch, fill=255, font=face, anchor="mm")
+        tiles.append(np.rot90(np.asarray(image) >= 128))
+    paper = np.where(np.any(tiles, axis=0), 0, 255).astype(np.uint8)[...,None]
+    window = Window(1, paper.shape[:2], (), {"image": paper}, "image", {"image": (1,0,0,1,0,0)},
+                    "bilevel", False, (1,0,0,1,0,0), (0,0), "sample", ())
+    hint = scan_move._bounds(np.any(tiles, axis=0))
+    reg = scan_move.register_clusters(window, hint, [], "left")
+    reg = replace(reg, frame=replace(reg.frame, glyph_rot=90))
+    parts = scan_synth.source_parts(window, reg, list(label))
+    assert set(parts) == {(i,) for i in range(len(label))}
+    for i, actual in enumerate((0,1,2,4,5)):
+        cl = parts[(i,)]
+        full = np.zeros(window.shape, bool)
+        full[scan_move._slice(cl.bbox)] = cl.mask
+        np.testing.assert_array_equal(full, tiles[actual])
+
+
+def test_stamp_class_controls_survive_a_joined_pair_and_smaller_nearby_print():
+    from pdf_patch import scan_move, scan_synth
+    from pdf_patch.scan_types import Window
+
+    # D and a are physically joined. The remaining complete t, e and d agree
+    # on a baseline. The date's small print shares that baseline at another size.
+    sheet = np.full((72, 242, 1), 255, np.uint8)
+    for x, w, h in [(12,22,32), (38,19,22), (63,14,27), (82,18,22), (106,18,29),
+                    (160,7,15), (172,8,10), (184,7,15), (196,8,10)]:
+        sheet[50-h:50, x:x+w] = 0
+    sheet[44:46, 33:39] = 0
+    hint = (12,18,124,50)
+    window = Window(1, sheet.shape[:2], (), {"image":sheet}, "image", {"image":(1,0,0,1,0,0)},
+                    "bilevel", False, (1,0,0,1,0,0), (0,0), "stamp", ())
+    reg = scan_move.register_clusters(window, hint, [], "left")
+    _, metrics = scan_synth._adapter(window, reg, (("Dated",hint),))
+    assert {key:metrics.class_heights[key] for key in ("cap","asc","x")} == {"cap":32,"asc":29,"x":22}
+    assert all(metrics.class_source[key] == "own" for key in ("cap","asc","x"))
+
+
+@pytest.mark.parametrize("rise", [-23, 11, 29])
+@pytest.mark.parametrize("digitized", [False, True])
+def test_cancellation_stroke_remains_on_the_original_native_grid(rise, digitized):
+    from pdf_patch import scan_move
+    from pdf_patch.scan_types import Window
+
+    shape = (110, 260)
+    print_mask = np.zeros(shape, bool)
+    for left in (80, 107, 134, 161):
+        print_mask[40:65,left:left+4] = True
+        print_mask[40:44,left:left+17] = True
+        print_mask[51:55,left:left+13] = True
+    pen_mask = np.zeros(shape, np.uint8)
+    if digitized:
+        yy, xx = np.ogrid[:shape[0], :shape[1]]
+        centre = np.floor(52.5+rise*(xx-130)/106)
+        pen_mask[:] = (abs(yy-centre) <= 1) & (xx >= 24) & (xx <= 236)
+    else:
+        cv2.line(pen_mask, (24, 52-rise), (236, 52+rise), 1, 2)
+    strike = pen_mask.astype(bool)
+    samples = np.where(print_mask | strike, 0, 255).astype(np.uint8)[...,None]
+    window = Window(1, shape, (), {"image":samples}, "image", {"image":(1,0,0,1,0,0)},
+                    "bilevel", False, (1,0,0,1,0,0), (0,0), "strike", ())
+    reg = scan_move.register_clusters(window, (80, 40, 178, 65), [], "left", struck=True)
+    assert reg.confidence.get("strike") == "measured"
+    out = scan_move.transplant(window, (), reg).layers["image"][...,0]
+    np.testing.assert_array_equal(out[strike], samples[...,0][strike])
+    assert np.all(out[~(print_mask | strike)] == 255)
+    if digitized:
+        # The ground-truth digital pen has two exact, parallel raster edges.
+        np.testing.assert_array_equal(out, np.where(strike, 0, 255))
+    # Every unshared glyph sample two pixels away from the physical stroke
+    # must be erased, including stems crossing to the far side of the stroke.
+    away_from_stroke = cv2.dilate(pen_mask, np.ones((3,3), np.uint8)) == 0
+    assert np.all(out[print_mask & away_from_stroke] == 255)
+
+
+def test_vertical_word_hint_excludes_a_rule_and_the_two_adjacent_columns():
+    from types import SimpleNamespace
+    from pdf_patch import scan_move
+
+    word = "어떤사람이"
+    face = ImageFont.truetype(str(Path(__file__).resolve().parents[1] /
+                                  "src/pdf_patch/assets/fonts/NanumGothic-Regular.ttf"), 22)
+    band = np.zeros((30,160), bool)
+    for i, ch in enumerate(word):
+        cell = Image.new("L",(25,25))
+        ImageDraw.Draw(cell).text((12,12),ch,fill=255,font=face,anchor="mm")
+        band[3:28,25+27*i:50+27*i] = np.rot90(np.asarray(cell)>=128)
+    full = np.zeros((110,160), bool)
+    central = full.copy()
+    central[40:70] = band
+    full[4:34] = band
+    full[76:106] = band
+    full |= central
+    full[:,12:17] = True
+    image = SimpleNamespace(upright=np.where(full,0,255).astype(np.uint8)[...,None],axis_aligned=True)
+    result = clone_edit._column_word_hint(image, (12, 26, 160, 84), word, 1)
+    assert result == scan_move._bounds(central)
