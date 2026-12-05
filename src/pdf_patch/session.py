@@ -17,7 +17,7 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
-from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec, scanstyle
+from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec, scanstyle, scan_writer
 from .fields import Field
 from .geometry import PixelRect, placements
 
@@ -578,52 +578,6 @@ def _flat_dark_scan(page, rect, *, printed):
     return np.percentile(rgb, 98) > paper.max()+40 if printed else np.max(np.abs(rgb-paper)) < 12
 
 
-def _calibrated_scan_word(page: pymupdf.Page, op: TextEdit, layer_rect) -> dict | None:
-    """Use a measured scan line for stationary JPEG edits or type on a flat dark panel."""
-    if op.scope != "word" or not op.value.strip():
-        return None
-    box = pymupdf.Rect(op.rect) * page.rotation_matrix
-    images = page.get_images()
-    if box.width < box.height or len(images) != 1 or images[0][1] or images[0][4] != 8:
-        return None
-    local = clone_edit.needs_local_scan_edit(page, op.rect)
-    if not local and images[0][8] != "DCTDecode":
-        return None
-    if local and layer_rect is not None:
-        original = _hidden_strip_chars(page, pymupdf.Rect(layer_rect))
-        retained = len(op.value) == len(original) and any(a == b for a, b in zip(original, op.value))
-        if len(op.value) > len(original) or retained:
-            # Retain surviving glyphs and let the clone engine bound any
-            # suffix push against independent lettering on the same baseline.
-            return None
-    if not local and layer_rect is None and op.line_style:
-        source = op.line_style.get("text") or ""
-        samples = op.line_style.get("samples") or []
-        if (len(source) == len(op.value) >= 3 and source.isascii() and source.isalnum()
-                and sum(a != b for a, b in zip(source, op.value)) == 1 and samples
-                and samples[0]["stroke"] >= .15*samples[0]["height"]):
-            # Retain heavy ornamental print when only one letter changes.
-            # A whole-word font approximation discards its original outlines.
-            return None
-    try:
-        plan = reflow.plan_scan_line_shift(page, op.rect, op.value, use_ocr=False, layer_rect=layer_rect)
-    except (ValueError, RuntimeError, NotImplementedError):
-        return None
-    if not plan.ok or plan.font_scale != 1:
-        return None
-    if local:
-        if layer_rect is None or any(s.visibility == "visible" for s in inspector.text_spans(page)):
-            return None
-        if not _flat_dark_scan(page, plan.affected_rect_unrot, printed=True):
-            return None
-    elif plan.shift_px or plan.clusters:
-        return None
-    before = page.get_displaylist()
-    result = reflow.apply_scan_line_shift(page.parent, plan, layer_rect=layer_rect)
-    reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
-    return result
-
-
 def _type_scan(page: pymupdf.Page, op: TextEdit) -> dict:
     """Fit blank typing to the sampled line while respecting the draft bounds."""
     doc = page.parent
@@ -803,29 +757,11 @@ def apply(src: str | Path, dst: str | Path, ops: list[Entry | Mark | TextEdit]) 
                         elif op.kind == "edit_printed":
                             page = doc[op.page-1]
                             edit_rect = op.rect
-                            box = pymupdf.Rect(edit_rect) * page.rotation_matrix
                             with _normalized_legacy_texttrace(page):
                                 layer_rect = _align_hidden_word(page, pymupdf.Rect(edit_rect), op.layer_rect)
                                 style = op.line_style or {}
                                 spelling = style.get("text") if style.get("rect") == list(edit_rect) else None
-                                result = _calibrated_scan_word(page, op, layer_rect)
-                                if result is None and op.scope == "word" and layer_rect is not None and box.width >= box.height:
-                                    # The optical word and the hidden text strip have distinct
-                                    # bounds. Preserve the neighbouring print whenever it fits.
-                                    result = clone_edit.edit_printed_document(
-                                        doc, op.page, edit_rect, op.value, ocr=False, layer_rect=layer_rect,
-                                        enforce_room=True)
-                                    if result.get("status") == "no_room" and not clone_edit.needs_local_scan_edit(page, edit_rect):
-                                        before = page.get_displaylist()
-                                        result = reflow.edit_scan_document(doc, op.page, edit_rect, op.value, use_ocr=False,
-                                                                           layer_rect=layer_rect, min_scale_x=clone_edit.MIN_CONDENSE_X,
-                                                                           spelling=spelling)
-                                        if result.get("status") != "no_room":
-                                            reflow.verify_reflow(before, page, result, op.value, refresh_images=True)
-                                elif result is None:
-                                    result = clone_edit.edit_printed_document(
-                                        doc, op.page, edit_rect, op.value, ocr=False, layer_rect=layer_rect,
-                                        reflow=op.scope == "word", source_word=spelling)
+                                result = scan_writer.edit_scan(doc, op, layer_rect, spelling)
                         else:
                             raise ValueError("unknown text edit")
                         if result.get("status") == "no_room":
