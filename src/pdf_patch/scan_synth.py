@@ -440,6 +440,39 @@ def _edge_sigma(depth, line, peak):
     return float(math.sqrt(max(0., sigma*sigma-.42**2)))
 
 
+def _line_components(core, snapped):
+    l, t, r, b = snapped
+    height = max(1., b-t)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(core.astype(np.uint8))
+    near = [s for s in stats[1:] if .3*height <= s[3] <= 1.65*height
+            and s[1] < b and s[1]+s[3] > t and s[2] <= 2*height]
+    return labels, stats, near
+
+
+def _line_mask(core, near, own):
+    line = np.zeros_like(core)
+    for x,y,w,h,_ in near:
+        line[y:y+h, x:x+w] |= core[y:y+h, x:x+w]
+    return line if line.any() else own & core
+
+
+def _held_out_stems(depth, reg, cell):
+    """Measure r41's two line pens on the native samples outside one owned cell."""
+    from .clone_edit import _measure_stem_hv
+    remaining = reg.own.copy()
+    patch = scan_move._slice(cell.bbox)
+    remaining[patch] &= ~cell.mask
+    samples = depth[remaining]
+    if not samples.size:
+        _, t, _, b = reg.snapped
+        samples = depth[t:b][(reg.labels[t:b] != 0) & ~reg.own[t:b]]
+    peak = float(np.percentile(samples, 95)) if samples.size else 255.
+    core = depth >= max(5., .5*peak)
+    core[patch] &= ~cell.mask
+    _, _, near = _line_components(core, reg.snapped)
+    return _measure_stem_hv(_line_mask(core, near, remaining))
+
+
 def _adapter(window, reg, hints):
     """T1 measurement adapter over the scanstyle stem, edge and body measurements."""
     from . import clone_edit as ce
@@ -449,9 +482,7 @@ def _adapter(window, reg, hints):
     core = depth >= max(5., .5*peak)
     l, t, r, b = reg.snapped
     height = max(1., b-t)
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(core.astype(np.uint8))
-    near = [s for s in stats[1:] if .3*height <= s[3] <= 1.65*height
-            and s[1] < b and s[1]+s[3] > t and s[2] <= 2*height]
+    labels, stats, near = _line_components(core, reg.snapped)
     measured = []
     full_ascenders = {False: [], True: []}
     for group, (word, (x, y, right, bottom)) in enumerate(hints):
@@ -586,11 +617,7 @@ def _adapter(window, reg, hints):
             for cls, value in classes.items():
                 if heights[cls] is None:
                     heights[cls], sources[cls] = float(value), "peer"
-    line = np.zeros_like(core)
-    for x,y,w,h,_ in near:
-        line[y:y+h, x:x+w] |= core[y:y+h, x:x+w]
-    if not line.any():
-        line = reg.own & core
+    line = _line_mask(core, near, reg.own)
     crop = line[scan_move._slice(scan_move._bounds(line))] if line.any() else core
     if crop.size == 0:
         crop = np.zeros((1,1), bool)

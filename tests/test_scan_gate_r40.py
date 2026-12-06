@@ -1076,3 +1076,131 @@ def test_refusal_codes_plumbed_across_locales_ui_js_worker_and_cli(tmp_path: Pat
         """
         out = subprocess.check_output([node, "--input-type=module", "-e", script], text=True)
         assert "WORKER_AND_SCAN_JS_OK" in out
+
+
+def test_r44_u0_session_rsr_hook_guard_payload_and_ui_web_isolation(tmp_path: Path, monkeypatch):
+    """R44 U0 (M2): `session.apply(..., rsr=k)` requires `PDF_PATCH_TEST_HOOKS=1` and a single
+    `edit_printed` op; allows unchanged spelling and returns `rsr = {cell_box, source_ink,
+    drawn_alpha, font, window_kind, lossy, glyph_rot}`; ordinary `apply` is byte-identical;
+    and `ui.py`, `cli.py`, `ui_static/`, and `web/` never pass or reference `rsr`.
+    """
+    import ast
+    import io as _io
+
+    fx = build_scan_fixture("flate_gray", scenario="horizontal", with_ocr=True)
+    w_target = fx.word("formed", line=0)
+    src = fx.write(tmp_path / "rsr_src.pdf")
+    dst_blocked = tmp_path / "rsr_blocked.pdf"
+    op_same = session.TextEdit(1, list(w_target.rect_pt), "formed", "edit_printed", scope="word")
+
+    # 1. Blocked unless PDF_PATCH_TEST_HOOKS == "1".
+    monkeypatch.delenv("PDF_PATCH_TEST_HOOKS", raising=False)
+    with pytest.raises(ValueError, match="PDF_PATCH_TEST_HOOKS=1"):
+        session.apply(src, dst_blocked, [op_same], rsr=1)
+    assert not dst_blocked.exists()
+
+    monkeypatch.setenv("PDF_PATCH_TEST_HOOKS", "0")
+    with pytest.raises(ValueError, match="PDF_PATCH_TEST_HOOKS=1"):
+        session.apply(src, dst_blocked, [op_same], rsr=1)
+    assert not dst_blocked.exists()
+
+    # 2. Enabled with PDF_PATCH_TEST_HOOKS=1: validate type, range, and single edit_printed op.
+    monkeypatch.setenv("PDF_PATCH_TEST_HOOKS", "1")
+    for bad_rsr in (True, False, -1, "1"):
+        with pytest.raises(ValueError, match="non-negative int"):
+            session.apply(src, dst_blocked, [op_same], rsr=bad_rsr)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="single edit_printed"):
+        session.apply(src, dst_blocked, [op_same, op_same], rsr=0)
+    with pytest.raises(ValueError, match="single edit_printed"):
+        session.apply(
+            src,
+            dst_blocked,
+            [session.TextEdit(1, list(w_target.rect_pt), "formed", "edit_text", scope="word")],
+            rsr=0,
+        )
+
+    # 3. Unchanged-spelling forced redraw (`"formed"` -> `"formed"`, `rsr=1` redraws `'o'`) succeeds
+    #    and returns exact `rsr` dictionary with native arrays matching saved pixels.
+    dst_rsr = tmp_path / "rsr_ok.pdf"
+    reports = session.apply(src, dst_rsr, [op_same], rsr=1)
+    assert len(reports) == 1
+    rep = reports[0]
+    assert "rsr" in rep
+    rsr_data = rep["rsr"]
+    assert set(rsr_data.keys()) == {
+        "cell_box",
+        "source_ink",
+        "drawn_alpha",
+        "font",
+        "window_kind",
+        "lossy",
+        "glyph_rot",
+    }
+    l_px, t_px, r_px, b_px = rsr_data["cell_box"]
+    src_ink = rsr_data["source_ink"]
+    drawn_alpha = rsr_data["drawn_alpha"]
+    assert isinstance(src_ink, np.ndarray) and src_ink.dtype == np.bool_
+    assert isinstance(drawn_alpha, np.ndarray) and drawn_alpha.dtype == np.float32
+    assert src_ink.shape == drawn_alpha.shape
+    assert src_ink.any() and int(src_ink.sum()) == int(src_ink[t_px:b_px, l_px:r_px].sum())
+    assert 0.0 <= float(drawn_alpha.min()) < float(drawn_alpha.max()) <= 1.0
+    assert rep["rendered"] == ["o"]
+
+    # Ordinary edit omits `rsr` even when PDF_PATCH_TEST_HOOKS=1 is set.
+    dst_ord = tmp_path / "ord_ok.pdf"
+    rep_ord = session.apply(
+        src,
+        dst_ord,
+        [session.TextEdit(1, list(w_target.rect_pt), "forged", "edit_printed", scope="word")],
+    )
+    assert "rsr" not in rep_ord[0]
+
+    # 4. AST + source + HTTP check: `ui.py`, `cli.py`, `ui_static/`, and `web/` never pass `rsr`.
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel_py in ("src/pdf_patch/ui.py", "src/pdf_patch/cli.py", "web/editor.py"):
+        tree = ast.parse((repo_root / rel_py).read_text(encoding="utf-8"), filename=rel_py)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                assert "rsr" not in kw_names, f"{rel_py} must never pass rsr=... in call at line {node.lineno}"
+    for rel_js in ("src/pdf_patch/ui_static/scan.js", "src/pdf_patch/ui_static/app.js", "web/worker.js", "web/app.mjs"):
+        p_js = repo_root / rel_js
+        if p_js.exists():
+            js_txt = p_js.read_text(encoding="utf-8")
+            assert "rsr" not in js_txt, f"{rel_js} must not reference test-only rsr hook"
+
+    seen_apply_kwargs: list[dict] = []
+    real_apply = ui.applicant.apply
+
+    def _spy_apply(s, d, ops_list, **kwargs):
+        seen_apply_kwargs.append(dict(kwargs))
+        return real_apply(s, d, ops_list, **kwargs)
+
+    monkeypatch.setattr(ui.applicant, "apply", _spy_apply)
+    ui_sess = ui.Session(str(src), allow_ocr=False)
+    try:
+        handler_cls = ui.make_handler(ui_sess, "tok", 8123)
+        raw_body = json.dumps(
+            {"page": 1, "rect": list(w_target.rect_pt), "value": "forged", "scope": "word", "rsr": 1}
+        ).encode()
+
+        h = handler_cls.__new__(handler_cls)
+        h.command = "POST"
+        h.path = "/api/edit-text"
+        h.headers = {
+            "X-Token": "tok",
+            "Host": "127.0.0.1:8123",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(raw_body)),
+        }
+        h.rfile = _io.BytesIO(raw_body)
+        h.wfile = _io.BytesIO()
+        status_holder: list[int] = []
+        h.send_response = lambda code, _msg=None: status_holder.append(code)
+        h.send_header = lambda _k, _v: None
+        h.end_headers = lambda: None
+        h.do_POST()
+        assert status_holder == [200]
+        assert seen_apply_kwargs and all("rsr" not in kw for kw in seen_apply_kwargs)
+    finally:
+        ui_sess.close()

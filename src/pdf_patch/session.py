@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import groupby
 import math
+import os
 import re
 from pathlib import Path
 import tempfile
@@ -810,8 +811,16 @@ def apply(
     ops: list[Entry | Mark | TextEdit],
     *,
     enforce: bool = False,
+    rsr: int | None = None,
 ) -> list[dict]:
     """Replay active operations in paint order and publish one complete revision."""
+    if rsr is not None:
+        if os.environ.get("PDF_PATCH_TEST_HOOKS") != "1":
+            raise ValueError("rsr requires PDF_PATCH_TEST_HOOKS=1")
+        if type(rsr) is not int or rsr < 0:
+            raise ValueError("rsr must be a non-negative int")
+        if len(ops) != 1 or not isinstance(ops[0], TextEdit) or ops[0].kind != "edit_printed":
+            raise ValueError("rsr requires a single edit_printed TextEdit")
     src, dst = Path(src), Path(dst)
     if dst.exists() and src.samefile(dst):
         raise ValueError("refusing to edit the input file in place")
@@ -909,7 +918,12 @@ def apply(
                                 style = op.line_style or {}
                                 same_rect = style.get("rect") == list(edit_rect)
                                 spelling = style.get("text") if same_rect else None
-                                result = scan_writer.edit_scan(doc, op, layer_rect, spelling)
+                                if rsr is not None:
+                                    result = scan_writer.edit_scan(
+                                        doc, op, layer_rect, spelling, force_redraw=(rsr,)
+                                    )
+                                else:
+                                    result = scan_writer.edit_scan(doc, op, layer_rect, spelling)
                             result.setdefault("writer", _scan_writer_name(result, op.kind))
                             _run_scan_gate(doc, op.page, edit_rect, result, jpx, enforce=enforce)
                         else:

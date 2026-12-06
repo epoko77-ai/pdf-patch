@@ -646,11 +646,51 @@ def reopen_window(doc: pymupdf.Document, before: Window) -> Window:
         _scan_samples.reset(token)
 
 
+@dataclass
+class _RedrawProbe:
+    doc: pymupdf.Document
+    index: int
+    payload: dict | None = None
+    spelling: str | None = None
+
+
+# The ruled-cell planner, private trial and real compositor all use the same
+# request. Only the final destination document contributes a placed sample.
+_redraw_probe: ContextVar[_RedrawProbe | None] = ContextVar("rsr_redraw", default=None)
+
+
+def _redraw_identity(value, source_word):
+    probe = _redraw_probe.get()
+    return probe is not None and value == (source_word or probe.spelling)
+
+
+@dataclass
+class _RedrawSample:
+    glyph: _GlyphPlan  # The fitter can replace this occurrence's alpha after measurement.
+    cell: Cluster
+    ink: np.ndarray
+
+    def placed(self, observation, window, dest, matte, paint):
+        dx = observation.window.origin[0] - window.origin[0]
+        dy = observation.window.origin[1] - window.origin[1]
+        l, t, r, b = self.cell.bbox
+        box = (l+dx, t+dy, r+dx, b+dy)
+        if not (0 <= box[0] < box[2] <= window.shape[1] and 0 <= box[1] < box[3] <= window.shape[0]):
+            raise ScanRefusal("ambiguous_target", {"reason": "rsr_source_outside_window"})
+        source = np.zeros(window.shape, bool)
+        source[scan_move._slice(box)] = self.ink
+        drawn = np.zeros(window.shape, np.float32)
+        drawn[dest] = np.where(paint, matte, 0)
+        return dict(cell_box=box, source_ink=source, drawn_alpha=drawn, font=self.glyph.font_name,
+                    window_kind=window.kind, lossy=window.lossy, glyph_rot=observation.registration.frame.glyph_rot)
+
+
 class _LineObservation(NamedTuple):
     metrics: LineMetrics
     window: Window
     registration: Registration
     hints: tuple = ()
+    redraw: _RedrawSample | None = None
 
 
 def _column_body(window, registration, metrics, hints, quarter_turn):
@@ -698,7 +738,7 @@ def _column_body(window, registration, metrics, hints, quarter_turn):
 
 
 def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_text,
-               glyphs, *, blank=False, rim_dust=False, retained=(), metrics=None, fixed_rect=False):
+               glyphs, *, blank=False, rim_dust=False, retained=(), metrics=None, fixed_rect=False, paint_clip=None):
     """Freeze source, whole native components and planned replacement coverage before writing."""
     to_page = ~uimg.m_d2u * page.derotation_matrix
     margin = max(2, max((a.shape[0] for _, a, _, _ in glyphs if a is not None), default=2)
@@ -869,6 +909,8 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
     for i, cluster in enumerate(reg.clusters):
         if cluster.kind == "peer" and i not in moving:
             fixed[scan_move._slice(cluster.bbox)] |= cluster.mask
+    sample = metrics.redraw if metrics is not None else None
+    placed = None
     for char, alpha, x, y in glyphs:
         if alpha is None or not alpha.size:
             continue
@@ -889,6 +931,21 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
             raise ScanRefusal("no_room", {"reason": "replacement_overlaps_peer"})
         paint &= ~reg.foreign[patch]
         permitted[patch] |= paint
+        if sample is not None and alpha is sample.glyph.alpha:
+            coverage = (matte >= .5) if uimg.bilevel else matte
+            placed = sample.placed(metrics, window, patch, coverage, paint)
+            if paint_clip is not None:
+                # The bounded compositor clips this glyph to its working canvas.
+                l, t, r, b = _window_boxes(paint_clip, to_window, window.shape)
+                drawn = placed["drawn_alpha"]
+                drawn[:t] = drawn[b:] = 0
+                drawn[:, :l] = drawn[:, r:] = 0
+    if sample is not None and glyphs:
+        if placed is None:
+            raise ScanRefusal("ambiguous_target", {"reason": "rsr_draw_unlocated"})
+        probe = _redraw_probe.get()
+        if doc is probe.doc:
+            probe.payload = placed
     # Metrics are measured on the same native grid, in the observation window.
     if metrics is not None:
         measured, observed, measurement = metrics[:3]
@@ -1468,6 +1525,63 @@ def _measure_stroke_width(depth: np.ndarray, peak: float | None = None, *, bilev
         return max(0.5, float(np.mean(np.clip(diams, lo, hi))))
     mean_d = float(dist[mask != 0].mean())
     return max(0.5, (2.0 * mean_d) / float(scale))
+
+
+def _word_stroke(depth, peak, bilevel, neighbours, crowded_cap):
+    sw = _measure_stroke_width(depth, peak=peak, bilevel=bilevel)
+    if sw < .6:
+        return None
+    # Match only same-weight neighbours, particularly on stacked-jamo words.
+    matching = [v for v in neighbours if abs(v - sw) <= .22 * max(sw, 1.)]
+    stroke = .5 * sw + .5 * float(np.median(matching)) if matching else sw
+    # Touching letters at low DPI close counters and inflate the ridge diameter.
+    if crowded_cap and stroke > .32 * crowded_cap:
+        return .29 * crowded_cap
+    return stroke
+
+
+def _held_out_word_stroke(cell, to_native, source_box, roi_diff, bilevel,
+                          neighbours, own_segments, crowded_cap):
+    """Use the same r41 ROI and segment fallbacks, omitting the held-out native ink."""
+    cell_box = pymupdf.Rect(cell.bbox) * ~to_native
+
+    def without_cell(samples, x, y):
+        h, w = samples.shape
+        if not cell_box.intersects((x, y, x+w, y+h)):
+            return samples
+        l, t, _, _ = cell.bbox
+        transform = (pymupdf.Matrix(1, 0, 0, 1, l, t) * ~to_native
+                     * pymupdf.Matrix(1, 0, 0, 1, -x, -y))
+        m = pixel_center_matrix(transform)
+        excluded = cv2.warpAffine(cell.mask.astype(np.uint8), np.array([[m.a, m.c, m.e], [m.b, m.d, m.f]]),
+                                  (w, h), flags=cv2.INTER_NEAREST)
+        return np.where(excluded, 0, samples)
+
+    peers = []
+    for seg, sw in neighbours:
+        alpha = without_cell(seg.alpha, seg.gx0, seg.gy0)
+        if alpha is not seg.alpha:
+            sw = _measure_stroke_width(alpha, bilevel=bilevel)
+        if sw >= .6:
+            peers.append(sw)
+    if roi_diff is not None:
+        depth = without_cell(roi_diff, *source_box[:2])
+        mask = depth > 0
+        peak = 255.
+        if not bilevel:
+            samples = depth[depth > 12.]
+            peak = float(np.percentile(samples, 92)) if samples.size >= 4 else 0.
+            mask = depth > max(18., min(85., .28*peak))
+        if peak >= 20. and mask.sum() >= 8:
+            stroke = _word_stroke(depth * mask, peak, bilevel, peers, crowded_cap)
+            if stroke is not None:
+                return stroke
+    if peers:
+        return float(np.median(peers))
+    strokes = [_measure_stroke_width(without_cell(seg.alpha, seg.gx0, seg.gy0), bilevel=bilevel)
+               for _, seg in own_segments if seg is not None and seg.alpha is not None and seg.alpha.size >= 16]
+    strokes = [sw for sw in strokes if sw >= .6]
+    return float(np.median(strokes)) if strokes else None
 
 
 def _measure_stem_hv(mask_bool: np.ndarray) -> tuple[float, float]:
@@ -9789,6 +9903,8 @@ def _edit_printed_doc(
                 if float(np.mean(bg_arr)) < 130.0:
                     is_blank_target = False
     if is_blank_target:
+        if _redraw_probe.get() is not None:
+            raise ScanRefusal("ambiguous_target", {"reason": "rsr_source_cell_unlocated"})
         return _type_blank_in_region(
             doc, page, page_number, rect, new_text,
             info=info, imgs=imgs, top_p=top_p, target_p=target_p,
@@ -10415,6 +10531,9 @@ def _edit_printed_doc(
     nb_asc_hs_px: list[float] = []
     nb_desc_hs_px: list[float] = []
     nb_t_hs_px: list[float] = []
+    probe = _redraw_probe.get()
+    forced_index = probe.index if probe is not None else None
+    neighbour_segments = []
     nb_stroke_ws: list[float] = []
     target_line_id: int | None = orig_in_rect[0][1].line_id if orig_in_rect else None
     if orig_in_rect:
@@ -10451,6 +10570,8 @@ def _edit_printed_doc(
             sw_nb = _measure_stroke_width(seg.alpha, bilevel=target_uimg.bilevel)
             if sw_nb >= 0.6:
                 nb_stroke_ws.append(sw_nb)
+                if probe is not None:
+                    neighbour_segments.append((seg, sw_nb))
 
     reg_base, reg_cap, reg_ink, dst_paper = _segment_region_components(
         target_uimg, ux0, uy0, ux1, uy1, bg_crop=pre_erased_patch,
@@ -10661,30 +10782,13 @@ def _edit_printed_doc(
     target_blur_sigma: float = 0.0 if target_uimg.bilevel else (
         0.45 * math.sqrt(target_uimg.sx * target_uimg.sy) / (300.0 / 72.0)
     )
+    crowded_cap = (target_cap_h_px if not target_uimg.bilevel and not has_cjk_new and target_cap_h_px <= 14.
+                   and located is not None and len(located.syllables) == 1
+                   and located.ink_x1-located.ink_x0 >= 2.*target_cap_h_px else None)
     roi_core_ink: np.ndarray | None = None
     if roi_ink_mask is not None and roi_diff is not None and before_roi_pre is not None and int(roi_ink_mask.sum()) >= 8:
-        sw_roi = _measure_stroke_width(roi_diff * roi_ink_mask, peak=roi_peak, bilevel=target_uimg.bilevel)
-        if sw_roi >= 0.6:
-            # Stabilize stacked-jamo target words (e.g. '유출') with same-line matching-weight neighbors
-            # (strictly within +-22% so bold words next to regular neighbors never dilute weight).
-            matching_nb = [v for v in nb_stroke_ws if abs(v - sw_roi) <= 0.22 * max(sw_roi, 1.0)]
-            target_stroke_w_px = (
-                0.5 * sw_roi + 0.5 * float(np.median(matching_nb))
-                if matching_nb
-                else sw_roi
-            )
-            # On very low-DPI scans (<= 14 px tall), touching multi-letter blobs close internal
-            # counters and inflate distance-transform stroke width beyond real stroke weight.
-            if (
-                not target_uimg.bilevel
-                and not has_cjk_new
-                and target_cap_h_px <= 14.0
-                and located is not None
-                and len(located.syllables) == 1
-                and (located.ink_x1 - located.ink_x0) >= 2.0 * target_cap_h_px
-                and target_stroke_w_px > 0.32 * target_cap_h_px
-            ):
-                target_stroke_w_px = 0.29 * target_cap_h_px
+        target_stroke_w_px = _word_stroke(roi_diff * roi_ink_mask, roi_peak, target_uimg.bilevel,
+                                          nb_stroke_ws, crowded_cap)
         if not target_uimg.bilevel:
             target_blur_sigma = _measure_edge_blur_sigma(roi_diff, roi_peak, target_uimg.sx, target_uimg.sy)
             roi_core_ink = _sample_core_ink(
@@ -10794,6 +10898,8 @@ def _edit_printed_doc(
         by_char.setdefault(cb.char, []).append(idx_c)
 
     old_text = source_word or "".join(cb.char for _, cb in orig_in_rect)
+    if probe is not None:
+        probe.spelling = old_text
     edit_chars = scan_synth.graphemes(new_text)
     old_chars = scan_synth.graphemes(old_text)
     if is_vertical and enforce_room and old_chars and len(edit_chars) > len(old_chars):
@@ -10821,8 +10927,10 @@ def _edit_printed_doc(
         hints += ((old_text, tuple(labelled.irect) if partial else hint),)
     registration, metrics = scan_synth.observe(observation, hint, hints,
                                               struck=bool(registered and registered.struck))
+    horizontal_metrics = metrics
     if vertical_upright_cjk and registration.frame.advance == "x":
         registration, metrics = _column_body(observation, registration, metrics, hints, vertical_upright_cjk)
+    column_pens_swapped = metrics is not horizontal_metrics
     if font_class:
         metrics = replace(metrics, serif=font_class == "serif")
     # Only labelled, optically segmented source bodies can supply a missing
@@ -10883,7 +10991,19 @@ def _edit_printed_doc(
                  if any(source_ids.get(j, -1) >= 0 for j in group)}
     else:
         parts = scan_synth.source_parts(observation, registration, old_chars, src_boxes)
-    matches = _align_physical_runs(old_chars, edit_chars, parts)
+    held_cell = None
+    if probe is None:
+        matches = _align_physical_runs(old_chars, edit_chars, parts)
+    else:
+        held_cell = parts.get((forced_index,))
+        if held_cell is None or forced_index >= len(edit_chars):
+            raise ScanRefusal("ambiguous_target", {"reason": "rsr_source_cell_unlocated"})
+        # Reserve this physical source and replacement occurrence on both sides
+        # of the LCS. A repeated letter cannot take its neighbour's ink.
+        source = old_chars.copy()
+        replacement = edit_chars.copy()
+        source[forced_index], replacement[forced_index] = "\0", ""
+        matches = _align_physical_runs(source, replacement, parts)
     fixed_indices = set()
     if not enforce_room and len(old_chars) == len(edit_chars) and old_chars:
         # A fixed-width amount may end in repeated digits. Prefer the ink
@@ -10973,7 +11093,7 @@ def _edit_printed_doc(
         if pos_i in retained:
             plans.append(retained[pos_i])
             continue
-        if pos_i in fused:
+        if pos_i in fused or pos_i == forced_index:
             pending_fallback.append((len(plans), ch))
             plans.append(None)
             continue
@@ -11252,11 +11372,25 @@ def _edit_printed_doc(
         if abs(size-target_height) > max(2., .12*target_height):
             plans[pos] = None
             pending_fallback.append((pos, ch))
-    if pending_fallback:
-        renderer = scan_synth.Renderer(render_metrics, stroke=target_stroke_w_px, window=observation,
-                                       registration=registration)
+    redraw = None
+    forced_plan = forced_index - sum(j < forced_index for j in joined) if probe is not None else None
+    renderer = None
     for pos, ch in pending_fallback:
-        raster = renderer.render(ch)
+        if pos == forced_plan:
+            depth, _ = scan_synth._depth(observation, registration)
+            sv, sh = scan_synth._held_out_stems(depth, registration, held_cell)
+            if column_pens_swapped:
+                sv, sh = sh, sv
+            stroke = _held_out_word_stroke(held_cell, to_native, source_box, roi_diff,
+                                           target_uimg.bilevel, neighbour_segments, orig_segs, crowded_cap)
+            stock = scan_synth.Renderer(replace(render_metrics, stroke_v=sv, stroke_h=sh), stroke=stroke,
+                                        window=observation, registration=registration)
+        else:
+            if renderer is None:
+                renderer = scan_synth.Renderer(render_metrics, stroke=target_stroke_w_px, window=observation,
+                                               registration=registration)
+            stock = renderer
+        raster = stock.render(ch)
         color = np.asarray(metrics.color, np.float32)
         if (color.shape != dst_ink_color.shape or observation.kind == "mrc" or
                 segmentation_failed and np.max(np.abs(color-dst_paper)) < .25*target_contrast):
@@ -11266,7 +11400,7 @@ def _edit_printed_doc(
             rows = np.flatnonzero((raster.alpha >= .5).any(axis=1))
             if len(rows):
                 bottom = rows[-1]
-                visible = np.flatnonzero((raster.alpha >= renderer.visible_threshold).any(axis=1))
+                visible = np.flatnonzero((raster.alpha >= stock.visible_threshold).any(axis=1))
                 # A thin terminal can lie between native sample centres.
                 # Its entire length can fall below half contrast, although it
                 # remains visible at the source scanner's contrast threshold.
@@ -11275,6 +11409,12 @@ def _edit_printed_doc(
                 top = measured_hangul_bot_px-target_baseline_px-bottom-1
         plans[pos] = _GlyphPlan(ch, "rendered", raster.alpha, 0, raster.alpha.shape[1], top,
                                 raster.advance, color, font_name=raster.font, bearing=raster.left)
+        if pos == forced_plan:
+            # Track this plan through rotation and any later native slot fitting.
+            plans[pos].alpha = raster.alpha.view()
+            half = np.percentile(depth[registration.own], 95) / 2
+            ink = held_cell.mask & (depth[scan_move._slice(held_cell.bbox)] >= half)
+            redraw = _RedrawSample(plans[pos], held_cell, ink)
         fallback_basename = fallback_basename or raster.font
 
     plans_resolved: list[_GlyphPlan] = [p for p in plans if p is not None]
@@ -11422,11 +11562,12 @@ def _edit_printed_doc(
             # adjoining retained run cannot absorb that overhang by scaling.
             advs[i] = max(advs[i], g.bearing+g.alpha.shape[1])
     total_w = sum(advs)
+    line_observation = _LineObservation(metrics, observation, registration, hints, redraw)
     if measure_only:
         return dict(width=total_w, ink_left=int(anchor_left), ink_right=int(anchor_right),
                     bounds=(ux0, uy0, ux1, uy1), cap_height=target_cap_h_px,
                     cjk_height=target_cjk_h_px, baseline=target_baseline_px, plans=plans, advances=advs,
-                    metrics=_LineObservation(metrics, observation, registration, hints), observation=observation)
+                    metrics=line_observation, observation=observation)
 
     natural_heights = [(g, g.alpha.shape[0]) for g in plans if g.alpha is not None and not g.retained]
     tight_advs = [max(2., av*.65) if g.source == "space" else min(av, g.core_w+.5)
@@ -12063,7 +12204,7 @@ def _edit_printed_doc(
         if moved_clusters:
             shifts = [((c.x0, c.y0, c.x1, c.y1), cluster_shifts[c]) for c in moved_clusters]
             reserve = _make_gate(doc, page, target_uimg, rect, source_box, eff_rect, shifts,
-                                 eff_align, new_text, (), metrics=_LineObservation(metrics, observation, registration, hints))
+                                 eff_align, new_text, (), metrics=line_observation)
             repl_start, repl_clip_ux1 = _native_slot(reserve, target_uimg, page, source_box,
                                                      repl_start, repl_clip_ux1)
         try:
@@ -12107,7 +12248,8 @@ def _edit_printed_doc(
                       eff_align, new_text,
                       [(g.char, g.alpha, ux0+px, work_uy0+py) for g, (px, py) in zip(plans, positions) if not g.retained],
                       retained=[(g, ux0+px, work_uy0+py) for g,(px,py) in zip(plans,positions) if g.retained],
-                      metrics=_LineObservation(metrics, observation, registration, hints), rim_dust=bool(vertical_upright_cjk and enforce_room and target_uimg.bilevel),
+                      metrics=line_observation, rim_dust=bool(vertical_upright_cjk and enforce_room and target_uimg.bilevel),
+                      paint_clip=(ux0, work_uy0, work_ux1, work_uy1) if target_uimg.axis_aligned else None,
                       fixed_rect=not enforce_room and not (ink_snapped or expanded or moved_clusters))
 
     try:
@@ -12760,7 +12902,8 @@ def edit_printed_document(
             label = _fit_barcode_label(pg, r, source_word, new_text)
             if label is not None:
                 from . import reflow as line_writer
-                line_writer.verify_reflow(before, pg, label, new_text, refresh_images=True)
+                line_writer.verify_reflow(before, pg, label, new_text, refresh_images=True,
+                                          allow_identity=_redraw_identity(new_text, source_word))
                 return label
     vertical_upright_k = 0
     if vertical:
@@ -12814,9 +12957,11 @@ def edit_printed_document(
         return report
     if report.get("affected_rect"):
         from . import reflow as _reflow
-        _reflow.verify_reflow(before, doc[page - 1], report, new_text, refresh_images=True)
+        _reflow.verify_reflow(before, doc[page - 1], report, new_text, refresh_images=True,
+                              allow_identity=_redraw_identity(new_text, source_word))
     else:
-        verify_edit(before, doc[page - 1], r, new_text, refresh_images=True)
+        verify_edit(before, doc[page - 1], r, new_text, refresh_images=True,
+                    allow_identity=_redraw_identity(new_text, source_word))
     return report
 
 
