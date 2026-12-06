@@ -208,3 +208,30 @@ def test_blank_has_no_source_cell_to_redraw(tmp_path):
             scan_writer.edit_scan(doc, op, None, "MILL", force_redraw=(0,))
         assert exc.value.detail["reason"] == "rsr_source_cell_unlocated"
         assert not doc.is_dirty
+
+
+def test_redraw_uses_the_paper_gutter_inside_a_soft_join(tmp_path):
+    src, dst = tmp_path/"soft.pdf", tmp_path/"saved.pdf"
+    rect, letters, _ = _matched_fixture(src, "cour", "MIL", "flate", True)
+    left, held = letters[:2]
+    rows = np.flatnonzero((left > 200).any(axis=1) & (held > 200).any(axis=1))
+    row = rows[len(rows)//2]
+    with pdf.open(src) as doc:
+        xref = doc[0].get_images()[0][0]
+        raw = overlay.decode_pixels(doc, xref)
+        a, b = np.flatnonzero(left[row] > 200)[-1], np.flatnonzero(held[row] > 200)[0]
+        # A gray bridge joins both shoulders but leaves the half-contrast letters distinct.
+        raw[row, a+1:b, 0] = 155
+        overlay.reencode_in_place(doc, xref, raw)
+        doc.saveIncr()
+    op = SimpleNamespace(page=1, rect=rect, value="MIL", scope="word")
+    with overlay.open_copy(src, dst) as doc:
+        result = scan_writer.edit_scan(doc, op, None, "MIL", force_redraw=(1,))
+        overlay.save_incremental(doc)
+    x, y = result["scan_gate"][0].before.origin
+    ink = result["rsr"]["source_ink"]
+    h, w = ink.shape
+    np.testing.assert_array_equal(ink, ((raw[..., 0] < 135) & (held > 0))[y:y+h, x:x+w])
+    assert result["rsr"]["drawn_alpha"].any()
+    with pdf.open(dst) as saved:
+        assert "MIL" in saved[0].get_text().split()

@@ -1682,6 +1682,82 @@ def _word_stroke(depth, peak, bilevel, neighbours, crowded_cap):
     return stroke
 
 
+def _redraw_source_cell(window, reg, parts, index, chars, segments, located, to_native):
+    """Resolve an unassigned probe from the ordinary writer's segmented source occurrence."""
+    def unlocated(cause):
+        raise ScanRefusal("ambiguous_target", {"reason": "rsr_source_cell_unlocated", "locator": cause})
+
+    if index >= len(chars) or chars[index].isspace():
+        unlocated("no_source_grapheme")
+    if not reg.own.any():
+        unlocated("empty_registration")
+    depth, _ = scan_synth._depth(window, reg)
+    core = reg.own & (depth >= np.percentile(depth[reg.own], 95)/2)
+    # A soft shoulder can join a retained run while its half-contrast print
+    # still has one measured paper gutter between every pair of letters.
+    for group, cluster in parts.items():
+        if index not in group or group != tuple(range(group[0], group[-1]+1)) or group[0] < 0 or reg.frame.glyph_rot:
+            continue
+        patch = scan_move._slice(cluster.bbox)
+        ink = cluster.mask & core[patch]
+        if not ink.any():
+            continue
+        spans = scan_synth._runs(ink.any(axis=0))
+        if len(spans) != len(group):
+            continue
+        slot = group.index(index)
+        left = (spans[slot-1, 1] + spans[slot, 0])//2 if slot else 0
+        right = (spans[slot, 1] + spans[slot+1, 0])//2 if slot+1 < len(spans) else ink.shape[1]
+        mask = cluster.mask[:, left:right]
+        l, t, r, b = scan_move._bounds(mask)
+        x, y = cluster.bbox[:2]
+        return Cluster((x+left+l, y+t, x+left+r, y+b), mask[t:b, l:r].copy(), "peer", 0)
+    printed = [i for i, ch in enumerate(chars) if not ch.isspace()]
+    slot = printed.index(index)
+    labelled = [(ch, seg) for ch, seg in segments if not ch.isspace()]
+    if [ch for ch, _ in labelled] == [chars[i] for i in printed] and labelled[slot][1] is not None:
+        seg = labelled[slot][1]
+        support, x, y = seg.alpha > 0, seg.gx0, seg.gy0
+        # Two OCR letters may have snapped to the very same donor on their line.
+        for j, (_, other) in enumerate(labelled):
+            if j == slot or other is None:
+                continue
+            l, t = max(x, other.gx0), max(y, other.gy0)
+            r = min(x+support.shape[1], other.gx0+other.alpha.shape[1])
+            b = min(y+support.shape[0], other.gy0+other.alpha.shape[0])
+            if r > l and b > t and np.any((seg.alpha[t-y:b-y, l-x:r-x] >= .5)
+                    & (other.alpha[t-other.gy0:b-other.gy0, l-other.gx0:r-other.gx0] >= .5)):
+                unlocated("shared_segment_ink")
+    elif located is not None and len(located.syllables) == len(printed):
+        syl = located.syllables[slot]
+        x, y = syl.x0, syl.y0
+        labels = located.win_labels[y-located.win_sy0:syl.y1-located.win_sy0,
+                                     x-located.win_sx0:syl.x1-located.win_sx0]
+        support = np.isin(labels, syl.comp_ids)
+    else:
+        unlocated("no_registered_slot")
+    # A char box clipped out of a connected glyph is not a measured source cell.
+    # Test the whole registered component on the same half-contrast grid as RSR.
+    transform = pixel_center_matrix(pymupdf.Matrix(1, 0, 0, 1, x, y) * to_native)
+    support = cv2.warpAffine(support.astype(np.uint8),
+                             np.array([[transform.a, transform.c, transform.e],
+                                       [transform.b, transform.d, transform.f]]),
+                             window.shape[::-1], flags=cv2.INTER_NEAREST).astype(bool)
+    _, components = cv2.connectedComponents(core.astype(np.uint8))
+    ids = np.unique(components[support & core])
+    if not ids.size:
+        unlocated("slot_without_owned_ink")
+    body = np.isin(components, ids)
+    if np.any(body & ~support):
+        unlocated("joined_source_ink")
+    for group, cluster in parts.items():
+        if index not in group and np.any(body[scan_move._slice(cluster.bbox)] & cluster.mask):
+            unlocated("conflicting_source_ownership")
+    mask = support & reg.own
+    box = scan_move._bounds(mask)
+    return Cluster(box, mask[scan_move._slice(box)].copy(), "peer", 0)
+
+
 def _held_out_word_stroke(cell, to_native, source_box, roi_diff, bilevel,
                           neighbours, own_segments, crowded_cap):
     """Use the same r41 ROI and segment fallbacks, omitting the held-out native ink."""
@@ -10411,6 +10487,7 @@ def _edit_printed_doc(
 
     # 2. Analyse original real ink inside the snapped target word BEFORE erasing.
     orig_segs: list[tuple[_CharBox, _SegmentedGlyph | None]] = []
+    probe_segments = [] if _redraw_probe.get() is not None else None
     target_anchors: list[float] = []
     target_hangul_bots: list[float] = []
     target_full_hangul_bots: list[float] = []
@@ -10475,6 +10552,8 @@ def _edit_printed_doc(
         else:
             seg, uimg = _get_seg(idx_c, use_target_bg=True)
         orig_segs.append((cb, seg))
+        if probe_segments is not None:
+            probe_segments.append((cb.char, seg if uimg is target_uimg else None))
         if seg is not None and uimg is target_uimg:
             in_y_band = (float(uy0) + 0.45 * max(4.0, float(uy1 - uy0)) <= float(seg.core_y1) <= float(uy1) + 4.0)
             if _is_baseline_anchor(cb.char) and in_y_band:
@@ -11161,8 +11240,9 @@ def _edit_printed_doc(
         matches = _align_physical_runs(old_chars, edit_chars, parts)
     else:
         held_cell = parts.get((forced_index,))
-        if held_cell is None or forced_index >= len(edit_chars):
-            raise ScanRefusal("ambiguous_target", {"reason": "rsr_source_cell_unlocated"})
+        if held_cell is None:
+            held_cell = _redraw_source_cell(observation, registration, parts, forced_index, old_chars,
+                                            probe_segments, located, to_native)
         # Reserve this physical source and replacement occurrence on both sides
         # of the LCS. A repeated letter cannot take its neighbour's ink.
         source = old_chars.copy()
