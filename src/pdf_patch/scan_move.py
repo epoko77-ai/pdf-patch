@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from fractions import Fraction
 
 import cv2
 import numpy as np
@@ -41,6 +42,31 @@ def plan_shifts(reg: Registration, metrics: LineMetrics | None, need_px: int) ->
         if along:
             moves.append(Move(i, _shift(reg.frame, along*reg.frame.sign)))
     return tuple(moves)
+
+
+def layer_aligned_shift(window, frame, distance, side):
+    """Fit a peer's final movement to the foreground sample lattice and its word gap."""
+    shift = _shift(frame, distance)
+    if not distance or "fg" not in window.layers:
+        return shift
+    a, b, c, d, _, _ = window.layer_to_window["fg"]
+    if b or c:
+        return shift
+    # A ratio p/q repeats its native sampling phase after p mask samples.
+    # Translation of the crop origin does not change this period.
+    steps = []
+    for value, size in zip((a, d), window.layers["fg"].shape[1::-1]):
+        ratio = Fraction(abs(value)).limit_denominator(size)
+        if abs(float(ratio)-abs(value)) > np.spacing(np.float32(abs(value))):
+            return shift
+        steps.append(ratio.numerator)
+    along = int(frame.advance == "y")
+    step = steps[along]
+    # Push an expanding suffix farther; a contracting suffix may only be
+    # pulled as far as its measured gap allows. Mirror this on the left.
+    dist = (math.ceil if side > 0 else math.floor)(distance/step)*step
+    cross = round(dist*math.tan(frame.skew)/steps[1-along])*steps[1-along]
+    return (dist, cross) if along == 0 else (cross, dist)
 
 
 def _indices(reg: Registration, move: Move):

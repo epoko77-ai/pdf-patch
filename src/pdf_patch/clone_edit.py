@@ -996,24 +996,16 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
         column_gap = max(1, math.ceil(max(line.stroke_h, line.stroke_v)))
     moves = scan_move.fit_word_gaps(reg, moves, minimum_gap=column_gap)
     if moves and "fg" in window.layers:
-        # Align rigid shifts to a coarser FG grid when room allows. Otherwise
-        # transplant checks whether all source colours agree in each shared cell.
-        a, b, c, d, _, _ = window.layer_to_window["fg"]
-        if abs(b)+abs(c) < 1e-5 and abs(a-round(a))+abs(d-round(d)) < 1e-5 and a >= 1 and d >= 1:
-            aligned = []
-            for m in moves:
-                dx = int(math.copysign(math.ceil(abs(m.shift[0])/round(a))*round(a), m.shift[0]))
-                snapped = scan_move._shift(reg.frame, dx)
-                # Preserve the measured baseline even when the slope does not
-                # yield an integral foreground-cell translation on both axes.
-                aligned.append(Move(m.cluster, snapped) if snapped[1] % round(d) == 0 else m)
-            aligned = tuple(aligned)
-            try:
-                scan_move.footprints(reg, aligned)
-            except ScanRefusal:
-                pass
-            else:
-                moves = aligned
+        axis = int(reg.frame.advance == "y")
+        aligned = []
+        for move in moves:
+            side = 1 if reg.clusters[move.cluster].bbox[axis] >= reg.snapped[axis] else -1
+            vector = scan_move.layer_aligned_shift(window, reg.frame, move.shift[axis], side)
+            # A zero shift still witnesses the actual destination of a peer
+            # whose prescribed contraction was smaller than one native period.
+            aligned.append(Move(move.cluster, vector))
+        moves = tuple(aligned)
+        scan_move.footprints(reg, moves)
     pieces = []
     for g, px, py in retained:
         src = g.retained
