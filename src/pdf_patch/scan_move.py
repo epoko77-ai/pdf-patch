@@ -161,22 +161,31 @@ def layer_indices(window: Window, name: str, y, x):
     return ly, lx
 
 
-def _paper_model(samples: np.ndarray, hint: Box) -> np.ndarray:
+def _paper_model(samples: np.ndarray, hint: Box, *, exact_columns=False) -> np.ndarray:
     """Reconstruct a line's stock using the erase engine's stripe / gradient models."""
     tile = samples if samples.ndim == 3 else samples[..., None]
     x, y, r, b = hint
     # Measure quiet stock above/below the printed run. On flat stock this also
     # recovers weak antialias samples which a thresholded erase patch would retain.
     strips = np.concatenate((tile[:y], tile[b:]), axis=0)
+    flat_columns = None
     if len(strips):
         columns = np.median(strips, axis=0)
         if np.percentile(np.abs(strips-columns), 95) <= 1:
             return np.broadcast_to(np.rint(columns).astype(np.uint8), tile.shape)
+        if exact_columns and y > 0 and b < len(tile):
+            # A solid panel can share a scan line with a photograph or other
+            # texture. If both sides of a column agree, its exact paper sample
+            # survives even when a single paper model cannot describe the line.
+            flat_columns = np.all(strips.max(axis=0) == strips.min(axis=0), axis=1)
     a = tile.astype(np.float32)
     paper = erase._periodic_paper(tile, hint)
     if paper is None:
         paper, _, _, _ = erase._paper_and_ink(a, hint)
-    return np.rint(paper).clip(0, 255).astype(np.uint8)
+    stock = np.rint(paper).clip(0, 255).astype(np.uint8)
+    if flat_columns is not None:
+        stock[:, flat_columns] = strips[0, flat_columns]
+    return stock
 
 
 def _peer_skew(points, height: int, fallback: float) -> float:
@@ -422,6 +431,143 @@ def register_clusters(window: Window, hint: Box, peers: list[Box], alignment: st
                         "centre" if alignment == "center" else alignment, confidence)
 
 
+def _backing_paper(tile, bounds):
+    """Estimate the stock underneath a backing-plane impression."""
+    _, top, _, bottom = bounds
+    h = tile.shape[0]
+    height = bottom-top
+    # On a smooth backing, the optical blur itself contaminates the paper
+    # immediately beside a mask edge. Interpolate between unprinted strips
+    # one body height away. Retain the erase engine's patterned-stock model
+    # where those two strips do not support a smooth local paper surface.
+    paper = _paper_model(tile, bounds, exact_columns=True)
+    low, high = max(0, top-height), min(h, bottom+height)
+    upper, lower = tile[:low], tile[high:]
+    if len(upper) and len(lower):
+        upper_colour, lower_colour = (np.median(x, axis=0) for x in (upper, lower))
+        row0 = (low-1)/2
+        row1 = (high+h-1)/2
+        fraction = ((np.arange(h)-row0)/(row1-row0)).clip(0, 1)
+        smooth = np.rint(upper_colour+(lower_colour-upper_colour)*fraction[:, None, None])
+        bands = np.r_[0:low, high:h]
+        deviation = np.abs(smooth[bands]-tile[bands])
+        # Compare cross-row paper variation with its native difference noise.
+        # A steady strip with quantized colour can span one digital level.
+        noise_samples = np.concatenate([np.diff(strip.astype(float),axis=0)
+                                        for strip in (upper, lower)])
+        if len(noise_samples):
+            stable = np.quantile(deviation,.75,axis=0) <= 1+np.quantile(abs(noise_samples),.95,axis=0)
+            paper = np.where(stable, smooth, paper).astype(np.uint8)
+    return paper
+
+
+def _backing_stroke_contrast(tile, owner, direction, distance):
+    # A ruled line or a shadow across the writing band can be darker than
+    # the upper and lower paper controls without carrying any of the glyph.
+    # At each occupied sample compare the backing with the nearest exposed
+    # paper on both sides in the same row. A linear paper ramp cancels.
+    rim = (distance >= 1) & (distance < 2)
+    ink_level = tile @ direction
+    contrasts = []
+    for y in np.flatnonzero((owner > 0).any(axis=1)):
+        xs = np.flatnonzero(rim[y])
+        if len(xs) < 2:
+            continue
+        ink_x = np.flatnonzero(owner[y] > 0)
+        ink_x = ink_x[(ink_x > xs[0]) & (ink_x < xs[-1])]
+        if ink_x.size:
+            contrasts.extend(ink_level[y, ink_x] - np.interp(ink_x, xs, ink_level[y, xs]))
+    return bool(contrasts) and np.median(contrasts) > abs(direction).sum()
+
+
+def _move_backing(window, key, registration, moves, clear):
+    """Carry a measured backing-plane impression with the nearest foreground body."""
+    source = window.layers[key]
+    tile = source.reshape(*source.shape[:2], -1)
+    h, w = tile.shape[:2]
+    owner = np.zeros((h, w), np.int32)
+
+    def project(y, x, value):
+        iy, ix = layer_indices(window, key, y, x)
+        valid = (iy >= 0) & (ix >= 0) & (iy < h) & (ix < w)
+        owner[iy[valid], ix[valid]] = value
+
+    project(*np.nonzero(registration.own & clear), 1)
+    vectors = list(dict.fromkeys(move.shift for move in moves))
+    for move in moves:
+        sy, sx, _, _ = _indices(registration, move)
+        project(sy, sx, 2 + vectors.index(move.shift))
+    # Two mask samples can share a backing pixel. Preserve stationary print
+    # when its backing sample also lies under an erased or moving mask edge.
+    project(*np.nonzero(window.layers["mask"] & ~clear), -1)
+    if not (owner > 0).any():
+        return source
+    seeds = owner != 0
+    bounds = _bounds(seeds)
+    height = bounds[3]-bounds[1]
+    paper = _backing_paper(tile, bounds)
+    residual = tile.astype(np.int16) - paper
+    strength = np.abs(residual).max(axis=2)
+    distance, label = cv2.distanceTransformWithLabels((~seeds).astype(np.uint8), cv2.DIST_L2, 5,
+                                                      labelType=cv2.DIST_LABEL_PIXEL)
+    owner_by_label = np.zeros(label.max()+1, np.int32)
+    owner_by_label[label[seeds]] = owner[seeds]
+    nearest = owner_by_label[label]
+    # Measure the backing stock's native variation away from the impressions.
+    # A halo ends where the median of the next one-sample shell
+    # returns to the noise of the unprinted stock.
+    quiet = distance > np.median(distance)
+    native = tile if tile.shape[2] > 1 else tile[..., 0]
+    median = cv2.medianBlur(native, 3).reshape(tile.shape)
+    noise = np.abs(tile.astype(np.int16) - median).max(axis=2)
+    floor = (max(float(np.quantile(noise[quiet], .95)), float(np.quantile(strength[quiet], .9)))
+             if quiet.any() else 0.)
+    # A backing inscription has a consistent colour displacement on the
+    # front-mask strokes. Random stock texture may have a high unsigned
+    # variation under those same strokes, in either direction.
+    signature = np.median(residual[owner > 0], axis=0)
+    length = np.linalg.norm(signature)
+    if not length:
+        return source
+    direction = signature/length
+    signal = residual @ direction
+    background = signal[quiet]
+    threshold = 1 + (float(np.quantile(background, .90)) if background.size else 0.)
+    relevant = nearest > 0
+    if np.median(signal[owner > 0]) <= threshold or np.quantile(strength[owner > 0], .75) <= floor:
+        return source
+    if not _backing_stroke_contrast(tile, owner, direction, distance):
+        return source
+    radius = 1
+    while radius < height:
+        ring = relevant & (distance >= radius) & (distance < radius+1)
+        if not ring.any() or np.median(signal[ring]) <= threshold:
+            break
+        radius += 1
+    affected = relevant & (distance < radius) & (strength > floor)
+    if not affected.any():
+        return source
+    # A background-only mark near a moved word has no foreground attachment.
+    _, groups = cv2.connectedComponents(affected.astype(np.uint8))
+    anchored = np.unique(groups[affected & seeds])
+    affected &= np.isin(groups, anchored)
+    result = tile.copy()
+    result[affected] = paper[affected]
+    a, b, c, d, _, _ = window.layer_to_window[key]
+    det = a*d-b*c
+    for number, (dx, dy) in enumerate(vectors, 2):
+        yy, xx = np.nonzero(affected & (nearest == number))
+        # Coarser planes use the nearest native cell at the same page vector.
+        tx = xx + math.floor(.5 + (d*dx-c*dy)/det)
+        ty = yy + math.floor(.5 + (a*dy-b*dx)/det)
+        valid = (tx >= 0) & (ty >= 0) & (tx < w) & (ty < h)
+        yy, xx, ty, tx = yy[valid], xx[valid], ty[valid], tx[valid]
+        writable = (nearest[ty, tx] >= 0) | (distance[ty, tx] >= radius)
+        ty, tx, yy, xx = ty[writable], tx[writable], yy[writable], xx[writable]
+        result[ty, tx] = (result[ty, tx].astype(np.int16) + residual[yy, xx]).clip(0, 255)
+    return result.reshape(source.shape)
+
+
 def transplant(window: Window, moves: tuple[Move, ...], reg: Registration) -> Window:
     """Erase owned ink and translate peers from immutable native source samples."""
     clear, dest = footprints(reg, moves)
@@ -494,28 +640,10 @@ def transplant(window: Window, moves: tuple[Move, ...], reg: Registration) -> Wi
                 raise ScanRefusal("neighbour_risk", {"reason": "foreground_cell_protected"})
             new_fg[fy, fx] = colour
             assigned[fy, fx] = True
-    for key in (k for k in window.layers if k.startswith("bg") and clear.any()):
-        bg = layers[key]
-        vacant = clear & ~out
-        projected = np.zeros(bg.shape[:2], bool)
-        yy, xx = layer_indices(window, key, *np.nonzero(vacant))
-        valid = (yy >= 0) & (xx >= 0) & (yy < bg.shape[0]) & (xx < bg.shape[1])
-        projected[yy[valid], xx[valid]] = True
-        if projected.any():
-            box = _bounds(projected)
-            tile = bg.reshape(*bg.shape[:2], -1)
-            rebuilt = erase.erase_patch(tile, box, protect_lines=True)
-            rim = cv2.dilate(projected.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~projected
-            if not rim.any():
-                continue
-            stock = tile[rim].astype(float)
-            spread = np.median(np.abs(stock-np.median(stock, axis=0)), axis=0)
-            depth = np.abs(tile[_slice(box)].astype(float)-rebuilt)
-            bleed = projected[_slice(box)] & (depth > 4.5*spread).any(axis=-1)
-            if bleed.any():
-                new_bg = tile.copy()
-                np.copyto(new_bg[_slice(box)], rebuilt, where=bleed[..., None])
-                layers[key] = new_bg.reshape(bg.shape)
+    if window.kind == "mrc" and clear.any():
+        for key in window.layers:
+            if key.startswith("bg"):
+                layers[key] = _move_backing(window, key, reg, moves, clear)
     return replace(window, layers=layers)
 
 

@@ -1127,6 +1127,7 @@ def _apply_transplant(doc, page, gate, target, dirty, imgs):
     window = gate.before
     result = scan_move.transplant(window, gate.plan.moves, gate.plan.registration)
     orientation = ~pymupdf.Matrix(window.to_page)
+    permitted = gate.plan.permitted
     for (key, samples), (xref, seq, _) in zip(result.layers.items(), window.sources):
         old = window.layers[key]
         if key != "mask" and np.array_equal(samples, old):
@@ -1144,9 +1145,21 @@ def _apply_transplant(doc, page, gate, target, dirty, imgs):
                 changed = samples != old
                 tile[..., 0][changed] = np.where(samples[changed], 0, 255)
         else:
+            if key.startswith("bg"):
+                # Each changed backing sample owns all mask-grid samples
+                # projecting to that native cell, including any visible halo.
+                changed = np.any(samples.reshape(*samples.shape[:2], -1)
+                                 != old.reshape(*old.shape[:2], -1), axis=2)
+                yy, xx = np.indices(window.shape)
+                iy, ix = scan_move.layer_indices(window, key, yy, xx)
+                valid = (iy >= 0) & (ix >= 0) & (iy < changed.shape[0]) & (ix < changed.shape[1])
+                if permitted is gate.plan.permitted:
+                    permitted = permitted.copy()
+                permitted[valid] |= changed[iy[valid], ix[valid]]
             tile[:] = samples
         if key != window.ink_layer:
             dirty[xref] = (raw, False)
+    return GateInput(window, replace(gate.plan, permitted=permitted))
 
 
 def _stationary_mrc_paper(doc, page, gate, target, backgrounds, rect, seed):
@@ -3372,6 +3385,33 @@ def _composite_glyph(
         sub[...] = lerp
 
 
+def _mrc_paper_rgb(page, foreground, clip, scale=1.):
+    """Sample the opaque backing image for optical contrast and obstacle probes."""
+    doc = page.parent
+    box = clip * page.derotation_matrix
+    behind = [p for p in placements(page) if p.seq < foreground.seq and p.bbox.intersects(box)]
+    if behind:
+        paper = behind[-1]
+        # Complex artwork needs the PDF compositor. For the usual raster
+        # stack, the same decoded backing plane also supplies the eraser.
+        if (paper.xref and paper.axis_aligned and paper.bbox.contains(box)
+                and _mrc_mask_info(doc, paper.xref)[0] is None
+                and not any(kind not in ("fill-image", "ignore-text") and box.intersects(bounds)
+                            for kind, bounds, *_ in page.get_bboxlog())):
+            raw = _source_pixels(doc, paper.xref)
+            if raw.shape[2] in (1, 3):
+                grid = (clip * scale).irect
+                to_raw = displayed_to_pixel_matrix(page, paper)
+                x = (np.arange(grid.x0, grid.x1)[None, :] + .5) / scale
+                y = (np.arange(grid.y0, grid.y1)[:, None] + .5) / scale
+                col = np.floor(to_raw.a*x + to_raw.c*y + to_raw.e).astype(np.intp)
+                row = np.floor(to_raw.b*x + to_raw.d*y + to_raw.f).astype(np.intp)
+                tile = raw[row.clip(0, raw.shape[0]-1), col.clip(0, raw.shape[1]-1)]
+                return np.broadcast_to(tile, (*tile.shape[:2], 3))
+    pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB)
+    return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+
+
 def _sample_mrc_foreground_ink(
     doc: pymupdf.Document,
     page: pymupdf.Page,
@@ -3416,9 +3456,8 @@ def _sample_mrc_foreground_ink(
     bg_rgb: np.ndarray | None = None
     if not disp_r.is_empty:
         clip = (disp_r + (-2.0, -2.0, 2.0, 2.0)) & page.rect
-        pix = page.get_pixmap(clip=clip, colorspace=pymupdf.csRGB, alpha=False)
-        if pix.width >= 2 and pix.height >= 2:
-            arr = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)
+        arr = _mrc_paper_rgb(page, top_p, clip)
+        if min(arr.shape[:2]) >= 2:
             rim = np.concatenate((arr[0], arr[-1], arr[:, 0], arr[:, -1]))
             bg_rgb = np.median(rim, axis=0).astype(np.float32)
     if bg_rgb is not None and n_ch == 3:
@@ -12425,8 +12464,14 @@ def _edit_printed_doc(
     backgrounds = {}
     if gate.before.kind == "mrc" and bgs and not gate.plan.moves:
         gate, backgrounds = _stationary_mrc_paper(doc, page, gate, target_p, bgs, rect, seed)
-    _apply_transplant(doc, page, gate, target_uimg, dirty_images, imgs)
-    dirty_images.update(backgrounds)
+    gate = _apply_transplant(doc, page, gate, target_uimg, dirty_images, imgs)
+    for xref, (paper, flag) in backgrounds.items():
+        if xref in dirty_images:
+            original = _source_pixels(doc, xref)
+            changed = np.any(paper != original, axis=2)
+            dirty_images[xref][0][changed] = paper[changed]
+        else:
+            dirty_images[xref] = paper, flag
     if gate.plan.permitted.any():
         footprint = scan_move._bounds(gate.plan.permitted)
         eff_rect |= pymupdf.Rect(footprint) * pymupdf.Matrix(gate.before.to_page)
@@ -12985,7 +13030,7 @@ def _fit_barcode_label(page: pymupdf.Page, rect: pymupdf.Rect, source: str | Non
     gate = _make_gate(doc, page, uimg, rect, bounds, rect | area, [], "center", value, glyphs,
                       retained=retained, metrics=run["metrics"])
     dirty = {}
-    _apply_transplant(doc, page, gate, uimg, dirty, images)
+    gate = _apply_transplant(doc, page, gate, uimg, dirty, images)
     for g,(px,py) in zip(run["plans"], positions):
         if g.retained or g.alpha is None:
             continue

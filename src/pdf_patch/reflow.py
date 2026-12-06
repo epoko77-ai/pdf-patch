@@ -6293,7 +6293,7 @@ def apply_scan_line_shift(
                 cells.append((char, clone_edit._window_boxes((x+left, y, x+right, y+alpha.shape[0]), matrix, gate.before.shape)))
             left = right
         gate = replace(gate, plan=replace(gate.plan, placements=tuple(cells)))
-    clone_edit._apply_transplant(doc, page, gate, uimg, dirty_images, imgs)
+    gate = clone_edit._apply_transplant(doc, page, gate, uimg, dirty_images, imgs)
     if gate.plan.permitted.any():
         aff_rect |= pymupdf.Rect(scan_move._bounds(gate.plan.permitted)) * pymupdf.Matrix(gate.before.to_page)
     for (_, alpha, px, py), pigment in zip(glyphs, pigments):
