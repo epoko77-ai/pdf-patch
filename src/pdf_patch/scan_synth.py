@@ -5,7 +5,7 @@ import io
 import math
 import unicodedata
 from bisect import bisect_left
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -869,12 +869,45 @@ def control_metrics(window: Window, reg: Registration, metrics: LineMetrics, tex
                    stroke_v=float(np.median(pens)))
 
 
+def _is_cjk_codepoint(char):
+    """The replacement's Han, Hangul, kana or related script selects its stock bank."""
+    return unicodedata.name(char, "").startswith((
+        "CJK ", "IDEOGRAPHIC ", "KANGXI ", "HANGUL ", "HALFWIDTH HANGUL ",
+        "HIRAGANA ", "KATAKANA ", "HALFWIDTH KATAKANA ", "BOPOMOFO ", "TANGUT ", "NUSHU ", "KHITAN ",
+    ))
+
+
+@dataclass(frozen=True)
+class _ReplacementMetrics(LineMetrics):
+    latin_serif: bool | None
+    cjk_serif: bool | None
+    edit_has_cjk: bool
+
+
+def replacement_metrics(metrics, new_text):
+    """Record the active family for readback while retaining both observed stock banks."""
+    latin = getattr(metrics, "latin_serif", metrics.serif)
+    cjk = getattr(metrics, "cjk_serif", metrics.serif)
+    if cjk is None:
+        if metrics.mono:
+            cjk = True
+        elif metrics.stroke_h > 0 and metrics.stroke_v > 0:
+            cjk = metrics.stroke_h < .73*metrics.stroke_v
+    has_cjk = any(map(_is_cjk_codepoint, new_text))
+    data = {f.name: getattr(metrics, f.name) for f in fields(LineMetrics)}
+    reported_latin = latin if latin is not None else cjk
+    if metrics.mono:
+        reported_latin = True
+    data["serif"] = cjk if has_cjk else reported_latin
+    return _ReplacementMetrics(**data, latin_serif=latin, cjk_serif=cjk, edit_has_cjk=has_cjk)
+
+
 def stock_faces(metrics: LineMetrics) -> tuple[str, str]:
     """Choose a Latin and CJK face once from the line's aggregate measurements."""
     heights = metrics.class_heights
     body = heights.get("cap") or heights.get("digit") or heights.get("cjk") or metrics.samples_per_xheight/.73
     bold = metrics.stroke_v > .16*max(1., body)
-    serif = metrics.serif
+    serif = getattr(metrics, "latin_serif", metrics.serif)
     if serif is None:
         if metrics.mono:
             serif = True
@@ -883,7 +916,8 @@ def stock_faces(metrics: LineMetrics) -> tuple[str, str]:
         else:
             raise ScanRefusal("no_matching_typeface", {"reason": "unmeasured_line_class"})
     latin = ("cour", "cobo") if metrics.mono else ("tiro", "tibo") if serif else ("helv", "hebo")
-    return latin[int(bold)], "NanumMyeongjo-Regular.ttf" if serif else "NanumGothic-Regular.ttf"
+    cjk_serif = getattr(metrics, "cjk_serif", serif)
+    return latin[int(bold)], "NanumMyeongjo-Regular.ttf" if cjk_serif else "NanumGothic-Regular.ttf"
 
 
 @lru_cache(maxsize=16)
@@ -925,11 +959,13 @@ class Glyph:
 class Renderer:
     """Rasterize stock outlines at 4x and degrade on the original sampling grid."""
 
-    def __init__(self, metrics: LineMetrics, *, stroke: float | None = None,
+    def __init__(self, metrics: LineMetrics, *, stroke: float | None = None, new_text: str | None = None,
                  window: Window | None = None, registration: Registration | None = None):
         self.metrics = metrics
         self.stroke = stroke
         self.latin, self.cjk = stock_faces(metrics)
+        self.edit_has_cjk = (getattr(metrics, "edit_has_cjk", False) if new_text is None
+                             else any(map(_is_cjk_codepoint, new_text)))
         self.levels = 255
         self.visible_threshold = .5
         self.visible_heights = metrics.class_heights
@@ -957,9 +993,10 @@ class Renderer:
     def render(self, char: str) -> Glyph:
         text = unicodedata.normalize("NFC", char)
         cls = glyph_class(text)
-        name = self.cjk if cls == "cjk" else self.latin
+        name = self.cjk if self.edit_has_cjk or any(map(_is_cjk_codepoint, text)) else self.latin
         if not all(_stock(name).has_glyph(ord(c)) for c in text):
-            preference = ("FormSerifKR", "FormSansKR") if self.metrics.serif else ("FormSansKR", "FormSerifKR")
+            serif = name in ("NanumMyeongjo-Regular.ttf", "tiro", "tibo", "cour", "cobo")
+            preference = ("FormSerifKR", "FormSansKR") if serif else ("FormSansKR", "FormSerifKR")
             candidates = (self.cjk, *(p+".ttf.xz" for p in (*preference, "FormLatin", "FormSymbols")))
             name = next((p for p in candidates if all(_stock(p).has_glyph(ord(c)) for c in text)), None)
             if name is None:

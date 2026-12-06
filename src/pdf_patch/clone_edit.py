@@ -11195,7 +11195,8 @@ def _edit_printed_doc(
     for cls, values in own_heights.items():
         if heights.get(cls) is None:
             heights[cls], sources[cls] = float(np.median(values)), "own"
-    metrics = replace(metrics, class_heights=heights, class_source=sources)
+    metrics = scan_synth.replacement_metrics(
+        replace(metrics, class_heights=heights, class_source=sources), new_text)
     render_metrics = metrics
     square_body = (not old_chars and located and target_full_cjk_hs_px and
                    any(s.h >= .8*target_cjk_h_px and s.w >= .65*s.h for s in located.syllables))
