@@ -24,6 +24,7 @@ import os
 import re
 import tempfile
 import zlib
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, wraps
@@ -416,6 +417,128 @@ def _jpeg_parts(doc, xref):
     return int(ref.split()[0]), [int(x) for x in re.findall(r"(\d+) 0 R", refs)]
 
 
+class _JpxParts(NamedTuple):
+    stock: int
+    pixels: int
+    mask_key: str | None
+    stock_mask: int | None
+    patch_mask: int
+
+    def opacity(self, doc):
+        patch = _source_pixels(doc, self.patch_mask)
+        return 255 - patch if self.mask_key == "mask" else patch
+
+    def colour(self, doc):
+        stock, patch = (_source_pixels(doc, ref) for ref in (self.stock, self.pixels))
+        # The two foreground masks have disjoint painted support. Retain native
+        # colour samples and native opacity, even when their resolutions differ.
+        coverage = self.opacity(doc)[..., 0]
+        if coverage.shape != stock.shape[:2]:
+            coverage = cv2.resize(coverage.astype(np.float32), stock.shape[1::-1], interpolation=cv2.INTER_AREA)
+        return np.where(coverage[..., None] > 0, patch, stock)
+
+    def mask(self, doc):
+        stock, patch = (_source_pixels(doc, ref) for ref in (self.stock_mask, self.patch_mask))
+        return np.minimum(stock, patch) if self.mask_key == "mask" else np.maximum(stock, patch)
+
+
+def _jpx_parts(doc, form):
+    """Recognize only the writer's final two-draw unit-square JPX form."""
+    if (doc.xref_get_key(form, "Resources/XObject/PdfPatchOriginal")[0] != "xref"
+            or doc.xref_get_key(form, "BBox")[1] != "[0 0 1 1]"
+            or doc.xref_stream(form) != b"/PdfPatchOriginal Do\n/PdfPatchPixels Do\n"):
+        return None
+    refs = [doc.xref_get_key(form, f"Resources/XObject/{name}") for name in ("PdfPatchOriginal", "PdfPatchPixels")]
+    if any(kind != "xref" for kind, _ in refs):
+        return None
+    # Older sessions restaged the child image and finalized an unchanged
+    # draw as a one-child Form. Such a unit-square wrapper paints identically.
+    images = []
+    for _, value in refs:
+        ref = int(value.split()[0])
+        seen = set()
+        while doc.xref_get_key(ref, "Subtype")[1] == "/Form":
+            if (ref in seen or doc.xref_get_key(ref, "BBox")[1] != "[0 0 1 1]"
+                    or doc.xref_stream(ref) != b"/PdfPatchOriginal Do\n"):
+                return None
+            seen.add(ref)
+            kind, value = doc.xref_get_key(ref, "Resources/XObject/PdfPatchOriginal")
+            if kind != "xref":
+                return None
+            ref = int(value.split()[0])
+        images.append(ref)
+    stock, pixels = images
+    if (not _is_jpx_filter(doc, stock)
+            or any(doc.xref_get_key(ref, "Subtype")[1] != "/Image" for ref in (stock, pixels))
+            or any(doc.xref_get_key(stock, k) != doc.xref_get_key(pixels, k) for k in ("Width", "Height"))):
+        return None
+    key, stock_mask = _mrc_mask_info(doc, stock)
+    patch_key, patch_mask = _mrc_mask_info(doc, pixels)
+    if patch_key != (key or "smask") or not patch_mask:
+        return None
+    if stock_mask and any(doc.xref_get_key(stock_mask, k) != doc.xref_get_key(patch_mask, k)
+                          for k in ("Width", "Height")):
+        return None
+    return _JpxParts(stock, pixels, key, stock_mask, patch_mask)
+
+
+def restage_jpx(page, selections, write_type):
+    """Restore complete native working planes for each previously finalized JPX draw."""
+    edits = [pymupdf.Rect(rect) for rect, kind in selections if kind == "scan"]
+    if not edits:
+        return []
+    doc = page.parent
+    forms = {form: parts for form, *_ in page.get_xobjects() if (parts := _jpx_parts(doc, form))}
+    if not forms:
+        return []
+    drawn = placements(page, jpx=forms)
+    active = [pl for pl in drawn if pl.xref in forms and any(pl.bbox.intersects(rect) for rect in edits)]
+    writes = []
+    for pl in reversed(active):
+        parts = forms[pl.xref]
+        image = overlay.clone_stream_object(doc, parts.pixels)
+        colour = parts.colour(doc)
+        overlay.reencode_in_place(doc, parts.pixels, colour, target_xref=image, exact_samples=True)
+        prior = 0
+        mask_work = 0
+        key = None
+        previous_ink = set()
+        if parts.stock_mask:
+            key = "Mask" if parts.mask_key == "mask" else "SMask"
+            mask_work = overlay.clone_stream_object(doc, parts.patch_mask)
+            overlay.reencode_in_place(doc, parts.patch_mask, parts.mask(doc), target_xref=mask_work)
+            doc.xref_set_key(image, key, f"{mask_work} 0 R")
+            # The original underlay is already punched out where the preceding
+            # edit erased ink. Carry forward the patch's surviving impressions.
+            prior_coverage = parts.opacity(doc)[..., 0] > 0
+            previous_ink.update(overlay._mcu_rects(prior_coverage, 1, 1))
+        else:
+            prior = parts.patch_mask
+            doc.xref_set_key(image, "SMask", "null")
+        work = overlay.new_stream_object(doc, "<< /Type/XObject /Subtype/Form /BBox[0 0 1 1] "
+                                         f"/Resources<< /XObject<< /PdfPatchPixels {image} 0 R >> >> >>",
+                                         b"/PdfPatchPixels Do")
+        paths = [paint[1] for paint in _logical_paints(page, forms) if paint]
+        index = sum(bool(p.xref) for p in drawn[:pl.seq])
+        overlay.repoint_image_call(page, paths[index], work)
+        writes.append(write_type(work, parts.stock, image, pl.width, pl.height, prior, key,
+                                 parts.stock_mask or 0, mask_work, mask_regions=previous_ink))
+    return writes
+
+
+@contextmanager
+def writable_jpx(page, rect):
+    """Stage a prior edited surface for a standalone writer outside session.apply."""
+    from .session import _JpxWrite, _record_jpx_write
+
+    doc = page.parent
+    writes = restage_jpx(page, ((rect, "scan"),), _JpxWrite)
+    yield
+    _record_jpx_write(doc, writes)
+    for write in writes:
+        write.finish(doc)
+
+
 def _crop_box(doc, xref):
     return tuple(map(int, doc.xref_get_key(xref, "PdfPatchBox")[1].strip("[]").split()))
 
@@ -441,10 +564,11 @@ def _source_pixels(doc, xref, *, writable=False):
     return samples
 
 
-def _logical_paints(page):
+def _logical_paints(page, jpx=None):
     """Pair physical image draws with the path of their logical paint occurrence."""
     forms = {form: parts[0] for form, *_ in page.get_xobjects()
              if (parts := _jpeg_parts(page.parent, form))}
+    forms.update({form: parts.stock for form, parts in (jpx or {}).items()})
     for xref, path in overlay.image_calls(page):
         for i, step in enumerate(path):
             if step[0] in forms:
@@ -454,13 +578,13 @@ def _logical_paints(page):
             yield xref, path
 
 
-def placements(page):
+def placements(page, *, jpx=None):
     drawn = _placements(page)
     refs = [p.xref for p in drawn if p.xref]
     forms = page.get_xobjects()
-    if (len(set(refs)) != len(refs) or
+    if (jpx or len(set(refs)) != len(refs) or
             any(_jpeg_parts(page.parent, form) for form, *_ in forms)):
-        calls = list(_logical_paints(page))
+        calls = list(_logical_paints(page, jpx))
         if len(calls) == len(refs):
             it = iter(calls)
             logical = []
@@ -494,13 +618,15 @@ def _clicked_stack(drawn, rect):
 
 def _resolve_scan_placement(
     doc: pymupdf.Document,
-    imgs: list[Placement],
+    imgs: list[Placement], *, jpx=None,
 ) -> tuple[Placement, Placement, int | None, str | None, bool, bool, list[Placement]]:
     """Resolve the editable raster placement (handling true MRC masks vs opaque clipping masks)."""
     top_p = imgs[-1]
-    mask_kind, mask_xref = _mrc_mask_info(doc, top_p.xref)
+    parts = (jpx or {}).get(top_p.xref)
+    mask_kind, mask_xref = ((parts.mask_key, parts.patch_mask if parts.mask_key else None)
+                            if parts else _mrc_mask_info(doc, top_p.xref))
     if mask_kind is not None and mask_xref is not None:
-        m_raw = _source_pixels(doc, mask_xref)
+        m_raw = parts.mask(doc) if parts else _source_pixels(doc, mask_xref)
         # An explicit PDF /Mask with >70% opaque (0) pixels is a page/clipping mask over a
         # full raster scan in top_p (e.g. kr-form-17), NOT a sparse MRC foreground text mask.
         if mask_kind == "mask" and float((m_raw < 128).mean()) > 0.70:
@@ -541,18 +667,23 @@ def _window_boxes(rect, page_to_grid, shape) -> Box:
 
 
 def _read_window(doc, page, rect, margin, *, area=None, previous=None) -> Window:
-    drawn = placements(page)
+    jpx = {form: parts for form, *_ in page.get_xobjects() if (parts := _jpx_parts(doc, form))}
+    drawn = placements(page, jpx=jpx)
+    reopened_jpx = previous is not None and previous.revision.startswith("jpx-")
     if previous is None:
         clicked = _clicked_stack(drawn, rect)
         orientation = page.rotation_matrix
     else:
         seq = previous.sources[0][1]
-        clicked = [p for p in drawn if p.xref and p.seq <= seq and p.bbox.intersects(rect)]
+        # JPX finalization can split one physical draw into two. The recorded
+        # native grid identifies the logical occurrence across that change.
+        clicked = (_clicked_stack(drawn, rect) if reopened_jpx else
+                   [p for p in drawn if p.xref and p.seq <= seq and p.bbox.intersects(rect)])
         orientation = ~pymupdf.Matrix(previous.to_page)
     if not clicked:
         raise ValueError("no embedded scan placement under selection")
-    top, ink, fg, mask_kind, inverted, _, backgrounds = _resolve_scan_placement(doc, clicked)
-    if previous is not None and top.seq != previous.sources[0][1]:
+    top, ink, fg, mask_kind, inverted, _, backgrounds = _resolve_scan_placement(doc, clicked, jpx=jpx)
+    if previous is not None and not reopened_jpx and top.seq != previous.sources[0][1]:
         raise ScanRefusal("ambiguous_target", {"reason": "reopen_occurrence_mismatch"})
     ink_name = "mask" if fg or (mask_kind == "imagemask" and backgrounds) else "image"
     planes = [(ink_name, ink)]
@@ -563,9 +694,11 @@ def _read_window(doc, page, rect, margin, *, area=None, previous=None) -> Window
             planes.append(("bg" if i == 0 else f"bg{i+1}", bg))
     layers, scales, sources = {}, {}, []
     mask_digest = b""
-    lossy = jpx = False
+    lossy = has_jpx = False
     for name, pl in planes:
-        raw = _source_pixels(doc, pl.xref)
+        parts = jpx.get(top.xref if name == "mask" else pl.xref)
+        raw = ((parts.mask(doc) if name == "mask" else parts.colour(doc)) if parts
+               else _source_pixels(doc, pl.xref))
         view, to_page = _native_view(raw, pl, orientation)
         if name == ink_name:
             x, y, r, b = _window_boxes(area or rect, ~to_page, view.shape[:2])
@@ -580,6 +713,8 @@ def _read_window(doc, page, rect, margin, *, area=None, previous=None) -> Window
             origin = x, y
             shape = b-y, r-x
             window_page = pymupdf.Matrix(1, 0, 0, 1, x, y) * to_page
+            if reopened_jpx and window_page != pymupdf.Matrix(previous.to_page):
+                raise ScanRefusal("ambiguous_target", {"reason": "reopen_occurrence_mismatch"})
             edges = pymupdf.Rect(0, 0, r-x, b-y)
             layer_matrix = pymupdf.Identity
         else:
@@ -598,8 +733,9 @@ def _read_window(doc, page, rect, margin, *, area=None, previous=None) -> Window
         coverage = _window_boxes(pymupdf.Rect(0, 0, r-x, b-y), layer_matrix, shape)
         sources.append((pl.xref, pl.seq, coverage))
         logical = _jpeg_parts(doc, pl.xref)
-        filters = doc.xref_get_key(logical[0] if logical else pl.xref, "Filter")[1]
-        jpx |= "JPXDecode" in filters
+        filter_ref = parts.stock if parts else logical[0] if logical else pl.xref
+        filters = doc.xref_get_key(filter_ref, "Filter")[1]
+        has_jpx |= "JPXDecode" in filters
         lossy |= any(codec in filters for codec in ("DCTDecode", "JPXDecode", "JBIG2Decode"))
     words = []
     hidden = [pymupdf.Rect(span.bbox) for span in inspector.text_spans(page) if span.visibility != "visible"]
@@ -621,11 +757,12 @@ def _read_window(doc, page, rect, margin, *, area=None, previous=None) -> Window
     for name, layer in layers.items():
         digest.update(repr((name, layer.shape, scales[name])).encode())
         digest.update(layer)
-    bpc = doc.xref_get_key(ink.xref, "BitsPerComponent")[1]
+    ref = jpx[ink.xref].stock if ink.xref in jpx else ink.xref
+    bpc = doc.xref_get_key(ref, "BitsPerComponent")[1]
     kind = ("mrc" if ink_name == "mask" else "bilevel" if bpc == "1" or mask_kind == "imagemask"
             else "gray" if layers["image"].shape[-1] == 1 else "rgb")
     return Window(page.number+1, shape, tuple(sources), layers, ink_name, scales, kind, lossy,
-                  tuple(window_page), origin, ("jpx-" if jpx else "")+digest.hexdigest(), tuple(words))
+                  tuple(window_page), origin, ("jpx-" if has_jpx else "")+digest.hexdigest(), tuple(words))
 
 
 @_scan_operation
@@ -13090,10 +13227,13 @@ def edit_printed(
     with tempfile.TemporaryDirectory(dir=dst_parent) as tmp:
         staged = os.path.join(tmp, "edit_printed.pdf")
         with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_PRINTED) as doc:
+            if not 1 <= page <= doc.page_count:
+                raise ValueError("page number outside document")
             try:
-                report = edit_printed_document(
-                    doc, page, rect, new_text, align=align, ocr=ocr, font_class=font_class, reflow=reflow,
-                )
+                with writable_jpx(doc[page-1], rect):
+                    report = edit_printed_document(
+                        doc, page, rect, new_text, align=align, ocr=ocr, font_class=font_class, reflow=reflow,
+                    )
             except ScanRefusal as exc:
                 if exc.detail.get("reason") == "missing_stock_glyph" and exc.detail.get("codepoints"):
                     codes = ", ".join(exc.detail["codepoints"])

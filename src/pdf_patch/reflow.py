@@ -6471,9 +6471,13 @@ def reflow_scan_line(
     with tempfile.TemporaryDirectory(dir=dst_parent) as tmp:
         staged = os.path.join(tmp, "scan_reflow.pdf")
         with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_PRINTED) as doc:
-            report = edit_scan_document(
-                doc, page, rect, new_text, use_ocr=use_ocr, font_class=font_class, min_scale_x=min_scale_x, align=align
-            )
+            if not 1 <= page <= doc.page_count:
+                raise ValueError("page number outside document")
+            with clone_edit.writable_jpx(doc[page-1], rect):
+                report = edit_scan_document(
+                    doc, page, rect, new_text, use_ocr=use_ocr, font_class=font_class, min_scale_x=min_scale_x,
+                    align=align,
+                )
             if report.get("status") == "no_room":
                 return report
             from .clone_edit import _direct_gate
