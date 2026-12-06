@@ -57,6 +57,7 @@ class _Font:
     desc: mupdf.PdfFontDesc
     identity_gid: bool
     has_unicode_cmap: bool | None = None
+    declared_weight: tuple[float | None, float | None] = (None, None)
 
     @classmethod
     def load(cls, page: pymupdf.Page, info: tuple) -> _Font:
@@ -90,7 +91,8 @@ class _Font:
             identity = subtype == "CIDFontType2" and (
                 not mapping.m_internal or mapping.pdf_to_name() == "Identity")
         length = 1 if kind != "Type0" else (2 if encoding == "Identity-H" else 0)
-        return cls(xref, name, re.sub(r"^[A-Z]{6}\+", "", family), kind, length, desc, identity)
+        return cls(xref, name, re.sub(r"^[A-Z]{6}\+", "", family), kind, length, desc, identity,
+                   declared_weight=fonts.pdf_weight(obj, desc))
 
     def cid(self, code: int) -> int:
         return mupdf.ll_pdf_lookup_cmap(self.desc.m_internal.encoding, code)
@@ -542,8 +544,7 @@ def _condensed_letters(pg, picked, glyphs, chosen, squeeze):
     replacements = {}
     if missing:
         source = next(iter(examples.values())).font
-        replacements = _fallback(pg, fields.fix_mojibake(source.family), _class_from_ink(source, metrics),
-                                 metrics, missing)
+        replacements = _fallback(pg, source, _class_from_ink(source, metrics), metrics, missing)
     fitted = {}
     for key, target in chosen.items():
         ch = key[1]
@@ -625,8 +626,8 @@ def _fit_syllable(fit, source, ink, width):
     return _Fit(sx, sy, bottom - ink.bottom * sy - stroke / 2, stroke)
 
 
-def _fallback(pg, family, font_class, samples, missing):
-    chain = fonts.resolve(family, font_class)
+def _fallback(pg, source, font_class, samples, missing):
+    chain = fonts.resolve(fields.fix_mojibake(source.family), font_class)
     hangul = [m for ch, m in samples.items() if "가" <= ch <= "힣"]
     remaining = dict.fromkeys(missing)
     result = {}
@@ -644,6 +645,7 @@ def _fallback(pg, family, font_class, samples, missing):
         for path, number in faces:
             try:
                 fit, cost = _fit_face(samples, fonts.face_ink(path, number, samples))
+                cost = fonts.vector_weight_cost(path, number, source.declared_weight, cost)
             except (OSError, TTLibError):
                 # A system face can be indexed yet fail FreeType rasterization.
                 continue
@@ -719,7 +721,7 @@ def _replacement_fonts(pg, picked, glyphs, indices, text, spans):
             samples = {chr(c[0]): g.code for (c, _), g in zip(picked, glyphs)
                        if g.font.name == name and not chr(c[0]).isspace()}
             ink = _source_ink(font, dict(list(samples.items())[:12]))
-            mapping.update(_fallback(pg, family, _class_from_ink(font, ink), ink, missing))
+            mapping.update(_fallback(pg, font, _class_from_ink(font, ink), ink, missing))
         chosen.update(((name, ch), letter) for ch, letter in mapping.items())
     return chosen
 

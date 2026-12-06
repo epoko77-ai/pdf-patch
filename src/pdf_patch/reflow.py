@@ -270,6 +270,7 @@ class _Font:
     identity_gid: bool
     referencer: int = 0
     has_unicode_cmap: bool | None = None
+    declared_weight: tuple[float | None, float | None] = (None, None)
 
     @classmethod
     def load(cls, page: pymupdf.Page, info: tuple, owner_xref: int | None = None) -> _Font:
@@ -306,7 +307,8 @@ class _Font:
                 not mapping.m_internal or mapping.pdf_to_name() == "Identity"
             )
         length = 1 if kind != "Type0" else (2 if encoding == "Identity-H" else 0)
-        return cls(xref, name, re.sub(r"^[A-Z]{6}\+", "", family), kind, length, desc, identity, ref)
+        return cls(xref, name, re.sub(r"^[A-Z]{6}\+", "", family), kind, length, desc, identity, ref,
+                   declared_weight=fonts.pdf_weight(obj, desc))
 
     def cid(self, code: int) -> int:
         return mupdf.ll_pdf_lookup_cmap(self.desc.m_internal.encoding, code)
@@ -930,6 +932,7 @@ def _rank_fallback_candidates(
     chain: fonts.FontChain,
     group: list[str],
     samples: dict[str, fonts.Ink],
+    declared_weight,
 ) -> list[tuple[float, str, int, _Fit]]:
     from fontTools.ttLib import TTLibError
 
@@ -938,6 +941,7 @@ def _rank_fallback_candidates(
     for path, number in faces:
         try:
             fit, cost = _fit_face(samples, fonts.face_ink(path, number, samples))
+            cost = fonts.vector_weight_cost(path, number, declared_weight, cost)
         except (OSError, TTLibError):
             continue
         candidates.append((cost, path, number, fit))
@@ -965,6 +969,7 @@ def _fallback_install(
     font_class: str,
     samples: dict[str, fonts.Ink],
     missing: list[str],
+    declared_weight,
 ) -> dict[str, _Letter]:
     from fontTools.ttLib import TTFont, TTLibError
 
@@ -976,7 +981,7 @@ def _fallback_install(
     for group in groups:
         if not remaining:
             break
-        for _, path, number, fit in _rank_fallback_candidates(chain, group, samples):
+        for _, path, number, fit in _rank_fallback_candidates(chain, group, samples, declared_weight):
             try:
                 with TTFont(fonts._source(path), fontNumber=number, lazy=True) as tt:
                     cmap = tt.getBestCmap() or {}
@@ -1019,6 +1024,7 @@ def _fallback_measure_em(
     font_class: str,
     samples: dict[str, fonts.Ink],
     chars: Sequence[str],
+    declared_weight,
 ) -> dict[str, float]:
     """Read-only per-character em-normalized advance width matching ``_fallback_install``."""
     from fontTools.ttLib import TTFont, TTLibError
@@ -1030,7 +1036,7 @@ def _fallback_measure_em(
     for group in groups:
         if not remaining:
             break
-        for _, path, number, fit in _rank_fallback_candidates(chain, group, samples):
+        for _, path, number, fit in _rank_fallback_candidates(chain, group, samples, declared_weight):
             try:
                 with TTFont(fonts._source(path), fontNumber=number, lazy=True) as tt:
                     cmap = tt.getBestCmap() or {}
@@ -1291,7 +1297,8 @@ class FontMetrics:
                 else:
                     missing.append(ch)
             if missing:
-                adv_map = _fallback_measure_em(family, fclass, samples_ink, missing)
+                declared = primary_font.declared_weight if primary_font else (None, None)
+                adv_map = _fallback_measure_em(family, fclass, samples_ink, missing, declared)
                 for ch, adv_em in adv_map.items():
                     out[ch] = adv_em * eff_size
             return out
@@ -3534,7 +3541,8 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
             ink = _source_ink(anchor_font, dict(list(samples.items())[:12]))
             for other_font, examples in sibling_samples.values():
                 ink.update(_source_ink(other_font, examples))
-            mapping.update(_fallback_install(pg, family, _class_from_ink(anchor_font, ink), ink, missing))
+            mapping.update(_fallback_install(pg, family, _class_from_ink(anchor_font, ink), ink, missing,
+                                             anchor_font.declared_weight))
             digits = [metric for ch, metric in ink.items() if ch.isdecimal()]
             numeric_style = bool(digits) and not any(ch.isalpha() for ch in ink)
             if numeric_style:

@@ -250,6 +250,56 @@ def _face_count(path: str) -> int:
     return 1
 
 
+def pdf_weight(obj, desc) -> tuple[float | None, float | None]:
+    """Return declared PDF weight or, where available, upright stem width in ems."""
+    import re
+    import pymupdf
+
+    descriptor_owner = obj
+    if obj.pdf_dict_gets("Subtype").pdf_to_name() == "Type0":
+        descriptor_owner = obj.pdf_dict_gets("DescendantFonts").pdf_array_get(0)
+    fd = descriptor_owner.pdf_dict_gets("FontDescriptor")
+    weight = fd.pdf_dict_gets("FontWeight").pdf_to_real()
+    if weight > 0:
+        return weight, None
+    if fd.pdf_dict_gets("Flags").pdf_to_int() & (1 << 18):  # PDF ForceBold
+        return 700, None
+    name = fd.pdf_dict_gets("FontName").pdf_to_name() or obj.pdf_dict_gets("BaseFont").pdf_to_name() or ""
+    lower = re.sub(r"^[A-Z]{6}\+", "", name).lower()
+    if any(style in lower for style in ("bold", "black", "heavy")):
+        return 700, None
+    if "regular" in lower or "roman" in lower:
+        return 400, None
+    base14 = pymupdf.Base14_fontdict.get(lower)
+    if base14:
+        return (700 if "Bold" in base14 else 400), None
+    # The embedded program supplies weight even when the producer always
+    # writes the same boilerplate StemV for regular and bold.
+    if any(fd.pdf_dict_gets(k).m_internal for k in ("FontFile", "FontFile2", "FontFile3")):
+        return (700 if pymupdf.mupdf.ll_fz_font_is_bold(desc.m_internal.font) else 400), None
+    stem = fd.pdf_dict_gets("StemV").pdf_to_real()
+    return None, stem / 1000 if stem > 0 else None
+
+
+def vector_weight_cost(path, number, declared, measured_cost):
+    """Rank against vector metadata; anonymous faces retain the measured fit."""
+    weight, stem = declared
+    if weight is not None:
+        return abs(_face_weight(path, number) - weight)
+    if stem is None:
+        return measured_cost
+    shaft = face_ink(path, number, "H").get("H")
+    return abs(shaft.vertical - stem) if shaft and shaft.vertical else float("inf")
+
+
+def _face_weight(path: str, number: int) -> int:
+    """Return the sfnt face's declared OpenType weight on its 1–1000 scale."""
+    with TTFont(_source(path), fontNumber=number, lazy=True) as tt:
+        if "OS/2" in tt:
+            return tt["OS/2"].usWeightClass
+        return 700 if tt["head"].macStyle & 1 else 400
+
+
 def style_faces(path: str) -> Iterator[tuple[str, int]]:
     """Yield the primary face and available weights of its Korean family."""
     index = _index(tuple(font_dirs()))
