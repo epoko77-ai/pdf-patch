@@ -3478,38 +3478,35 @@ def _contrast_mrc_foreground(
     mask_placement: Placement | None = None,
 ):
     """Paint the sampled ink colour into the MRC foreground layer under replacement strokes."""
-    pr = overlay.inward_pixels(placement, rect)
-    if pr.is_empty():
-        return
     foreground = (
         dirty_images[parent_xref][0]
         if parent_xref in dirty_images
         else _source_pixels(doc, parent_xref, writable=True)
     )
-    crop = foreground[pr.y0:pr.y1, pr.x0:pr.x1]
     channels = foreground.shape[2]
-    quad = overlay.inward_mask(placement, rect, pr)
-
-    if target_ink is not None and target_ink.size == channels:
-        color = np.rint(target_ink).clip(0, 255).astype(np.uint8)
-        where: np.ndarray | bool = True if quad is None else quad
-        if paint_mask_raw is not None and mask_placement is not None:
-            ys, xs = np.nonzero(paint_mask_raw)
-            m = pixel_to_pixel_matrix(mask_placement, placement)
-            fx = np.floor(m.a*(xs+.5) + m.c*(ys+.5) + m.e).astype(np.intp)-pr.x0
-            fy = np.floor(m.b*(xs+.5) + m.d*(ys+.5) + m.f).astype(np.intp)-pr.y0
-            inside = (fx >= 0) & (fx < pr.width) & (fy >= 0) & (fy < pr.height)
-            where = np.zeros((pr.height, pr.width), bool)
-            where[fy[inside], fx[inside]] = True
-            if quad is not None:
-                where &= quad
-        if isinstance(where, bool):
-            if where:
-                crop[...] = color
-                dirty_images[parent_xref] = (foreground, False)
-        elif where.any():
-            np.copyto(crop, color, where=where[..., None])
+    color = (np.rint(target_ink).clip(0, 255).astype(np.uint8)
+             if target_ink is not None and target_ink.size == channels else None)
+    if color is not None and paint_mask_raw is not None and mask_placement is not None:
+        # The painted mask is already on the native grid. A second inward
+        # rectangle would keep the old pigment on the first and last rows.
+        ys, xs = np.nonzero(paint_mask_raw)
+        m = pixel_to_pixel_matrix(mask_placement, placement)
+        fx = np.floor(m.a*(xs+.5) + m.c*(ys+.5) + m.e).astype(np.intp)
+        fy = np.floor(m.b*(xs+.5) + m.d*(ys+.5) + m.f).astype(np.intp)
+        h, w = foreground.shape[:2]
+        inside = (fx >= 0) & (fx < w) & (fy >= 0) & (fy < h)
+        if inside.any():
+            foreground[fy[inside], fx[inside]] = color
             dirty_images[parent_xref] = (foreground, False)
+        return
+    pr = overlay.inward_pixels(placement, rect)
+    if pr.is_empty():
+        return
+    crop = foreground[pr.y0:pr.y1, pr.x0:pr.x1]
+    quad = overlay.inward_mask(placement, rect, pr)
+    if color is not None:
+        np.copyto(crop, color, where=True if quad is None else quad[..., None])
+        dirty_images[parent_xref] = (foreground, False)
         return
 
     clip = rect_to_displayed(page, rect) & page.rect
