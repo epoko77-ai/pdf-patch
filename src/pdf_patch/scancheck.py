@@ -1545,11 +1545,13 @@ def _check_new_ink_style(
         return failures, unchecked
 
     moved_dst = np.zeros((h, w), dtype=bool)
+    retained_boxes: set[tuple[int, int, int, int]] = set()
     for mv in plan.moves:
         if 0 <= mv.cluster < len(reg.clusters):
             cl = reg.clusters[mv.cluster]
             x0, y0, x1, y1 = cl.bbox
             dx, dy = int(mv.shift[0]), int(mv.shift[1])
+            retained_boxes.add((int(x0) + dx, int(y0) + dy, int(x1) + dx, int(y1) + dy))
             ry, rx = np.nonzero(cl.mask)
             dy_arr = y0 + dy + ry
             dx_arr = x0 + dx + rx
@@ -1557,6 +1559,23 @@ def _check_new_ink_style(
             moved_dst[dy_arr[ok], dx_arr[ok]] = True
 
     free_new_ink = ink_a & (~reg.foreign) & (~moved_dst) & permitted
+
+    # `_check_moved` already verifies the exact destination mask of every rigid move.
+    # A kerned fresh neighbour may overhang into the empty corner of a moved glyph's
+    # bounding box; attribute those samples to the fresh placement, while rejecting
+    # any unassigned free ink inside the moved glyph's box.
+    fresh_coverage = (
+        _placements_mask(
+            after.shape,
+            tuple(
+                (ch, box)
+                for ch, box in nonspace_placements
+                if (int(box[0]), int(box[1]), int(box[2]), int(box[3])) not in retained_boxes
+            ),
+        )
+        if retained_boxes
+        else None
+    )
 
     # New ink must not spill outside the declared placement boxes (catches glyphs exceeding their declared cell).
     allowed_cells = _binary_dilate(new_box_union, 1)
@@ -1589,6 +1608,14 @@ def _check_new_ink_style(
         if cx1 <= cx0 or cy1 <= cy0:
             failures.append(Failure("style_mismatch", "height", 0.0, 1.0, 0.0))
             return failures, unchecked
+
+        box_free = free_new_ink[cy0:cy1, cx0:cx1]
+        if fresh_coverage is not None and (int(x0), int(y0), int(x1), int(y1)) in retained_boxes:
+            unassigned = box_free & ~fresh_coverage[cy0:cy1, cx0:cx1]
+            if unassigned.any():
+                failures.append(Failure("exterior_damage", "permitted", float(unassigned.sum()), 0.0, 0.0))
+                return failures, unchecked
+            continue
 
         # Measure full cross-axis extent of new ink in this cell's advance slice (never clipped to cy0..cy1!).
         if adv == "x":

@@ -1204,3 +1204,347 @@ def test_r44_u0_session_rsr_hook_guard_payload_and_ui_web_isolation(tmp_path: Pa
         assert seen_apply_kwargs and all("rsr" not in kw for kw in seen_apply_kwargs)
     finally:
         ui_sess.close()
+
+
+def _kerned_move_scene() -> tuple[Window, Window, EditPlan]:
+    """Synthetic HAT -> YAT scene where fresh 'Y' kerns 3 columns into moved retained 'A''s box."""
+    from dataclasses import replace
+
+    h, w = 80, 140
+    paper_val = 242
+    ink_val = 26
+
+    before_img = np.full((h, w, 1), paper_val, dtype=np.uint8)
+    own_h = np.zeros((h, w), dtype=bool)
+    ret_a = np.zeros((h, w), dtype=bool)
+    ret_t = np.zeros((h, w), dtype=bool)
+    foreign = np.zeros((h, w), dtype=bool)
+    labels = np.zeros((h, w), dtype=np.int32)
+
+    # Source 'H' (replaced own cluster) at x=22..33, y=24..44 (height=20, stem=3).
+    own_h[24:44, 22:25] = True
+    own_h[24:44, 30:33] = True
+    own_h[33:36, 22:33] = True
+
+    # Source retained 'A' at x=38..50, y=24..44: apex at x=42..46, legs widen below y=30 so
+    # upper-left corner (x=38..41, y=24..29) is empty paper where 'Y' will kern after shift=(-2, 0).
+    ret_a[24:30, 42:46] = True
+    ret_a[30:44, 38:41] = True
+    ret_a[30:44, 47:50] = True
+    ret_a[35:38, 38:50] = True
+
+    # Source retained 'T' at x=53..65, y=24..44 -> shifted (-2, 0) to (51, 24, 63, 44).
+    ret_t[24:27, 53:65] = True
+    ret_t[24:44, 58:61] = True
+
+    before_img[own_h, 0] = ink_val
+    before_img[ret_a, 0] = ink_val
+    before_img[ret_t, 0] = ink_val
+
+    labels[own_h] = 1
+    labels[ret_a] = 2
+    labels[ret_t] = 3
+
+    h_bbox = (22, 24, 33, 44)
+    a_src_bbox = (38, 24, 50, 44)
+    t_src_bbox = (53, 24, 65, 44)
+    shift = (-2, 0)
+    a_dst_bbox = (36, 24, 48, 44)
+    t_dst_bbox = (51, 24, 63, 44)
+    y_box = (22, 24, 39, 44)  # Overlaps a_dst_bbox on columns x=36..39!
+
+    clusters = (
+        Cluster(bbox=h_bbox, mask=own_h[24:44, 22:33].copy(), kind="own", order=0),
+        Cluster(bbox=a_src_bbox, mask=ret_a[24:44, 38:50].copy(), kind="peer", order=1),
+        Cluster(bbox=t_src_bbox, mask=ret_t[24:44, 53:65].copy(), kind="peer", order=2),
+    )
+    reg = Registration(
+        frame=Frame(advance="x", sign=1, glyph_rot=0, skew=0.0),
+        band=(24, 44),
+        labels=labels,
+        own=own_h,
+        foreign=foreign,
+        clusters=clusters,
+        snapped=h_bbox,
+        expanded=False,
+        straddle=(),
+        alignment="left",
+        confidence={"ownership": "measured", "direction": "measured"},
+    )
+
+    after_img = before_img.copy()
+    after_img[own_h | ret_a | ret_t, 0] = paper_val
+
+    # Fresh 'Y' at x=22..39, y=24..44: upper arms at y=24..28 span x=22..25 and x=36..39
+    # (overhanging 3 columns into moved 'A''s empty top-left corner x=36..39, y=24..28),
+    # stem at x=29..32, y=28..44 (total height 20 px, stem width 3 px).
+    y_ink = np.zeros((h, w), dtype=bool)
+    y_ink[24:29, 22:25] = True
+    y_ink[24:29, 36:39] = True
+    y_ink[28:32, 25:36] = True
+    y_ink[31:44, 29:32] = True
+
+    a_dst = np.zeros((h, w), dtype=bool)
+    ay, ax = np.nonzero(ret_a)
+    a_dst[ay + shift[1], ax + shift[0]] = True
+
+    t_dst = np.zeros((h, w), dtype=bool)
+    ty, tx = np.nonzero(ret_t)
+    t_dst[ty + shift[1], tx + shift[0]] = True
+
+    assert not (y_ink & a_dst).any(), "kerned 'Y' shares columns with 'A' without colliding ink"
+    after_img[y_ink, 0] = ink_val
+    after_img[a_dst, 0] = before_img[ret_a, 0]
+    after_img[t_dst, 0] = before_img[ret_t, 0]
+
+    placements = (
+        ("Y", y_box),
+        ("A", a_dst_bbox),
+        ("T", t_dst_bbox),
+    )
+    permitted = own_h | ret_a | ret_t | y_ink | a_dst | t_dst
+    for _ch, (gx0, gy0, gx1, gy1) in placements:
+        permitted[gy0:gy1, gx0:gx1] = True
+
+    metrics = LineMetrics(
+        baseline=44.0,
+        class_heights={"x": 14.0, "cap": 20.0, "asc": 20.0, "desc": 8.0, "digit": 20.0, "cjk": None},
+        class_source={"x": "peer", "cap": "peer", "asc": "peer", "desc": "peer", "digit": "peer", "cjk": "unknown"},
+        stroke_h=3.0,
+        stroke_v=3.0,
+        color=(float(ink_val),),
+        color_spread=2.0,
+        blur_sigma=0.4,
+        noise=1.0,
+        pitch=None,
+        mono=None,
+        serif=None,
+        samples_per_xheight=14.0,
+        bilevel=False,
+    )
+    to_page = (0.5, 0.0, 0.0, 0.5, 10.0, 20.0)
+    before = Window(
+        page=1,
+        shape=(h, w),
+        sources=((5, 0, (0, 0, w, h)),),
+        layers={"image": before_img},
+        ink_layer="image",
+        layer_to_window={"image": (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)},
+        kind="gray",
+        lossy=False,
+        to_page=to_page,
+        origin=(0, 0),
+        revision="rev-u3-0",
+        words=(("HAT", (22, 24, 65, 44)),),
+    )
+    after = replace(before, layers={"image": after_img}, revision="rev-u3-1", words=(("YAT", (22, 24, 63, 44)),))
+    plan = EditPlan(
+        registration=reg,
+        metrics=metrics,
+        new_text="YAT",
+        permitted=permitted,
+        moves=(Move(cluster=1, shift=shift), Move(cluster=2, shift=shift)),
+        placements=placements,
+        hidden_ops=(
+            HiddenOp(kind="delete", text="HAT", rect_pt=(21.0, 32.0, 42.5, 42.0), source_rect_pt=(21.0, 32.0, 42.5, 42.0), shift_pt=(0.0, 0.0)),
+            HiddenOp(kind="insert", text="YAT", rect_pt=(21.0, 32.0, 41.5, 42.0), source_rect_pt=None, shift_pt=(0.0, 0.0)),
+        ),
+    )
+    return before, after, plan
+
+
+def test_r44_u3_kerned_retained_letter_passes_readback():
+    """U3 (P6): kerned fresh glyph overhanging into a moved retained letter's box passes readback."""
+    before, after, plan = _kerned_move_scene()
+    y_box = dict(plan.placements)["Y"]
+    a_box = dict(plan.placements)["A"]
+    assert y_box[2] > a_box[0]
+    verdict = scancheck.check(before, after, plan)
+    assert verdict.ok and not verdict.unchecked, verdict
+
+
+@pytest.mark.parametrize(("destroy", "expected_metric"), [("A", "moved"), ("Y", "height")])
+def test_r44_u3_damaged_moved_or_fresh_letter_fails_readback(destroy: str, expected_metric: str):
+    """U3 (P6): destroying moved 'A' fails `moved`, and destroying overhanging fresh 'Y' fails `height`."""
+    from dataclasses import replace
+
+    before, after, plan = _kerned_move_scene()
+    boxes = dict(plan.placements)
+    samples = after.layers["image"].copy()
+    l, t, r, b = boxes[destroy]
+    damaged_mask = np.zeros(after.shape, dtype=bool)
+    damaged_mask[t : (t + b) // 2, l:r] = True
+    if destroy == "Y":
+        for mv in plan.moves:
+            cl = plan.registration.clusters[mv.cluster]
+            ry, rx = np.nonzero(cl.mask)
+            damaged_mask[cl.bbox[1] + mv.shift[1] + ry, cl.bbox[0] + mv.shift[0] + rx] = False
+    samples[damaged_mask, 0] = 242
+    damaged = replace(after, layers={"image": samples})
+    verdict = scancheck.check(before, damaged, plan)
+    assert not verdict.ok
+    assert any(f.metric == expected_metric for f in verdict.failures), verdict
+
+
+def test_r44_u3_unassigned_free_ink_in_moved_box_fails_permitted():
+    """U3 (P6): stray free ink inside a moved glyph box outside overlapping fresh placements fails `permitted`."""
+    from dataclasses import replace
+
+    before, after, plan = _kerned_move_scene()
+    samples = after.layers["image"].copy()
+    # Paint 4 unassigned pixels at x=43..45, y=25..27 inside moved 'A' (36, 24, 48, 44):
+    # outside moved 'A''s mask (apex is x=40..44 after -2 shift -> use x=45..47!) and outside 'Y' (22, 24, 39, 44).
+    samples[25:27, 45:47, 0] = 26
+    tainted = replace(after, layers={"image": samples})
+    verdict = scancheck.check(before, tainted, plan)
+    assert not verdict.ok
+    assert any(f.code == "exterior_damage" and f.metric == "permitted" and f.measured == 4.0 for f in verdict.failures), verdict
+
+
+def test_r44_u3_all_retained_moves_without_fresh_glyph_rejects_unassigned_ink():
+    """U3 (P6): when all placements are moved retained clusters (`fresh_coverage` empty), clean moves pass and stray ink fails."""
+    from dataclasses import replace
+
+    before, after, plan = _kerned_move_scene()
+    # Erase fresh 'Y' so only moved 'A' and 'T' remain (pure deletion HAT -> AT).
+    samples = after.layers["image"].copy()
+    samples[24:44, 22:36, 0] = 242
+    samples[24:29, 36:39, 0] = 242
+    after_at = replace(after, layers={"image": samples}, words=(("AT", (36, 24, 63, 44)),))
+    plan_at = replace(
+        plan,
+        new_text="AT",
+        placements=(("A", (36, 24, 48, 44)), ("T", (51, 24, 63, 44))),
+        hidden_ops=(
+            HiddenOp(kind="delete", text="HAT", rect_pt=(21.0, 32.0, 42.5, 42.0), source_rect_pt=(21.0, 32.0, 42.5, 42.0), shift_pt=(0.0, 0.0)),
+            HiddenOp(kind="insert", text="AT", rect_pt=(28.0, 32.0, 41.5, 42.0), source_rect_pt=None, shift_pt=(0.0, 0.0)),
+        ),
+    )
+    clean_v = scancheck.check(before, after_at, plan_at)
+    assert clean_v.ok and not clean_v.unchecked, clean_v
+
+    bad_samples = samples.copy()
+    bad_samples[25:27, 45:47, 0] = 26
+    bad_v = scancheck.check(before, replace(after_at, layers={"image": bad_samples}), plan_at)
+    assert not bad_v.ok
+    assert any(f.code == "exterior_damage" and f.metric == "permitted" and f.measured == 4.0 for f in bad_v.failures), bad_v
+
+
+def _jpx_reopen_scan(path: Path, mask_kind: str | None) -> dict[str, pymupdf.Rect]:
+    import io as _io
+    from PIL import Image, ImageDraw, ImageFont
+    from pdf_patch import overlay
+
+    width, height = 432, 86
+    face = ImageFont.truetype(_io.BytesIO(pymupdf.Font("helv").buffer), 26)
+    mask = Image.new("L", (width, height))
+    boxes: dict[str, pymupdf.Rect] = {}
+    for x, word in ((28, "HILL"), (141, "FIELD"), (260, "HILLS")):
+        body = Image.new("L", mask.size)
+        ImageDraw.Draw(body).text((x, 52), word, font=face, anchor="ls", fill=255)
+        mask.paste(255, mask=body)
+        boxes[word] = pymupdf.Rect(body.getbbox())
+    alpha = np.asarray(mask)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=width, height=height)
+
+        def jpx(pixels: np.ndarray) -> None:
+            buf = _io.BytesIO()
+            Image.fromarray(pixels).save(buf, "JPEG2000")
+            page.insert_image(page.rect, stream=buf.getvalue())
+
+        if mask_kind:
+            jpx(np.full(alpha.shape, 241, np.uint8))
+            jpx(np.full(alpha.shape, 25, np.uint8))
+            fg = page.get_images()[-1][0]
+            if mask_kind == "Mask":
+                data = np.packbits(alpha < 128, axis=1)
+                options = "/ImageMask true /BitsPerComponent 1"
+            else:
+                data = alpha
+                options = "/ColorSpace /DeviceGray /BitsPerComponent 8"
+            mask_ref = overlay.new_stream_object(
+                doc,
+                f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} {options} >>",
+                data.tobytes(),
+                compress=True,
+            )
+            doc.xref_set_key(fg, mask_kind, f"{mask_ref} 0 R")
+        else:
+            jpx(241 - np.rint(alpha.astype(float) * (241 - 25) / 255).astype(np.uint8))
+        for word, rect in boxes.items():
+            overlay.insert_hidden_text(page, rect, word)
+        doc.save(path)
+    return boxes
+
+
+def _jpx_page_ink(page: pymupdf.Page) -> np.ndarray:
+    pm = page.get_pixmap(colorspace=pymupdf.csGRAY, alpha=False)
+    return np.frombuffer(pm.samples, np.uint8).reshape(pm.height, pm.width) < 128
+
+
+@pytest.mark.parametrize("mask_kind", [None, "Mask", "SMask"])
+def test_r44_u2_session_save_reopen_edit_jpx(tmp_path: Path, mask_kind: str | None):
+    """U2 (K2): session.apply restages finalized JPX Forms across successive save/reopen/edit rounds."""
+    src, first, second = (tmp_path / name for name in ("scan.pdf", "first.pdf", "second.pdf"))
+    boxes = _jpx_reopen_scan(src, mask_kind)
+    with pymupdf.open(src) as doc:
+        before = clone_edit.upright_window(doc, 1, boxes["HILL"], area=doc[0].rect)
+        original = _jpx_page_ink(doc[0])
+
+    for old, new, source, output in (("HILL", "ILL", src, first), ("ILL", "IL", first, second)):
+        with pymupdf.open(source) as doc:
+            (rect,) = [pymupdf.Rect(w[:4]) for w in doc[0].get_text("words") if w[4] == old]
+        op = session.TextEdit(1, list(rect), new, "edit_printed", layer_rect=list(rect))
+        session.apply(source, output, [op])
+        with pymupdf.open(output) as doc:
+            page = doc[0]
+            assert new in [w[4] for w in page.get_text("words")]
+            win = clone_edit.reopen_window(doc, before)
+            painted = _jpx_page_ink(page)
+            assert win.shape == before.shape and win.kind == before.kind
+            native = win.layers[win.ink_layer]
+            if mask_kind:
+                if mask_kind == "Mask":
+                    np.testing.assert_array_equal(native, painted)
+                else:
+                    assert np.all(native[painted])
+                    np.testing.assert_array_equal(native[:, 115:], before.layers["mask"][:, 115:])
+            else:
+                np.testing.assert_array_equal(native[..., 0] < 128, painted)
+            np.testing.assert_array_equal(painted[:, 115:], original[:, 115:])
+            assert painted[:, :115].sum() < original[:, :115].sum()
+            occupied = np.r_[False, painted[:, :115].any(axis=0)]
+            assert np.count_nonzero(occupied[1:] & ~occupied[:-1]) == len(new)
+            original = painted
+
+
+@pytest.mark.parametrize("mask_kind", ["Mask", "SMask"])
+def test_r44_u2_session_second_edit_beyond_previous_jpx_patch(tmp_path: Path, mask_kind: str):
+    """U2 (K2): session.apply edits a different word beyond a previous masked JPX patch without losing prior patch ink."""
+    src, first, second = (tmp_path / name for name in ("scan.pdf", "first.pdf", "second.pdf"))
+    boxes = _jpx_reopen_scan(src, mask_kind)
+    for old, new, source, output in (("HILL", "ILL", src, first), ("FIELD", "FELD", first, second)):
+        rect = list(boxes[old])
+        session.apply(source, output, [session.TextEdit(1, rect, new, "edit_printed", layer_rect=rect)])
+    with pymupdf.open(first) as a, pymupdf.open(second) as b:
+        old_ink = _jpx_page_ink(a[0])
+        new_ink = _jpx_page_ink(b[0])
+        np.testing.assert_array_equal(new_ink[:, :120], old_ink[:, :120])
+        np.testing.assert_array_equal(new_ink[:, 225:], old_ink[:, 225:])
+        assert new_ink[:, 120:225].sum() < old_ink[:, 120:225].sum()
+        assert {"ILL", "FELD", "HILLS"} == {w[4] for w in b[0].get_text("words")}
+
+
+def test_r44_u2_session_then_standalone_writer_reopens_masked_jpx(tmp_path: Path):
+    """U2 (K2): standalone clone_edit.edit_printed reopens a masked JPX previously saved by session.apply."""
+    src, first, second = (tmp_path / name for name in ("scan.pdf", "first.pdf", "second.pdf"))
+    boxes = _jpx_reopen_scan(src, "Mask")
+    rect = list(boxes["HILL"])
+    session.apply(src, first, [session.TextEdit(1, rect, "ILL", "edit_printed", layer_rect=rect)])
+    clone_edit.edit_printed(str(first), str(second), 1, boxes["FIELD"], "FELD", ocr=False)
+    with pymupdf.open(first) as a, pymupdf.open(second) as b:
+        old_ink, new_ink = _jpx_page_ink(a[0]), _jpx_page_ink(b[0])
+        np.testing.assert_array_equal(new_ink[:, :120], old_ink[:, :120])
+        np.testing.assert_array_equal(new_ink[:, 225:], old_ink[:, 225:])
+        assert new_ink[:, 120:225].sum() < old_ink[:, 120:225].sum()

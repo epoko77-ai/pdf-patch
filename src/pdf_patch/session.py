@@ -511,12 +511,15 @@ def _stage_jpx(doc: pymupdf.Document, ops: list[Entry | Mark | TextEdit]) -> lis
     writes = []
     for number, selections in targets.items():
         page = doc[number - 1]
+        restage_fn = getattr(clone_edit, "restage_jpx", None)
+        restaged = restage_fn(page, selections, _JpxWrite) if restage_fn is not None else []
+        writes.extend(restaged)
         images = {i[0]: i for i in page.get_images(full=True) if i[8] == "JPXDecode" or i[7] == "PdfPatchPixels"}
         if not images:
             continue
         drawn = placements(page)
-        staged = set()
-        staged_owners = set()
+        staged = {w.image for w in restaged}
+        staged_owners = {w.form for w in restaged}
         for rect, kind in selections:
             if kind == "entry" and not fill.is_scanned(page, rect):
                 continue
