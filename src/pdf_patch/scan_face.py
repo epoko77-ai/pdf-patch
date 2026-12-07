@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache, wraps
 import math
 from threading import Lock
+import unicodedata
 
 import cv2
 import numpy as np
@@ -18,6 +19,27 @@ from . import scancheck, scan_synth as synth
 LATIN = ("helv", "hebo", "tiro", "tibo", "cour", "cobo")
 HANGUL = ("NanumGothic-Regular.ttf", "NanumMyeongjo-Regular.ttf")
 MARGIN = .18
+
+# Diagonals have straight sides but no bowl. For Hangul the table also
+# identifies ring consonants and jamo drawn solely with bars or diagonals.
+_STROKE_CLASSES = {c: kind for kind, letters in (
+    ("straight", scancheck._STEM_CHARS | {"U", "u"}),
+    ("round", "acegosCGOQS0235689ᄋᄒᆼᇂ"),
+    ("diagonal", "AVWXYZvwxyz7ᅳᄉᄊᄌᄍᄎᆺᆻᆽᆾ"),
+) for c in letters}
+
+
+def _stroke_class(char):
+    char = unicodedata.normalize("NFC", char)
+    if len(char) != 1:
+        return None
+    parts = unicodedata.normalize("NFD", char)
+    if 0xAC00 <= ord(char) <= 0xD7A3:
+        classes = {_STROKE_CLASSES.get(jamo, "straight") for jamo in parts}
+        if "straight" in classes:
+            return "straight"
+        return "round" if "round" in classes else "diagonal"
+    return _STROKE_CLASSES.get(parts[0])
 
 
 class InadmissibleFace(Exception):
@@ -72,7 +94,7 @@ def _controls(window, reg, chars, parts, hints, held, cjk, *, advances=None, sam
     coverage = np.minimum(depth / peak, 1.).astype(np.float32)
     controls = {}
 
-    def add(char, ink):
+    def add(char, ink, own_box=None):
         if len(char) != 1 or not char.isalnum() or synth._is_cjk_codepoint(char) != cjk:
             return
         if samples is None and char in controls:
@@ -81,13 +103,13 @@ def _controls(window, reg, chars, parts, hints, held, cjk, *, advances=None, sam
         if body is not None and min(body.shape) >= 3 and max(body.shape) <= 256:
             controls.setdefault(char, body)
             if samples is not None:
-                samples.append((char, body))
+                samples.append((char, body, own_box))
 
     for i, char in enumerate(chars):
         cell = parts.get((i,))
         if cell is not None and cell is not held:
             l, t, r, b = cell.bbox
-            add(char, coverage[t:b, l:r] * cell.mask)
+            add(char, coverage[t:b, l:r] * cell.mask, cell.bbox)
             following = parts.get((i+1,))
             if advances is not None and following is not None and following is not held:
                 if i+1 < len(chars) and not chars[i+1].isspace() and following.bbox[0] > l:
@@ -325,6 +347,8 @@ class _StrokeLine:
     evidence: scancheck.RegisteredStroke
     advances: tuple
     controls: dict
+    samples: tuple = ()
+    origin: tuple = (0, 0)
 
 
 def _line_key(window, reg):
@@ -348,21 +372,23 @@ def observe_column(window, reg, chars, parts, depth):
         l, t, r, b = cell.bbox
         ink = cell.mask & (depth[t:b,l:r] >= .5*peak)
         upright = np.rot90(ink, k=(-reg.frame.glyph_rot//90) % 4)
-        cells.append((i, char, upright, cell.bbox[axis]))
-    edit.column_cells[window.revision, _line_key(window, reg)] = cells
+        cells.append((i, char, upright, cell.bbox))
+    edit.column_cells[window.revision, _line_key(window, reg)] = axis, cells
 
 
 def _column_line(renderer, char, key):
-    cells = _edit.get().column_cells.get((renderer.source_window.revision, key), ())
+    axis, cells = _edit.get().column_cells.get((renderer.source_window.revision, key), (0, ()))
     # The requested glyph is never its own control, including held-out
     # redraws. Only advances between complete neighbouring peers are usable.
-    controls = [(c, mask) for _, c, mask, _ in cells if c != char and len(c) == 1 and c.isalnum()]
+    peers = [(c, mask.astype(np.float32), box) for _, c, mask, box in cells
+             if c != char and len(c) == 1 and c.isalnum()]
+    controls = [(c, mask) for c, mask, _ in peers]
     evidence = scancheck.registered_stroke(controls, renderer.metrics.samples_per_xheight)
     if evidence is None:
         return None
-    advances = [(a, abs(y-x)) for (i,a,_,x),(j,b,_,y) in zip(cells, cells[1:])
-                if j == i+1 and char not in (a,b) and x != y]
-    return _StrokeLine(key, evidence, tuple(advances), {c:mask.astype(np.float32) for c,mask in controls})
+    advances = [(a, abs(y[axis]-x[axis])) for (i,a,_,x),(j,b,_,y) in zip(cells, cells[1:])
+                if j == i+1 and char not in (a,b) and x[axis] != y[axis]]
+    return _StrokeLine(key, evidence, tuple(advances), dict(controls), tuple(peers), renderer.source_window.origin)
 
 
 def _observe_line(renderer, window, reg, chars, parts, hints, held):
@@ -378,8 +404,8 @@ def _observe_line(renderer, window, reg, chars, parts, hints, held):
         advances, samples = [], []
         controls = _controls(window, reg, chars, parts, hints, held, renderer.edit_has_cjk,
                              advances=advances, samples=samples)
-        evidence = scancheck.registered_stroke(samples, renderer.metrics.samples_per_xheight)
-        known[site] = _StrokeLine(key, evidence, tuple(advances), controls) if evidence else None
+        evidence = scancheck.registered_stroke(((c, ink) for c, ink, _ in samples), renderer.metrics.samples_per_xheight)
+        known[site] = _StrokeLine(key, evidence, tuple(advances), controls, tuple(samples), window.origin) if evidence else None
     renderer.stroke_line = known[site]
 
 
@@ -409,6 +435,29 @@ def _family_loss(renderer, controls):
     return float(np.median(losses))
 
 
+def _round_controls(line, before, plan):
+    """Only surviving source letters count as independent bowl evidence."""
+    dx = line.origin[0] - before.origin[0]
+    dy = line.origin[1] - before.origin[1]
+    controls = {}
+    for char, body, box in line.samples:
+        if char in controls or _stroke_class(char) != "round":
+            continue
+        if box is not None:
+            # The two registered windows can have different origins. The
+            # saved-parent plan has removed retained letters from its erase mask.
+            l, t, r, b = box
+            own = plan.registration.own
+            if not (0 <= l+dx < r+dx <= own.shape[1] and 0 <= t+dy < b+dy <= own.shape[0]):
+                continue
+            if own[t+dy:b+dy, l+dx:r+dx].any():
+                continue
+        ink = _trim(body)
+        if ink is not None:
+            controls[char] = ink
+    return controls
+
+
 def _fit_advance(trial, char, target):
     """Fit the advance after the pen and class-height correction have run."""
     glyph = trial._render_stock(char)
@@ -436,13 +485,17 @@ def _weight_glyph(renderer, char, original, line, parent):
     faces = HANGUL if original.font in HANGUL else LATIN
     if original.font not in faces:
         return original, None
+    shape = _stroke_class(char)
+    round_controls = parent.get("round_controls", {})
+    if shape is None or (shape == "round" and not round_controls):
+        return original, None
     # Consider the same stock outlines as U26. An alternative family must
     # also contradict the incumbent on the shapes of the source letters.
     family = lambda face: face if faces == HANGUL else LATIN.index(face)//2
     controls = {c:a for c,a in line.controls.items() if a.shape[1] >= .27*a.shape[0]}
     family_loss = None
     best = None
-    winner = original, None
+    winner, selection, chosen_renderer = original, None, None
     for face in faces:
         if not all(synth._stock(face).has_glyph(ord(c)) for c in char):
             continue
@@ -488,8 +541,16 @@ def _weight_glyph(renderer, char, original, line, parent):
                                  peer_advance=advance, advance_tolerance=synth.advance_tolerance(advance),
                                  width_scale=trial.width_scale, parent_stem=parent["measured"],
                                  rendered_stem=stem)
-                winner, best = (glyph, selection), score
-    return winner
+                winner, chosen_renderer, best = glyph, trial, score
+    if chosen_renderer is not None and shape == "round":
+        # Compare the actual U30 winner, including its fitted width and pen,
+        # to the original drawing path. Equal fits give no reason to switch.
+        prior = _family_loss(renderer, round_controls)
+        proposed = _family_loss(chosen_renderer, round_controls)
+        if not (math.isfinite(prior) and proposed < prior):
+            return original, None
+        selection.update(round_peers=tuple(round_controls), round_parent_loss=prior, round_trial_loss=proposed)
+    return winner, selection
 
 
 def measured_draw(renderer, char, original):
@@ -595,7 +656,9 @@ def readback(inputs, verdict):
         for reading in readings:
             entry = lines.get(reading["char"])
             if entry and reading["status"] == "measured" and not reading["within_tolerance"]:
-                requests[entry[0].key, reading["char"]] = reading
+                line = entry[0]
+                requests[line.key, reading["char"]] = dict(
+                    reading, round_controls=_round_controls(line, inputs[0].before, inputs[0].plan))
         if requests:
             raise _RetryWeight(edit.index, requests)
 
