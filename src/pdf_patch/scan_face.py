@@ -5,7 +5,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache, wraps
 import math
 from threading import Lock
@@ -64,7 +64,7 @@ def _trim(gray):
     return gray[rows.min():rows.max()+1, cols.min():cols.max()+1]
 
 
-def _controls(window, reg, chars, parts, hints, held, cjk):
+def _controls(window, reg, chars, parts, hints, held, cjk, *, advances=None, samples=None):
     depth, _ = synth._depth(window, reg)
     if not reg.own.any():
         return {}
@@ -73,18 +73,26 @@ def _controls(window, reg, chars, parts, hints, held, cjk):
     controls = {}
 
     def add(char, ink):
-        if char in controls or len(char) != 1 or not char.isalnum() or synth._is_cjk_codepoint(char) != cjk:
+        if len(char) != 1 or not char.isalnum() or synth._is_cjk_codepoint(char) != cjk:
+            return
+        if samples is None and char in controls:
             return
         body = _trim(ink)
         if body is not None and min(body.shape) >= 3 and max(body.shape) <= 256:
-            controls[char] = body
+            controls.setdefault(char, body)
+            if samples is not None:
+                samples.append((char, body))
 
     for i, char in enumerate(chars):
         cell = parts.get((i,))
         if cell is not None and cell is not held:
             l, t, r, b = cell.bbox
             add(char, coverage[t:b, l:r] * cell.mask)
-        if len(controls) >= 6:
+            following = parts.get((i+1,))
+            if advances is not None and following is not None and following is not held:
+                if i+1 < len(chars) and not chars[i+1].isspace() and following.bbox[0] > l:
+                    advances.append((char, following.bbox[0]-l))
+        if advances is None and len(controls) >= 6:
             return controls
     l, t, r, b = reg.snapped
     # Complete labelled neighbours on the clicked baseline can supply letters
@@ -101,9 +109,12 @@ def _controls(window, reg, chars, parts, hints, held, cjk):
         if not .65*(b-t) <= mask.shape[0] <= 1.4*(b-t):
             continue
         gray = coverage[y:y+mask.shape[0], x:x+mask.shape[1]] * mask
-        for char, (left, right) in synth._labelled_cells(mask, word):
+        cells = tuple(synth._labelled_cells(mask, word))
+        for index, (char, (left, right)) in enumerate(cells):
             add(char, gray[:, left:right])
-            if len(controls) >= 6:
+            if advances is not None and index + 1 < len(cells):
+                advances.append((char, cells[index+1][1][0]-left))
+            if advances is None and len(controls) >= 6:
                 return controls
     return controls
 
@@ -138,7 +149,7 @@ def _fit(renderer, controls):
         for char, source in controls.items():
             if not synth._stock(face).has_glyph(ord(char)):
                 break
-            drawn = _trim(trial.render(char).alpha)
+            drawn = _trim(trial._render_stock(char).alpha)
             if drawn is None:
                 break
             distances.append(_distance(source, drawn))
@@ -180,13 +191,21 @@ class _RetryWithoutTail(Exception):
         self.index = index
 
 
+class _RetryWeight(Exception):
+    def __init__(self, index, requests):
+        self.index = index
+        self.requests = requests
+
+
 class _Revision:
-    def __init__(self, decisions, without_tail, initial):
+    def __init__(self, decisions, without_tail, initial, weights, lines):
         self.decisions = decisions
         self.without_tail = without_tail
         self.next_edit = 0
         self.clusters = initial.copy()
         self.learned = {}
+        self.weights = weights
+        self.lines = lines
 
 
 _revision = ContextVar("stock_face_revision", default=None)
@@ -213,13 +232,16 @@ def verified_writes(publish):
             initial = _clusters.copy()
         decisions = {}
         without_tail = set()
+        weights, lines = {}, {}
         while True:
-            attempt = _Revision(decisions, without_tail, initial)
+            attempt = _Revision(decisions, without_tail, initial, weights, lines)
             token = _revision.set(attempt)
             try:
                 result = publish(*args, **kwargs)
             except _RetryFace as retry:
                 decisions[retry.index] = retry.incumbent
+            except _RetryWeight as retry:
+                weights[retry.index] = retry.requests
             except _RetryWithoutTail as retry:
                 without_tail.add(retry.index)
                 # Let the parent run its own face selection on the pristine
@@ -240,6 +262,13 @@ class _Edit:
     index: int
     incumbent: bool | None
     checked: bool = False
+    requests: dict | None = None
+    draws: dict = field(default_factory=dict)
+    column_cells: dict = field(default_factory=dict)
+    weight_checked: bool = False
+
+    def changed_weight(self):
+        return any(changed for _, changed in self.draws.values())
 
 
 @contextmanager
@@ -250,17 +279,23 @@ def checked_edit():
         return
     index = revision.next_edit
     revision.next_edit += 1
-    edit = _Edit(index, revision.decisions.get(index))
+    edit = _Edit(index, revision.decisions.get(index), requests=revision.weights.get(index))
     token = _edit.set(edit)
+    provider = scancheck.stroke_target_provider.set(stroke_targets)
     try:
         yield
+        if edit.changed_weight() and not edit.weight_checked:
+            raise _RetryWeight(index, {})
         if edit.incumbent and not edit.checked:
             raise _RetryFace(index, False)
     except ValueError:
+        if edit.changed_weight():
+            raise _RetryWeight(index, {}) from None
         if edit.incumbent:
             raise _RetryFace(index, False) from None
         raise
     finally:
+        scancheck.stroke_target_provider.reset(provider)
         _edit.reset(token)
 
 
@@ -284,10 +319,265 @@ def reject_unverified_tail(inputs):
         retry_without_tail()
 
 
+@dataclass(frozen=True)
+class _StrokeLine:
+    key: tuple
+    evidence: scancheck.RegisteredStroke
+    advances: tuple
+    controls: dict
+
+
+def _line_key(window, reg):
+    ox, oy = window.origin
+    l, t, r, b = reg.snapped
+    return window.page, l+ox, t+oy, r+ox, b+oy
+
+
+def observe_column(window, reg, chars, parts, depth):
+    """Keep the source cells already identified by the column writer."""
+    edit = _edit.get()
+    if edit is None:
+        return
+    cells = []
+    peak = max(1., float(np.percentile(depth[reg.own], 95)))
+    axis = int(reg.frame.advance == "y")
+    for i, char in enumerate(chars):
+        cell = parts.get((i,))
+        if cell is None:
+            continue
+        l, t, r, b = cell.bbox
+        ink = cell.mask & (depth[t:b,l:r] >= .5*peak)
+        upright = np.rot90(ink, k=(-reg.frame.glyph_rot//90) % 4)
+        cells.append((i, char, upright, cell.bbox[axis]))
+    edit.column_cells[window.revision, _line_key(window, reg)] = cells
+
+
+def _column_line(renderer, char, key):
+    cells = _edit.get().column_cells.get((renderer.source_window.revision, key), ())
+    # The requested glyph is never its own control, including held-out
+    # redraws. Only advances between complete neighbouring peers are usable.
+    controls = [(c, mask) for _, c, mask, _ in cells if c != char and len(c) == 1 and c.isalnum()]
+    evidence = scancheck.registered_stroke(controls, renderer.metrics.samples_per_xheight)
+    if evidence is None:
+        return None
+    advances = [(a, abs(y-x)) for (i,a,_,x),(j,b,_,y) in zip(cells, cells[1:])
+                if j == i+1 and char not in (a,b) and x != y]
+    return _StrokeLine(key, evidence, tuple(advances), {c:mask.astype(np.float32) for c,mask in controls})
+
+
+def _observe_line(renderer, window, reg, chars, parts, hints, held):
+    edit = _edit.get()
+    if edit is None:
+        return
+    known = _revision.get().lines
+    key = _line_key(window, reg)
+    # The larger gate window may have a different revision hash. The
+    # measurement cache belongs only to this staged edit and source window.
+    site = (edit.index, window.revision, key, held.bbox if held else None)
+    if site not in known:
+        advances, samples = [], []
+        controls = _controls(window, reg, chars, parts, hints, held, renderer.edit_has_cjk,
+                             advances=advances, samples=samples)
+        evidence = scancheck.registered_stroke(samples, renderer.metrics.samples_per_xheight)
+        known[site] = _StrokeLine(key, evidence, tuple(advances), controls) if evidence else None
+    renderer.stroke_line = known[site]
+
+
+def _peer_advance(line, char, face):
+    exact = [step for c, step in line.advances if c == char]
+    if exact:
+        return float(np.median(exact))
+    # Transfer measured advances within the same height class. A narrow I
+    # contributes its proportional stock advance rather than a full cap cell.
+    ref = synth._pil(face, 256)
+    target = ref.getlength(char)
+    estimates = [step*target/ref.getlength(c) for c, step in line.advances
+                 if synth.glyph_class(c) == synth.glyph_class(char) and ref.getlength(c) > 0]
+    return float(np.median(estimates)) if estimates else None
+
+
+def _family_loss(renderer, controls):
+    losses = []
+    for letter, source in controls.items():
+        face = renderer.cjk if renderer.edit_has_cjk or synth._is_cjk_codepoint(letter) else renderer.latin
+        if not synth._stock(face).has_glyph(ord(letter)):
+            return math.inf
+        drawn = _trim(renderer._render_stock(letter).alpha)
+        if drawn is None:
+            return math.inf
+        losses.append(_distance(source, drawn))
+    return float(np.median(losses))
+
+
+def _fit_advance(trial, char, target):
+    """Fit the advance after the pen and class-height correction have run."""
+    glyph = trial._render_stock(char)
+    best_error = abs(glyph.advance-target)
+    best_scale = trial.width_scale
+    if trial.metrics.mono and trial.metrics.pitch:
+        return glyph
+    for _ in range(5):
+        if best_error <= .5:
+            break
+        scale = float(np.clip(best_scale*target/glyph.advance, .6, 1.4))
+        if scale == best_scale:
+            break
+        trial.width_scale = scale
+        proposed = trial._render_stock(char)
+        error = abs(proposed.advance-target)
+        if error >= best_error:
+            break
+        glyph, best_error, best_scale = proposed, error, scale
+    trial.width_scale = best_scale
+    return glyph
+
+
+def _weight_glyph(renderer, char, original, line, parent):
+    faces = HANGUL if original.font in HANGUL else LATIN
+    if original.font not in faces:
+        return original, None
+    # Consider the same stock outlines as U26. An alternative family must
+    # also contradict the incumbent on the shapes of the source letters.
+    family = lambda face: face if faces == HANGUL else LATIN.index(face)//2
+    controls = {c:a for c,a in line.controls.items() if a.shape[1] >= .27*a.shape[0]}
+    family_loss = None
+    best = None
+    winner = original, None
+    for face in faces:
+        if not all(synth._stock(face).has_glyph(ord(c)) for c in char):
+            continue
+        advance = _peer_advance(line, char, face)
+        if not advance:
+            continue
+        for pen in (1., (3/4)**.5, (4/3)**.5, 3/4, 4/3):
+            trial = copy(renderer)
+            if faces == HANGUL:
+                trial.cjk = face
+            else:
+                trial.latin = face
+            trial.pen_multiplier = pen
+            glyph = _fit_advance(trial, char, min(advance, original.advance))
+            if abs(glyph.advance - advance) > synth.advance_tolerance(advance):
+                continue
+            mask = glyph.alpha >= .5
+            ink = _trim(mask)
+            if ink is None or ink.shape[1] > parent["ink_width"]:
+                continue
+            if ink.shape[0] != parent["ink_height"]:
+                continue
+            try:
+                check_placement(face, char, ink, trial.metrics.class_heights)
+            except InadmissibleFace:
+                continue
+            stem = line.evidence.read(ink)
+            if stem is None or abs(stem - line.evidence.expected) > line.evidence.tolerance:
+                continue
+            new_family = family(face) != family(original.font)
+            if new_family:
+                if len(controls) < 2:
+                    continue
+                if family_loss is None:
+                    family_loss = _family_loss(renderer, controls)
+                loss = _family_loss(trial, controls)
+                if not math.isfinite(family_loss) or loss > .24 or family_loss-loss < MARGIN*max(.001, family_loss):
+                    continue
+            score = (abs(stem-line.evidence.expected), new_family, face != original.font,
+                     abs(glyph.advance-advance), abs(math.log(pen)))
+            if best is None or score < best:
+                selection = dict(face=face, pen_multiplier=pen, advance=glyph.advance,
+                                 peer_advance=advance, advance_tolerance=synth.advance_tolerance(advance),
+                                 width_scale=trial.width_scale, parent_stem=parent["measured"],
+                                 rendered_stem=stem)
+                winner, best = (glyph, selection), score
+    return winner
+
+
+def measured_draw(renderer, char, original):
+    edit = _edit.get()
+    if edit is None or renderer.source_registration is None:
+        return original
+    line = renderer.stroke_line
+    reg = renderer.source_registration
+    if line is None and (reg.frame.glyph_rot or reg.frame.advance != "x"):
+        line = _column_line(renderer, char, _line_key(renderer.source_window, reg))
+    elif line is None and renderer.source_window is not None:
+        # A U26 readback replay uses r41's stock directly. Reuse only the
+        # source evidence established by this edit at the identical location.
+        w = renderer.source_window
+        prefix = (edit.index, w.revision, _line_key(w, reg))
+        previous = [line for site, line in _revision.get().lines.items() if site[:3] == prefix]
+        if len(previous) == 1:
+            line = previous[0]
+    if line is None:
+        return original
+    key = (line.key, char)
+    request = (edit.requests or {}).get(key)
+    glyph, selection = _weight_glyph(renderer, char, original, line, request) if request else (original, None)
+    edit.draws[key] = line, selection
+    return glyph
+
+
+def _placement_lines(before, plan):
+    edit = _edit.get()
+    key = _line_key(before, plan.registration)
+    matches = {}
+    for (source, char), entry in edit.draws.items():
+        if source[0] != key[0]:
+            continue
+        # Registration can tighten a box when the writer reopens its local
+        # window. Require the same selected native ink, with an unambiguous line.
+        left, top = max(source[1], key[1]), max(source[2], key[2])
+        right, bottom = min(source[3], key[3]), min(source[4], key[4])
+        def centre_inside(rect):
+            return (2*left <= rect[1]+rect[3] < 2*right and
+                    2*top <= rect[2]+rect[4] < 2*bottom)
+        if not (centre_inside(source) and centre_inside(key)):
+            continue
+        matches[char] = entry if char not in matches else None
+    return matches
+
+
+def stroke_targets(before, plan):
+    lines = _placement_lines(before, plan)
+    retained = set()
+    for move in plan.moves:
+        l, t, r, b = plan.registration.clusters[move.cluster].bbox
+        dx, dy = move.shift
+        retained.add((l+dx,t+dy,r+dx,b+dy))
+    result = {}
+    for i, (char, box) in enumerate(plan.placements):
+        if lines.get(char) and tuple(box) not in retained:
+            line, selection = lines[char]
+            result[i] = line.evidence, bool(selection)
+    return result
+
+
 def readback(inputs, verdict):
     edit = _edit.get()
     if edit is None:
         return
+    readings = verdict.get("stroke_readback", ())
+    if edit.changed_weight():
+        if len(inputs) != 1 or verdict.get("ok") is not True:
+            raise _RetryWeight(edit.index, {})
+        lines = _placement_lines(inputs[0].before, inputs[0].plan)
+        checked = set()
+        for reading in readings:
+            char = reading["char"]
+            entry = lines.get(char)
+            if not entry or not entry[1]:
+                continue
+            key = entry[0].key, char
+            parent = edit.requests[key]
+            if (not reading["within_tolerance"] or reading["ink_width"] > parent["ink_width"]
+                    or reading["ink_height"] != parent["ink_height"]
+                    or reading["components"] > outline_components(entry[1]["face"], char)):
+                raise _RetryWeight(edit.index, {})
+            reading["selection"] = entry[1]
+            checked.add(key)
+        if checked != {key for key, (_, changed) in edit.draws.items() if changed}:
+            raise _RetryWeight(edit.index, {})
+        edit.weight_checked = True
     if verdict.get("ok") is not True:
         reject_unverified_tail(inputs)
     if edit.incumbent:
@@ -297,9 +587,21 @@ def readback(inputs, verdict):
     elif edit.incumbent is None and any(g.plan.switched_face for g in inputs):
         if any(f["code"] == "style_mismatch" for f in verdict["failures"]):
             raise _RetryFace(edit.index, True)
+    # Finish U26's own face retries first. Only the actual saved-parent
+    # stroke, measured against registered peers, can start a weight trial.
+    if edit.requests is None and readings and len(inputs) == 1:
+        lines = _placement_lines(inputs[0].before, inputs[0].plan)
+        requests = {}
+        for reading in readings:
+            entry = lines.get(reading["char"])
+            if entry and reading["status"] == "measured" and not reading["within_tolerance"]:
+                requests[entry[0].key, reading["char"]] = reading
+        if requests:
+            raise _RetryWeight(edit.index, requests)
 
 
 def choose(renderer, window, reg, chars, parts, hints, held, revision, cache):
+    _observe_line(renderer, window, reg, chars, parts, hints, held)
     cjk = renderer.edit_has_cjk
     original = renderer.cjk if cjk else renderer.latin
     site = (window.revision, reg.snapped, tuple(chars), held.bbox if held else None,

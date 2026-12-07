@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import numpy as np
@@ -27,6 +28,11 @@ _IDENTITY_AFFINE: Affine6 = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 _X_CHARS = frozenset("acemnorsuvwxz")
 _ASC_CHARS = frozenset("bdfhkl")
 _DESC_CHARS = frozenset("gjpqy")
+_STEM_CHARS = frozenset("BDEFHIJKLMNPRTbdfhijklmnpqrt14")
+# The stock selector binds its per-placement source evidence only for the
+# current edit. An independent scan gate and an edit without evidence retain
+# the existing verdict and serialization.
+stroke_target_provider = ContextVar("scan_stroke_target_provider", default=None)
 
 _TUNABLE_KNOBS: dict[str, str] = {
     "height": "size",
@@ -114,6 +120,9 @@ def verdict_dict(
         "unchecked": unchecked_list,
         "retry_knob": retry_knob,
     }
+    readings = [item for v in verdicts for item in getattr(v, "stroke_readback", ())]
+    if readings:
+        out["stroke_readback"] = readings
     if error is not None:
         out["error"] = str(error)
     return out
@@ -173,14 +182,13 @@ def _binary_erode(mask: np.ndarray, radius: int) -> np.ndarray:
     return sums == area
 
 
-def _max_connected_area_8(mask: np.ndarray) -> int:
-    """Largest 8-connected component area in a boolean mask (pure NumPy/Python)."""
+def _connected_areas_8(mask):
+    """Yield the area of each 8-connected native ink component."""
     if not mask.any():
-        return 0
+        return
     visited = np.zeros(mask.shape, dtype=bool)
     h, w = mask.shape
     ys, xs = np.nonzero(mask)
-    best = 0
     for sy, sx in zip(ys.tolist(), xs.tolist()):
         if visited[sy, sx]:
             continue
@@ -199,9 +207,11 @@ def _max_connected_area_8(mask: np.ndarray) -> int:
                     if mask[ny, nx] and not visited[ny, nx]:
                         visited[ny, nx] = True
                         stack.append((ny, nx))
-        if area > best:
-            best = area
-    return best
+        yield area
+
+
+def _max_connected_area_8(mask: np.ndarray) -> int:
+    return max(_connected_areas_8(mask), default=0)
 
 
 def _window_coords_to_layer(
@@ -1570,6 +1580,128 @@ def _median_stem_width(mask: np.ndarray) -> float | None:
     return float(np.median(valid)) if valid.size else None
 
 
+def _tight_ink(mask):
+    ink = np.asarray(mask) >= .5
+    rows, cols = np.nonzero(ink)
+    if not rows.size:
+        return None
+    return ink[rows.min():rows.max()+1, cols.min():cols.max()+1]
+
+
+@dataclass(frozen=True)
+class RegisteredStroke:
+    expected: float
+    tolerance: float
+    peers: tuple[tuple[str, float], ...]
+
+    def read(self, mask):
+        """Read an upright native binary mask or normalized coverage array."""
+        ink = _tight_ink(mask)
+        return None if ink is None else _median_stem_width(ink)
+
+
+def _stroke_tolerance(expected, samples_per_xheight):
+    return max(1., (.28 if samples_per_xheight < 10. else .20) * expected)
+
+
+def _supports_vertical_stem(interior, stem):
+    # Hinting and scan skew can move one or both edges while leaving the
+    # central portion of the same shaft intact. Trace the actual horizontal
+    # run through that core in each row, including crossbars at junctions.
+    common = interior.all(axis=0)
+    edges = np.flatnonzero(np.diff(np.r_[False, common, False]))
+    rows = np.pad(interior, ((0,0),(1,1)))
+    for left, right in edges.reshape(-1,2):
+        if 2 * (right - left) < stem:
+            continue
+        column = 1 + (left + right - 1) // 2
+        to_left = np.argmax(~rows[:,column::-1],axis=1)
+        to_right = np.argmax(~rows[:,column:],axis=1)
+        if abs(np.median(to_left + to_right - 1) - stem) <= 1.:
+            return True
+    return False
+
+
+def registered_stroke(controls, samples_per_xheight):
+    """Measure optical stems in labelled, upright masks of the clicked line."""
+    peers = []
+    if hasattr(controls, "items"):
+        controls = controls.items()
+    for ch, mask in controls:
+        if not ch or len(ch) != 1:
+            continue
+        # A letter name only nominates a possible shaft. Rounded bodies,
+        # diagonals and the junction of an X do not establish a vertical pen.
+        if ch not in _STEM_CHARS and not (0xAC00 <= ord(ch) <= 0xD7A3):
+            continue
+        ink = _tight_ink(mask)
+        if ink is None:
+            continue
+        stem = _median_stem_width(ink)
+        if stem is None:
+            continue
+        height = ink.shape[0]
+        lo, hi = int(.25 * (height - 1)), int(.75 * (height - 1)) + 1
+        if hi - lo < max(3, 2 * stem):
+            continue
+        if _supports_vertical_stem(ink[lo:hi], stem):
+            peers.append((ch, stem))
+    if not peers:
+        return None
+    expected = float(np.median([width for _, width in peers]))
+    return RegisteredStroke(expected, _stroke_tolerance(expected, samples_per_xheight), tuple(peers))
+
+
+@dataclass(frozen=True)
+class _MeasuredVerdict(Verdict):
+    stroke_readback: tuple[dict, ...] = ()
+
+
+def _read_new_strokes(targets, plan, free_new_ink, core_ink, retained_boxes):
+    readings = []
+    failures = []
+    for index, (evidence, enforce) in targets.items():
+        if not 0 <= index < len(plan.placements):
+            continue
+        ch, box = plan.placements[index]
+        l, t, r, b = box
+        value = width = height = components = None
+        inside = 0 <= l < r <= free_new_ink.shape[1] and 0 <= t < b <= free_new_ink.shape[0]
+        if inside and tuple(box) not in retained_boxes:
+            patch = free_new_ink[t:b, l:r] & core_ink[t:b, l:r]
+            # Overlapping fresh placements do not identify the owner of their
+            # shared samples. A rigidly retained neighbour is already excluded.
+            ambiguous = False
+            for other, (_, near) in enumerate(plan.placements):
+                if index == other or tuple(near) in retained_boxes:
+                    continue
+                x0, y0 = max(l,near[0]), max(t,near[1])
+                x1, y1 = min(r,near[2]), min(b,near[3])
+                if x0 < x1 and y0 < y1 and patch[y0-t:y1-t, x0-l:x1-l].any():
+                    ambiguous = True
+                    break
+            if not ambiguous:
+                rotation = plan.registration.frame.glyph_rot
+                if rotation in (90, 180, 270):
+                    patch = np.rot90(patch, k=(360 - rotation) // 90)
+                ink = _tight_ink(patch)
+                if ink is not None:
+                    height, width = ink.shape
+                    value = evidence.read(ink)
+                    components = sum(1 for _ in _connected_areas_8(ink))
+        if value is None and not enforce:
+            continue
+        passed = value is not None and abs(value - evidence.expected) <= evidence.tolerance
+        readings.append(dict(char=ch, placement=int(index), measured=value, expected=evidence.expected,
+                             tolerance=evidence.tolerance, units="native_px",
+                             status="measured" if value is not None else "unverified",
+                             within_tolerance=passed, ink_width=width, ink_height=height, components=components,
+                             peers=[dict(char=c, stem=v) for c, v in evidence.peers]))
+        if enforce and not passed:
+            failures.append(Failure("style_mismatch", "stroke", value, evidence.expected, evidence.tolerance))
+    return readings, failures
+
+
 def _check_new_ink_style(
     after: Window,
     vis_a: np.ndarray,
@@ -1579,6 +1711,7 @@ def _check_new_ink_style(
     plan: EditPlan,
     permitted: np.ndarray,
     new_box_union: np.ndarray,
+    stroke_targets=None, core_ink=None, stroke_readback=None,
 ) -> tuple[list[Failure], list[str]]:
     failures: list[Failure] = []
     unchecked: list[str] = []
@@ -1606,6 +1739,10 @@ def _check_new_ink_style(
             moved_dst[dy_arr[ok], dx_arr[ok]] = True
 
     free_new_ink = ink_a & (~reg.foreign) & (~moved_dst) & permitted
+    if stroke_targets:
+        entries, observed_failures = _read_new_strokes(stroke_targets, plan, free_new_ink, core_ink, retained_boxes)
+        stroke_readback.extend(entries)
+        failures.extend(observed_failures)
 
     # `_check_moved` already verifies the exact destination mask of every rigid move.
     # A kerned fresh neighbour may overhang into the empty corner of a moved glyph's
@@ -1734,8 +1871,7 @@ def _check_new_ink_style(
     exp_stroke = metrics.stroke_v if metrics.stroke_v > 0 else metrics.stroke_h
     if stems and exp_stroke > 0:
         med_stem = float(np.median(stems))
-        rel = 0.28 if metrics.samples_per_xheight < 10.0 else 0.20
-        tol_s = max(1.0, rel * float(exp_stroke))
+        tol_s = _stroke_tolerance(float(exp_stroke), metrics.samples_per_xheight)
         if abs(med_stem - float(exp_stroke)) > tol_s:
             failures.append(Failure("style_mismatch", "stroke", med_stem, float(exp_stroke), tol_s))
             return failures, unchecked
@@ -1806,8 +1942,14 @@ def check(before: Window, after: Window, plan: EditPlan) -> Verdict:
     )
     failures.extend(_check_residual_own(before, vis_a, ink_a, depth_b, model, plan, new_box_union))
 
+    provider = stroke_target_provider.get()
+    targets = provider(before,plan) if provider is not None else None
+    readings = []
+    core = ink_a
+    if targets and before.kind not in ("bilevel", "mrc") and reg.own.any():
+        core = depth_a >= .5*float(np.percentile(depth_b[reg.own],95))
     style_failures, style_unchecked = _check_new_ink_style(
-        after, vis_a, ink_a, depth_a, model, plan, permitted, new_box_union
+        after, vis_a, ink_a, depth_a, model, plan, permitted, new_box_union, targets, core, readings
     )
     failures.extend(style_failures)
     unchecked.extend(style_unchecked)
@@ -1820,9 +1962,12 @@ def check(before: Window, after: Window, plan: EditPlan) -> Verdict:
         retry_knob = _TUNABLE_KNOBS[failures[0].metric]
 
     dedup_unchecked = tuple(dict.fromkeys(unchecked))
-    return Verdict(
+    result = Verdict(
         ok=len(failures) == 0,
         failures=tuple(failures),
         retry_knob=retry_knob,
         unchecked=dedup_unchecked,
     )
+    if readings:
+        return _MeasuredVerdict(result.ok,result.failures,result.retry_knob,result.unchecked,tuple(readings))
+    return result

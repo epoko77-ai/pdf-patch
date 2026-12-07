@@ -243,6 +243,9 @@ def source_parts(window: Window, reg: Registration, text: list[str], boxes=()) -
             column_ids[i] if column_ids[i] is not None else -1 for i in group}
         if indices != {-1}:
             parts[tuple(sorted(indices))] = Cluster(box, mask[t:bottom,l:right].copy(), "peer", 0)
+    if reg.frame.glyph_rot or reg.frame.advance != "x":
+        from . import scan_face
+        scan_face.observe_column(window, reg, text, parts, depth)
     return parts
 
 
@@ -388,6 +391,11 @@ def _column_labels(core, cells, chars, rot):
     return indices
 
 
+def advance_tolerance(pitch):
+    """Native tolerance used to recognize equal measured advances."""
+    return max(1., .09*pitch)
+
+
 def _fixed_pitch(parts, height):
     """Require equally spaced centres across bodies with visibly different widths."""
     parts = sorted(parts, key=lambda s: s[0])
@@ -397,7 +405,7 @@ def _fixed_pitch(parts, height):
         return None
     pitch = float(np.median(steps))
     widths = [s[2] for s in parts]
-    if max(widths)-min(widths) >= .22*pitch and np.mean(abs(steps-pitch) <= max(1., .09*pitch)) >= .8:
+    if max(widths)-min(widths) >= .22*pitch and np.mean(abs(steps-pitch) <= advance_tolerance(pitch)) >= .8:
         return pitch
     return None
 
@@ -963,6 +971,10 @@ class Renderer:
                  window: Window | None = None, registration: Registration | None = None):
         self.metrics = metrics
         self.face_fit = None
+        self.stroke_line = None
+        self.pen_multiplier = 1.
+        self.source_window = window
+        self.source_registration = registration
         self.width_scale = 1.
         self.stroke = stroke
         self.latin, self.cjk = stock_faces(metrics)
@@ -994,6 +1006,11 @@ class Renderer:
                         break
 
     def render(self, char: str) -> Glyph:
+        glyph = self._render_stock(char)
+        from . import scan_face
+        return scan_face.measured_draw(self, char, glyph)
+
+    def _render_stock(self, char: str) -> Glyph:
         text = unicodedata.normalize("NFC", char)
         cls = glyph_class(text)
         name = self.cjk if self.edit_has_cjk or any(map(_is_cjk_codepoint, text)) else self.latin
@@ -1115,7 +1132,8 @@ class Renderer:
         # a quarter-pixel dilation exaggerates broad and diagonal Hangul strokes.
         deltas = [int(np.clip(round(goal*4-got), -limit, limit))
                   if goal > 0 and got > 0 and not (cls == "cjk" and abs(goal-got/4) <= .5) else 0
-                  for goal,got in ((self.metrics.stroke_v,sv), (self.metrics.stroke_h,sh))]
+                  for goal,got in ((self.pen_multiplier*self.metrics.stroke_v,sv),
+                                   (self.pen_multiplier*self.metrics.stroke_h,sh))]
         for sign, operation in ((1,cv2.dilate), (-1,cv2.erode)):
             width, tall = (max(0,sign*delta)+1 for delta in deltas)
             if width > 1 or tall > 1:
@@ -1144,6 +1162,9 @@ class Renderer:
                 trial = _apply_morph_weight(alpha, delta, bilevel=self.metrics.bilevel)
                 weight = _measure_stroke_width(trial, bilevel=self.metrics.bilevel)
                 return trial, weight
+            # Calibrate the outline pen once, on the two axes above. The
+            # independent full-glyph width measured on the original scan
+            # stays the target for r41's native distance-transform feedback.
             best, weight = candidate(0.)
             error = abs(weight-self.stroke)
             if error > .06*self.stroke:
