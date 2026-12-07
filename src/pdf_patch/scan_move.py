@@ -701,6 +701,10 @@ def retain(reg: Registration, pieces, moves):
     translations = list(moves)
     fixed = np.zeros_like(own)
     cells = []
+    # A source can stay in the first copy of a word and travel to its
+    # second copy. Explicitly restore the stationary instance after clearing
+    # the shared source footprint. All reads come from the immutable window.
+    travelling = {(cluster.bbox, id(cluster.mask)) for _, cluster, shift in pieces if any(shift)}
     for char, cluster, shift in pieces:
         box = cluster.bbox
         sl = _slice(box)
@@ -710,7 +714,7 @@ def retain(reg: Registration, pieces, moves):
         dx, dy = shift
         cells.append((char, (box[0]+dx, box[1]+dy, box[2]+dx, box[3]+dy)))
         own[sl] &= ~mask
-        if dx or dy:
+        if dx or dy or (box, id(mask)) in travelling:
             translations.append(Move(len(clusters), shift))
             clusters.append(replace(cluster, mask=mask))
         else:

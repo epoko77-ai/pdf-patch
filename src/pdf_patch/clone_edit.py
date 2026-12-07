@@ -10176,6 +10176,148 @@ def _fit_retained_run(plans, positions, left, right, align, observation, *, fixe
 
 
 @dataclass
+class _RepeatedRun:
+    start: int
+    stop: int
+    donors: list
+    minimum_shift: int
+    maximum_shift: int
+    shift: int
+
+
+def _repeated_run(plans, positions, old, left, right, tail):
+    """Find a second occurrence of a registered run in the inserted material."""
+    from difflib import SequenceMatcher
+
+    kept = [i for i, g in enumerate(plans) if g.retained is not None]
+    if not kept or len(kept) == len(plans) or kept != list(range(kept[0], kept[-1]+1)):
+        return None
+    donors = [plans[i] for i in kept]
+    letters = []
+    boundaries = {0: 0}
+    for index, g in enumerate(donors, 1):
+        if g.source_index != len(letters):
+            return None
+        letters.extend(scan_synth.graphemes(g.char))
+        boundaries[len(letters)] = index
+    if letters != old:
+        return None
+    matches = []
+    for lo, hi in ((0, kept[0]), (kept[-1]+1, len(plans))):
+        extra = [g.char for g in plans[lo:hi]]
+        for a, b, size in SequenceMatcher(None, old, extra, autojunk=False).get_matching_blocks():
+            if size < 2:
+                continue
+            if a not in boundaries or a+size not in boundaries:
+                return None  # The occurrence cuts a connected source glyph.
+            text = old[a:a+size]
+            if sum(old[i:i+size] == text for i in range(len(old)-size+1)) != 1:
+                return None
+            matches.append((lo+b, lo+b+size, donors[boundaries[a]:boundaries[a+size]]))
+    if len(matches) != 1:
+        return None
+    start, stop, sources = matches[0]
+    # Neighbours keep their complete parent footprints and the same tail plan.
+    if start:
+        previous = plans[start-1]
+        if previous.alpha is None:
+            return None
+        left = max(left, positions[start-1][0]+previous.alpha.shape[1]+1)
+    if stop < len(plans):
+        right = min(right, positions[stop][0]-1)
+    first = min(round(g.source_xy[0]) for g in sources)
+    end = max(round(g.source_xy[0])+g.core_w for g in sources)
+    low, high = math.ceil(left-first), math.floor(right-end)
+    if low > high:
+        return None
+    shift = min(max(0, low), high)
+    if shift and tail is None:
+        return None
+    return _RepeatedRun(start, stop, sources, low, high, shift)
+
+
+class _TryRepeatedRun(Exception):
+    def __init__(self, gate, run):
+        self.gate = gate
+        self.run = run
+
+
+_repeat_mode = ContextVar("scan_repeated_source_run", default=None)
+
+
+def _run_matches(window, after, run, dx, dy):
+    """Compare each copied sample on every native plane of the saved revision."""
+    for g in run.donors:
+        part = g.retained
+        y, x = np.nonzero(part.mask)
+        x = x + part.bbox[0] - window.origin[0]
+        y = y + part.bbox[1] - window.origin[1]
+        for name, original in window.layers.items():
+            yy, xx = scan_move.layer_indices(window, name, y, x)
+            by, bx = scan_move.layer_indices(window, name, y+dy, x+dx)
+            h, w = original.shape[:2]
+            if (min(xx.min(), bx.min(), yy.min(), by.min()) < 0 or
+                    max(xx.max(), bx.max()) >= w or max(yy.max(), by.max()) >= h):
+                return False
+            if not np.array_equal(original[yy, xx], after.layers[name][by, bx]):
+                return False
+    return True
+
+
+def _checked_repeated_run(fn):
+    @wraps(fn)
+    def run(doc, *args, **kwargs):
+        if _repeat_mode.get() is not None:
+            return fn(doc, *args, **kwargs)
+        token = _repeat_mode.set("probe")
+        try:
+            try:
+                return fn(doc, *args, **kwargs)
+            except _TryRepeatedRun as proposed:
+                gate, repeated = proposed.gate, proposed.run
+            original_faces = _scan_samples.get()["original_faces"]
+            mode = "parent"
+            data = doc.tobytes()
+            # The parent may have reconstructed an exact run with donor mattes.
+            # Leave that drawing alone if it already has one legal translation.
+            for alternative in ("parent", "copy"):
+                cache = _scan_samples.set({"original_faces": original_faces})
+                state = []
+                _repeat_mode.set(state if alternative == "copy" else "parent")
+                try:
+                    with pymupdf.open(stream=data, filetype="pdf") as trial:
+                        report = fn(trial, *args, **kwargs)
+                        if not report.get("scan_gate") or report.get("status") == "no_room":
+                            break
+                        if alternative == "parent":
+                            after = reopen_window(trial, gate.before)
+                            if any(_run_matches(gate.before, after, repeated, dx, dy)
+                                   for dx, dy in (scan_move._shift(gate.plan.registration.frame, step)
+                                       for step in range(repeated.minimum_shift, repeated.maximum_shift+1))):
+                                break
+                        elif state:
+                            from . import scancheck
+
+                            if any(scancheck.check(item.before, reopen_window(trial, item.before),
+                                                   item.plan).failures for item in report["scan_gate"]):
+                                break
+                            for window, source, vector in state:
+                                if not _run_matches(window, reopen_window(trial, window), source, *vector):
+                                    break
+                            else:
+                                mode = "copy"
+                except (ValueError, RuntimeError, scan_tail.Unproved, scan_face.InadmissibleFace):
+                    break
+                finally:
+                    _scan_samples.reset(cache)
+            _repeat_mode.set([] if mode == "copy" else "parent")
+            return fn(doc, *args, **kwargs)
+        finally:
+            _repeat_mode.reset(token)
+    return run
+
+
+@dataclass
 class _TailAttempt:
     plan: scan_tail.Tail | None = None
 
@@ -12780,6 +12922,24 @@ def _plan_printed_doc(
                 expand_right=expand_right, allow_push=allow_push, max_right_disp=max_right_disp,
                 enforce_room=enforce_room, allow_blank_wrap=allow_blank_wrap, snap_to_ink=snap_to_ink,
                 source_word=source_word)
+    repeat = _repeat_mode.get()
+    if ((repeat == "probe" or isinstance(repeat, list)) and retained and not probe
+            and target_uimg.axis_aligned and not vertical_upright_cjk and not gate.plan.switched_face):
+        absolute = [(ux0+x, work_uy0+y) for x, y in paste_positions]
+        copy = _repeated_run(plans, absolute, old_chars, repl_start, repl_clip_ux1, tail)
+        if copy is not None:
+            if repeat == "probe":
+                raise _TryRepeatedRun(gate, copy)
+            frame = gate.plan.registration.frame
+            if tail is not None and tail.placement_slope is not None:
+                frame = replace(frame, skew=math.atan(tail.placement_slope))
+            vector = scan_move._shift(frame, copy.shift)
+            positions = [(round(g.source_xy[0])+vector[0]-ux0, round(g.source_xy[1])+vector[1]-work_uy0)
+                         for g in copy.donors]
+            plans = plans[:copy.start] + copy.donors + plans[copy.stop:]
+            paste_positions = paste_positions[:copy.start] + positions + paste_positions[copy.stop:]
+            gate = gate_at(paste_positions)
+            repeat.append((gate.before, copy, vector))
     backgrounds = {}
     if gate.before.kind == "mrc" and bgs and not gate.plan.moves:
         gate, backgrounds = _stationary_mrc_paper(doc, page, gate, target_p, bgs, rect, seed)
@@ -13399,6 +13559,7 @@ def _fit_barcode_label(page: pymupdf.Page, rect: pymupdf.Rect, source: str | Non
 
 
 @_scan_operation
+@_checked_repeated_run
 def edit_printed_document(
     doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
     ocr: bool = True, font_class: str | None = None, layer_rect=None, reflow: bool = False,
