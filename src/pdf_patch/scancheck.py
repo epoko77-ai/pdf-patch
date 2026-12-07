@@ -33,6 +33,7 @@ _STEM_CHARS = frozenset("BDEFHIJKLMNPRTbdfhijklmnpqrt14")
 # current edit. An independent scan gate and an edit without evidence retain
 # the existing verdict and serialization.
 stroke_target_provider = ContextVar("scan_stroke_target_provider", default=None)
+stroke_layout_observer = ContextVar("scan_stroke_layout_observer", default=None)
 
 _TUNABLE_KNOBS: dict[str, str] = {
     "height": "size",
@@ -1969,5 +1970,9 @@ def check(before: Window, after: Window, plan: EditPlan) -> Verdict:
         unchecked=dedup_unchecked,
     )
     if readings:
+        observer = stroke_layout_observer.get()
+        if observer and (any(enforce for _, enforce in targets.values())
+                         or any(not r["within_tolerance"] for r in readings)):
+            observer(before, plan, vis_b, vis_a)
         return _MeasuredVerdict(result.ok,result.failures,result.retry_knob,result.unchecked,tuple(readings))
     return result

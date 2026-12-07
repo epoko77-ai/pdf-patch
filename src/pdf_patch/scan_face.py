@@ -5,8 +5,9 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, wraps
+from hashlib import sha256
 import math
 from threading import Lock
 import unicodedata
@@ -288,6 +289,7 @@ class _Edit:
     draws: dict = field(default_factory=dict)
     column_cells: dict = field(default_factory=dict)
     weight_checked: bool = False
+    layout: _Layout | None = None
 
     def changed_weight(self):
         return any(changed for _, changed in self.draws.values())
@@ -304,6 +306,7 @@ def checked_edit():
     edit = _Edit(index, revision.decisions.get(index), requests=revision.weights.get(index))
     token = _edit.set(edit)
     provider = scancheck.stroke_target_provider.set(stroke_targets)
+    observer = scancheck.stroke_layout_observer.set(_observe_layout)
     try:
         yield
         if edit.changed_weight() and not edit.weight_checked:
@@ -317,6 +320,7 @@ def checked_edit():
             raise _RetryFace(index, False) from None
         raise
     finally:
+        scancheck.stroke_layout_observer.reset(observer)
         scancheck.stroke_target_provider.reset(provider)
         _edit.reset(token)
 
@@ -550,6 +554,16 @@ def _weight_glyph(renderer, char, original, line, parent):
         if not (math.isfinite(prior) and proposed < prior):
             return original, None
         selection.update(round_peers=tuple(round_controls), round_parent_loss=prior, round_trial_loss=proposed)
+    if selection and not renderer.metrics.mono:
+        # A narrower outline can keep its existing tracking. Do so when the
+        # next cell holds translated source ink and the original advance
+        # already agrees with the measured peers.
+        cells = parent["layout"].cells if parent.get("layout") else ()
+        tracks_retained = any(i+1 < len(cells) and cells[i+1].moved_from is not None
+                              for i in parent.get("placements", ()))
+        if tracks_retained and abs(original.advance-selection["peer_advance"]) <= selection["advance_tolerance"]:
+            winner = replace(winner, advance=original.advance)
+            selection["advance"] = original.advance
     return winner, selection
 
 
@@ -613,6 +627,93 @@ def stroke_targets(before, plan):
     return result
 
 
+@dataclass(frozen=True)
+class _Cell:
+    char: str
+    box: tuple
+    moved_from: tuple | None
+    samples: bytes
+    source_exact: bool
+
+
+@dataclass(frozen=True)
+class _Layout:
+    cells: tuple
+    peer_moves: frozenset
+    axis: int
+    pitch: float | None
+
+
+def _observe_layout(before, plan, original, saved):
+    """Snapshot the writer's actual placements and decoded ink in document coordinates."""
+    ox, oy = before.origin
+    def absolute(box):
+        l, t, r, b = box
+        return l+ox, t+oy, r+ox, b+oy
+
+    # The verifier has already checked the native ink of each rigid move.
+    moves = {}
+    for move in plan.moves:
+        source = absolute(plan.registration.clusters[move.cluster].bbox)
+        l, t, r, b = source
+        dx, dy = move.shift
+        moves[l+dx, t+dy, r+dx, b+dy] = source
+    cells = []
+    for char, box in plan.placements:
+        l, t, r, b = box
+        patch = saved[t:b, l:r]
+        dest = absolute(box)
+        cells.append(_Cell(char, dest, moves.pop(dest, None), sha256(patch.tobytes()).digest(),
+                           np.array_equal(patch, original[t:b, l:r])))
+    metrics = plan.metrics
+    pitch = (metrics.pitch or 0.) if metrics and metrics.mono else None
+    _edit.get().layout = _Layout(tuple(cells), frozenset(moves.items()),
+                                 int(plan.registration.frame.advance == "y"), pitch)
+
+
+def _keeps_pitch(line, pitch, axis, original, proposed, advance):
+    # Use registered body centres, as in the writer's fixed-pitch measurement.
+    # Each projects the same lattice onto the incumbent's cell, including
+    # when an edit has inserted a run longer than the original word.
+    centre = (original[axis]+original[axis+2])/2
+    projected = []
+    for _, _, box in line.samples:
+        if box is not None:
+            source = line.origin[axis] + (box[axis]+box[axis+2])/2
+            projected.append(source + round((centre-source)/pitch)*pitch)
+    if not projected:
+        return False
+    tolerance = synth.advance_tolerance(pitch)
+    new_centre = (proposed[axis]+proposed[axis+2])/2
+    return (abs(advance-pitch) <= tolerance
+            and abs(new_centre-float(np.median(projected))) <= tolerance)
+
+
+def _keeps_layout(parent, trial, changed):
+    if (parent is None or trial is None or parent.peer_moves != trial.peer_moves or parent.pitch != trial.pitch
+            or parent.axis != trial.axis or len(parent.cells) != len(trial.cells)):
+        return False
+    for i, (old, new) in enumerate(zip(parent.cells, trial.cells)):
+        if old.char != new.char:
+            return False
+        if i in changed:
+            if old.moved_from is not None or new.moved_from is not None:
+                return False
+            if old.source_exact and (old.box != new.box or old.samples != new.samples):
+                return False
+            line, selection = changed[i]
+            if parent.pitch is not None:
+                if parent.pitch <= 0 or not _keeps_pitch(line, parent.pitch, parent.axis,
+                                                         old.box, new.box, selection["advance"]):
+                    return False
+        elif old.box != new.box or old.moved_from != new.moved_from or old.samples != new.samples:
+            # The retained-run fitter can put previously displaced source ink
+            # back at its exact original position (e.g. after removing an overhang).
+            if not (old.moved_from == new.box and new.moved_from is None and new.source_exact):
+                return False
+    return True
+
+
 def readback(inputs, verdict):
     edit = _edit.get()
     if edit is None:
@@ -623,6 +724,7 @@ def readback(inputs, verdict):
             raise _RetryWeight(edit.index, {})
         lines = _placement_lines(inputs[0].before, inputs[0].plan)
         checked = set()
+        changed = {}
         for reading in readings:
             char = reading["char"]
             entry = lines.get(char)
@@ -630,13 +732,18 @@ def readback(inputs, verdict):
                 continue
             key = entry[0].key, char
             parent = edit.requests[key]
-            if (not reading["within_tolerance"] or reading["ink_width"] > parent["ink_width"]
+            if (reading["placement"] not in parent["placements"] or not reading["within_tolerance"]
+                    or reading["ink_width"] > parent["ink_width"]
                     or reading["ink_height"] != parent["ink_height"]
                     or reading["components"] > outline_components(entry[1]["face"], char)):
                 raise _RetryWeight(edit.index, {})
             reading["selection"] = entry[1]
+            changed[reading["placement"]] = entry
             checked.add(key)
         if checked != {key for key, (_, changed) in edit.draws.items() if changed}:
+            raise _RetryWeight(edit.index, {})
+        parent_layout = next(iter(edit.requests.values()))["layout"]
+        if not _keeps_layout(parent_layout, edit.layout, changed):
             raise _RetryWeight(edit.index, {})
         edit.weight_checked = True
     if verdict.get("ok") is not True:
@@ -657,8 +764,11 @@ def readback(inputs, verdict):
             entry = lines.get(reading["char"])
             if entry and reading["status"] == "measured" and not reading["within_tolerance"]:
                 line = entry[0]
-                requests[line.key, reading["char"]] = dict(
-                    reading, round_controls=_round_controls(line, inputs[0].before, inputs[0].plan))
+                key = line.key, reading["char"]
+                if key not in requests:
+                    requests[key] = dict(reading, layout=edit.layout, placements=set(),
+                                         round_controls=_round_controls(line, inputs[0].before, inputs[0].plan))
+                requests[key]["placements"].add(reading["placement"])
         if requests:
             raise _RetryWeight(edit.index, requests)
 
