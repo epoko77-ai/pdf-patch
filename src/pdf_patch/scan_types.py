@@ -15,8 +15,12 @@ Conventions
 """
 from __future__ import annotations
 
+
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .scan_tail import Tail
 
 import numpy as np
 
@@ -95,6 +99,7 @@ class Registration:
     straddle: tuple[int, ...]             # labels cut by the ORIGINAL hint edges (diagnostic)
     alignment: Literal["left", "right", "centre", "justified", "unknown"]
     confidence: dict[str, str]            # field -> "measured" | "inferred" | "unknown"
+    stationary_specks: np.ndarray | None = None  # protected source ink on a 1-bit tail's native grid
 
 
 @dataclass(frozen=True)
@@ -141,6 +146,7 @@ class EditPlan:
     permitted: np.ndarray                            # own ∪ new-ink footprint ∪ move source and destination footprints
     hidden_ops: tuple[HiddenOp, ...]                 # searchable-text operations
     switched_face: bool = False
+    tail: Tail | None = None
 
 
 @dataclass(frozen=True)

@@ -175,9 +175,15 @@ class _RetryFace(Exception):
         self.incumbent = incumbent
 
 
+class _RetryWithoutTail(Exception):
+    def __init__(self, index):
+        self.index = index
+
+
 class _Revision:
-    def __init__(self, decisions, initial):
+    def __init__(self, decisions, without_tail, initial):
         self.decisions = decisions
+        self.without_tail = without_tail
         self.next_edit = 0
         self.clusters = initial.copy()
         self.learned = {}
@@ -206,13 +212,19 @@ def verified_writes(publish):
         with _cluster_lock:
             initial = _clusters.copy()
         decisions = {}
+        without_tail = set()
         while True:
-            attempt = _Revision(decisions, initial)
+            attempt = _Revision(decisions, without_tail, initial)
             token = _revision.set(attempt)
             try:
                 result = publish(*args, **kwargs)
             except _RetryFace as retry:
                 decisions[retry.index] = retry.incumbent
+            except _RetryWithoutTail as retry:
+                without_tail.add(retry.index)
+                # Let the parent run its own face selection on the pristine
+                # input, even if the abandoned edit had retried its face.
+                decisions.pop(retry.index, None)
             else:
                 with _cluster_lock:
                     for key, fit in attempt.learned.items():
@@ -257,10 +269,27 @@ def use_incumbent():
     return bool(edit and edit.incumbent)
 
 
+def tail_disabled():
+    edit, revision = _edit.get(), _revision.get()
+    return edit is None or revision is None or edit.index in revision.without_tail
+
+
+def retry_without_tail():
+    """Discard this stage; replay the current edit with the incumbent layout."""
+    raise _RetryWithoutTail(_edit.get().index)
+
+
+def reject_unverified_tail(inputs):
+    if not tail_disabled() and any(getattr(g.plan, "tail", None) is not None for g in inputs):
+        retry_without_tail()
+
+
 def readback(inputs, verdict):
     edit = _edit.get()
     if edit is None:
         return
+    if verdict.get("ok") is not True:
+        reject_unverified_tail(inputs)
     if edit.incumbent:
         if verdict.get("ok") is not True:
             raise _RetryFace(edit.index, False)

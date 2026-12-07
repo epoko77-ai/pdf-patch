@@ -37,7 +37,7 @@ import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
 from . import erase, fonts, inspector, ocr, overlay, pdfsec, provenance
-from . import ocr_donors, scan_face, scan_move, scan_synth
+from . import ocr_donors, scan_face, scan_move, scan_synth, scan_tail
 from .scan_types import Box, Cluster, EditPlan, GateInput, HiddenOp, LineMetrics, Move, Registration, ScanRefusal, Window
 from .geometry import (
     Placement,
@@ -882,8 +882,105 @@ def _column_body(window, registration, metrics, hints, quarter_turn):
                         stroke_h=metrics.stroke_v, stroke_v=metrics.stroke_h)
 
 
+def _tail_paper(window, registration, tail):
+    """Prove the swept region has a white stock outside registered source ink."""
+    region = pymupdf.Rect(registration.snapped)
+    for word, dx in zip(tail.words, tail.shifts):
+        box = pymupdf.Rect(word.in_window(window.origin))
+        dy = round(dx*tail.slope)
+        region |= box | (box + (dx, dy, dx, dy))
+    height, width = window.shape
+    if not pymupdf.Rect(0, 0, width, height).contains(region):
+        return False
+    l, t, r, b = region.irect
+    if window.kind == "mrc":
+        # A mask describes the ink. Check its actual underlying paper planes.
+        backgrounds = [name for name in window.layers if name.startswith("bg")]
+        if not backgrounds:
+            return False
+        for name in backgrounds:
+            plane = window.layers[name]
+            sample_box = region * ~pymupdf.Matrix(window.layer_to_window[name])
+            if not pymupdf.Rect(0, 0, plane.shape[1], plane.shape[0]).contains(sample_box):
+                return False
+            x0, y0, x1, y1 = sample_box.irect
+            if not np.all(plane[y0:y1, x0:x1] == 255):
+                return False
+        return True
+    paper = window.layers[window.ink_layer][t:b, l:r][registration.labels[t:b, l:r] == 0]
+    return bool(paper.size and np.all(paper == 255))
+
+
+def _tail_left_aligned(page, line):
+    """Require a shared left edge or affirmative left-margin evidence on a short line."""
+    em = line.height
+    edges = _block_alignments(page, line, em)
+    if edges:
+        return edges == {"left"}
+    # Mirror the writer's right-alignment margin proof. Balanced margins or
+    # an indeterminate block cannot certify a left-anchored rigid move.
+    return page.rect.width-line.x1 > max(2*line.x0, 3*em)
+
+
+def _registered_tail(doc, page, image, selected, bounds, left, right, width, observation, layout, nominations,
+                     old_count, new_count):
+    """Measure in the placement's true sample grid, including oblique placements."""
+    x, t, r, b = bounds
+    h = b-t
+    work_to_page = ~image.m_d2u * page.derotation_matrix
+    area = pymupdf.Rect(0, t-12*h, image.upright_size()[0], b+12*h) * work_to_page
+    window = upright_window(doc, page, selected, area=area)
+    to_work = pymupdf.Matrix(window.to_page) * page.rotation_matrix * image.m_d2u
+    hint = _window_boxes(bounds, ~to_work, window.shape)
+    seeds = [_window_boxes((c.x0,c.y0,c.x1,c.y1), ~to_work, window.shape)
+             for c in layout.clusters]
+    source, stats = scan_tail.register_source(window, hint, seeds)
+    amount = math.ceil((width-(right-left))/to_work.a)
+    if amount <= 0:
+        return None, ()
+    amount = scan_tail.source_growth(source, old_count, new_count, amount)
+    # Ink registration tightly crops the visible word. The source text rectangle
+    # also spans its typographic line band. Reuse an overlapping word supplied
+    # by the hidden layer or the OCR already acquired for the donor search.
+    source_box = None
+    if window.kind == "bilevel":
+        text_boxes = [box for _, box in window.words]
+        if nominations is not None:
+            display_to_window = page.derotation_matrix * ~pymupdf.Matrix(window.to_page)
+            text_boxes.extend(_window_boxes(rect, display_to_window, window.shape)
+                              for text, rect, _ in nominations.__dict__.get("labels", ())
+                              if text == nominations.spelling)
+        clicked = pymupdf.Rect(hint)
+        matches = [box for box in text_boxes if abs(clicked & pymupdf.Rect(box)) >
+                   .6*max(abs(clicked), abs(pymupdf.Rect(box)))]
+        if len(matches) == 1:
+            source_box = matches[0]
+    tail = scan_tail.measure(window, source, stats, hint, amount, observation.registration.frame.skew,
+                             source_word_box=source_box)
+    if tail is None:
+        return None, ()
+    ox, oy = window.origin
+    line = pymupdf.Rect(tail.line_left-ox, hint[1], tail.printed[-1].x1-ox, hint[3])
+    line = line * pymupdf.Matrix(window.to_page) * page.rotation_matrix
+    if not _tail_left_aligned(page, line) or not _tail_paper(window, source, tail):
+        return None, ()
+    scan_tail.prove(window, source, stats, tail)
+    shifts = []
+    for w, delta in zip(tail.words, tail.shifts):
+        rect = pymupdf.Rect(w.x0-ox,w.y0-oy,w.x1-ox,w.y1-oy) * to_work
+        work_word = _RightCluster(math.floor(rect.x0), math.floor(rect.y0),
+                                  math.ceil(rect.x1), math.ceil(rect.y1))
+        shift = round(delta*to_work.a+round(delta*tail.slope)*to_work.c)
+        # A warned overrun can use clear paper beyond a text block, up to the
+        # existing protected page inset, separator, or stationary element.
+        if work_word.x1 + shift > layout.hard_limit_x:
+            return None, ()
+        shifts.append((work_word, shift))
+    return tail, tuple(shifts)
+
+
 def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_text,
-               glyphs, *, blank=False, rim_dust=False, retained=(), metrics=None, fixed_rect=False, paint_clip=None):
+               glyphs, *, blank=False, rim_dust=False, retained=(), metrics=None, fixed_rect=False, paint_clip=None, tail=None):
     """Freeze source, whole native components and planned replacement coverage before writing."""
     to_page = ~uimg.m_d2u * page.derotation_matrix
     margin = max(2, max((a.shape[0] for _, a, _, _ in glyphs if a is not None), default=2)
@@ -920,6 +1017,12 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
                 column_peers=bool(metrics and metrics.registration.frame.glyph_rot in (90, 270)))
         x, y = window.origin
         h, w = window.shape
+        if tail is not None:
+            # The local peer registration supplies the selected word's placement
+            # frame. Only the exact tail masks may release other ink for transport.
+            reg = replace(reg, foreign=reg.foreign | ((reg.labels != 0) & ~reg.own))
+            reg = scan_tail.bind(reg, window, tail)
+            peers = [c.bbox for c in reg.clusters if c.kind == "peer"]
         incomplete = any((l == 0 and x > 0) or (t == 0 and y > 0) or
                          (r == w and x+w < full.shape[1]) or (b == h and y+h < full.shape[0])
                          for l, t, r, b in (c.bbox for c in reg.clusters if c.kind == "own"
@@ -988,32 +1091,49 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
         overlap, index = max(hits, default=(0, -1))
         if not overlap or index in prescribed:
             raise ScanRefusal("neighbour_risk", {"reason":"unregistered_peer"})
-        prescribed[index] = round(to_window.a*shift)
+        prescribed[index] = tail.shifts[len(prescribed)] if tail is not None else round(to_window.a*shift)
     leading = [d for i, d in prescribed.items() if reg.clusters[i].bbox[0] < hint[0]]
     trailing = [d for i, d in prescribed.items() if reg.clusters[i].bbox[0] >= hint[0]]
     growth = max(trailing, key=abs, default=0) - min(leading, default=0)
-    uniform = {m.cluster: m for m in scan_move.plan_shifts(reg, None, growth)}
-    # The existing room planner can spend measured inter-word gap slack when the
-    # trailing margin is tight. Keep its per-word advances, never scale a peer.
-    moves = tuple(uniform[i] if i in uniform and uniform[i].shift[0] == dx
-                  else Move(i, scan_move._shift(reg.frame, dx))
-                  for i, dx in prescribed.items() if dx)
+    # Only the outgoing tail words follow its measured transport slope.
+    # Retained letters in the edited word keep the placement frame below.
+    if tail is not None:
+        moves = tuple(Move(i, (dx, round(dx*tail.slope))) for i, dx in prescribed.items() if dx)
+    else:
+        uniform = {m.cluster: m for m in scan_move.plan_shifts(reg, None, growth)}
+        moves = tuple(uniform[i] if i in uniform and uniform[i].shift[0] == dx
+                      else Move(i, scan_move._shift(reg.frame, dx))
+                      for i, dx in prescribed.items() if dx)
     column_gap = None
     if metrics is not None and metrics.registration.frame.glyph_rot in (90, 270):
         line = metrics[0]
         column_gap = max(1, math.ceil(max(line.stroke_h, line.stroke_v)))
-    moves = scan_move.fit_word_gaps(reg, moves, minimum_gap=column_gap)
+    if tail is None:
+        moves = scan_move.fit_word_gaps(reg, moves, minimum_gap=column_gap)
+    else:
+        try:
+            scan_move.footprints(reg, moves)
+        except ScanRefusal as exc:
+            if exc.detail.get("reason") == "stationary_ink_collision":
+                raise scan_tail.Unproved("translated tail intersects stationary ink") from exc
+            raise
     if moves and "fg" in window.layers:
         axis = int(reg.frame.advance == "y")
         aligned = []
+        move_frame = replace(reg.frame, skew=math.atan(tail.slope)) if tail is not None else reg.frame
         for move in moves:
             side = 1 if reg.clusters[move.cluster].bbox[axis] >= reg.snapped[axis] else -1
-            vector = scan_move.layer_aligned_shift(window, reg.frame, move.shift[axis], side)
+            vector = scan_move.layer_aligned_shift(window, move_frame, move.shift[axis], side)
             # A zero shift still witnesses the actual destination of a peer
             # whose prescribed contraction was smaller than one native period.
             aligned.append(Move(move.cluster, vector))
         moves = tuple(aligned)
         scan_move.footprints(reg, moves)
+    # A retained letter moves as a native source component on its measured
+    # baseline. Fresh letters keep the compositor frame used by style readback.
+    retained_frame = reg.frame
+    if tail is not None and tail.placement_slope is not None:
+        retained_frame = replace(retained_frame, skew=math.atan(tail.placement_slope))
     pieces = []
     for g, px, py in retained:
         src = g.retained
@@ -1023,7 +1143,7 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
             raise ScanRefusal("ambiguous_target", {"reason": "retained_source_outside_window"})
         cluster = replace(src, bbox=(l-ox, t-oy, r-ox, b-oy))
         dx = round(to_window.a*(px-g.source_xy[0]))
-        shift = scan_move._shift(reg.frame, dx)
+        shift = scan_move._shift(retained_frame, dx)
         pieces.append((g.char, cluster, shift))
     reg, moves, fixed, cells = scan_move.retain(reg, pieces, moves)
     if fixed_rect and uimg.axis_aligned:
@@ -1120,7 +1240,7 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
     axis = 0 if reg.frame.advance == "x" else 1
     cells.sort(key=lambda item: reg.frame.sign*(item[1][axis]+item[1][axis+2]))
     return GateInput(window, EditPlan(reg, metrics, new_text, tuple(cells), moves, permitted, (),
-                                      switched_face=switched))
+                                      switched_face=switched, tail=tail))
 
 
 def _native_slot(gate, uimg, page, old_box, left, right):
@@ -1290,8 +1410,13 @@ def _direct_gate(doc, report):
     for item in inputs:
         if item.before.revision.startswith("jpx-") or any(_is_jpx_filter(doc, xref) for xref, _, _ in item.before.sources):
             unchecked.append("jpx")
+            scan_face.reject_unverified_tail((item,))
         else:
-            verdicts.append(scancheck.check(item.before, reopen_window(doc, item.before), item.plan))
+            try:
+                verdicts.append(scancheck.check(item.before, reopen_window(doc, item.before), item.plan))
+            except Exception:
+                scan_face.reject_unverified_tail((item,))
+                raise
     report["scan_gate"] = scancheck.verdict_dict(verdicts, unchecked=unchecked if inputs else ["raster_plan"])
 
 
@@ -6744,7 +6869,7 @@ class _AlignedGrowth:
     shifts: tuple[tuple[_RightCluster, int], ...]
 
 
-def _block_alignment(page: pymupdf.Page, line: pymupdf.Rect, em: float) -> str | None:
+def _block_alignments(page: pymupdf.Page, line: pymupdf.Rect, em: float) -> set[str]:
     """Compare nearby lines with different widths for a shared edge or midpoint."""
     rows: list[list[pymupdf.Rect]] = []
     for word in page.get_text("words"):
@@ -6773,6 +6898,11 @@ def _block_alignment(page: pymupdf.Page, line: pymupdf.Rect, em: float) -> str |
                 matches.add("center")
             if abs(peer.x0-line.x0) <= .4*em:
                 matches.add("left")
+    return matches
+
+
+def _block_alignment(page: pymupdf.Page, line: pymupdf.Rect, em: float) -> str | None:
+    matches = _block_alignments(page, line, em)
     return matches.pop() if len(matches) == 1 else None
 
 
@@ -10045,7 +10175,26 @@ def _fit_retained_run(plans, positions, left, right, align, observation, *, fixe
     return fitted
 
 
-def _edit_printed_doc(
+@dataclass
+class _TailAttempt:
+    plan: scan_tail.Tail | None = None
+
+
+def _edit_printed_doc(*args, **kwargs):
+    attempt = _TailAttempt()
+    try:
+        result = _plan_printed_doc(*args, **kwargs, attempt=attempt)
+    except (ScanRefusal, scan_tail.Unproved):
+        if attempt.plan is None:
+            raise
+        scan_face.retry_without_tail()
+    if attempt.plan is not None and result.get("tail") is None:
+        # A late fit refusal or an alternative writer cannot certify this plan.
+        scan_face.retry_without_tail()
+    return result
+
+
+def _plan_printed_doc(
     doc: pymupdf.Document,
     page_number: int,
     rect: pymupdf.Rect,
@@ -10067,6 +10216,7 @@ def _edit_printed_doc(
     is_vertical: bool = False,
     restore_rotation: int | None = None,
     source_word: str | None = None,
+    attempt: _TailAttempt,
 ) -> dict[str, Any]:
     if not 1 <= page_number <= doc.page_count:
         raise ValueError("page number outside document")
@@ -11774,6 +11924,7 @@ def _edit_printed_doc(
     work_uy1 = uy1
     eff_rect = base_eff_rect
     expanded = False
+    tail = None
     growth: _AlignedGrowth | None = None
     cluster_shifts: dict[_RightCluster, int] = {}
     moved_clusters: tuple[_RightCluster, ...] = ()
@@ -12074,6 +12225,21 @@ def _edit_printed_doc(
                                              int(anchor_left), int(anchor_right), total_w,
                                              right_layout, align, preserve_run=bool(retained),
                                              column_gap=column_gap, **style)
+                    if (not scan_face.tail_disabled() and not is_vertical and enforce_room and old_chars
+                            and len(edit_chars) > len(old_chars) and align in ("auto", "left")
+                            and (growth is None or growth.align == "left")):
+                        # Measurement only reads the source. A discarded proposal
+                        # leaves the parent's already-measured growth untouched.
+                        try:
+                            tail, tail_shifts = _registered_tail(doc, page, target_uimg, rect,
+                                (ux0, uy0, orig_ux1, uy1), anchor_left, anchor_right, total_w,
+                                line_observation, right_layout, nominations, len(old_chars), len(edit_chars))
+                        except (ScanRefusal, scan_tail.Unproved):
+                            tail = None
+                        if tail is not None:
+                            attempt.plan = tail
+                            growth = _AlignedGrowth("left", int(anchor_left), int(anchor_left)+math.ceil(total_w),
+                                                    tail_shifts)
                 min_gain_px = max(3, int(round(0.10 * max(8, uy1 - uy0))))
                 direct_limit = right_layout.direct_free_x
                 if growth is not None:
@@ -12090,6 +12256,10 @@ def _edit_printed_doc(
                     ux0, work_ux1 = max(0, ux0), min(img_w, work_ux1)
                     work_uy0, work_uy1 = max(0, work_uy0), min(img_h, work_uy1)
                     repl_clip_ux1 = growth.x1
+                    if tail is not None:
+                        # Use the actual space up to the first translated word.
+                        first, shift = growth.shifts[0]
+                        repl_clip_ux1 = max(repl_clip_ux1, first.x0 + shift - tail.floor)
                     eff_rect |= rect_from_displayed(page, target_uimg.upright_to_disp_rect(
                         ux0, work_uy0, work_ux1, work_uy1))
                     expanded = True
@@ -12527,13 +12697,15 @@ def _edit_printed_doc(
         if moved_clusters:
             shifts = [((c.x0, c.y0, c.x1, c.y1), cluster_shifts[c]) for c in moved_clusters]
             reserve = _make_gate(doc, page, target_uimg, rect, source_box, eff_rect, shifts,
-                                 eff_align, new_text, (), metrics=line_observation)
+                                 eff_align, new_text, (), metrics=line_observation, tail=tail)
             repl_start, repl_clip_ux1 = _native_slot(reserve, target_uimg, page, source_box,
                                                      repl_start, repl_clip_ux1)
         try:
             fitted = _fit_retained_run(plans, absolute, repl_start, repl_clip_ux1,
                                        eff_align, observation, fixed_indices=fixed_indices)
         except ScanRefusal as exc:
+            if tail is not None:
+                raise
             if exc.code != "no_room" or not enforce_room or is_vertical:
                 raise
             from .scan_writer import full_size_line
@@ -12571,7 +12743,7 @@ def _edit_printed_doc(
                       eff_align, new_text,
                       [(g.char, g.alpha, ux0+px, work_uy0+py) for g, (px, py) in zip(plans, positions) if not g.retained],
                       retained=[(g, ux0+px, work_uy0+py) for g,(px,py) in zip(plans,positions) if g.retained],
-                      metrics=line_observation, rim_dust=bool(vertical_upright_cjk and enforce_room and target_uimg.bilevel),
+                      metrics=line_observation, tail=tail, rim_dust=bool(vertical_upright_cjk and enforce_room and target_uimg.bilevel),
                       paint_clip=(ux0, work_uy0, work_ux1, work_uy1) if target_uimg.axis_aligned else None,
                       fixed_rect=not enforce_room and not (ink_snapped or expanded or moved_clusters))
 
@@ -12804,7 +12976,10 @@ def _edit_printed_doc(
         shifted_runs = []
         for dx in set(cluster_shifts.values()):
             group = [c for c in moved_clusters if cluster_shifts[c] == dx]
-            shifted_runs.append((group[0].x0, group[-1].x1, dx))
+            if tail is None:
+                shifted_runs.append((group[0].x0, group[-1].x1, dx))
+            else:
+                shifted_runs.extend((c.x0,c.x1,dx) for c in group if dx)
         matched_words = []
         for w_chars in by_word.values():
             w_chars.sort(key=lambda c: c.bbox_disp.x0)
@@ -12832,9 +13007,28 @@ def _edit_printed_doc(
                 wb.x1 + drift_dx_pt + shift_dx_pt,
                 wb.y1 + drift_dy_pt,
             )
-            shifted_insertions.append((w_txt, _moved_hidden_rect(gate, wb_unrot, rect_from_displayed(page, new_wb_disp))))
+            if tail is not None:
+                matrix = pymupdf.Matrix(gate.before.to_page)
+                # Identify the peer in the source native grid. Use the linear
+                # part of its exact placement transform for both coordinates.
+                centre = (wb_unrot.tl+wb_unrot.br)/2 * ~matrix + pymupdf.Point(*gate.before.origin)
+                idx = min(range(len(tail.words)), key=lambda i:
+                          max(tail.words[i].x0-centre.x, centre.x-tail.words[i].x1, 0.))
+                dx = tail.shifts[idx]
+                dy = round(dx*tail.slope)
+                vx, vy = dx*matrix.a+dy*matrix.c, dx*matrix.b+dy*matrix.d
+                new_box = wb_unrot + (vx,vy,vx,vy)
+            else:
+                new_box = _moved_hidden_rect(gate, wb_unrot, rect_from_displayed(page, new_wb_disp))
+            shifted_insertions.append((w_txt, new_box))
 
-    all_insertions = sorted(repl_insertions + shifted_insertions,
+    translated = []
+    if tail is not None and shifted_insertions:
+        from .reflow import translate_hidden_words
+        translated = list(zip(shifted_sources, [r for _,r in shifted_insertions]))
+        translate_hidden_words(page, translated)
+        shifted_redact_rects = []
+    all_insertions = sorted(repl_insertions + ([] if translated else shifted_insertions),
                             key=lambda item: rect_to_displayed(page, item[1]).x0)
     use_sep_words = (len(all_insertions) > 1) or bool(shifted_insertions)
     if not use_sep_words and layer_rect is not None and all_insertions:
@@ -12957,6 +13151,10 @@ def _edit_printed_doc(
                        for c in registered.clusters if c.kind == "own")
         if boundary:
             out_report["selection_edge_samples_preserved"] = int(boundary)
+    if tail is not None:
+        out_report["tail"] = tail.report()
+        if tail.overrun:
+            out_report["warning"] = {"code": "margin_overrun", "overrun_px": tail.overrun}
     if moved_clusters:
         # The move list starts with neighbouring words and ends with source
         # letters repositioned inside the replacement. Report neighbour travel.

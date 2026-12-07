@@ -3423,43 +3423,41 @@ def _fallback_plan(page, plan, picked, spans, word_indices):
                 affected_rect=list(plan.affected_rect), wrapped_lines=plan.wrapped_lines, overflow=False)
 
 
-def _translate_block(page: pymupdf.Page, plan: Plan, picked: list) -> dict:
-    """Shift original show operands, preserving glyphs, fonts, paint, tracking and kerning."""
+def _translate_source_glyphs(page, picked, vectors, *, hidden=False):
+    """Translate original PDF glyphs and undo each text-state change after the run."""
     from .native_edit import _replace_invocation
 
-    data, _, shows, marked, invocation = _remove_native_glyphs(page, picked)
+    data, ordered, shows, _, invocation = _remove_native_glyphs(page, picked, include_hidden=hidden)
+    by_marker = {g.marker: delta for g, delta in zip(ordered, vectors, strict=True)}
     placement = invocation[2] if invocation else pymupdf.Identity
-    delta = (pymupdf.Point(0, plan.block_shift) * plan.from_reading -
-             pymupdf.Point(0, 0) * plan.from_reading)
+    zero = pymupdf.Point(0, 0)
     edits = []
     for show in shows:
-        if not any(isinstance(p, _Glyph) and p.marker in marked for p in show.parts):
+        if not any(isinstance(p, _Glyph) and p.marker in by_marker for p in show.parts):
             continue
         state = show.state_after
         matrix = show.tlm_after * (state.ctm or pymupdf.Identity) * placement * pdf_to_page_matrix(page)
-        shift = delta * ~matrix - pymupdf.Point(0, 0) * ~matrix
-        advance = -100000 * shift.x / (state.size * state.hscale)
-        # Ts does not advance the text matrix. Pair an along-baseline TJ
-        # adjustment with its inverse to leave every subsequent show in place.
-        shifted = False
+        inverse = ~matrix
+        active, advance = zero, 0.
         chunks = [show.prefix, b"["]
         for part in show.parts:
             if isinstance(part, _Glyph):
-                move = part.marker in marked
+                desired = by_marker.get(part.marker, zero)
                 operand = b"<" + part.data.hex().encode() + b">"
             else:
-                move = False if part.startswith(b"<") else shifted
+                desired = zero if part.startswith(b"<") else active
                 operand = part
-            if move != shifted:
-                if shifted and advance:
+            if desired != active:
+                if advance:
                     chunks.append(_number(-advance).encode())
-                rise = state.rise + shift.y if move else state.rise
-                chunks.append(f"] TJ {_number(rise)} Ts [".encode())
-                if move and advance:
+                local = desired * inverse - zero * inverse
+                advance = -100000 * local.x / (state.size * state.hscale)
+                chunks.append(f"] TJ {_number(state.rise + local.y)} Ts [".encode())
+                if advance:
                     chunks.append(_number(advance).encode())
-                shifted = move
+                active = desired
             chunks.append(operand)
-        if shifted and advance:
+        if advance:
             chunks.append(_number(-advance).encode())
         chunks.append(f"] TJ {_number(state.rise)} Ts".encode())
         edits.append((show.start, show.end, b" ".join(chunks)))
@@ -3467,6 +3465,32 @@ def _translate_block(page: pymupdf.Page, plan: Plan, picked: list) -> dict:
     if invocation:
         data, _ = _replace_invocation(page, invocation[0], data)
     page.set_contents(overlay.new_stream_object(page.parent, "<<>>", data, compress=True))
+
+
+def translate_hidden_words(page, source_and_target):
+    """Preserve font, metrics, character origins and spacing of translated OCR text."""
+    hidden = {s.seqno for s in inspector.text_spans(page) if s.visibility != "visible"}
+    picked, vectors = [], []
+    for span in page.get_texttrace():
+        if span["seqno"] not in hidden:
+            continue
+        for char in span["chars"]:
+            box = pymupdf.Rect(char[3])
+            centre = (box.tl + box.br) / 2
+            for source, target in source_and_target:
+                if source.contains(centre):
+                    picked.append((char, span))
+                    vectors.append(target.tl - source.tl)
+                    break
+    if picked:
+        _translate_source_glyphs(page, picked, vectors, hidden=True)
+
+
+def _translate_block(page: pymupdf.Page, plan: Plan, picked: list) -> dict:
+    """Shift original show operands, preserving glyphs, fonts, paint, tracking and kerning."""
+    delta = (pymupdf.Point(0, plan.block_shift) * plan.from_reading -
+             pymupdf.Point(0, 0) * plan.from_reading)
+    _translate_source_glyphs(page, picked, [delta] * len(picked))
     provenance.write_log(page.parent, [provenance.log_entry(page=plan.page_number, rect=plan.affected_rect,
                                                             mode=NATIVE_MODE_NAME)])
     return dict(page=plan.page_number, status="ok", affected_rect=list(plan.affected_rect))

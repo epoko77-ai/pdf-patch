@@ -91,7 +91,7 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
           : await post("edit-text", { page, rect, value: input.value, layer_rect: layerRect, scope, fit });
         close();
         changed(result, page);
-        status(t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
+        status(result.warning?.message || t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
       } catch (error) {
         const options = [[error.code === "no_room" ? "ui.editShorter" : "ui.chooseWord", () => {
           if (error.code === "no_room") { input.focus(); input.select(); clearActions(); }

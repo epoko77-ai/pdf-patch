@@ -413,6 +413,7 @@
   "ui.addDesignField": "No fields were detected. Select Draw a field and drag over an area applicants can fill.",
   "ui.alreadyIssued": "This form has already been issued. Open Edit & fill to complete it, or switch PDFs to set up a new original.",
   "ui.addBatchField": "Add a field in Edit & fill",
+  "ui.marginOverrun": "the text runs into the margin; check the fit",
   "ui.editOverflow": "The replacement exceeds the available space. Undo to shorten it or select a wider range.",
   "ui.verifyUncertain": "Verification was inconclusive. Review the findings, then choose the issuer’s reference file and verify again.",
   "ui.editFillTab": "Edit & fill",

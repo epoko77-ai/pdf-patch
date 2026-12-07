@@ -580,6 +580,38 @@ def _measure_untouched_source_controls(
     return float(min(sigma_paper, 8.0)), float(min(ring_p99, 16.0))
 
 
+def _check_tail(before, plan, ink_after):
+    """Read back the same whole native words, their signed vectors and paper gaps."""
+    tail = plan.tail
+    if tail is None:
+        return []
+    reg = plan.registration
+    moves = {m.cluster: m.shift for m in plan.moves}
+    clusters = {c.bbox: (i, c) for i,c in enumerate(reg.clusters) if c.kind == "peer"}
+    previous = None
+    for word, printed, step in zip(tail.words, tail.printed or tail.words, tail.shifts):
+        box = word.in_window(before.origin)
+        found = clusters.get(box)
+        vector = step, round(step*tail.slope)
+        if found is None or moves.get(found[0], (0, 0)) != vector:
+            return [Failure("neighbour_risk", "tail_vector", None, float(step), 0.)]
+        if previous is not None:
+            gap = printed.x0+step-previous
+            if gap < tail.floor:
+                return [Failure("neighbour_risk", "word_gap", float(gap), float(tail.floor), 0.)]
+        previous = printed.x1+step
+        if before.kind == "bilevel":
+            l,t,r,b = box
+            dx,dy = vector
+            actual = ink_after[t+dy:b+dy, l+dx:r+dx]
+            # A nonrectangular source mask can straddle protected, stationary
+            # specks on paper. They must remain bit-exact at their old positions.
+            stationary = reg.foreign[t+dy:b+dy, l+dx:r+dx]
+            if not np.array_equal(actual, found[1].mask | stationary):
+                return [Failure("neighbour_risk", "tail_ink", None, 0., 0.)]
+    return []
+
+
 def _check_plan_and_clusters(
     before: Window,
     ink_b: np.ndarray,
@@ -613,7 +645,9 @@ def _check_plan_and_clusters(
     ref_h = max(6.0, ref_h)
 
     b0, b1 = int(reg.band[0]), int(reg.band[1])
-    skew_drop = abs(math.tan(reg.frame.skew)) * float(adv_len)
+    glyph_slope = math.tan(reg.frame.skew)
+    tail_slope = plan.tail.slope if plan.tail is not None else glyph_slope
+    skew_drop = max(abs(tail_slope), abs(glyph_slope)) * float(adv_len)
     max_band_span = max(48.0, 3.2 * ref_h + skew_drop + 12.0)
     if b1 < b0 or float(b1 - b0) > max_band_span:
         return [Failure("exterior_damage", "permitted", float(b1 - b0), ref_h, max_band_span)]
@@ -662,6 +696,7 @@ def _check_plan_and_clusters(
             return [Failure(code, "cluster_mask", float(severed_cnt), 0.0, float(sever_tol))]
 
     # 3. Validate moves stay on the same line (shift along advance axis + baseline skew) and collect footprints.
+    tail_boxes = {word.in_window(before.origin) for word in plan.tail.words} if plan.tail else set()
     move_src_union = np.zeros((h, w), dtype=bool)
     move_dst_union = np.zeros((h, w), dtype=bool)
     for mv in plan.moves:
@@ -673,7 +708,7 @@ def _check_plan_and_clusters(
         dx, dy = int(mv.shift[0]), int(mv.shift[1])
         d_adv = dx if adv == "x" else dy
         d_cross = dy if adv == "x" else dx
-        exp_cross = float(d_adv) * math.tan(reg.frame.skew)
+        exp_cross = float(d_adv) * (tail_slope if cl.bbox in tail_boxes else glyph_slope)
         tol_cross = max(2.0, 1.5 + 0.03 * abs(float(d_adv)))
         if abs(float(d_cross) - exp_cross) > tol_cross:
             return [Failure("exterior_damage", "permitted", abs(float(d_cross) - exp_cross), 0.0, tol_cross)]
@@ -1763,6 +1798,7 @@ def check(before: Window, after: Window, plan: EditPlan) -> Verdict:
     unchecked: list[str] = []
 
     failures.extend(_check_plan_and_clusters(before, ink_b, depth_b, model, plan, permitted, new_box_union))
+    failures.extend(_check_tail(before, plan, ink_a))
     failures.extend(_check_exterior(before, after, permitted, reg))
     failures.extend(_check_foreign(before, vis_b, vis_a, ink_b, ink_a, model, reg))
     failures.extend(

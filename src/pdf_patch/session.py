@@ -756,6 +756,7 @@ def _run_scan_gate(
         return
     page = doc[page_no - 1]
     if _touches_jpx_write(doc, page, rect, jpx_writes, gate_inputs):
+        scan_face.reject_unverified_tail(gate_inputs or ())
         result["scan_gate"] = scancheck.verdict_dict(None, status="unchecked", unchecked=("jpx",))
         return
     if not gate_inputs:
@@ -763,6 +764,7 @@ def _run_scan_gate(
         return
     reopen = getattr(clone_edit, "reopen_window", None)
     if reopen is None:
+        scan_face.reject_unverified_tail(gate_inputs)
         result["scan_gate"] = scancheck.verdict_dict(None, status="unchecked", unchecked=("reopen_window",))
         return
 
@@ -773,6 +775,7 @@ def _run_scan_gate(
             verdicts.append(scancheck.check(gi.before, after, gi.plan))
             del after
     except Exception as exc:
+        scan_face.reject_unverified_tail(gate_inputs)
         if enforce:
             if isinstance(exc, ScanRefusal):
                 raise

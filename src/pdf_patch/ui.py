@@ -2085,6 +2085,10 @@ class Session:
         with self._edit(edit):
             self._append_text(edit)
         result = self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
+        if tail := self.report[-1].get("tail"):
+            result["tail"] = tail
+            if tail["warning_code"]:
+                result["warning"] = {"code": tail["warning_code"], "message": tr("ui.marginOverrun")}
         if kind == "edit_printed":
             result["line_metrics"] = self.report[-1]["line_metrics"]
             if "scan_gate" in self.report[-1]:

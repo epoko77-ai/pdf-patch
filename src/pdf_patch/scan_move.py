@@ -44,22 +44,28 @@ def plan_shifts(reg: Registration, metrics: LineMetrics | None, need_px: int) ->
     return tuple(moves)
 
 
-def layer_aligned_shift(window, frame, distance, side):
-    """Fit a peer's final movement to the foreground sample lattice and its word gap."""
-    shift = _shift(frame, distance)
-    if not distance or "fg" not in window.layers:
-        return shift
+def layer_periods(window):
+    """Mask-grid displacement that preserves foreground sample phase on each axis."""
     a, b, c, d, _, _ = window.layer_to_window["fg"]
     if b or c:
-        return shift
+        return (1, 1)
     # A ratio p/q repeats its native sampling phase after p mask samples.
     # Translation of the crop origin does not change this period.
     steps = []
     for value, size in zip((a, d), window.layers["fg"].shape[1::-1]):
         ratio = Fraction(abs(value)).limit_denominator(size)
         if abs(float(ratio)-abs(value)) > np.spacing(np.float32(abs(value))):
-            return shift
+            return (1, 1)
         steps.append(ratio.numerator)
+    return tuple(steps)
+
+
+def layer_aligned_shift(window, frame, distance, side):
+    """Fit a peer's final movement to the foreground sample lattice and its word gap."""
+    shift = _shift(frame, distance)
+    if not distance or "fg" not in window.layers:
+        return shift
+    steps = layer_periods(window)
     along = int(frame.advance == "y")
     step = steps[along]
     # Push an expanding suffix farther; a contracting suffix may only be
@@ -94,6 +100,10 @@ def footprints(reg: Registration, moves: tuple[Move, ...]) -> tuple[np.ndarray, 
             raise ScanRefusal("no_room", {"reason": "moving_peers_overlap"})
         clear[sy, sx] = True
         dest[dy, dx] = True
+    if reg.stationary_specks is not None:
+        # Already-black debris stays outside the write footprint, even
+        # when a black tail sample lands on the same 1-bit sample.
+        dest &= ~reg.stationary_specks
     if (dest & reg.foreign).any() or (dest & (reg.labels != 0) & ~clear).any():
         raise ScanRefusal("neighbour_risk", {"reason": "stationary_ink_collision"})
     return clear, dest
@@ -337,6 +347,14 @@ def register_clusters(window: Window, hint: Box, peers: list[Box], alignment: st
                       *, blank: bool = False, placement_skew: float = 0., struck: bool = False,
                       column_peers: bool = False) -> Registration:
     """T1 adapter. Existing layout boxes seed labels in a larger, unclipped native window."""
+    return register_components(window, hint, peers, alignment, blank=blank,
+                               placement_skew=placement_skew, struck=struck,
+                               column_peers=column_peers)[0]
+
+
+def register_components(window, hint, peers, alignment, *, blank=False,
+                        placement_skew=0., struck=False, column_peers=False):
+    """Return the registration and native CC statistics from the same labelling pass."""
     h, w = window.shape
     boxes = [hint, *peers]
     line = (min(b[0] for b in boxes), min(b[1] for b in boxes),
@@ -454,7 +472,7 @@ def register_clusters(window: Window, hint: Box, peers: list[Box], alignment: st
         confidence["strike"] = "measured"
     return Registration(Frame("x", 1, 0, skew), (line[1], line[3]), labels, own, foreign,
                         tuple(clusters), _bounds(own) if own.any() else hint, False, (),
-                        "centre" if alignment == "center" else alignment, confidence)
+                        "centre" if alignment == "center" else alignment, confidence), stats
 
 
 def _backing_paper(tile, bounds):
@@ -635,6 +653,9 @@ def transplant(window: Window, moves: tuple[Move, ...], reg: Registration) -> Wi
         assigned = np.zeros_like(protected)
     for m in moves:
         sy, sx, dy, dx = _indices(reg, m)
+        if reg.stationary_specks is not None:
+            writable = dest[dy, dx]
+            sy, sx, dy, dx = sy[writable], sx[writable], dy[writable], dx[writable]
         values = source[sy, sx]
         if not len(sy):
             continue
