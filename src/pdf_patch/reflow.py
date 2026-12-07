@@ -933,10 +933,10 @@ def _rank_fallback_candidates(
     group: list[str],
     samples: dict[str, fonts.Ink],
     declared_weight,
-) -> list[tuple[float, str, int, _Fit]]:
+) -> list[tuple[tuple[bool, float], str, int, _Fit]]:
     from fontTools.ttLib import TTLibError
 
-    candidates: list[tuple[float, str, int, _Fit]] = []
+    candidates: list[tuple[tuple[bool, float], str, int, _Fit]] = []
     faces = dict.fromkeys(face for path in group for face in fonts.style_faces(path))
     for path, number in faces:
         try:
@@ -946,7 +946,7 @@ def _rank_fallback_candidates(
             continue
         candidates.append((cost, path, number, fit))
     if candidates:
-        min_cost = min(item[0] for item in candidates)
+        best_weight, best_ink = min(item[0] for item in candidates)
         candidates.sort(
             key=lambda item: (
                 0
@@ -954,7 +954,8 @@ def _rank_fallback_candidates(
                     chain.exact
                     and item[1] == chain.primary
                     and item[2] == 0
-                    and item[0] <= min_cost + 0.005
+                    and item[0][0] == best_weight
+                    and item[0][1] <= best_ink + 0.005
                 )
                 else 1,
                 item[0],

@@ -281,15 +281,15 @@ def pdf_weight(obj, desc) -> tuple[float | None, float | None]:
     return None, stem / 1000 if stem > 0 else None
 
 
-def vector_weight_cost(path, number, declared, measured_cost):
-    """Rank against vector metadata; anonymous faces retain the measured fit."""
+def vector_weight_cost(path, number, declared, measured_cost) -> tuple[bool, float]:
+    """Prefer an available declared weight, then compare the rendered source ink."""
     weight, stem = declared
     if weight is not None:
-        return abs(_face_weight(path, number) - weight)
-    if stem is None:
-        return measured_cost
-    shaft = face_ink(path, number, "H").get("H")
-    return abs(shaft.vertical - stem) if shaft and shaft.vertical else float("inf")
+        return _face_weight(path, number) != weight, measured_cost
+    if stem is not None:
+        shaft = face_ink(path, number, "H").get("H")
+        measured_cost = abs(shaft.vertical - stem) if shaft and shaft.vertical else float("inf")
+    return False, measured_cost
 
 
 def _face_weight(path: str, number: int) -> int:
