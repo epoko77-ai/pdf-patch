@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pymupdf
 
-from . import clone_edit, reflow
+from . import clone_edit, ocr_donors, reflow
 
 
 def full_size_line(doc, page_number, rect, value, source_word, layer_rect, font_class, use_ocr):
@@ -34,6 +34,7 @@ def full_size_line(doc, page_number, rect, value, source_word, layer_rect, font_
 
 
 @clone_edit._scan_operation
+@ocr_donors.at_apply
 def edit_scan(doc: pymupdf.Document, op, layer_rect, spelling: str | None, *, force_redraw: tuple[int, ...] = ()) -> dict:
     """Edit one printed run. Tests can request a stock redraw of one replacement grapheme."""
     if not force_redraw and clone_edit._redraw_probe.get() is None:

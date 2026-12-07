@@ -37,7 +37,7 @@ import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
 from . import erase, fonts, inspector, ocr, overlay, pdfsec, provenance
-from . import scan_move, scan_synth
+from . import ocr_donors, scan_move, scan_synth
 from .scan_types import Box, Cluster, EditPlan, GateInput, HiddenOp, LineMetrics, Move, Registration, ScanRefusal, Window
 from .geometry import (
     Placement,
@@ -257,6 +257,7 @@ class _GlyphPlan:
     source_xy: tuple[float, float] | None = None  # same anchor in the layout grid
     bearing: float = 0.
     source_index: int | None = None
+    donor_witness: dict | None = None
 
 
 @dataclass
@@ -11292,6 +11293,7 @@ def _edit_printed_doc(
 
     plans: list[_GlyphPlan | None] = []
     pending_fallback: list[tuple[int, str]] = []
+    unretained_points: dict[int, pymupdf.Point] = {}
     claimed_clone_boxes: list[tuple[str, int, int, int, int, int]] = []
     # A word can reuse its own optically segmented letters (including handwriting,
     # single-word edits, and longer edits). They already have the exact writer's size,
@@ -11370,6 +11372,7 @@ def _edit_printed_doc(
         else:
             ref_pt = target_center
 
+        unretained_points[len(plans)] = ref_pt
         if prefer_slots_first:
             slot_p = _plan_from_selected_slot(ch, ref_pt)
             if slot_p is not None:
@@ -11621,7 +11624,41 @@ def _edit_printed_doc(
     redraw = None
     forced_plan = forced_index - sum(j < forced_index for j in joined) if probe is not None else None
     renderer = None
+    nominations = None
     for pos, ch in pending_fallback:
+        if (pos in unretained_points and ch[0].isalpha() and old_text and target_uimg.axis_aligned
+                and (ocr_donors.active.get() or (use_ocr and not measure_only))):
+            if nominations is None:
+                cell_to_display = pymupdf.Matrix(observation.to_page)*page.rotation_matrix
+                source_cells = [(old_chars[ids[0]], pymupdf.Rect(part.bbox)*cell_to_display)
+                                for ids, part in parts.items() if len(ids) == 1 and 0 <= ids[0] < len(old_chars)]
+                nominations = ocr_donors.Nominations(page, orig_rect_disp, old_text, _uimg_for_point_disp,
+                                                     target_uimg, _estimate_paper, _measure_stroke_width,
+                                                     source_cells, target_stroke_w_px)
+            cls = scan_synth.glyph_class(ch)
+            height = metrics.class_heights.get(cls)
+            if cls == "cap":
+                height = target_cap_h_px
+            elif cls == "desc" and height and metrics.class_heights.get("x") and height < .8*metrics.class_heights["x"]:
+                height += metrics.class_heights["x"]
+            donor = nominations.choose(ch, height, unretained_points[pos])
+            if donor:
+                word, letter, distance, witness = donor
+                base = letter.bottom
+                if cls == "desc" or ch[0] in "jQ":
+                    feet = [s.bottom for s in word.letters if scan_synth.glyph_class(s.char) in ("cap", "x", "asc")
+                            and s.char[0] not in "jQ"]
+                    base = float(np.median(feet)) if feet else None
+                if base is not None:
+                    display_box = word.image.upright_to_disp_rect(*letter.box)
+                    dy = letter.box[1]-base
+                    if cls == "cjk" and measured_hangul_bot_px is not None:
+                        dy += measured_hangul_bot_px-target_baseline_px
+                    plans[pos] = _GlyphPlan(ch, "cloned", letter.alpha, letter.core_left, letter.width,
+                                            dy, letter.width+orig_gap_px, dst_ink_color,
+                                            list(rect_from_displayed(page, display_box)), round(distance, 2),
+                                            donor_witness={**witness, "word": word.text, "size_px": letter.height})
+                    continue
         if pos == forced_plan:
             depth, _ = scan_synth._depth(observation, registration)
             sv, sh = scan_synth._held_out_stems(depth, registration, held_cell)
@@ -12844,6 +12881,8 @@ def _edit_printed_doc(
         if g.source == "cloned":
             entry["source_bbox"] = g.source_bbox_unrot
             entry["distance_pt"] = g.distance_pt
+            if g.donor_witness:
+                entry["donor_witness"] = g.donor_witness
         elif g.source == "rendered":
             entry["font"] = g.font_name
         char_report.append(entry)

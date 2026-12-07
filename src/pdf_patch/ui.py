@@ -36,7 +36,7 @@ import pymupdf
 from PIL import Image
 
 from . import fill as filler
-from . import batch, inspector, native_edit, ocr_review, pdfsec, reflow, scanstyle
+from . import batch, inspector, native_edit, ocr_donors, ocr_review, pdfsec, reflow, scanstyle
 from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
@@ -535,6 +535,12 @@ def _click_steps(source: str, page: int, scanned: bool, box: list | None,
     with pymupdf.open(stream=data, filetype="pdf") as doc:
         pg = doc[page-1]
         if box is not None:
+            if scanned and allow_ocr and sys.platform == "emscripten":
+                # The browser recognizer runs asynchronously on the click worker.
+                # Apply can synchronously consume that observed page after validating its pixels.
+                key = ocr_donors.observation_key(pg)
+                if ocr_donors.observed(key) is None:
+                    ocr_donors.remember(key, (yield pg))
             return scanstyle.measure_line_style(pg, pymupdf.Rect(box)*pg.derotation_matrix, revision, text)
         at = pymupdf.Point(point)
         if scanned:
