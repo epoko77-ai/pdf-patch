@@ -34,6 +34,7 @@ _STEM_CHARS = frozenset("BDEFHIJKLMNPRTbdfhijklmnpqrt14")
 # the existing verdict and serialization.
 stroke_target_provider = ContextVar("scan_stroke_target_provider", default=None)
 stroke_layout_observer = ContextVar("scan_stroke_layout_observer", default=None)
+size_observer = ContextVar("scan_size_observer", default=None)
 
 _TUNABLE_KNOBS: dict[str, str] = {
     "height": "size",
@@ -1947,8 +1948,11 @@ def check(before: Window, after: Window, plan: EditPlan) -> Verdict:
     targets = provider(before,plan) if provider is not None else None
     readings = []
     core = ink_a
-    if targets and before.kind not in ("bilevel", "mrc") and reg.own.any():
+    observe_size = size_observer.get()
+    if (targets or observe_size) and before.kind not in ("bilevel", "mrc") and reg.own.any():
         core = depth_a >= .5*float(np.percentile(depth_b[reg.own],95))
+    if observe_size:
+        observe_size(plan, vis_b, vis_a, core)
     style_failures, style_unchecked = _check_new_ink_style(
         after, vis_a, ink_a, depth_a, model, plan, permitted, new_box_union, targets, core, readings
     )

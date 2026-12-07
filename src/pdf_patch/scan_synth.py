@@ -467,6 +467,8 @@ def _line_mask(core, near, own):
 def _held_out_stems(depth, reg, cell):
     """Measure r41's two line pens on the native samples outside one owned cell."""
     from .clone_edit import _measure_stem_hv
+    from . import scan_face
+    scan_face.exclude_held_size_sample(reg, cell)
     remaining = reg.own.copy()
     patch = scan_move._slice(cell.bbox)
     remaining[patch] &= ~cell.mask
@@ -1008,7 +1010,7 @@ class Renderer:
     def render(self, char: str) -> Glyph:
         glyph = self._render_stock(char)
         from . import scan_face
-        return scan_face.measured_draw(self, char, glyph)
+        return scan_face.size_draw(self, char, scan_face.measured_draw(self, char, glyph))
 
     def _render_stock(self, char: str) -> Glyph:
         text = unicodedata.normalize("NFC", char)

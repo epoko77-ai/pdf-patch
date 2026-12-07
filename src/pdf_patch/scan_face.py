@@ -203,6 +203,11 @@ _clusters = OrderedDict()
 _cluster_lock = Lock()
 
 
+class _RetrySize(Exception):
+    def __init__(self, index):
+        self.index = index
+
+
 class _RetryFace(Exception):
     def __init__(self, index, incumbent):
         self.index = index
@@ -221,13 +226,15 @@ class _RetryWeight(Exception):
 
 
 class _Revision:
-    def __init__(self, decisions, without_tail, initial, weights, lines):
+    def __init__(self, decisions, without_tail, initial, weights, lines, original_sizes):
         self.decisions = decisions
         self.without_tail = without_tail
         self.next_edit = 0
         self.clusters = initial.copy()
         self.learned = {}
         self.weights = weights
+        self.original_sizes = original_sizes
+        self.resized = set()
         self.lines = lines
 
 
@@ -256,11 +263,34 @@ def verified_writes(publish):
         decisions = {}
         without_tail = set()
         weights, lines = {}, {}
+        original_sizes = set()
         while True:
-            attempt = _Revision(decisions, without_tail, initial, weights, lines)
+            attempt = _Revision(decisions, without_tail, initial, weights, lines, original_sizes)
             token = _revision.set(attempt)
             try:
                 result = publish(*args, **kwargs)
+                reports = result if isinstance(result, list) else [result]
+                if attempt.resized:
+                    for report in reports:
+                        if isinstance(report, dict) and (
+                            report.get("status") == "no_room" or report.get("scale_x", 1.) < 1.
+                            or report.get("size_scale", 1.) < 1.
+                            or (report.get("scan_gate") or {}).get("status") == "error"
+                        ):
+                            raise _RetrySize(min(attempt.resized))
+            except (_RetrySize, ValueError) as error:
+                # Session can turn no_room into a refusal outside checked_edit.
+                # Restart on the clean input, with all of the parent's choices.
+                if isinstance(error, _RetrySize):
+                    index = error.index
+                elif attempt.resized:
+                    index = min(attempt.resized)
+                else:
+                    raise
+                original_sizes.add(index)
+                decisions.pop(index, None)
+                weights.pop(index, None)
+                without_tail.discard(index)
             except _RetryFace as retry:
                 decisions[retry.index] = retry.incumbent
             except _RetryWeight as retry:
@@ -288,8 +318,12 @@ class _Edit:
     requests: dict | None = None
     draws: dict = field(default_factory=dict)
     column_cells: dict = field(default_factory=dict)
+    column_text: dict = field(default_factory=dict)
     weight_checked: bool = False
     layout: _Layout | None = None
+    held_for_size: dict = field(default_factory=dict)
+    size_targets: dict = field(default_factory=dict)
+    size_readback_ok: bool = True
 
     def changed_weight(self):
         return any(changed for _, changed in self.draws.values())
@@ -307,19 +341,27 @@ def checked_edit():
     token = _edit.set(edit)
     provider = scancheck.stroke_target_provider.set(stroke_targets)
     observer = scancheck.stroke_layout_observer.set(_observe_layout)
+    size_observer = scancheck.size_observer.set(None)
     try:
         yield
+        if not edit.size_readback_ok:
+            raise _RetrySize(index)
         if edit.changed_weight() and not edit.weight_checked:
             raise _RetryWeight(index, {})
         if edit.incumbent and not edit.checked:
             raise _RetryFace(index, False)
-    except ValueError:
+    except (ValueError, _RetryFace, _RetryWeight, _RetryWithoutTail) as exc:
+        if index in revision.resized:
+            raise _RetrySize(index) from None
+        if not isinstance(exc, ValueError):
+            raise
         if edit.changed_weight():
             raise _RetryWeight(index, {}) from None
         if edit.incumbent:
             raise _RetryFace(index, False) from None
         raise
     finally:
+        scancheck.size_observer.reset(size_observer)
         scancheck.stroke_layout_observer.reset(observer)
         scancheck.stroke_target_provider.reset(provider)
         _edit.reset(token)
@@ -348,7 +390,7 @@ def reject_unverified_tail(inputs):
 @dataclass(frozen=True)
 class _StrokeLine:
     key: tuple
-    evidence: scancheck.RegisteredStroke
+    evidence: scancheck.RegisteredStroke | None
     advances: tuple
     controls: dict
     samples: tuple = ()
@@ -377,7 +419,9 @@ def observe_column(window, reg, chars, parts, depth):
         ink = cell.mask & (depth[t:b,l:r] >= .5*peak)
         upright = np.rot90(ink, k=(-reg.frame.glyph_rot//90) % 4)
         cells.append((i, char, upright, cell.bbox))
-    edit.column_cells[window.revision, _line_key(window, reg)] = axis, cells
+    key = window.revision, _line_key(window, reg)
+    edit.column_cells[key] = axis, cells
+    edit.column_text[key] = tuple(chars)
 
 
 def _column_line(renderer, char, key):
@@ -409,8 +453,10 @@ def _observe_line(renderer, window, reg, chars, parts, hints, held):
         controls = _controls(window, reg, chars, parts, hints, held, renderer.edit_has_cjk,
                              advances=advances, samples=samples)
         evidence = scancheck.registered_stroke(((c, ink) for c, ink, _ in samples), renderer.metrics.samples_per_xheight)
-        known[site] = _StrokeLine(key, evidence, tuple(advances), controls, tuple(samples), window.origin) if evidence else None
-    renderer.stroke_line = known[site]
+        known[site] = _StrokeLine(key, evidence, tuple(advances), controls, tuple(samples), window.origin)
+    renderer.size_samples = known[site].samples
+    renderer.source_chars = tuple(chars)
+    renderer.stroke_line = known[site] if known[site].evidence is not None else None
 
 
 def _peer_advance(line, char, face):
@@ -567,6 +613,157 @@ def _weight_glyph(renderer, char, original, line, parent):
     return winner, selection
 
 
+def exclude_held_size_sample(reg, cell):
+    edit = _edit.get()
+    if edit is not None:
+        edit.held_for_size[id(reg)] = cell.bbox
+
+
+@lru_cache(maxsize=512)
+def _outline_width(face, char):
+    box = synth._pil(face, 256).getmask(char, mode="L").getbbox()
+    return box[2] - box[0] if box is not None else 0
+
+
+def _body_size(alpha):
+    ink = _trim(alpha)
+    return (ink.shape[1], ink.shape[0]) if ink is not None else None
+
+
+def _size_target(samples, char, face, width):
+    cls = scancheck._char_height_class(char)
+    if cls is None:
+        return None
+    peers = [(c, size) for c, ink, _ in samples
+             if scancheck._char_height_class(c) == cls and (size := _body_size(ink))]
+    if not peers:
+        return None
+    same = [size for c, size in peers if c == char]
+    if same:
+        widths, heights = zip(*same)
+    else:
+        if cls == "cjk":
+            from .clone_edit import _is_full_height_cjk
+            peers = [(c, size) for c, size in peers if _is_full_height_cjk(c) == _is_full_height_cjk(char)]
+        # Transfer the actual ink width, independent of the font's advance or
+        # side bearings. An I may support an X only through its own outline.
+        reference = _outline_width(face, char)
+        eligible = [(size, _outline_width(face, c)) for c, size in peers]
+        widths = [w * reference / ref for (w, _), ref in eligible if ref and reference]
+        heights = [h for (_, h), ref in eligible if ref and reference]
+    if not widths:
+        return None
+    # The peers must agree on which direction to correct. An incumbent
+    # supported by any measured peer band keeps its printed proportions.
+    if not (all(width > w + synth.advance_tolerance(w) for w in widths)
+            or all(width < w - synth.advance_tolerance(w) for w in widths)):
+        return None
+    return float(np.median(widths)), float(np.median(heights))
+
+
+def size_draw(renderer, char, parent):
+    """Fit the body inside its existing allocation, with its native pen and baseline."""
+    edit = _edit.get()
+    reg = renderer.source_registration
+    if (edit is None or reg is None or edit.index in _revision.get().original_sizes
+            or edit.requests is not None):
+        return parent
+    samples = getattr(renderer, "size_samples", ())
+    source_chars = getattr(renderer, "source_chars", ())
+    held = edit.held_for_size.get(id(reg))
+    if reg.frame.glyph_rot or reg.frame.advance != "x":
+        key = renderer.source_window.revision, _line_key(renderer.source_window, reg)
+        _, cells = edit.column_cells.get(key, (0, ()))
+        source_chars = edit.column_text.get(key, ())
+        samples = [(c, ink, box) for _, c, ink, box in cells if box != held]
+    # A stock request names a character, not an occurrence. If the selected
+    # source already contains it, a retained occurrence could share this draw.
+    # An explicitly withheld source cell is independently identified.
+    if char in source_chars and held is None:
+        return parent
+    if not samples:
+        return parent
+    body = _body_size(parent.alpha)
+    if body is None:
+        return parent
+    target = _size_target(samples, char, parent.font, body[0])
+    if target is None:
+        return parent
+    width, height = target
+    if abs(body[1] - height) > scancheck._height_tolerance(height):
+        return parent
+    stroke_line = getattr(renderer, "stroke_line", None)
+    evidence = stroke_line.evidence if stroke_line is not None else None
+    trial = copy(renderer)
+    measured = body[0]
+    # Pen expansion follows outline scaling. Measure the raster at each fit,
+    # as in the advance fitter, instead of assuming the two scale together.
+    for _ in range(5):
+        trial.width_scale *= width / measured
+        glyph = trial._render_stock(char)
+        proposed = _body_size(glyph.alpha)
+        if not proposed or glyph.font != parent.font or proposed[1] != body[1]:
+            return parent
+        if abs(proposed[0] - width) <= synth.advance_tolerance(width):
+            break
+        if abs(proposed[0] - width) >= abs(measured - width):
+            return parent
+        measured = proposed[0]
+    else:
+        return parent
+    if evidence:
+        previous, stem = evidence.read(parent.alpha), evidence.read(glyph.alpha)
+        if (previous is None or stem is None
+                or abs(stem - evidence.expected) > abs(previous - evidence.expected)):
+            return parent
+    if _components(glyph.alpha >= .5) != _components(parent.alpha >= .5):
+        return parent
+    # Keeping the raster frame, advance and bearings exact prevents a narrower
+    # body from reflowing its neighbours. Never squeeze a run to make it fit.
+    h, w = glyph.alpha.shape
+    ph, pw = parent.alpha.shape
+    # Hinting the narrower outline can change the face's top bearing by a
+    # sample even at identical ink height. Register the actual ink top to
+    # the incumbent. Both drawings then share the printed baseline.
+    old_y = np.flatnonzero((parent.alpha >= .5).any(axis=1))[0]
+    new_y = np.flatnonzero((glyph.alpha >= .5).any(axis=1))[0]
+    x = (pw - w) // 2
+    y = old_y - new_y
+    if x < 0 or y < 0 or y + h > ph:
+        return parent
+    alpha = np.zeros_like(parent.alpha)
+    alpha[y:y+h, x:x+w] = glyph.alpha
+    _revision.get().resized.add(edit.index)
+    edit.size_targets[char] = (width, height)
+    scancheck.size_observer.set(_check_saved_size)
+    return replace(parent, alpha=alpha)
+
+
+def _check_saved_size(plan, original, saved, core):
+    edit = _edit.get()
+    if not edit.size_targets:
+        return
+    reg = plan.registration
+    moved = set()
+    for move in plan.moves:
+        l, t, r, b = reg.clusters[move.cluster].bbox
+        dx, dy = move.shift
+        moved.add((l+dx, t+dy, r+dx, b+dy))
+    for char, box in plan.placements:
+        if char not in edit.size_targets or box in moved:
+            continue
+        l, t, r, b = box
+        if np.array_equal(original[t:b,l:r], saved[t:b,l:r]):
+            continue
+        mask = core[t:b,l:r] & ~reg.foreign[t:b,l:r]
+        body = _body_size(np.rot90(mask, k=(-reg.frame.glyph_rot//90) % 4))
+        width, height = edit.size_targets[char]
+        if (body is None or abs(body[0]-width) > synth.advance_tolerance(width)
+                or abs(body[1]-height) > scancheck._height_tolerance(height)):
+            edit.size_readback_ok = False
+            return
+
+
 def measured_draw(renderer, char, original):
     edit = _edit.get()
     if edit is None or renderer.source_registration is None:
@@ -580,7 +777,8 @@ def measured_draw(renderer, char, original):
         # source evidence established by this edit at the identical location.
         w = renderer.source_window
         prefix = (edit.index, w.revision, _line_key(w, reg))
-        previous = [line for site, line in _revision.get().lines.items() if site[:3] == prefix]
+        previous = [line if line.evidence is not None else None
+                    for site, line in _revision.get().lines.items() if site[:3] == prefix]
         if len(previous) == 1:
             line = previous[0]
     if line is None:
@@ -747,6 +945,8 @@ def readback(inputs, verdict):
             raise _RetryWeight(edit.index, {})
         edit.weight_checked = True
     if verdict.get("ok") is not True:
+        if edit.index in _revision.get().resized:
+            raise _RetrySize(edit.index)
         reject_unverified_tail(inputs)
     if edit.incumbent:
         if verdict.get("ok") is not True:
