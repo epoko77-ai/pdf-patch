@@ -7,7 +7,7 @@ import pymupdf as pdf
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from pdf_patch import overlay, scan_synth, scan_writer
+from pdf_patch import clone_edit, overlay, scan_synth, scan_writer
 from pdf_patch.scan_types import ScanRefusal
 from test_scan_fixr24 import _make_bilevel_pdf
 from test_scan_writer_r40 import _matched_fixture, _samples
@@ -46,14 +46,14 @@ def test_forced_repeat_matches_native_source_and_saved_coverage(tmp_path, monkey
     src, dst = tmp_path / "source.pdf", tmp_path / "edited.pdf"
     rect, letters = _source(src, encoding)
     drawn = []
-    render = scan_synth.Renderer.render
+    composite = clone_edit._composite_glyph
 
-    def observe(renderer, char):
-        glyph = render(renderer, char)
-        drawn.append((char, glyph.font))
-        return glyph
+    def observe(dst_region, glyph, *args, **kwargs):
+        if glyph.source == "rendered":
+            drawn.append((glyph.char, glyph.font_name))
+        return composite(dst_region, glyph, *args, **kwargs)
 
-    monkeypatch.setattr(scan_synth.Renderer, "render", observe)
+    monkeypatch.setattr(clone_edit, "_composite_glyph", observe)
     op = SimpleNamespace(page=1, rect=rect, value="MILL", scope="word")
     with overlay.open_copy(src, dst) as doc:
         if encoding == "jpx":
@@ -68,7 +68,7 @@ def test_forced_repeat_matches_native_source_and_saved_coverage(tmp_path, monkey
     payload = result["rsr"]
     assert set(payload) == {"cell_box", "source_ink", "drawn_alpha", "font", "window_kind", "lossy", "glyph_rot"}
     assert (payload["window_kind"], payload["lossy"], payload["glyph_rot"]) == (kind, lossy, 0)
-    assert set(drawn) == {("L", payload["font"])}
+    assert drawn == [("L", payload["font"])]
     assert payload["font"] == result["characters"][3]["font"]
     alpha, source = payload["drawn_alpha"], payload["source_ink"]
     assert alpha.dtype == np.float32 and source.dtype == np.bool_

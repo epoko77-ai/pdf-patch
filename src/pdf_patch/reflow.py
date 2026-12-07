@@ -53,7 +53,7 @@ import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 from pymupdf import mupdf
 
-from . import clone_edit, erase, fields, fonts, inspector, overlay, pdfsec, provenance
+from . import clone_edit, erase, fields, fonts, inspector, overlay, pdfsec, provenance, scan_face
 from .geometry import (
     Placement,
     displayed_to_pixel_matrix,
@@ -6451,6 +6451,8 @@ def edit_scan_document(
     return rep
 
 
+@scan_face.verified_writes
+@scan_face.checked_edit()
 def reflow_scan_line(
     src: str,
     dst: str,
@@ -6481,7 +6483,9 @@ def reflow_scan_line(
             if report.get("status") == "no_room":
                 return report
             from .clone_edit import _direct_gate
+            inputs = report["scan_gate"]
             _direct_gate(doc, report)
+            scan_face.readback(inputs, report["scan_gate"])
             overlay.save_incremental(doc)
         os.replace(staged, dst)
     return report

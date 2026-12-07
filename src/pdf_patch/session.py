@@ -18,7 +18,7 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
-from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec, scancheck, scanstyle, scan_writer
+from . import clone_edit, fill, fonts, provenance, inspector, native_edit, overlay, reflow, policy, stamp, verify, pdfsec, scancheck, scan_face, scanstyle, scan_writer
 from .fields import Field
 from .geometry import PixelRect, placements
 from .scan_types import Failure, REFUSAL_CODES, ScanRefusal
@@ -790,6 +790,7 @@ def _run_scan_gate(
 
     gate_dict = scancheck.verdict_dict(verdicts)
     result["scan_gate"] = gate_dict
+    scan_face.readback(gate_inputs, gate_dict)
     if enforce and gate_dict["ok"] is False:
         all_failures = [f for v in verdicts for f in v.failures]
         serialized_failures = gate_dict["failures"]
@@ -808,6 +809,25 @@ def _run_scan_gate(
         )
 
 
+def _draw_printed_edit(doc, op, rsr):
+    page = doc[op.page-1]
+    edit_rect = op.rect
+    with _normalized_legacy_texttrace(page):
+        layer_rect = _align_hidden_word(page, pymupdf.Rect(edit_rect), op.layer_rect)
+        style = op.line_style or {}
+        same_rect = style.get("rect") == list(edit_rect)
+        spelling = style.get("text") if same_rect else None
+        if rsr is not None:
+            result = scan_writer.edit_scan(
+                doc, op, layer_rect, spelling, force_redraw=(rsr,)
+            )
+        else:
+            result = scan_writer.edit_scan(doc, op, layer_rect, spelling)
+    result.setdefault("writer", _scan_writer_name(result, op.kind))
+    return result
+
+
+@scan_face.verified_writes
 def apply(
     src: str | Path,
     dst: str | Path,
@@ -914,21 +934,9 @@ def apply(
                             result.setdefault("writer", _scan_writer_name(result, op.kind))
                             _run_scan_gate(doc, op.page, op.blank_bounds or op.rect, result, jpx, enforce=enforce)
                         elif op.kind == "edit_printed":
-                            page = doc[op.page-1]
-                            edit_rect = op.rect
-                            with _normalized_legacy_texttrace(page):
-                                layer_rect = _align_hidden_word(page, pymupdf.Rect(edit_rect), op.layer_rect)
-                                style = op.line_style or {}
-                                same_rect = style.get("rect") == list(edit_rect)
-                                spelling = style.get("text") if same_rect else None
-                                if rsr is not None:
-                                    result = scan_writer.edit_scan(
-                                        doc, op, layer_rect, spelling, force_redraw=(rsr,)
-                                    )
-                                else:
-                                    result = scan_writer.edit_scan(doc, op, layer_rect, spelling)
-                            result.setdefault("writer", _scan_writer_name(result, op.kind))
-                            _run_scan_gate(doc, op.page, edit_rect, result, jpx, enforce=enforce)
+                            with scan_face.checked_edit():
+                                result = _draw_printed_edit(doc, op, rsr)
+                                _run_scan_gate(doc, op.page, op.rect, result, jpx, enforce=enforce)
                         else:
                             raise ValueError("unknown text edit")
                         if result.get("status") == "no_room":

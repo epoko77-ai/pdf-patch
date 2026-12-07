@@ -1471,6 +1471,18 @@ def _check_hidden_text(
     return []
 
 
+def _class_body_height(heights, cls):
+    expected = heights.get(cls)
+    xheight = heights.get("x")
+    if cls == "desc" and expected is not None and xheight and expected < .8 * xheight:
+        return expected + xheight
+    return expected
+
+
+def _height_tolerance(expected):
+    return max(1., .08 * expected)
+
+
 def _char_height_class(ch: str) -> str | None:
     if not ch or ch.isspace():
         return None
@@ -1645,20 +1657,11 @@ def _check_new_ink_style(
             exp_h = metrics.class_heights.get(cls)
             if exp_h is None:
                 missing_style_metric = True
-            elif cls == "desc":
-                x_h = metrics.class_heights.get("x")
-                if x_h is not None and exp_h < 0.8 * x_h:
-                    total_exp = float(x_h + exp_h)
-                else:
-                    total_exp = float(exp_h)
-                tol_h = max(1.0, 0.08 * total_exp)
-                if abs(measured_h - total_exp) > tol_h:
-                    failures.append(Failure("style_mismatch", "height", measured_h, total_exp, tol_h))
-                    return failures, unchecked
             else:
-                tol_h = max(1.0, 0.08 * float(exp_h))
-                if abs(measured_h - float(exp_h)) > tol_h:
-                    failures.append(Failure("style_mismatch", "height", measured_h, float(exp_h), tol_h))
+                expected = _class_body_height(metrics.class_heights, cls)
+                tolerance = _height_tolerance(expected)
+                if abs(measured_h - expected) > tolerance:
+                    failures.append(Failure("style_mismatch", "height", measured_h, expected, tolerance))
                     return failures, unchecked
 
             if cls in ("x", "cap", "asc", "digit") and adv == "x" and rot == 0:

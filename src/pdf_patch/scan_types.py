@@ -140,6 +140,7 @@ class EditPlan:
     moves: tuple[Move, ...]
     permitted: np.ndarray                            # own ∪ new-ink footprint ∪ move source and destination footprints
     hidden_ops: tuple[HiddenOp, ...]                 # searchable-text operations
+    switched_face: bool = False
 
 
 @dataclass(frozen=True)

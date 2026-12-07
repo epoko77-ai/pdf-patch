@@ -962,10 +962,13 @@ class Renderer:
     def __init__(self, metrics: LineMetrics, *, stroke: float | None = None, new_text: str | None = None,
                  window: Window | None = None, registration: Registration | None = None):
         self.metrics = metrics
+        self.face_fit = None
+        self.width_scale = 1.
         self.stroke = stroke
         self.latin, self.cjk = stock_faces(metrics)
         self.edit_has_cjk = (getattr(metrics, "edit_has_cjk", False) if new_text is None
                              else any(map(_is_cjk_codepoint, new_text)))
+        self.original_face = self.cjk if self.edit_has_cjk else self.latin
         self.levels = 255
         self.visible_threshold = .5
         self.visible_heights = metrics.class_heights
@@ -1091,6 +1094,10 @@ class Renderer:
         image = Image.new("L", (4*w, 4*h))
         ImageDraw.Draw(image).text((-4*left, -4*top), text, font=face, fill=255, anchor="ls")
         hi = np.asarray(image)
+        if self.width_scale != 1.:
+            w = max(1, round(w*self.width_scale))
+            hi = cv2.resize(hi, (4*w, 4*h), interpolation=cv2.INTER_AREA)
+            left = round(left*self.width_scale)
         # The stock body and advance scale proportionally. Pen width can differ
         # in the two directions, especially in serif or horizontally bled print.
         from .clone_edit import _measure_stem_hv
@@ -1160,4 +1167,4 @@ class Renderer:
             x,y,r,b = scan_move._bounds(alpha > 0)
             alpha, left, top = alpha[y:b,x:r], left+x, top+y
         return Glyph(alpha, left, top, self.metrics.pitch if self.metrics.mono and self.metrics.pitch
-                     else face.getlength(text)/4, name)
+                     else self.width_scale*face.getlength(text)/4, name)

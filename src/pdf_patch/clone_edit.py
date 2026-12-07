@@ -37,7 +37,7 @@ import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
 from . import erase, fonts, inspector, ocr, overlay, pdfsec, provenance
-from . import ocr_donors, scan_move, scan_synth
+from . import ocr_donors, scan_face, scan_move, scan_synth
 from .scan_types import Box, Cluster, EditPlan, GateInput, HiddenOp, LineMetrics, Move, Registration, ScanRefusal, Window
 from .geometry import (
     Placement,
@@ -401,9 +401,15 @@ def _scan_operation(fn):
     def run(*args, **kwargs):
         if _scan_samples.get() is not None:
             return fn(*args, **kwargs)
-        token = _scan_samples.set({})
+        token = _scan_samples.set({"original_faces": scan_face.use_incumbent()})
         try:
-            return fn(*args, **kwargs)
+            try:
+                return fn(*args, **kwargs)
+            except scan_face.InadmissibleFace:
+                # The native placement check precedes the first write. Replan
+                # once with the original faces, including their original widths.
+                _scan_samples.set({"original_faces": True})
+                return fn(*args, **kwargs)
         finally:
             _scan_samples.reset(token)
     return run
@@ -829,6 +835,7 @@ class _LineObservation(NamedTuple):
     registration: Registration
     hints: tuple = ()
     redraw: _RedrawSample | None = None
+    switched: tuple[_GlyphPlan, ...] = ()
 
 
 def _column_body(window, registration, metrics, hints, quarter_turn):
@@ -1041,12 +1048,18 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
             fixed[scan_move._slice(cluster.bbox)] |= cluster.mask
     sample = metrics.redraw if metrics is not None else None
     placed = None
+    switched = False
     for char, alpha, x, y in glyphs:
+        switched_glyph = next((g for g in metrics.switched if g.alpha is alpha), None) if metrics else None
         if alpha is None or not alpha.size:
+            if switched_glyph is not None:
+                raise scan_face.InadmissibleFace()
             continue
         ah, aw = alpha.shape
         box = _window_boxes((x, y, x+aw, y+ah), to_window, window.shape)
         if box[2] <= box[0] or box[3] <= box[1]:
+            if switched_glyph is not None:
+                raise scan_face.InadmissibleFace()
             continue
         m = (pymupdf.Matrix(1, 0, 0, 1, x, y) * to_window
              * pymupdf.Matrix(1, 0, 0, 1, -box[0], -box[1]))
@@ -1061,6 +1074,16 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
             raise ScanRefusal("no_room", {"reason": "replacement_overlaps_peer"})
         paint &= ~reg.foreign[patch]
         permitted[patch] |= paint
+        if switched_glyph is not None:
+            core = (matte >= .5) & paint
+            if paint_clip is not None:
+                l, t, r, b = _window_boxes(paint_clip, to_window, window.shape)
+                core[:max(0, t-box[1])] = False
+                core[max(0, b-box[1]):] = False
+                core[:, :max(0, l-box[0])] = False
+                core[:, max(0, r-box[0]):] = False
+            scan_face.check_placement(switched_glyph.font_name, char, core, metrics.metrics.class_heights)
+            switched = True
         if sample is not None and alpha is sample.glyph.alpha:
             coverage = (matte >= .5) if uimg.bilevel else matte
             placed = sample.placed(metrics, window, patch, coverage, paint)
@@ -1096,7 +1119,8 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
         metrics = replace(measured, baseline=baseline)
     axis = 0 if reg.frame.advance == "x" else 1
     cells.sort(key=lambda item: reg.frame.sign*(item[1][axis]+item[1][axis+2]))
-    return GateInput(window, EditPlan(reg, metrics, new_text, tuple(cells), moves, permitted, ()))
+    return GateInput(window, EditPlan(reg, metrics, new_text, tuple(cells), moves, permitted, (),
+                                      switched_face=switched))
 
 
 def _native_slot(gate, uimg, page, old_box, left, right):
@@ -11625,6 +11649,7 @@ def _edit_printed_doc(
     forced_plan = forced_index - sum(j < forced_index for j in joined) if probe is not None else None
     renderer = None
     nominations = None
+    switched = []
     for pos, ch in pending_fallback:
         if (pos in unretained_points and ch[0].isalpha() and old_text and target_uimg.axis_aligned
                 and (ocr_donors.active.get() or (use_ocr and not measure_only))):
@@ -11673,6 +11698,16 @@ def _edit_printed_doc(
                 renderer = scan_synth.Renderer(render_metrics, stroke=target_stroke_w_px, window=observation,
                                                registration=registration)
             stock = renderer
+        cache = _scan_samples.get()
+        if (stock.face_fit is None and not is_vertical and registration.frame.advance == "x"
+                and not registration.frame.glyph_rot and cache is not None and not cache.get("original_faces")):
+            stock.face_fit = scan_face.choose(stock, observation, registration, old_chars, parts, hints,
+                                              held_cell, cache.get((id(doc), "prefix")), cache)
+            if stock.edit_has_cjk:
+                stock.cjk = stock.face_fit.face
+            else:
+                stock.latin = stock.face_fit.face
+            stock.width_scale = stock.face_fit.width_scale
         raster = stock.render(ch)
         color = np.asarray(metrics.color, np.float32)
         if (color.shape != dst_ink_color.shape or observation.kind == "mrc" or
@@ -11692,6 +11727,8 @@ def _edit_printed_doc(
                 top = measured_hangul_bot_px-target_baseline_px-bottom-1
         plans[pos] = _GlyphPlan(ch, "rendered", raster.alpha, 0, raster.alpha.shape[1], top,
                                 raster.advance, color, font_name=raster.font, bearing=raster.left)
+        if stock.face_fit and raster.font == stock.face_fit.face != stock.original_face:
+            switched.append(plans[pos])
         if pos == forced_plan:
             # Track this plan through rotation and any later native slot fitting.
             plans[pos].alpha = raster.alpha.view()
@@ -11845,7 +11882,10 @@ def _edit_printed_doc(
             # adjoining retained run cannot absorb that overhang by scaling.
             advs[i] = max(advs[i], g.bearing+g.alpha.shape[1])
     total_w = sum(advs)
-    line_observation = _LineObservation(metrics, observation, registration, hints, redraw)
+    if switched:
+        face = switched[0].font_name
+        metrics = replace(metrics, serif=face in ("tiro", "tibo", "cour", "cobo", "NanumMyeongjo-Regular.ttf"))
+    line_observation = _LineObservation(metrics, observation, registration, hints, redraw, tuple(switched))
     if measure_only:
         return dict(width=total_w, ink_left=int(anchor_left), ink_right=int(anchor_right),
                     bounds=(ux0, uy0, ux1, uy1), cap_height=target_cap_h_px,
@@ -13337,6 +13377,8 @@ def type_blank_scan_document(
     return report
 
 
+@scan_face.verified_writes
+@scan_face.checked_edit()
 def edit_printed(
     src: str,
     dst: str,
@@ -13398,7 +13440,9 @@ def edit_printed(
             warns = pdfsec.doc_warnings(doc)
             if warns:
                 report["warnings"] = warns
+            inputs = report["scan_gate"]
             _direct_gate(doc, report)
+            scan_face.readback(inputs, report["scan_gate"])
             overlay.save_incremental(doc)
         os.replace(staged, dst)
     return report
