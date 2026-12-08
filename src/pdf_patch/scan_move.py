@@ -8,7 +8,7 @@ from fractions import Fraction
 import cv2
 import numpy as np
 
-from . import erase
+from . import erase, memo
 from .scan_types import Box, Cluster, Frame, LineMetrics, Move, Registration, ScanRefusal, Window
 
 
@@ -228,6 +228,7 @@ def layer_indices(window: Window, name: str, y, x):
     return ly, lx
 
 
+@memo.arrays(maxsize=8)  # A stock-face retry redraws from the clean input: same tile, same model.
 def _paper_model(samples: np.ndarray, hint: Box, *, exact_columns=False) -> np.ndarray:
     """Reconstruct a line's stock using the erase engine's stripe / gradient models."""
     tile = samples if samples.ndim == 3 else samples[..., None]
@@ -289,6 +290,11 @@ def _peer_skew(points, height: int, fallback: float) -> float:
     return math.atan(float(np.polyfit(xs, ys, 1)[0]))
 
 
+@memo.arrays(maxsize=4)  # Each checked trial asks about the same source region.
+def _segments(roi, length):
+    return cv2.HoughLinesP(roi, 1, np.pi/360, length//2, minLineLength=length, maxLineGap=1)
+
+
 def _diagonal_strike(ink, hint):
     """Find a straight pen crossing printed cells and continuing beyond the word."""
     l, t, r, b = hint
@@ -299,7 +305,7 @@ def _diagonal_strike(ink, hint):
     length = max(2, math.ceil(3*height))
     if roi.shape[1] < length or not roi.any():
         return None
-    lines = cv2.HoughLinesP(roi, 1, np.pi/360, length//2, minLineLength=length, maxLineGap=1)
+    lines = _segments(roi, length)
     if lines is None:
         return None
     lines = sorted(lines.reshape(-1,4), key=lambda p: -abs(int(p[2])-int(p[0])))

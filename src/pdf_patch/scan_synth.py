@@ -14,7 +14,7 @@ import numpy as np
 import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
-from . import fonts, scan_move
+from . import fonts, morph, scan_move
 from .scan_types import Box, Cluster, LineMetrics, Registration, ScanRefusal, Window
 
 
@@ -1136,7 +1136,8 @@ class Renderer:
                   if goal > 0 and got > 0 and not (cls == "cjk" and abs(goal-got/4) <= .5) else 0
                   for goal,got in ((self.pen_multiplier*self.metrics.stroke_v,sv),
                                    (self.pen_multiplier*self.metrics.stroke_h,sh))]
-        for sign, operation in ((1,cv2.dilate), (-1,cv2.erode)):
+        # morph gives cv2's values with a large elliptical pen; WebAssembly OpenCV is slow there.
+        for sign, operation in ((1,morph.dilate), (-1,morph.erode)):
             width, tall = (max(0,sign*delta)+1 for delta in deltas)
             if width > 1 or tall > 1:
                 kernel = (np.ones((tall,width), np.uint8) if min(width,tall) == 1 else
