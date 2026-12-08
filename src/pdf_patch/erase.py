@@ -893,6 +893,105 @@ def erase_patch(pixels: np.ndarray, region: tuple[int, int, int, int], *, protec
     return out
 
 
+def harmonic_paper_fill(tile: np.ndarray, unknown: np.ndarray) -> np.ndarray:
+    """Reconstruct a smooth 2D local paper surface across ``unknown`` from ``~unknown`` (Laplace fill)."""
+    import cv2
+
+    a = tile[:, :, None] if tile.ndim == 2 else tile
+    if not unknown.any() or unknown.all():
+        return a.astype(np.float32)
+    h, w, c = a.shape
+    known = ~unknown
+    base = a.astype(np.float32)
+    if h >= 3 and w >= 3:
+        med = cv2.medianBlur(a if c > 1 else a[..., 0], 3).reshape(h, w, c).astype(np.float32)
+        base = np.where(known[..., None], med, base)
+
+    levels_sum = [base * known[..., None].astype(np.float32)]
+    levels_w = [known.astype(np.float32)]
+    levels_unk = [unknown]
+    while min(levels_w[-1].shape) > 2 and levels_unk[-1].any():
+        prev_s = levels_sum[-1]
+        prev_w = levels_w[-1]
+        ph, pw = prev_w.shape
+        nh, nw = max(1, (ph + 1) // 2), max(1, (pw + 1) // 2)
+        ws = cv2.resize(prev_w, (nw, nh), interpolation=cv2.INTER_AREA)
+        ss = cv2.resize(prev_s, (nw, nh), interpolation=cv2.INTER_AREA).reshape(nh, nw, c)
+        levels_sum.append(ss)
+        levels_w.append(ws)
+        levels_unk.append(ws <= 1e-5)
+
+    top_w = levels_w[-1]
+    top_s = levels_sum[-1]
+    if (top_w > 1e-5).any():
+        fallback = (top_s[top_w > 1e-5].sum(axis=0) / top_w[top_w > 1e-5].sum()).astype(np.float32)
+    else:
+        fallback = np.median(base[known], axis=0).astype(np.float32)
+    u = np.where(top_w[..., None] > 1e-5, top_s / np.maximum(top_w[..., None], 1e-6), fallback[None, None, :])
+
+    for lvl in range(len(levels_w) - 2, -1, -1):
+        lh, lw = levels_w[lvl].shape
+        u = cv2.resize(u, (lw, lh), interpolation=cv2.INTER_LINEAR).reshape(lh, lw, c)
+        w_l = levels_w[lvl]
+        if lvl == 0:
+            u = np.where(known[..., None], base, u)
+            unk_l = unknown
+            iters = 40
+        else:
+            k_l = w_l > 0.25
+            val_l = levels_sum[lvl] / np.maximum(w_l[..., None], 1e-6)
+            u = np.where(k_l[..., None], val_l, u)
+            unk_l = ~k_l
+            iters = 20
+        if not unk_l.any():
+            continue
+        for _ in range(iters):
+            p = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            avg = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+            u = np.where(unk_l[..., None], avg, u)
+    return u
+
+
+def is_clean_paper_hole(
+    orig: np.ndarray,
+    view: np.ndarray,
+    paper: np.ndarray,
+    known: np.ndarray,
+    hole: np.ndarray,
+) -> bool:
+    """True when ``view[hole]`` already lies within ``orig[known]``'s leave-hole-out paper variation."""
+    import cv2
+
+    if not hole.any():
+        return True
+    orig_f = (orig[:, :, None] if orig.ndim == 2 else orig).astype(np.float32)
+    view_f = (view[:, :, None] if view.ndim == 2 else view).astype(np.float32)
+    hys, hxs = np.nonzero(hole)
+    span_min = min(int(hys.max() - hys.min() + 1), int(hxs.max() - hxs.min() + 1))
+    r_in = max(2, min(6, (span_min + 1) // 2))
+    r_out = r_in + 4
+    kf = known.astype(np.float32)
+    vf = orig_f * kf[..., None]
+    k_out, k_in = 2 * r_out + 1, 2 * r_in + 1
+    w_ann = (
+        cv2.boxFilter(kf, cv2.CV_32F, (k_out, k_out), normalize=False, borderType=cv2.BORDER_CONSTANT)
+        - cv2.boxFilter(kf, cv2.CV_32F, (k_in, k_in), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    )
+    s_ann = (
+        cv2.boxFilter(vf, cv2.CV_32F, (k_out, k_out), normalize=False, borderType=cv2.BORDER_CONSTANT)
+        - cv2.boxFilter(vf, cv2.CV_32F, (k_in, k_in), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    ).reshape(orig_f.shape)
+    valid_ann = known & (w_ann >= 4.0)
+    if int(valid_ann.sum()) >= 8:
+        ann_pred = s_ann[valid_ann] / w_ann[valid_ann, None]
+        ann_err = np.abs(orig_f[valid_ann] - ann_pred).max(axis=1)
+        clean_ceil = float(np.quantile(ann_err, 0.99))
+    else:
+        clean_ceil = 0.0
+    write_resid = np.abs(view_f[hole] - paper[hole]).max(axis=1)
+    return float(np.quantile(write_resid, 0.95)) <= max(1.0, clean_ceil + 1.0)
+
+
 def erase_region(pixels: np.ndarray, region: tuple[int, int, int, int], *, protect_lines: bool = True,
                  seed: int = 0) -> np.ndarray:
     """Return an independent image with ink erased only inside the half-open rectangle."""

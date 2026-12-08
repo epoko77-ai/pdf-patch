@@ -1282,14 +1282,71 @@ def _native_slot(gate, uimg, page, old_box, left, right):
     return left, right
 
 
+def _chebyshev_dilate(mask: np.ndarray, radius: int) -> np.ndarray:
+    if radius <= 0 or not mask.any():
+        return mask.copy()
+    k = 2 * radius + 1
+    return cv2.dilate(mask.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+
+
+def _project_mask_to_plane(
+    mask_src: np.ndarray,
+    dst_shape: tuple[int, int],
+    src_to_dst: pymupdf.Matrix,
+    dst_to_src: pymupdf.Matrix,
+    *,
+    scatter: bool = True,
+) -> np.ndarray:
+    dh, dw = dst_shape
+    sh, sw = mask_src.shape
+    out = np.zeros((dh, dw), dtype=bool)
+    if dh == 0 or dw == 0 or not mask_src.any():
+        return out
+    dy_g, dx_g = np.mgrid[0:dh, 0:dw]
+    px = dx_g.astype(np.float64) + 0.5
+    py = dy_g.astype(np.float64) + 0.5
+    sx = np.floor(dst_to_src.a * px + dst_to_src.c * py + dst_to_src.e).astype(np.intp)
+    sy = np.floor(dst_to_src.b * px + dst_to_src.d * py + dst_to_src.f).astype(np.intp)
+    valid = (sx >= 0) & (sx < sw) & (sy >= 0) & (sy < sh)
+    if valid.any():
+        out[valid] = mask_src[sy[valid], sx[valid]]
+    if scatter:
+        sys_i, sxs_i = np.nonzero(mask_src)
+        if sys_i.size > 0:
+            spx = sxs_i.astype(np.float64) + 0.5
+            spy = sys_i.astype(np.float64) + 0.5
+            dx = np.floor(src_to_dst.a * spx + src_to_dst.c * spy + src_to_dst.e).astype(np.intp)
+            dy = np.floor(src_to_dst.b * spx + src_to_dst.d * spy + src_to_dst.f).astype(np.intp)
+            sv = (dx >= 0) & (dx < dw) & (dy >= 0) & (dy < dh)
+            if sv.any():
+                out[dy[sv], dx[sv]] = True
+    return out
+
+
 def _apply_transplant(doc, page, gate, target, dirty, imgs):
     """Install native window differences into each original decoded layer, including coarser FG."""
     window = gate.before
-    result = scan_move.transplant(window, gate.plan.moves, gate.plan.registration)
+    reg = gate.plan.registration
+    result = scan_move.transplant(window, gate.plan.moves, reg)
+    clear, dest = scan_move.footprints(reg, gate.plan.moves)
+    cd = clear | dest
     orientation = ~pymupdf.Matrix(window.to_page)
     permitted = gate.plan.permitted
     for (key, samples), (xref, seq, _) in zip(result.layers.items(), window.sources):
         old = window.layers[key]
+        if key != "mask" and key.startswith("bg"):
+            if not gate.plan.moves:
+                continue
+            if not np.array_equal(samples, old):
+                # Keep backing-impression updates strictly within the optical halo of vacated/moved
+                # strokes (2 native samples on 1:1 full-res backing, 1 coarse cell on downsampled MRC)
+                # so gradients never spill onto untouched clean paper.
+                l2w = pymupdf.Matrix(window.layer_to_window[key])
+                scale_k = max(abs(l2w.a) + abs(l2w.c), abs(l2w.b) + abs(l2w.d))
+                tp_halo_r = 2 if scale_k < 1.5 else 1
+                proj_cd = _project_mask_to_plane(cd, old.shape[:2], ~l2w, l2w, scatter=True)
+                allowed_bg = _chebyshev_dilate(proj_cd, tp_halo_r)
+                samples = np.where(allowed_bg if samples.ndim == 2 else allowed_bg[..., None], samples, old)
         if key != "mask" and np.array_equal(samples, old):
             continue
         pl = target.placement if key == window.ink_layer else next(p for p in imgs if p.seq == seq)
@@ -1320,6 +1377,290 @@ def _apply_transplant(doc, page, gate, target, dirty, imgs):
         if key != window.ink_layer:
             dirty[xref] = (raw, False)
     return GateInput(window, replace(gate.plan, permitted=permitted))
+
+
+def _restore_mrc_local_paper(doc, page, gate, target_p, imgs, dirty_images, rect):
+    """Fill vacated MRC background cells with smooth local 2D harmonic paper from the untouched ring.
+
+    Applies uniformly to both stationary edits and edits with peer/retained moves, with one
+    general fallback preserving parent state if local paper reconstruction cannot be met.
+    """
+    window = gate.before
+    if window.kind != "mrc":
+        return gate
+    reg = gate.plan.registration
+    clear, dest = scan_move.footprints(reg, gate.plan.moves)
+    if not clear.any():
+        return gate
+
+    saved_gate = gate
+    saved_dirty = {
+        xref: (dirty_images[xref][0].copy(), dirty_images[xref][1])
+        for name, (xref, _, _) in zip(window.layers, window.sources)
+        if name.startswith("bg") and xref in dirty_images
+    }
+    pre_bg_xrefs = set(saved_dirty)
+
+    try:
+        orientation = ~pymupdf.Matrix(window.to_page)
+        src_mask = window.layers["mask"]
+        keep_mask = (src_mask & (~clear)) | reg.foreign
+
+        max_scale = max(
+            (max(abs(m[0]) + abs(m[2]), abs(m[1]) + abs(m[3])) for m in window.layer_to_window.values()),
+            default=1.0,
+        )
+        perm_margin = max(3, int(math.ceil(max_scale)) + 2)
+        own_slot = reg.own.copy()
+        if reg.own.any():
+            oys, oxs = np.nonzero(reg.own)
+            own_slot[int(oys.min()) : int(oys.max()) + 1, int(oxs.min()) : int(oxs.max()) + 1] = True
+        new_box_union = np.zeros(window.shape, dtype=bool)
+        for _ch, (gx0, gy0, gx1, gy1) in gate.plan.placements:
+            new_box_union[max(0, gy0) : min(window.shape[0], gy1), max(0, gx0) : min(window.shape[1], gx1)] = True
+        expected_support = own_slot | clear | dest | new_box_union
+        allowed_perm = _chebyshev_dilate(expected_support, perm_margin)
+
+        wh, ww = window.shape
+        adv = reg.frame.advance
+        cross_len = wh if adv == "x" else ww
+        ref_heights: list[float] = []
+        if reg.own.any():
+            oys, oxs = np.nonzero(reg.own)
+            ref_heights.append(float((oys.max() - oys.min() + 1) if adv == "x" else (oxs.max() - oxs.min() + 1)))
+        sn_h = (reg.snapped[3] - reg.snapped[1]) if adv == "x" else (reg.snapped[2] - reg.snapped[0])
+        if sn_h > 0:
+            ref_heights.append(float(sn_h))
+        for ch, (x0, y0, x1, y1) in gate.plan.placements:
+            if ch and not ch.isspace():
+                ph = (y1 - y0) if adv == "x" else (x1 - x0)
+                if ph > 0:
+                    ref_heights.append(float(ph))
+        ref_h = max(6.0, float(np.median(ref_heights)) if ref_heights else max(8.0, float(reg.band[1] - reg.band[0])))
+        cross_pad = max(6, int(math.ceil(0.65 * ref_h)))
+        p_lo = max(0, int(reg.band[0]) - cross_pad - perm_margin)
+        p_hi = min(cross_len, int(reg.band[1]) + cross_pad + perm_margin)
+        band_env = np.zeros(window.shape, dtype=bool)
+        if adv == "x":
+            band_env[p_lo:p_hi, :] = True
+        else:
+            band_env[:, p_lo:p_hi] = True
+        allowed_perm &= band_env
+
+        clear_halo_win = _chebyshev_dilate(clear, 3) & (~keep_mask) & (~dest)
+
+        jpx = {form: parts for form, *_ in page.get_xobjects() if (parts := _jpx_parts(doc, form))}
+        top_pl = next((p for p in imgs if p.seq == window.sources[0][1]), target_p)
+        parts_m = jpx.get(top_pl.xref)
+        _, _, _, _, inv_m, _, _ = _resolve_scan_placement(doc, imgs, jpx=jpx)
+        full_mask_raw = parts_m.mask(doc) if parts_m is not None else _source_pixels(doc, target_p.xref)
+        full_mask_view, mask_to_page = _native_view(full_mask_raw, target_p, orientation)
+        full_src_ink = full_mask_view[..., 0] > 0 if inv_m else full_mask_view[..., 0] < 255
+
+        permitted = gate.plan.permitted
+        yy_w, xx_w = np.indices(window.shape)
+
+        for (name, _), (xref, seq, _) in zip(window.layers.items(), window.sources):
+            if not name.startswith("bg"):
+                continue
+            pl = next(p for p in imgs if p.seq == seq)
+            already_dirty = xref in dirty_images
+            src_orig_raw = _source_pixels(doc, xref)
+            raw = dirty_images[xref][0] if already_dirty else src_orig_raw.copy()
+            view, bg_to_page = _native_view(raw, pl, orientation)
+            orig_view, _ = _native_view(src_orig_raw, pl, orientation)
+
+            win_to_bg = pymupdf.Matrix(window.to_page) * ~bg_to_page
+            bg_to_win = bg_to_page * ~pymupdf.Matrix(window.to_page)
+            mask_to_bg = mask_to_page * ~bg_to_page
+            bg_to_mask = bg_to_page * ~mask_to_page
+
+            parts_bg = jpx.get(pl.xref)
+            logical_bg = _jpeg_parts(doc, pl.xref)
+            f_ref = parts_bg.stock if parts_bg else logical_bg[0] if logical_bg else pl.xref
+            bg_filters = doc.xref_get_key(f_ref, "Filter")[1]
+            bg_lossy = any(c in bg_filters for c in ("DCTDecode", "JPXDecode"))
+
+            core_clear_bg = _project_mask_to_plane(clear, view.shape[:2], win_to_bg, bg_to_win, scatter=True)
+            if not core_clear_bg.any():
+                continue
+            if bg_lossy and max_scale < 1.5:
+                halo_clear_bg = _project_mask_to_plane(
+                    clear_halo_win, view.shape[:2], win_to_bg, bg_to_win, scatter=False
+                )
+                write_bg = core_clear_bg | halo_clear_bg
+            else:
+                write_bg = core_clear_bg.copy()
+
+            keep_bg = _project_mask_to_plane(keep_mask, view.shape[:2], win_to_bg, bg_to_win, scatter=True)
+            dest_bg = _project_mask_to_plane(dest, view.shape[:2], win_to_bg, bg_to_win, scatter=True)
+            if already_dirty and dest_bg.any():
+                tp_moved = np.any(
+                    view.reshape(*view.shape[:2], -1) != orig_view.reshape(*orig_view.shape[:2], -1),
+                    axis=2,
+                )
+                dest_bg = dest_bg | (_chebyshev_dilate(dest_bg, 1) & tp_moved)
+
+            forbid_bg = _project_mask_to_plane(~allowed_perm, view.shape[:2], win_to_bg, bg_to_win, scatter=True)
+            iy_w = np.floor(win_to_bg.b * (xx_w + 0.5) + win_to_bg.d * (yy_w + 0.5) + win_to_bg.f).astype(np.intp)
+            ix_w = np.floor(win_to_bg.a * (xx_w + 0.5) + win_to_bg.c * (yy_w + 0.5) + win_to_bg.e).astype(np.intp)
+            in_win_bg = np.zeros(view.shape[:2], dtype=bool)
+            vw = (iy_w >= 0) & (iy_w < view.shape[0]) & (ix_w >= 0) & (ix_w < view.shape[1])
+            in_win_bg[iy_w[vw], ix_w[vw]] = True
+
+            base_free_bg = in_win_bg & (~keep_bg) & (~dest_bg)
+            legal_bg = base_free_bg & (~forbid_bg)
+            write_bg &= legal_bg
+            if not gate.plan.moves:
+                clear_rect = rect | (pymupdf.Rect(scan_move._bounds(clear)) * pymupdf.Matrix(window.to_page))
+                ys_b, xs_b = np.nonzero(write_bg)
+                if ys_b.size:
+                    pts_x = (xs_b + 0.5) * bg_to_page.a + (ys_b + 0.5) * bg_to_page.c + bg_to_page.e
+                    pts_y = (xs_b + 0.5) * bg_to_page.b + (ys_b + 0.5) * bg_to_page.d + bg_to_page.f
+                    in_r = (
+                        (pts_x >= clear_rect.x0) & (pts_x <= clear_rect.x1)
+                        & (pts_y >= clear_rect.y0) & (pts_y <= clear_rect.y1)
+                    )
+                    if in_r.any():
+                        write_bg[ys_b[~in_r], xs_b[~in_r]] = False
+            if not write_bg.any():
+                continue
+
+            if not bg_lossy and not gate.plan.moves:
+                raw_own_bg = _project_mask_to_plane(own_slot, view.shape[:2], win_to_bg, bg_to_win, scatter=True)
+                box_zone_bg = _chebyshev_dilate(raw_own_bg, 4) & base_free_bg
+                ys_l, xs_l = np.nonzero(box_zone_bg)
+                if ys_l.size:
+                    pts_x = (xs_l + 0.5) * bg_to_page.a + (ys_l + 0.5) * bg_to_page.c + bg_to_page.e
+                    pts_y = (xs_l + 0.5) * bg_to_page.b + (ys_l + 0.5) * bg_to_page.d + bg_to_page.f
+                    in_r = (pts_x >= rect.x0) & (pts_x <= rect.x1) & (pts_y >= rect.y0) & (pts_y <= rect.y1)
+                    if in_r.any():
+                        box_zone_bg[ys_l[~in_r], xs_l[~in_r]] = False
+                wys_b, wxs_b = np.nonzero(write_bg | box_zone_bg)
+            else:
+                box_zone_bg = None
+                wys_b, wxs_b = np.nonzero(write_bg)
+
+            pad = 18
+            ty0 = max(0, int(wys_b.min()) - pad)
+            ty1 = min(view.shape[0], int(wys_b.max()) + 1 + pad)
+            tx0 = max(0, int(wxs_b.min()) - pad)
+            tx1 = min(view.shape[1], int(wxs_b.max()) + 1 + pad)
+
+            sub_orig = orig_view[ty0:ty1, tx0:tx1]
+            sub_view = view[ty0:ty1, tx0:tx1]
+            if sub_orig.ndim == 2:
+                sub_orig = sub_orig[..., None]
+                sub_view = sub_view[..., None]
+            sub_write = write_bg[ty0:ty1, tx0:tx1].copy()
+            sub_box_zone = box_zone_bg[ty0:ty1, tx0:tx1] if box_zone_bg is not None else None
+
+            mx0, my0, mx1, my1 = _window_boxes(
+                pymupdf.Rect(tx0, ty0, tx1, ty1), bg_to_mask, full_src_ink.shape
+            )
+            sub_full_ink = full_src_ink[my0:my1, mx0:mx1]
+            if bg_lossy:
+                excl_r = 4 * max(int(round(max_scale)), 3)
+                sub_full_ink_dil = _chebyshev_dilate(sub_full_ink, excl_r)
+            else:
+                sub_full_ink_dil = _chebyshev_dilate(sub_full_ink, 2 * max(1, int(round(max_scale))))
+            sub_m2b = pymupdf.Matrix(1, 0, 0, 1, mx0, my0) * mask_to_bg * pymupdf.Matrix(1, 0, 0, 1, -tx0, -ty0)
+            sub_b2m = pymupdf.Matrix(1, 0, 0, 1, tx0, ty0) * bg_to_mask * pymupdf.Matrix(1, 0, 0, 1, -mx0, -my0)
+            ink_excl_bg = _project_mask_to_plane(
+                sub_full_ink_dil, (ty1 - ty0, tx1 - tx0), sub_m2b, sub_b2m, scatter=True
+            )
+            unknown = sub_write | ink_excl_bg
+            if unknown.all():
+                unknown = sub_write.copy()
+            if unknown.all():
+                continue
+
+            known = ~unknown
+            sub_orig_f = sub_orig.astype(np.float32)
+            if int(known.sum()) >= 16:
+                sw_ys, sw_xs = np.nonzero(sub_write)
+                band_known = np.zeros_like(known)
+                if adv == "x":
+                    by_lo = max(0, int(sw_ys.min()) - 2)
+                    by_hi = min(known.shape[0], int(sw_ys.max()) + 3)
+                    band_known[by_lo:by_hi, :] = known[by_lo:by_hi, :]
+                else:
+                    bx_lo = max(0, int(sw_xs.min()) - 2)
+                    bx_hi = min(known.shape[1], int(sw_xs.max()) + 3)
+                    band_known[:, bx_lo:bx_hi] = known[:, bx_lo:bx_hi]
+                ref_known = band_known if int(band_known.sum()) >= 8 else known
+                k_vals = sub_orig_f[ref_known]
+                k_med = np.median(k_vals, axis=0)
+                k_mad = np.median(np.abs(k_vals - k_med[None, :]), axis=0) / 0.6745
+                step_diffs = []
+                if sub_orig_f.shape[0] > 1:
+                    m0 = known[:-1, :] & known[1:, :]
+                    if m0.any():
+                        step_diffs.append(np.abs(sub_orig_f[1:, :] - sub_orig_f[:-1, :])[m0])
+                if sub_orig_f.shape[1] > 1:
+                    m1 = known[:, :-1] & known[:, 1:]
+                    if m1.any():
+                        step_diffs.append(np.abs(sub_orig_f[:, 1:] - sub_orig_f[:, :-1])[m1])
+                step_sig = (
+                    np.median(np.concatenate(step_diffs, axis=0), axis=0) / 0.954
+                    if step_diffs
+                    else np.ones(sub_orig_f.shape[2], dtype=np.float32)
+                )
+                step_sig = np.maximum(step_sig, 1.0)
+                k_scale = np.maximum(2.0 * step_sig, np.minimum(k_mad, 4.0 * step_sig))
+                inlier = np.all(np.abs(sub_orig_f - k_med[None, None, :]) <= 3.5 * k_scale[None, None, :], axis=2)
+                if sub_box_zone is not None:
+                    sub_view_f = sub_view.astype(np.float32)
+                    inlier_view = np.all(
+                        np.abs(sub_view_f - k_med[None, None, :]) <= 3.5 * k_scale[None, None, :],
+                        axis=2,
+                    )
+                    cand_box = sub_box_zone & (~inlier_view)
+                    if cand_box.any():
+                        _, cc_labels = cv2.connectedComponents((cand_box | sub_write).astype(np.uint8))
+                        anchored_ids = np.unique(cc_labels[sub_write])
+                        anchored_ids = anchored_ids[anchored_ids > 0]
+                        box_ghost = cand_box & np.isin(cc_labels, anchored_ids)
+                        if box_ghost.any():
+                            sub_write |= box_ghost
+                            unknown |= box_ghost
+                refined_known = (~unknown) & inlier
+                if int(refined_known.sum()) >= 8:
+                    known = refined_known
+                    unknown = ~known
+
+            paper_f = erase.harmonic_paper_fill(sub_orig, unknown)
+            if erase.is_clean_paper_hole(sub_orig, sub_view, paper_f, known, sub_write):
+                continue
+
+            filled_u8 = np.rint(paper_f).clip(0, 255).astype(np.uint8)
+            new_sub = np.where(sub_write[..., None], filled_u8, sub_view)
+            if np.array_equal(new_sub, sub_view):
+                continue
+            if view.ndim == 2:
+                view[ty0:ty1, tx0:tx1] = new_sub[..., 0]
+            else:
+                view[ty0:ty1, tx0:tx1] = new_sub
+            dirty_images[xref] = (raw, False)
+
+            full_delta = np.any(
+                view.reshape(*view.shape[:2], -1) != orig_view.reshape(*orig_view.shape[:2], -1),
+                axis=2,
+            )
+            if permitted is gate.plan.permitted:
+                permitted = permitted.copy()
+            permitted[vw] |= full_delta[iy_w[vw], ix_w[vw]]
+
+        return GateInput(window, replace(gate.plan, permitted=permitted))
+    except Exception:  # noqa: BLE001
+        for name, (xref, _, _) in zip(window.layers, window.sources):
+            if not name.startswith("bg"):
+                continue
+            if xref in pre_bg_xrefs:
+                dirty_images[xref] = saved_dirty[xref]
+            else:
+                dirty_images.pop(xref, None)
+        return saved_gate
 
 
 def _stationary_mrc_paper(doc, page, gate, target, backgrounds, rect, seed):
@@ -12964,17 +13305,9 @@ def _plan_printed_doc(
             paste_positions = paste_positions[:copy.start] + positions + paste_positions[copy.stop:]
             gate = gate_at(paste_positions)
             repeat.append((gate.before, copy, vector))
-    backgrounds = {}
-    if gate.before.kind == "mrc" and bgs and not gate.plan.moves:
-        gate, backgrounds = _stationary_mrc_paper(doc, page, gate, target_p, bgs, rect, seed)
     gate = _apply_transplant(doc, page, gate, target_uimg, dirty_images, imgs)
-    for xref, (paper, flag) in backgrounds.items():
-        if xref in dirty_images:
-            original = _source_pixels(doc, xref)
-            changed = np.any(paper != original, axis=2)
-            dirty_images[xref][0][changed] = paper[changed]
-        else:
-            dirty_images[xref] = paper, flag
+    if gate.before.kind == "mrc" and bgs:
+        gate = _restore_mrc_local_paper(doc, page, gate, target_p, imgs, dirty_images, eff_rect)
     if gate.plan.permitted.any():
         footprint = scan_move._bounds(gate.plan.permitted)
         eff_rect |= pymupdf.Rect(footprint) * pymupdf.Matrix(gate.before.to_page)
