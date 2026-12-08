@@ -624,18 +624,43 @@ def exclude_held_size_sample(reg, cell):
         edit.held_for_size[id(reg)] = cell.bbox
 
 
-@lru_cache(maxsize=512)
-def _outline_width(face, char):
-    box = synth._pil(face, 256).getmask(char, mode="L").getbbox()
-    return box[2] - box[0] if box is not None else 0
-
-
 def _body_size(alpha):
     ink = _trim(alpha)
     return (ink.shape[1], ink.shape[0]) if ink is not None else None
 
 
-def _size_target(samples, char, face, width):
+def _drawn_widths(renderer, face):
+    """Measure a peer letter exactly as this writer measures its own output.
+
+    The same face, line height, two-axis pen, blur and native threshold apply.
+    A bare outline omits the pen, which is a constant added to every letter:
+    transferring from a broader peer through outline ratios then undershoots.
+    """
+    trial = copy(renderer)
+    known = {}
+
+    def width(char):
+        if char not in known:
+            known[char] = None
+            if len(char) == 1 and synth._stock(face).has_glyph(ord(char)):
+                # A peer the writer cannot draw in this face is no evidence.
+                try:
+                    glyph = trial._render_stock(char)
+                except synth.ScanRefusal:
+                    return None
+                size = _body_size(glyph.alpha)
+                if glyph.font == face and size:
+                    known[char] = size[0]
+        return known[char]
+    return width
+
+
+def _size_target(samples, char, width, drawn):
+    """Same-letter peers first; otherwise same-class peers in the writer's units.
+
+    ``width`` is the measured ink width of the letter as drawn here; ``drawn``
+    gives the width of any other letter drawn the same way in the same face.
+    """
     cls = scancheck._char_height_class(char)
     if cls is None:
         return None
@@ -650,12 +675,12 @@ def _size_target(samples, char, face, width):
         if cls == "cjk":
             from .clone_edit import _is_full_height_cjk
             peers = [(c, size) for c, size in peers if _is_full_height_cjk(c) == _is_full_height_cjk(char)]
-        # Transfer the actual ink width, independent of the font's advance or
-        # side bearings. An I may support an X only through its own outline.
-        reference = _outline_width(face, char)
-        eligible = [(size, _outline_width(face, c)) for c, size in peers]
-        widths = [w * reference / ref for (w, _), ref in eligible if ref and reference]
-        heights = [h for (_, h), ref in eligible if ref and reference]
+        # Each peer scales the letter's own drawn width by the ratio of the
+        # printed to the drawn peer. Both widths carry the same pen, so a
+        # broad peer cannot pull a narrower letter below its drawn proportion.
+        eligible = [(size, drawn(c)) for c, size in peers]
+        widths = [w * width / ref for (w, _), ref in eligible if ref]
+        heights = [h for (_, h), ref in eligible if ref]
     if not widths:
         return None
     # The peers must agree on which direction to correct. An incumbent
@@ -691,7 +716,7 @@ def size_draw(renderer, char, parent):
     body = _body_size(parent.alpha)
     if body is None:
         return parent
-    target = _size_target(samples, char, parent.font, body[0])
+    target = _size_target(samples, char, body[0], _drawn_widths(renderer, parent.font))
     if target is None:
         return parent
     width, height = target
@@ -700,22 +725,29 @@ def size_draw(renderer, char, parent):
     stroke_line = getattr(renderer, "stroke_line", None)
     evidence = stroke_line.evidence if stroke_line is not None else None
     trial = copy(renderer)
-    measured = body[0]
+    measured, chosen = body[0], None
+    # Ink comes in whole native samples. Aim at the nearest whole width that
+    # does not pass the target, so rounding never adds to the correction.
+    goal = math.ceil(width) if width < body[0] else math.floor(width)
     # Pen expansion follows outline scaling. Measure the raster at each fit,
     # as in the advance fitter, instead of assuming the two scale together.
+    # The tolerance accepts a drawing; it is not the goal. Keep approaching
+    # while each drawing comes closer, in the same face and height.
     for _ in range(5):
-        trial.width_scale *= width / measured
+        trial.width_scale *= goal / measured
         glyph = trial._render_stock(char)
         proposed = _body_size(glyph.alpha)
-        if not proposed or glyph.font != parent.font or proposed[1] != body[1]:
-            return parent
-        if abs(proposed[0] - width) <= synth.advance_tolerance(width):
+        if (not proposed or glyph.font != parent.font or proposed[1] != body[1]
+                or abs(proposed[0] - goal) >= abs(measured - goal)):
             break
-        if abs(proposed[0] - width) >= abs(measured - width):
-            return parent
         measured = proposed[0]
-    else:
+        if abs(measured - width) <= synth.advance_tolerance(width):
+            chosen = glyph
+        if measured == goal:
+            break
+    if chosen is None:
         return parent
+    glyph = chosen
     if evidence:
         previous, stem = evidence.read(parent.alpha), evidence.read(glyph.alpha)
         if (previous is None or stem is None

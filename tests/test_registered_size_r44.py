@@ -11,16 +11,56 @@ def body(w, h=18):
     return np.ones((h, w), np.float32)
 
 
-def test_width_transfer_uses_ink_and_requires_consistent_peers(monkeypatch):
-    widths = {"I": 4, "H": 12, "X": 10}
-    monkeypatch.setattr(face, "_outline_width", lambda _, c: widths[c])
-    samples = (("I", body(8), None), ("H", body(24), None))
-    assert face._size_target(samples, "X", "helv", 30) == (20, 18)
-    assert face._size_target(samples, "X", "helv", 20) is None
-    assert face._size_target((*samples, ("I", body(12), None)), "X", "helv", 30) is None
+def test_width_transfer_uses_drawn_widths_and_requires_consistent_peers():
+    # The letter itself is drawn 20 wide; peers drawn the same way: I 8, H 24.
+    drawn = {"I": 8, "H": 24}.get
+    samples = (("I", body(4), None), ("H", body(12), None))
+    assert face._size_target(samples, "X", 20, drawn) == (10, 18)
+    # Peers printed exactly as drawn leave the letter inside their band.
+    assert face._size_target((("I", body(8), None), ("H", body(24), None)), "X", 20, drawn) is None
+    # A printed I as wide as the drawn one supports the incumbent proportions.
+    assert face._size_target((*samples, ("I", body(8), None)), "X", 20, drawn) is None
     # A directly measured X supersedes any transfer from another letter.
-    assert face._size_target((*samples, ("X", body(14), None)), "X", "helv", 30) == (14, 18)
-    assert face._size_target(samples, "a", "helv", 28) is None
+    assert face._size_target((*samples, ("X", body(14), None)), "X", 20, drawn) == (14, 18)
+    assert face._size_target(samples, "a", 20, drawn) is None
+    # A peer the writer cannot draw in this face carries no evidence.
+    assert face._size_target(samples, "X", 20, {"H": 24}.get) == (10, 18)
+    assert face._size_target(samples, "X", 20, lambda c: None) is None
+
+
+def test_class_transfer_carries_the_pen_of_both_drawings():
+    """r44 open cell 152: s among a, m, e in Courier Bold, true width 23 px."""
+    printed = (("a", body(24, 23), None), ("m", body(28, 22), None), ("e", body(24, 23), None))
+    drawn = {"a": 29, "m": 36, "e": 29}.get
+    width, height = face._size_target(printed, "s", 26, drawn)
+    assert (round(width, 2), height) == (round(24 * 26 / 29, 2), 23)
+    assert abs(width - 23) <= max(1, .08 * 23)
+    # r44 open cell 32: a 3 drawn 24 beside a 0 drawn 22, both printed at
+    # those widths. Bare outlines of 3 and 0 are equally wide; the drawn
+    # proportion keeps the incumbent 3.
+    assert face._size_target((("0", body(22, 37), None),) * 2, "3", 24, {"0": 22}.get) is None
+
+
+def test_drawn_widths_measure_the_writer_raster():
+    calls = []
+
+    class Writer:
+        width_scale = 1.
+
+        def _render_stock(self, char):
+            calls.append(char)
+            if char == "b":
+                raise synth.ScanRefusal("no_matching_typeface", {"reason": "unmeasured_line_class"})
+            font = "helv" if char != "W" else "cour"
+            return synth.Glyph(np.pad(body({"a": 9, "W": 11}.get(char, 7), 10), 2), 0, -10, 8., font)
+
+    measure = face._drawn_widths(Writer(), "helv")
+    assert measure("a") == 9 and measure("a") == 9
+    assert measure("W") is None          # drawn in another face
+    assert measure("\u0378") is None    # no outline in this face
+    assert measure("ab") is None         # not one letter
+    assert measure("b") is None          # refused by the writer: no evidence, no refusal
+    assert calls == ["a", "W", "b"]
 
 
 def test_fit_preserves_cell_baseline_and_advance():
@@ -62,6 +102,61 @@ def test_width_fit_measures_after_pen_expansion():
             glyph = face.size_draw(Renderer(), "X", parent)
             assert abs(face._body_size(glyph.alpha)[0] - 12) <= synth.advance_tolerance(12)
             assert glyph.advance == parent.advance
+
+    draw()
+
+
+@pytest.mark.parametrize("printed, parent_width, drawn", [
+    ((22, 23), 26, 23),  # narrowing to 22.5: rounding stops at 23, not 22
+    ((23, 24), 20, 23),  # widening to 23.5: rounding stops at 23, not 24
+])
+def test_rounding_never_adds_to_the_correction(printed, parent_width, drawn):
+    # The raster frame keeps room on both sides; the advance stays put.
+    parent = synth.Glyph(np.pad(body(parent_width), ((0, 0), (4, 4))), 0, -18, 30., "helv")
+    reg = SimpleNamespace(frame=SimpleNamespace(advance="x", glyph_rot=0))
+
+    class Renderer:
+        size_samples = tuple(("X", body(w), None) for w in printed)
+        source_chars = ("T",)
+        source_registration = reg
+        stroke_line = None
+        width_scale = 1.
+
+        def _render_stock(self, char):
+            return replace(parent, alpha=body(round(parent_width * self.width_scale)))
+
+    @face.verified_writes
+    def draw():
+        with face.checked_edit():
+            glyph = face.size_draw(Renderer(), "X", parent)
+            assert face._body_size(glyph.alpha)[0] == drawn
+            assert glyph.advance == parent.advance
+
+    draw()
+
+
+def test_fit_keeps_approaching_inside_the_tolerance():
+    """r44 target rows 31/34: the first X within tolerance was 56 for a 53.1 target."""
+    parent = synth.Glyph(np.pad(body(69), ((0, 0), (4, 4))), 0, -18, 80., "helv")
+    reg = SimpleNamespace(frame=SimpleNamespace(advance="x", glyph_rot=0))
+
+    class Renderer:
+        size_samples = (("X", body(53), None),)
+        source_chars = ("T",)
+        source_registration = reg
+        stroke_line = None
+        width_scale = 1.
+
+        def _render_stock(self, char):
+            # Eight samples of pen survive outline scaling.
+            return replace(parent, alpha=body(round(61 * self.width_scale) + 8))
+
+    @face.verified_writes
+    def draw():
+        with face.checked_edit():
+            glyph = face.size_draw(Renderer(), "X", parent)
+            # 69 -> 55 is already within tolerance of 53; the fit goes on to 53.
+            assert face._body_size(glyph.alpha)[0] == 53
 
     draw()
 
