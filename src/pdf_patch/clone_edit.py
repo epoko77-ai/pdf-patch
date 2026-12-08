@@ -979,8 +979,27 @@ def _registered_tail(doc, page, image, selected, bounds, left, right, width, obs
     return tail, tuple(shifts)
 
 
-def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_text,
-               glyphs, *, blank=False, rim_dust=False, retained=(), metrics=None, fixed_rect=False, paint_clip=None, tail=None):
+def _make_gate(*args, rigid_sides=False, **kwargs):
+    """Freeze the gate of a written edit, with one common vector per moving side if it fits.
+
+    A side whose source components received different vectors keeps neither
+    its words nor its gaps intact. If the rigid moves do not fit the planned
+    replacement and every native footprint, the edit keeps the planned moves.
+    """
+    if not rigid_sides:
+        return _build_gate(*args, **kwargs)
+    applied = []
+    try:
+        return _build_gate(*args, rigid_sides=applied, **kwargs)
+    except ScanRefusal:
+        if not applied:
+            raise
+    return _build_gate(*args, **kwargs)
+
+
+def _build_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_text,
+                glyphs, *, blank=False, rim_dust=False, retained=(), metrics=None, fixed_rect=False, paint_clip=None,
+                tail=None, rigid_sides=None):
     """Freeze source, whole native components and planned replacement coverage before writing."""
     to_page = ~uimg.m_d2u * page.derotation_matrix
     margin = max(2, max((a.shape[0] for _, a, _, _ in glyphs if a is not None), default=2)
@@ -1110,6 +1129,10 @@ def _make_gate(doc, page, uimg, selected, old_box, area, shifts, alignment, new_
         column_gap = max(1, math.ceil(max(line.stroke_h, line.stroke_v)))
     if tail is None:
         moves = scan_move.fit_word_gaps(reg, moves, minimum_gap=column_gap)
+        if rigid_sides is not None:
+            planned, moves = moves, scan_move.rigid_sides(reg, moves)
+            if moves != planned:
+                rigid_sides.append(planned)
     else:
         try:
             scan_move.footprints(reg, moves)
@@ -12887,7 +12910,8 @@ def _plan_printed_doc(
                       retained=[(g, ux0+px, work_uy0+py) for g,(px,py) in zip(plans,positions) if g.retained],
                       metrics=line_observation, tail=tail, rim_dust=bool(vertical_upright_cjk and enforce_room and target_uimg.bilevel),
                       paint_clip=(ux0, work_uy0, work_ux1, work_uy1) if target_uimg.axis_aligned else None,
-                      fixed_rect=not enforce_room and not (ink_snapped or expanded or moved_clusters))
+                      fixed_rect=not enforce_room and not (ink_snapped or expanded or moved_clusters),
+                      rigid_sides=True)
 
     try:
         gate = gate_at(paste_positions)

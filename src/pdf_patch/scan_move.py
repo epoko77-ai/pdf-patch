@@ -176,6 +176,37 @@ def fit_word_gaps(reg: Registration, moves: tuple[Move, ...], *, minimum_gap: in
     return result
 
 
+def rigid_sides(reg: Registration, moves: tuple[Move, ...]) -> tuple[Move, ...]:
+    """Translate all moving source ink on one side of the edit by one common vector.
+
+    A side whose components received different vectors keeps no word, and no
+    gap between words, intact. Use the farthest component's vector, or the
+    largest smaller one down to the smallest vector already planned on that
+    side, at which every component clears stationary ink. Otherwise keep the
+    planned moves unchanged.
+    """
+    axis = 0 if reg.frame.advance == "x" else 1
+    result = list(moves)
+    for direction in (1, -1):
+        side = [i for i, m in enumerate(moves) if m.shift[axis]*direction > 0]
+        if len({moves[i].shift for i in side}) < 2:
+            continue
+        farthest = max(side, key=lambda i: direction*reg.clusters[moves[i].cluster].bbox[axis])
+        lowest = min(abs(moves[i].shift[axis]) for i in side)
+        for along in range(abs(moves[farthest].shift[axis]), lowest-1, -1):
+            vector = _shift(reg.frame, direction*along)
+            trial = list(result)
+            for i in side:
+                trial[i] = Move(moves[i].cluster, vector)
+            try:
+                footprints(reg, tuple(trial))
+            except ScanRefusal:
+                continue
+            result = trial
+            break
+    return tuple(result)
+
+
 def translate_coverage(samples, reg, moves, paper):
     """Preserve native opacity as well as the binary support of soft foreground masks."""
     clear, _ = footprints(reg, moves)
