@@ -67,7 +67,7 @@ def test_fit_preserves_cell_baseline_and_advance():
     parent = synth.Glyph(np.pad(body(12), ((1, 0), (0, 0))), 1, -19, 16., "helv")
     reg = SimpleNamespace(frame=SimpleNamespace(advance="x", glyph_rot=0))
     writer = SimpleNamespace(size_samples=(("X", body(8), None),), source_chars=("T",),
-                             source_registration=reg, stroke_line=None, width_scale=1.,
+                             source_registration=reg, stroke_line=None, width_scale=1., pen_multiplier=1.,
                              _render_stock=lambda c: replace(parent, top=-18, alpha=body(8)))
     @face.verified_writes
     def draw():
@@ -91,6 +91,7 @@ def test_width_fit_measures_after_pen_expansion():
         source_registration = reg
         stroke_line = None
         width_scale = 1.
+        pen_multiplier = 1.
 
         def _render_stock(self, char):
             # Four samples of pen survive outline scaling.
@@ -121,6 +122,7 @@ def test_rounding_never_adds_to_the_correction(printed, parent_width, drawn):
         source_registration = reg
         stroke_line = None
         width_scale = 1.
+        pen_multiplier = 1.
 
         def _render_stock(self, char):
             return replace(parent, alpha=body(round(parent_width * self.width_scale)))
@@ -146,6 +148,7 @@ def test_fit_keeps_approaching_inside_the_tolerance():
         source_registration = reg
         stroke_line = None
         width_scale = 1.
+        pen_multiplier = 1.
 
         def _render_stock(self, char):
             # Eight samples of pen survive outline scaling.
@@ -159,6 +162,92 @@ def test_fit_keeps_approaching_inside_the_tolerance():
             assert face._body_size(glyph.alpha)[0] == 53
 
     draw()
+
+
+def test_stock_weights_are_the_weight_trial_families():
+    assert face._stock_weights("cobo") == ("cobo", "cour")
+    assert face._stock_weights("helv") == ("helv", "hebo")
+    assert face._stock_weights("tibo") == ("tibo", "tiro")
+    assert face._stock_weights("NanumGothic-Regular.ttf") == ("NanumGothic-Regular.ttf",)
+
+
+def _weighted_writer(printed, natural, stems):
+    """A Courier line: the bold incumbent reads a heavier stem than the print."""
+    parent = synth.Glyph(np.pad(body(natural["cobo"], 41), ((0, 0), (3, 3))), 0, -41, 40., "cobo")
+    reg = SimpleNamespace(frame=SimpleNamespace(advance="x", glyph_rot=0))
+    marks = {"cobo": 1., "cour": .9}
+    evidence = SimpleNamespace(expected=6., tolerance=1.2,
+                               read=lambda a: next(stems[f] for f, m in marks.items() if np.isclose(a.max(), m)))
+
+    class Renderer:
+        size_samples = (("X", body(printed, 41), None),)
+        source_chars = ("T",)
+        source_registration = reg
+        stroke_line = SimpleNamespace(evidence=evidence)
+        width_scale = 1.
+        pen_multiplier = 1.
+        latin = "cobo"
+
+        def _render_stock(self, char):
+            width = round(natural[self.latin] * self.width_scale)
+            return synth.Glyph(body(width, 41) * marks[self.latin], 0, -41, 40., self.latin)
+
+    return Renderer(), parent
+
+
+def _write(renderer, parent, saved_stem):
+    """Run size_draw as the writer does. Like the stroke readback, a saved
+    resize whose stem misses the line's 6 +- 1.2 raises a weight request."""
+    drawings = []
+
+    @face.verified_writes
+    def publish():
+        with face.checked_edit():
+            glyph = face.size_draw(renderer, "X", parent)
+            drawings.append(glyph)
+            edit, revision = face._edit.get(), face._revision.get()
+            if edit.index in revision.resized and abs(saved_stem(glyph) - 6.) > 1.2:
+                raise face._RetryWeight(edit.index, {(("line",), "X"): {"measured": saved_stem(glyph)}})
+            return glyph
+
+    return publish(), drawings
+
+
+def _stem(stems):
+    return lambda glyph: stems[glyph.font]
+
+
+def test_saved_resize_that_misses_the_pen_redraws_in_the_faces_weights():
+    """#389: Courier Bold X reads 9 against the line's 6; Courier reads 7."""
+    stems = {"cobo": 9., "cour": 7.}
+    renderer, parent = _weighted_writer(38, {"cobo": 42, "cour": 37}, stems)
+    glyph, drawings = _write(renderer, parent, _stem(stems))
+    assert [g.font for g in drawings] == ["cobo", "cour"]
+    assert glyph.font == "cour" and face._body_size(glyph.alpha) == (38, 41)
+    assert glyph.alpha.shape == parent.alpha.shape
+    assert (glyph.left, glyph.top, glyph.advance) == (parent.left, parent.top, parent.advance)
+
+
+def test_saved_resize_keeps_the_parent_when_no_weight_meets_the_pen():
+    stems = {"cobo": 9., "cour": 8.}
+    renderer, parent = _weighted_writer(38, {"cobo": 42, "cour": 37}, stems)
+    glyph, drawings = _write(renderer, parent, _stem(stems))
+    assert glyph is parent and len(drawings) == 2
+
+
+def test_second_saved_pen_miss_restores_the_original_size():
+    renderer, parent = _weighted_writer(38, {"cobo": 42, "cour": 37}, {"cobo": 9., "cour": 7.})
+    glyph, drawings = _write(renderer, parent, lambda _: 9.)
+    assert [g.font for g in drawings] == ["cobo", "cour", "cobo"]
+    assert glyph is parent
+
+
+def test_resize_in_the_incumbent_weight_when_its_saved_pen_holds():
+    stems = {"cobo": 6., "cour": 7.}
+    renderer, parent = _weighted_writer(38, {"cobo": 42, "cour": 37}, stems)
+    glyph, drawings = _write(renderer, parent, _stem(stems))
+    assert len(drawings) == 1
+    assert glyph.font == "cobo" and face._body_size(glyph.alpha) == (38, 41)
 
 
 @pytest.mark.parametrize("failure", ["refused", "no_room", "readback", "condensed"])

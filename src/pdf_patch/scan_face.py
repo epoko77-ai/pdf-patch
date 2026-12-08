@@ -213,6 +213,13 @@ class _RetrySize(Exception):
         self.index = index
 
 
+class _RetrySizePen(Exception):
+    """The saved resize missed the line's registered stroke for these letters."""
+    def __init__(self, index, chars):
+        self.index = index
+        self.chars = chars
+
+
 class _RetryFace(Exception):
     def __init__(self, index, incumbent):
         self.index = index
@@ -231,7 +238,7 @@ class _RetryWeight(Exception):
 
 
 class _Revision:
-    def __init__(self, decisions, without_tail, initial, weights, lines, original_sizes):
+    def __init__(self, decisions, without_tail, initial, weights, lines, original_sizes, size_pens):
         self.decisions = decisions
         self.without_tail = without_tail
         self.next_edit = 0
@@ -239,6 +246,7 @@ class _Revision:
         self.learned = {}
         self.weights = weights
         self.original_sizes = original_sizes
+        self.size_pens = size_pens
         self.resized = set()
         self.lines = lines
 
@@ -269,8 +277,9 @@ def verified_writes(publish):
         without_tail = set()
         weights, lines = {}, {}
         original_sizes = set()
+        size_pens = {}
         while True:
-            attempt = _Revision(decisions, without_tail, initial, weights, lines, original_sizes)
+            attempt = _Revision(decisions, without_tail, initial, weights, lines, original_sizes, size_pens)
             token = _revision.set(attempt)
             try:
                 result = publish(*args, **kwargs)
@@ -296,6 +305,8 @@ def verified_writes(publish):
                 decisions.pop(index, None)
                 weights.pop(index, None)
                 without_tail.discard(index)
+            except _RetrySizePen as retry:
+                size_pens[retry.index] = retry.chars
             except _RetryFace as retry:
                 decisions[retry.index] = retry.incumbent
             except _RetryWeight as retry:
@@ -357,6 +368,11 @@ def checked_edit():
             raise _RetryFace(index, False)
     except (ValueError, _RetryFace, _RetryWeight, _RetryWithoutTail) as exc:
         if index in revision.resized:
+            # A resize changes the extent, not the pen. When the saved resize
+            # misses the line's stroke, redraw the same size once with the
+            # weight trial's candidates before restoring the original size.
+            if isinstance(exc, _RetryWeight) and exc.requests and index not in revision.size_pens:
+                raise _RetrySizePen(index, frozenset(char for _, char in exc.requests)) from None
             raise _RetrySize(index) from None
         if not isinstance(exc, ValueError):
             raise
@@ -536,6 +552,18 @@ def _fit_advance(trial, char, target):
     return glyph
 
 
+# The weight trial's pens, also used when a resize must keep the line's stroke.
+_PENS = (1., (3/4)**.5, (4/3)**.5, 3/4, 4/3)
+
+
+def _stock_weights(face):
+    """The face, then the other stock weight of its family (U26/U30 families)."""
+    if face in LATIN:
+        family = LATIN.index(face)//2
+        return (face, *(f for f in LATIN[2*family:2*family+2] if f != face))
+    return (face,)
+
+
 def _weight_glyph(renderer, char, original, line, parent):
     faces = HANGUL if original.font in HANGUL else LATIN
     if original.font not in faces:
@@ -557,7 +585,7 @@ def _weight_glyph(renderer, char, original, line, parent):
         advance = _peer_advance(line, char, face)
         if not advance:
             continue
-        for pen in (1., (3/4)**.5, (4/3)**.5, 3/4, 4/3):
+        for pen in _PENS:
             trial = copy(renderer)
             if faces == HANGUL:
                 trial.cjk = face
@@ -724,39 +752,89 @@ def size_draw(renderer, char, parent):
         return parent
     stroke_line = getattr(renderer, "stroke_line", None)
     evidence = stroke_line.evidence if stroke_line is not None else None
-    trial = copy(renderer)
-    measured, chosen = body[0], None
+    previous = evidence.read(parent.alpha) if evidence else None
+    if evidence and previous is None:
+        return parent
     # Ink comes in whole native samples. Aim at the nearest whole width that
     # does not pass the target, so rounding never adds to the correction.
     goal = math.ceil(width) if width < body[0] else math.floor(width)
+
+    def drawn(face, pen, start=None):
+        trial = copy(renderer)
+        if face in HANGUL:
+            trial.cjk = face
+        elif face in LATIN:
+            trial.latin = face
+        trial.pen_multiplier = pen
+        return _fit_width(trial, char, face, body, width, goal, start)
+
+    incumbent = parent.font, renderer.pen_multiplier
+    if char in _revision.get().size_pens.get(edit.index, ()):
+        # The saved resize missed the line's registered stroke. A resize
+        # changes the extent, not the pen: redraw the same size with the weight
+        # trial's own candidates (the face's stock weights and pens). Keep the
+        # first that meets the stroke, no worse than the parent; else the parent.
+        if not evidence:
+            return parent
+
+        def keeps_pen(glyph):
+            stem = evidence.read(glyph.alpha)
+            return stem is not None and abs(stem - evidence.expected) <= min(
+                evidence.tolerance, abs(previous - evidence.expected))
+
+        candidates = ((face, pen) for face in _stock_weights(parent.font) for pen in _PENS
+                      if (face, pen) != incumbent and all(synth._stock(face).has_glyph(ord(c)) for c in char))
+        glyph = next((g for g in (drawn(face, pen) for face, pen in candidates)
+                      if g is not None and keeps_pen(g)), None)
+    else:
+        glyph = drawn(*incumbent, parent)
+        if glyph is not None and evidence:
+            stem = evidence.read(glyph.alpha)
+            if stem is None or abs(stem - evidence.expected) > abs(previous - evidence.expected):
+                glyph = None
+    if glyph is None:
+        return parent
+    if _components(glyph.alpha >= .5) != _components(parent.alpha >= .5):
+        return parent
+    alpha = _in_parent_frame(parent, glyph)
+    if alpha is None:
+        return parent
+    _revision.get().resized.add(edit.index)
+    edit.size_targets[char] = (width, height)
+    scancheck.size_observer.set(_check_saved_size)
+    return replace(parent, alpha=alpha, font=glyph.font)
+
+
+def _fit_width(trial, char, face, body, width, goal, start=None):
+    """Approach the goal width in one face and pen, at the incumbent's height."""
+    glyph = start if start is not None else trial._render_stock(char)
+    size = _body_size(glyph.alpha)
+    if not size or glyph.font != face or size[1] != body[1]:
+        return None
+    measured = size[0]
+    chosen = glyph if abs(measured - width) <= synth.advance_tolerance(width) else None
     # Pen expansion follows outline scaling. Measure the raster at each fit,
     # as in the advance fitter, instead of assuming the two scale together.
     # The tolerance accepts a drawing; it is not the goal. Keep approaching
     # while each drawing comes closer, in the same face and height.
     for _ in range(5):
+        if measured == goal:
+            break
         trial.width_scale *= goal / measured
         glyph = trial._render_stock(char)
         proposed = _body_size(glyph.alpha)
-        if (not proposed or glyph.font != parent.font or proposed[1] != body[1]
+        if (not proposed or glyph.font != face or proposed[1] != body[1]
                 or abs(proposed[0] - goal) >= abs(measured - goal)):
             break
         measured = proposed[0]
         if abs(measured - width) <= synth.advance_tolerance(width):
             chosen = glyph
-        if measured == goal:
-            break
-    if chosen is None:
-        return parent
-    glyph = chosen
-    if evidence:
-        previous, stem = evidence.read(parent.alpha), evidence.read(glyph.alpha)
-        if (previous is None or stem is None
-                or abs(stem - evidence.expected) > abs(previous - evidence.expected)):
-            return parent
-    if _components(glyph.alpha >= .5) != _components(parent.alpha >= .5):
-        return parent
-    # Keeping the raster frame, advance and bearings exact prevents a narrower
-    # body from reflowing its neighbours. Never squeeze a run to make it fit.
+    return chosen
+
+
+def _in_parent_frame(parent, glyph):
+    """Keeping the raster frame, advance and bearings exact prevents a narrower
+    body from reflowing its neighbours. Never squeeze a run to make it fit."""
     h, w = glyph.alpha.shape
     ph, pw = parent.alpha.shape
     # Hinting the narrower outline can change the face's top bearing by a
@@ -767,13 +845,10 @@ def size_draw(renderer, char, parent):
     x = (pw - w) // 2
     y = old_y - new_y
     if x < 0 or y < 0 or y + h > ph:
-        return parent
+        return None
     alpha = np.zeros_like(parent.alpha)
     alpha[y:y+h, x:x+w] = glyph.alpha
-    _revision.get().resized.add(edit.index)
-    edit.size_targets[char] = (width, height)
-    scancheck.size_observer.set(_check_saved_size)
-    return replace(parent, alpha=alpha)
+    return alpha
 
 
 def _check_saved_size(plan, original, saved, core):
