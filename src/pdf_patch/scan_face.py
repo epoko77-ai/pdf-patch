@@ -184,9 +184,14 @@ def _fit(renderer, controls):
         return Fit(original, 0., 1., len(controls))
     winner = min(ranks, key=ranks.get)
     family = (lambda face: face) if cjk else (lambda face: LATIN.index(face)//2)
-    margin = (ranks[original] - ranks[winner])/max(.001, ranks[original])
+    def gain(score):
+        return (ranks[original] - score)/max(.001, ranks[original])
+    margin = gain(ranks[winner])
     if winner != original and family(winner) != family(original):
-        runner = min(s for face, s in ranks.items() if family(face) != family(winner))
+        # The winner's family must beat every family that could still be the
+        # original's equal. A family that also beats the original by the margin
+        # agrees the original is wrong; it does not argue for keeping it.
+        runner = min(s for face, s in ranks.items() if family(face) != family(winner) and gain(s) < MARGIN)
         margin = min(margin, (runner-ranks[winner])/max(.001, runner))
     if margin < MARGIN or ranks[winner] > .24:
         return Fit(original, margin, 1., len(controls))

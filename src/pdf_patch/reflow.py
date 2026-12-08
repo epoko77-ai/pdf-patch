@@ -6161,6 +6161,18 @@ def _replace_hidden_run(page, regions, insertions, *, separate_words=False):
     page.set_contents(overlay.new_stream_object(doc, "<<>>", combined, compress=True))
 
 
+def _sloped_baseline(level, slope, x_ref, bodies=()):
+    """The baseline of a tilted line at each place along it.
+
+    ``level`` is the baseline measured around ``x_ref``. When two or more reference
+    ``bodies`` (centre x, bottom) are known, their median with the slope removed is
+    the level there instead. A baseline measured at one place holds only there.
+    """
+    if len(bodies) >= 2:
+        level = float(np.median([bottom-slope*(x-x_ref) for x, bottom in bodies]))
+    return lambda x: level+slope*(x-x_ref)
+
+
 @clone_edit._scan_operation
 def apply_scan_line_shift(
     doc: pymupdf.Document,
@@ -6214,15 +6226,20 @@ def apply_scan_line_shift(
         # Keep consecutive retained bearings and tracking in their source frame.
         # The measured plan provides destinations for the neighbouring words.
         positions = []
-        baseline = run["baseline"]
+        frame = metrics.registration.frame
+        slope = math.tan(frame.skew) if frame.advance == "x" and not frame.glyph_rot else 0.
+        bodies = ()
         if plan.retained_room:
             # The unchanged Latin bodies record the actual common baseline.
             # An OCR crop on speckled paper can extend several samples below it.
-            bottoms = [g.source_xy[1]+g.alpha.shape[0] for g in run["plans"]
-                       if g.retained and all(clone_edit.scan_synth.glyph_class(c) in ("cap", "digit", "x", "asc")
-                                             for c in g.char)]
-            if len(bottoms) >= 2:
-                baseline = float(np.median(bottoms))
+            bodies = [(g.source_xy[0]+g.alpha.shape[1]/2, g.source_xy[1]+g.alpha.shape[0]) for g in run["plans"]
+                      if g.retained and all(clone_edit.scan_synth.glyph_class(c) in ("cap", "digit", "x", "asc")
+                                            for c in g.char)]
+        line = _sloped_baseline(run["baseline"], slope, (ux0+ux1)/2, bodies)
+
+        def on_line(x, width):
+            return line(x+width/2)
+        baseline = line((ux0+ux1)/2)
         has_retained = any(g.retained for g in run["plans"])
         originals = [(g.alpha.shape[0], g.dy_top) if g.alpha is not None and not g.retained else None
                      for g in run["plans"]]
@@ -6235,7 +6252,9 @@ def apply_scan_line_shift(
             if g.alpha is not None and factor < 1:
                 g.alpha = cv2.resize(g.alpha, (max(1, round(g.alpha.shape[1]*factor)),
                     max(1, round(g.alpha.shape[0]*factor))), interpolation=cv2.INTER_AREA)
-            positions.append((round(pen+(g.bearing-g.core_left)*factor), round(baseline+g.dy_top*factor)))
+            x = round(pen+(g.bearing-g.core_left)*factor)
+            width = g.alpha.shape[1] if g.alpha is not None else 0
+            positions.append((x, round(on_line(x, width)+g.dy_top*factor)))
             pen += advance*factor
         if has_retained:
             left, right = plan.new_box_px[0], plan.new_box_px[2]
@@ -6271,7 +6290,7 @@ def apply_scan_line_shift(
                     raise clone_edit.ScanRefusal("no_room", {"reason": "intact_letters_exceed_run"})
                 if native_height < round(height*plan.font_scale)-1:
                     actual_size = min(actual_size, native_height/height)
-                positions[i] = (positions[i][0], round(baseline+bearing_y*native_height/height))
+                positions[i] = (positions[i][0], round(on_line(positions[i][0], g.alpha.shape[1])+bearing_y*native_height/height))
         # Collect replacement words from the actual destination bodies. The
         # searchable layer must not inherit the padded peer movement band.
         word = []

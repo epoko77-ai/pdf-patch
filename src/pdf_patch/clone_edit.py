@@ -11711,9 +11711,11 @@ def _plan_printed_doc(
                    and located is not None and len(located.syllables) == 1
                    and located.ink_x1-located.ink_x0 >= 2.*target_cap_h_px else None)
     roi_core_ink: np.ndarray | None = None
+    stroke_on_word = False   # the target stroke was measured on the selected word's own letters
     if roi_ink_mask is not None and roi_diff is not None and before_roi_pre is not None and int(roi_ink_mask.sum()) >= 8:
         target_stroke_w_px = _word_stroke(roi_diff * roi_ink_mask, roi_peak, target_uimg.bilevel,
                                           nb_stroke_ws, crowded_cap)
+        stroke_on_word = target_stroke_w_px is not None and crowded_cap is None
         if not target_uimg.bilevel:
             target_blur_sigma = _measure_edge_blur_sigma(roi_diff, roi_peak, target_uimg.sx, target_uimg.sy)
             roi_core_ink = _sample_core_ink(
@@ -12353,6 +12355,8 @@ def _plan_printed_doc(
             if renderer is None:
                 renderer = scan_synth.Renderer(render_metrics, stroke=target_stroke_w_px, window=observation,
                                                registration=registration)
+                if stroke_on_word and old_text:
+                    renderer.stroke_text = old_text
             stock = renderer
         cache = _scan_samples.get()
         if (stock.face_fit is None and not is_vertical and registration.frame.advance == "x"

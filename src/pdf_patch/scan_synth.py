@@ -949,6 +949,22 @@ def _pil(name, size):
     return ImageFont.truetype(io.BytesIO(_stock(name).buffer), size)
 
 
+@lru_cache(maxsize=512)
+def _stroke_contrast(name, text, reference):
+    """The stock face's stroke ratio between ``text`` and ``reference`` in its reference grid."""
+    from .clone_edit import _measure_stroke_width
+    stock = _stock(name)
+    if not all(stock.has_glyph(ord(c)) for c in text+reference if not c.isspace()):
+        return 1.
+    face = _pil(name, 256)
+    def weight(probe):
+        mask = face.getmask(probe, mode="L")
+        alpha = np.asarray(mask, np.float32).reshape(mask.size[::-1])/255
+        return _measure_stroke_width(alpha) if alpha.any() else 0.
+    drawn, measured = weight(text), weight(reference)
+    return drawn/measured if drawn > 0 and measured > 0 else 1.
+
+
 @lru_cache(maxsize=16)
 def _reference_pen(name, probe):
     """Measure the two stock outline pens in the same reference grid as its body."""
@@ -979,6 +995,7 @@ class Renderer:
         self.source_registration = registration
         self.width_scale = 1.
         self.stroke = stroke
+        self.stroke_text = None   # the source letters ``stroke`` was measured on, when known
         self.latin, self.cjk = stock_faces(metrics)
         self.edit_has_cjk = (getattr(metrics, "edit_has_cjk", False) if new_text is None
                              else any(map(_is_cjk_codepoint, new_text)))
@@ -1168,16 +1185,25 @@ class Renderer:
             # Calibrate the outline pen once, on the two axes above. The
             # independent full-glyph width measured on the original scan
             # stays the target for r41's native distance-transform feedback.
+            # That width belongs to the letters it was measured on: a glyph
+            # keeps the stock face's own stroke ratio to them, so a diagonal or
+            # high-contrast letter is not fitted to the word's average pen.
+            goal = self.stroke
+            if self.stroke_text and cls != "cjk":
+                contrast = _stroke_contrast(name, text, self.stroke_text)
+                # A ratio inside the fit's own tolerance is the same pen.
+                if abs(contrast-1) > .06:
+                    goal *= contrast
             best, weight = candidate(0.)
-            error = abs(weight-self.stroke)
-            if error > .06*self.stroke:
-                lower, upper = (-1.6, 0.) if weight > self.stroke else (0., 2.)
+            error = abs(weight-goal)
+            if error > .06*goal:
+                lower, upper = (-1.6, 0.) if weight > goal else (0., 2.)
                 for _ in range(5):
                     mid = (upper+lower)/2
                     trial, weight = candidate(mid)
-                    if abs(weight-self.stroke) < error:
-                        best, error = trial, abs(weight-self.stroke)
-                    if weight < self.stroke:
+                    if abs(weight-goal) < error:
+                        best, error = trial, abs(weight-goal)
+                    if weight < goal:
                         lower = mid
                     else:
                         upper = mid
