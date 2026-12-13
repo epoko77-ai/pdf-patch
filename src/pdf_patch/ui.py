@@ -223,7 +223,10 @@ def _parse_pdf(
                     printed.add(p + 1)
                 elif info.route == inspector.NATIVE_TEXT and image and image.page_coverage >= .85:
                     backdrops.add(p + 1)
-            if deferred is not None and not embedded and not eager_ocr:
+            # The first page's text fields (about 0.1 s) come with the document, so an applicant sees
+            # them at once. Later text pages and every scan page wait for the client (FIXR35).
+            first_text_page = p == 0 and (p + 1) not in printed and (p + 1) not in backdrops
+            if deferred is not None and not embedded and not eager_ocr and not first_text_page:
                 deferred.add(p + 1)
             elif eager_ocr and image_without_text:
                 try:
@@ -965,13 +968,21 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
                      and edit.value.endswith(original) and abs(prefix.x1-selected.x0) <= .55*selected.height
                      and prefix.x0 < selected.x0 and area.contains(prefix)
                      and any(w.intersects(prefix) and w.intersects(selected) for w in saved_words))
-            if not joins:
+            # An append keeps the clicked word's own print (retained glyphs) and draws the
+            # added letters to its right; the saved word must still span the click.
+            appends = (not joins and len(edit.value) > len(original) > 0 and edit.value.startswith(original)
+                       and crop(area).any() and any(w.intersects(selected) and w.x1 > selected.x1
+                                                    for w in saved_words))
+            if appends:
+                pass
+            elif not joins:
                 raise native_edit.EditNotApplied("no saved pixels changed at the edit")
-            margin = 1/scale
-            prefix_changes = crop(prefix + (-margin, -margin, margin, margin))
-            if (int(prefix_changes.sum()) < 4 or prefix_changes.sum() != changed.sum()
-                    or np.any(rgb(b)[changed] > rgb(a)[changed])):
-                raise native_edit.EditNotApplied("saved prefix changed the original print or paper")
+            else:
+                margin = 1/scale
+                prefix_changes = crop(prefix + (-margin, -margin, margin, margin))
+                if (int(prefix_changes.sum()) < 4 or prefix_changes.sum() != changed.sum()
+                        or np.any(rgb(b)[changed] > rgb(a)[changed])):
+                    raise native_edit.EditNotApplied("saved prefix changed the original print or paper")
 
         if edit.kind != "edit_text" and any("DCTDecode" in im[8] for im in source.get_images()):
             # A JPEG edit may affect adjacent samples in the intersecting MCU.

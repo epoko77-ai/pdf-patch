@@ -102,7 +102,7 @@ class PausedExecutor:
 @pytest.mark.parametrize("switch", [False, True])
 def test_lazy_analysis_does_not_block_or_replace_edits(monkeypatch, switch):
     def fields(doc, page):
-        assert page == 0  # Only the first explicit request finishes immediately.
+        assert page == 0  # Page 1 is read with the document; later pages wait for a request.
         return [Field("p1-f01", 1, "cell", [20, 20, 90, 60])]
 
     monkeypatch.setattr(ui, "detect_fields", fields)
@@ -113,7 +113,7 @@ def test_lazy_analysis_does_not_block_or_replace_edits(monkeypatch, switch):
         raw = source.tobytes()
     with closing(ui.Session(defer_ocr=True, allow_ocr=False, ocr_executor=pool)) as session:
         info = session.load_upload(raw)
-        assert info["pending_pages"] == [1, 2, 3] and not info["fields"]
+        assert info["pending_pages"] == [2, 3] and len(info["fields"]) == 1
         info = session.analyze_page(info["doc_id"], 1)
         assert info["pending_pages"] == [2, 3] and len(info["fields"]) == 1
         with ThreadPoolExecutor(1) as requests:
@@ -129,7 +129,7 @@ def test_lazy_analysis_does_not_block_or_replace_edits(monkeypatch, switch):
             if switch:
                 with pytest.raises(ui.UIError):
                     result.result()
-                assert not session.fields and session.info()["pending_pages"] == [1, 2, 3]
+                assert [f.id for f in session.fields] == ["p1-f01"] and session.info()["pending_pages"] == [2, 3]
             else:
                 assert result.result()["values"] == {"p1-f01": "7"}
                 assert session.analyze_page(info["doc_id"], 2)["pending_pages"] == [3]

@@ -10536,7 +10536,59 @@ def _fit_retained_run(plans, positions, left, right, align, observation, *, fixe
         for j in group:
             sx, sy = plans[j].source_xy
             fitted[j] = round(sx)+shift, round(sy)
-    return fitted
+    return _close_append_joins(plans, groups, fitted, left)
+
+
+def _close_append_joins(plans, groups, fitted, left):
+    """Pull letters drawn after intact source letters to the source's own letter gap.
+
+    An append such as 접수 -> 접수신청서 keeps 접수 as printed. The added letters were placed
+    from font advances, whose side bearings could open a visibly wider gap that reads as a
+    space. Gaps are measured on actual ink. Only pull left, never overlap, and move the
+    following new letters by the same amount. Tight source runs (digits) are left as they are."""
+    def ink(g):
+        if g.alpha is not None:
+            # Any painted sample counts, as in the overlap check (matte > 0).
+            cols = np.flatnonzero((g.alpha > 0).any(axis=0))
+            if cols.size:
+                return int(cols[0]), int(cols[-1]) + 1
+        return g.core_left, g.core_left + g.core_w
+    gaps = []
+    for group in groups:
+        for a, b in zip(group, group[1:]):
+            ga, gb = plans[a], plans[b]
+            if ga.source_xy is None or gb.source_xy is None:
+                continue
+            gap = (gb.source_xy[0] + ink(gb)[0]) - (ga.source_xy[0] + ink(ga)[1])
+            if gap >= 0:
+                gaps.append(gap)
+    if not gaps:
+        return fitted
+    # Keep at least two samples of paper so antialiased edges never touch.
+    target = max(2., float(np.median(gaps)))
+    out = list(fitted)
+    for k in range(1, len(groups)):
+        p_i, c_i = groups[k-1][-1], groups[k][0]
+        prev, cur = plans[p_i], plans[c_i]
+        if not prev.retained or cur.retained or cur.alpha is None:
+            continue
+        delta = (out[c_i][0] + ink(cur)[0]) - (out[p_i][0] + ink(prev)[1] + target)
+        if delta < 1:
+            continue
+        delta = int(math.floor(delta))
+        run, closed = [], False
+        for group in groups[k:]:
+            if plans[group[0]].retained:
+                closed = True
+                break
+            run.extend(group)
+        # Letters inserted before more intact letters would only move the gap to their right.
+        if closed or out[run[0]][0] - delta < left:
+            continue
+        for j in run:
+            x, y = out[j]
+            out[j] = x - delta, y
+    return out
 
 
 @dataclass

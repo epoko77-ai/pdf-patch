@@ -647,6 +647,22 @@ function renderDocument() {
   showCoach();
   $("workspace").scrollTop = 0;
   window.scrollTo(0, 0);
+  if (mode === 1 || mode === 2) analyzeOpeningPages(info.doc_id);
+}
+
+// After the first page is painted, offer the fields an applicant looks for first: every text page
+// (about 0.1 s each, no OCR) and the first page if it is a scan (about 0.2 s, no OCR). Opening
+// itself and later scan pages stay idle until they are needed (FIXR35).
+async function analyzeOpeningPages(doc) {
+  const wanted = info.pending_pages.filter(p => p === 1 || !info.scanned_pages.includes(p));
+  try {
+    for (const page of wanted) {
+      if (info.doc_id !== doc || !info.pending_pages.includes(page)) continue;
+      if (!await analyzePage(doc, page)) return;
+    }
+  } catch (error) {
+    if (info.doc_id === doc) setStatus(error.message, true);
+  }
 }
 
 function translatePages() {
