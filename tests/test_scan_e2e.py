@@ -643,8 +643,10 @@ def test_e2e_ccitt_neighbour_push_leaves_zero_vacated_descender_bits(tmp_path: P
         assert vacated_descender_bits == 0, f"leftover descender bits in vacated slot: {vacated_descender_bits}"
 
 
-@pytest.mark.xfail(strict=True, reason="Needs T3 M2 line-frame vertical column push planner")
-@pytest.mark.parametrize("with_ocr", [False, True])
+@pytest.mark.parametrize("with_ocr", [
+    pytest.param(False, marks=pytest.mark.xfail(strict=True, reason="Needs T3 M2 line-frame vertical column push planner")),
+    True,  # passes since R44 (XPASS on every run before 0.5.0)
+])
 def test_e2e_vertical_kr_long_edit_pushes_column_without_squashing(tmp_path: Path, with_ocr: bool):
     fx = build_scan_fixture("ccitt", scenario="vertical_kr", with_ocr=with_ocr)
     src = fx.write(tmp_path / "v_src.pdf")
