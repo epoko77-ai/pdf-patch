@@ -540,12 +540,22 @@ function stopFieldList() {
   analysisMeter.hidden = true;
 }
 
+const WARM_DELAY_MS = 1500;
+let warmTimer = null;
+
 function renderDocument() {
   previewObserver?.disconnect();
   thumbnailQueue = Promise.resolve();
   stopFieldList();
   closeEditor();
   scan.cancelPreload();
+  // Open stays idle for the first click (FIXR35). Once the reader pauses, the
+  // browser edition reads scanned pages in the background; any request pauses it.
+  clearTimeout(warmTimer);
+  const opened = info.doc_id;
+  warmTimer = setTimeout(() => {
+    if (info?.loaded && info.doc_id === opened && $("auto-ocr").checked) scan.onDocumentOpen(info);
+  }, WARM_DELAY_MS);
   document.body.append($("editor"));
   stopDrawing();
   recognition = { doc: info.doc_id, seen: new Set(), labels: {}, running: false };

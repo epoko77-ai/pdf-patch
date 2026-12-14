@@ -134,7 +134,16 @@ function cancelsStyle(data, active) {
   } catch { return false; }
 }
 self.ocr_is_background = () => activeIsBackground;
-self.ocr_should_preempt = () => activeIsBackground && (highQueue.length > 0 || activePrefetchSuperseded);
+// Warming a page yields to every other request, foreground or background.
+self.ocr_should_preempt = () => activeIsBackground && (highQueue.length > 0 || activePrefetchSuperseded ||
+  (isOcrWarm(activeData) && lowQueue.some(data => !isOcrWarm(data))));
+// Warming waits until other requests have been quiet this long, so it never
+// slips between the requests of one click.
+const WARM_IDLE_MS = 1500;
+let lastOtherRequestAt = 0;
+function isOcrWarm(data) {
+  return data?.op === 'request' && typeof data.path === 'string' && data.path.split('?')[0] === '/api/ocr-warm';
+}
 self.yield_worker_turn = () => new Promise(resolve => setTimeout(resolve, 0));
 
 function isWordsPrefetch(data) {
@@ -177,7 +186,7 @@ function prioritizeHoverPrefetch(hoverReq) {
 function isBackgroundRequest(data) {
   if (data.op !== 'request' || typeof data.path !== 'string') return false;
   const route = data.path.split('?')[0];
-  if (route === '/api/line-style' || route === '/api/analyze-page' || route === '/api/ocr' || route.startsWith('/api/thumb/')) return true;
+  if (route === '/api/line-style' || route === '/api/analyze-page' || route === '/api/ocr' || route === '/api/ocr-warm' || route.startsWith('/api/thumb/')) return true;
   return isWordsPrefetch(data);
 }
 
@@ -275,6 +284,13 @@ async function pumpQueue() {
   running = true;
   try {
     while (highQueue.length || lowQueue.length) {
+      if (!highQueue.length && lowQueue.every(isOcrWarm)) {
+        const wait = lastOtherRequestAt + WARM_IDLE_MS - Date.now();
+        if (wait > 0) {
+          setTimeout(pumpQueue, wait);
+          break;
+        }
+      }
       const fromHigh = highQueue.length > 0;
       const data = fromHigh ? highQueue.shift() : lowQueue.shift();
       const startEpoch = docEpoch;
@@ -303,6 +319,10 @@ async function pumpQueue() {
             replyStale(data);
           } else if (isWordsPrefetch(data) && (startEditEpoch !== editEpoch || activePrefetchSuperseded)) {
             replyStalePrefetch(data);
+          } else if (isOcrWarm(data)) {
+            // Resume after the request that paused it, from the saved batches.
+            if (startEditEpoch !== editEpoch) replyStale(data);
+            else lowQueue.push(data);
           } else {
             lowQueue.unshift(data);
           }
@@ -338,6 +358,7 @@ async function pumpQueue() {
           self.postMessage({ id: data.id, error: String(e.message ?? e) });
         }
       } finally {
+        if (!isOcrWarm(data)) lastOtherRequestAt = Date.now();
         activeData = null;
         activeIsBackground = false;
         activePrefetchSuperseded = false;

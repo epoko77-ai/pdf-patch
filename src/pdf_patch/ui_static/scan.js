@@ -22,6 +22,7 @@ const MAX_MULTI_READ_H = 180;
 const FALLBACK_SAFE_HALF_W = 18;
 const FALLBACK_SAFE_HALF_H = 10;
 const STALL_TIMEOUT_MS = 8000;
+const WARM_PAGES = 3;
 const MAX_OCR_WAIT_MS = 60000;
 
 export const SCAN_REFUSAL_CODES = Object.freeze([
@@ -632,9 +633,29 @@ export function createScan({
     const tr = getTransport();
     if (tr?.preloadOcr) {
       Promise.resolve(tr.preloadOcr()).catch(() => {});
+      warmPages(info);
       return true;
     }
     return false;
+  }
+
+  /**
+   * Browser edition: recognize the first scanned pages in the background so a
+   * blank click there reuses the words instead of reading the whole page then.
+   * The worker pauses this for any other request and resumes it afterwards.
+   */
+  async function warmPages(info) {
+    const doc = info.doc_id, version = info.version;
+    for (const page of (info.scanned_pages || []).slice(0, WARM_PAGES)) {
+      const current = state()?.info;
+      if (preloadDoc !== doc || current?.doc_id !== doc || current?.version !== version) return;
+      try {
+        const result = await post("ocr-warm", { page });
+        if (result?.stale) return;
+      } catch {
+        return;
+      }
+    }
   }
 
   function clearActions() {

@@ -203,6 +203,41 @@ async def with_ocr(req: Handler) -> None:
         req.do_POST()
 
 
+async def warm_ocr(req: Handler) -> None:
+    """Read a scanned page while the reader looks at it.
+
+    A blank click's style pass recognizes the same page bytes with the same call,
+    so it finds these words in the recognizer cache. Nothing else changes."""
+    try:
+        body = json.loads(req.rfile.getvalue() or b"{}")
+        page = int(body["page"])
+    except (ValueError, KeyError, TypeError):
+        req._json({"error": "Invalid request"}, 400)
+        return
+    with session.lock:
+        if (body.get("doc_id"), body.get("version")) != (session.doc_id, session.version):
+            req._json({"stale": True})
+            return
+        eligible = bool(session.preview) and session.allow_ocr and page in session.printed_scans
+        source = session.preview
+    if not eligible:
+        req._json({"skipped": True})
+        return
+    from ocr_bridge import OCRPreempted, recognize
+    with pymupdf.open(stream=Path(source).read_bytes(), filetype="pdf") as doc:
+        if not 0 < page <= doc.page_count:
+            req._json({"skipped": True})
+            return
+        try:
+            await recognize(doc[page - 1])
+        except OCRPreempted:
+            raise  # The worker resumes it from the saved batches after the interactive request.
+        except Exception:
+            req._json({"skipped": True})
+            return
+    req._json({"ready": True})
+
+
 # Reuse the scan observations when apply creates image-only layers. Writes run once.
 review_document = None
 review_source = None
@@ -253,6 +288,8 @@ async def request(method, path, headers_json, payload):
             await review_request(req, route)
     elif route in ("/api/blank-words", "/api/words", "/api/read-region", "/api/ocr", "/api/verify", "/api/check", "/api/upload", "/api/sample"):
         await with_ocr(req)
+    elif route == "/api/ocr-warm":
+        await warm_ocr(req)
     else:
         with observed_pages(None, {}):
             req.do_POST()
