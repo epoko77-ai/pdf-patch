@@ -30,6 +30,7 @@ from .inspector import Span, _coverage_union, text_spans
 S = 3.0  # analysis resolution, pixels per point (216 dpi)
 DATE_TOKENS = ("년", "월", "일", "원")
 SIGN_TOKENS = ("(서명", "(인)", "(날인", "(인", "서명", "날인")
+SEAL_TOKENS = SIGN_TOKENS + ("(법인인감", "(인감", "(직인")
 VALID_PURPOSES = ("applicant", "office", "signature", "checkbox", "not_a_field")
 APPLICANT_PURPOSES = frozenset({"applicant", "signature", "checkbox"})
 
@@ -367,6 +368,8 @@ def detect_fields(
         if (w >= 14 * S and 9 * S <= h <= 160 * S) or sideways_cell:
             cells.append(r)
 
+    if scan_layout:
+        cells = _split_at_dividers(cells, ink, words)
     brackets = bracket_checkboxes(page, deskew, textpage=textpage) if words and not recognized else []
     if scan_layout:
         brackets.extend(_ink_brackets(checkbox_ink))
@@ -598,6 +601,34 @@ def restore_logged_fields(doc: pymupdf.Document, pno: int, fields: list[Field]) 
 
 
 PRIORITY = {"checkbox": 0, "underline": 1, "gap": 2, "cell": 3}
+
+
+def _split_at_dividers(cells: list[pymupdf.Rect], ink: np.ndarray, words) -> list[pymupdf.Rect]:
+    """Split a low table row at short dividers the rule detector found too short.
+
+    Such a divider joins the rules above and below the row, so its column is
+    inked over the cell's full height. A glyph stroke leaves paper between
+    itself and the rules, and no recognized word may sit on a divider."""
+    out = []
+    for r in cells:
+        x0, x1 = int((r.x0 + 2) * S), int((r.x1 - 2) * S)
+        y0, y1 = int(r.y0 * S) + 1, int(r.y1 * S) - 1
+        sub = ink[y0:y1, x0:x1]
+        if r.height > 40 or sub.shape[0] < 3 or sub.shape[1] < 3:
+            out.append(r)
+            continue
+        full = np.flatnonzero(sub.mean(axis=0) >= 0.97)
+        cuts = []
+        for run in np.split(full, np.flatnonzero(np.diff(full) > 1) + 1) if full.size else []:
+            if run[-1] - run[0] + 1 > 2 * S:
+                continue
+            xc = (x0 + (run[0] + run[-1]) / 2) / S
+            if not any(w[0] - 1 <= xc <= w[2] + 1 and w[1] < r.y1 and w[3] > r.y0 for w in words):
+                cuts.append(xc)
+        edges = [r.x0, *cuts, r.x1]
+        pieces = [pymupdf.Rect(a, r.y0, b, r.y1) for a, b in zip(edges, edges[1:])]
+        out.extend(pieces if len(pieces) > 1 and all(p.width >= 14 for p in pieces) else [r])
+    return out
 
 
 def dedupe(fields: list[Field]) -> list[Field]:
@@ -1158,12 +1189,15 @@ def _row_gaps(pno: int, cell: pymupdf.Rect, wds) -> list[Field]:
     if is_unit_token(first[4]) and first[0] - cell.x0 >= 20:  # "[____]년" at the start of a cell
         out.append(Field("", pno + 1, "gap", [round(cell.x0 + 3, 2), round(first[1] - 1, 2), round(first[0] - 2, 2), round(first[3] + 1, 2)],
                          label=first[4][:1], confidence=0.6))
+    wide = [(a, b) for a, b in zip(wds, wds[1:]) if b[0] - a[2] >= 40]
+    # "업체명 ___ 대표자 ___ (법인인감)": every signer on a sealed line gets its blank.
+    sealed = len(wide) <= 3 and any(b[4].startswith(SEAL_TOKENS) for _, b in wide)
     for a, b in zip(wds, wds[1:]):
         gap = b[0] - a[2]
         y0, y1 = min(a[1], b[1]) - 1, max(a[3], b[3]) + 1
         if gap >= 15 and is_unit_token(b[4]):
             out.append(Field("", pno + 1, "gap", [round(a[2] + 2, 2), round(y0, 2), round(b[0] - 2, 2), round(y1, 2)], label=b[4][:2], confidence=0.7))
-        elif gap >= 40 and b[4].startswith(SIGN_TOKENS):
+        elif gap >= 40 and (b[4].startswith(SIGN_TOKENS) or sealed and not is_unit_token(a[4])):
             out.append(Field("", pno + 1, "gap", [round(a[2] + 3, 2), round(y0, 2), round(b[0] - 3, 2), round(y1, 2)], label=a[4].rstrip(":"), confidence=0.7))
         elif gap >= max(30.0, 0.25 * cell.width):
             out.append(Field("", pno + 1, "gap", [round(a[2] + 2, 2), round(cell.y0 + 2, 2), round(b[0] - 2, 2), round(cell.y1 - 2, 2)], label=a[4], confidence=0.7))
@@ -1202,11 +1236,14 @@ def date_gaps(pno: int, words, cells: list[pymupdf.Rect]) -> list[Field]:
     out = []
     for ws in _group_rows(free, lambda w: w[1], lambda w: w[3], 3.0):
         ws.sort(key=lambda w: w[0])
+        wide = [(a, b) for a, b in zip(ws, ws[1:]) if b[0] - a[2] >= 40]
+        # "업체명 ___ 대표자 ___ (법인인감)": every signer on a sealed line gets its blank.
+        sealed = len(wide) <= 3 and any(b[4].startswith(SEAL_TOKENS) for _, b in wide)
         for a, b in zip(ws, ws[1:]):
             y0, y1 = min(a[1], b[1]), max(a[3], b[3])
             if b[0] - a[2] >= 15 and is_unit_token(b[4]):
                 out.append(Field("", pno + 1, "gap", [round(a[2] + 2, 2), round(y0, 2), round(b[0] - 2, 2), round(y1, 2)], label=b[4][:1], confidence=0.7))
-            elif b[0] - a[2] >= 40 and b[4].startswith(SIGN_TOKENS):  # 신청인 ______ (서명 또는 인)
+            elif b[0] - a[2] >= 40 and (b[4].startswith(SIGN_TOKENS) or sealed and not is_unit_token(a[4])):  # 신청인 ______ (서명 또는 인)
                 out.append(Field("", pno + 1, "gap", [round(a[2] + 3, 2), round(y0, 2), round(b[0] - 3, 2), round(y1, 2)], label=a[4].rstrip(":"), confidence=0.7))
     return out
 
@@ -1354,14 +1391,15 @@ def _scan_text_gaps(pno: int, boxes: list[pymupdf.Rect], ink: np.ndarray,
             last_date = row[-1]
         elif last_date is not None and 2 < row[0].y0 - last_date.y1 <= 42:
             gaps = [(a, b) for a, b in zip(row, row[1:]) if b.x0 - a.x1 >= 40]
-            if len(gaps) == 1:
-                a, b = gaps[0]
-                # Widely tracked labels such as "성 명" often form two ink boxes.
-                before = row[:row.index(a)]
-                tracked = before and 0 <= a.x0 - before[-1].x1 <= 1.6 * height
-                if (a.width > 1.5 * height or tracked) and len(row) <= 6:
-                    out.append(Field("", pno + 1, "gap", [a.x1 + 3, min(a.y0, b.y0) - 1, b.x0 - 3,
-                                                          max(a.y1, b.y1) + 1], confidence=0.55))
+            # One signer ("신청인 ___ (인)") or several on one line ("업체명 ___ 대표자 ___ (인)").
+            if 1 <= len(gaps) <= 3 and len(row) <= 2 + 4 * len(gaps):
+                for a, b in gaps:
+                    # Widely tracked labels such as "성 명" often form two ink boxes.
+                    before = row[:row.index(a)]
+                    tracked = before and 0 <= a.x0 - before[-1].x1 <= 1.6 * height
+                    if a.width > 1.5 * height or tracked:
+                        out.append(Field("", pno + 1, "gap", [a.x1 + 3, min(a.y0, b.y0) - 1, b.x0 - 3,
+                                                              max(a.y1, b.y1) + 1], confidence=0.55))
             elif len(row) == 1 and row[0].width >= 2 * height and row[0].x0 > 0.35 * ink.shape[1] / S:
                 # A light grey signature hint may vanish in a fax. The label below
                 # the date still anchors the entry; reserve space for the lost hint.
@@ -1536,7 +1574,32 @@ def _ink_style(r: pymupdf.Rect, gray, ink, lines, *, free: bool = False) -> dict
             x, y, w, h = near
             group = [b for b in candidates if max(x - b[0] - b[2], b[0] - x - w) < 10 * S
                      and abs(b[1] + b[3] / 2 - y - h / 2) < .4 * max(h, b[3])]
+            # A rule can swallow a glyph's lower stroke (스 keeps only ㅅ). Widely
+            # tracked labels ("팩    스") keep a whole syllable close by.
+            peers = [b[3] for b in candidates if max(x - b[0] - b[2], b[0] - x - w) < 40 * S]
+            tallest = max(peers)
+            # Stacked jamo (스 = ㅅ over ㅡ) are separate blobs of one syllable,
+            # but never taller than a whole syllable: lines above or below stay out.
+            grown = True
+            while grown:
+                grown = False
+                for b in candidates:
+                    if b in group:
+                        continue
+                    top = min(b[1], *(g[1] for g in group))
+                    bottom = max(b[1] + b[3], *(g[1] + g[3] for g in group))
+                    if bottom - top > 1.1 * tallest:
+                        continue
+                    for g in group:
+                        overlap = min(b[0] + b[2], g[0] + g[2]) - max(b[0], g[0])
+                        gap = max(b[1] - g[1] - g[3], g[1] - b[1] - b[3])
+                        if overlap >= .5 * min(b[2], g[2]) and gap <= .35 * max(b[3], g[3]):
+                            group.append(b)
+                            grown = True
+                            break
             height = (max(b[1] + b[3] for b in group) - min(b[1] for b in group)) / S
+            if height < .6 * tallest / S:
+                height = tallest / S
             local_em = height / (.82 if free else .88)
             if out.get("size_pt", 0) > 1.25 * local_em:
                 out["size_pt"] = round(local_em, 2)
