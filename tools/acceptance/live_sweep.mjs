@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -642,8 +644,18 @@ def freeze(src, target, historical):
 print(json.dumps({"freeze": freeze, "plan": plan, "verify": verify, "owner": owner_target}[sys.argv[2]](**request), ensure_ascii=True))
 `;
 
+// Windows caps a command line at 32767 characters, so the probe runs from a file.
+let probeFile;
+function probePath() {
+  if (!probeFile) {
+    probeFile = path.join(mkdtempSync(path.join(os.tmpdir(), 'pdf-patch-probe-')), 'probe.py');
+    writeFileSync(probeFile, probe);
+  }
+  return probeFile;
+}
+
 export function pdfProbe(op, request, edition) {
-  const proc = spawnSync(python, ['-BIc', probe, here, op], {
+  const proc = spawnSync(python, ['-BI', probePath(), here, op], {
     cwd: root, input: JSON.stringify(request), encoding: 'utf8', timeout: 300000, maxBuffer: 8 << 20,
     env: edition === 'web' ? { ...process.env, PDF_PATCH_FONT_DIRS: path.join(root, 'src/pdf_patch/assets/fonts') } : process.env,
   });

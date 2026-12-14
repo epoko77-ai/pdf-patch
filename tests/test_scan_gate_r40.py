@@ -1074,7 +1074,7 @@ def test_refusal_codes_plumbed_across_locales_ui_js_worker_and_cli(tmp_path: Pat
             }}
             console.log('WORKER_AND_SCAN_JS_OK');
         """
-        out = subprocess.check_output([node, "--input-type=module", "-e", script], text=True)
+        out = subprocess.check_output([node, "--input-type=module", "-e", script], text=True, encoding="utf-8")
         assert "WORKER_AND_SCAN_JS_OK" in out
 
 

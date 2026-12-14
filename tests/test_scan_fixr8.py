@@ -119,7 +119,7 @@ def _run_node_module(script: str) -> dict:
     proc = subprocess.run(
         ["node", "--input-type=module", "-e", script],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         timeout=30,
         check=True,
     )

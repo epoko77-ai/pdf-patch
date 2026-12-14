@@ -69,7 +69,7 @@ def _run_node_module(script: str, payload: dict | None = None) -> dict:
     args = [NODE, "--input-type=module", "-e", script]
     if payload is not None:
         args.append(json.dumps(payload))
-    proc = subprocess.run(args, capture_output=True, text=True, cwd=str(ROOT))
+    proc = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", cwd=str(ROOT))
     if proc.returncode != 0:
         raise AssertionError(f"Node script failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
     return json.loads(proc.stdout) if proc.stdout.strip() else {}

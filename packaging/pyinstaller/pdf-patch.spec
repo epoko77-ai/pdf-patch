@@ -191,6 +191,10 @@ def _should_drop_binary(dest: str, src: str) -> bool:
         return True
     if ("pymupdf" in d or "pymupdf" in s) and name.startswith(("_tgif.", "_features.")):
         return True
+    # OpenCV's bundled libavcodec/libavformat/libjxl link libwebp, libwebpmux, libsharpyuv and
+    # liblcms2 from cv2/.dylibs, so `import cv2` needs them even though Pillow does not.
+    if _has_subpath(d, "cv2/") or _has_subpath(s, "cv2/"):
+        return name.startswith(_EXCLUDED_BINARY_PREFIXES[:3])
     if name.startswith(_EXCLUDED_BINARY_PREFIXES):
         return True
     return False

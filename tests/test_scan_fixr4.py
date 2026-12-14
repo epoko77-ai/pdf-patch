@@ -47,7 +47,7 @@ def _run_node_module(source: str) -> dict:
         [node, "--input-type=module", "-e", source],
         cwd=ROOT,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         check=True,
         timeout=30,
     )

@@ -106,7 +106,7 @@ def test_target_page_and_200dpi_crops_on_rotated_page(tmp_path, monkeypatch):
     assert (action["old"], action["value"], action["page"]) == ("ROUND", "XOUND", 6)
     [long] = json.loads(subprocess.check_output([*cli, "ROUND", "--action", "long"]))["actions"]
     assert (long["old"], long["value"], long["page"]) == ("ROUND", "XOUNDROUND", 6)
-    missing = subprocess.run([*cli, "absent"], capture_output=True, text=True)
+    missing = subprocess.run([*cli, "absent"], capture_output=True, text=True, encoding="utf-8")
     assert missing.returncode == 1
     assert json.loads(missing.stdout)["actions"][0]["unavailable"]
     # A failed verdict must retain the actual evidence on the rotated device grid.

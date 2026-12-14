@@ -163,7 +163,7 @@ def test_live_target_discovery_distinguishes_empty_pages_and_single_line(tmp_pat
         console.log(JSON.stringify(process.argv.slice(2).map(src => pdfProbe('plan', {src}).actions)));"""
     result = subprocess.run([node, "--input-type=module", "-e", script, module, str(blank), str(header)],
                             env={**os.environ, "PDF_PATCH_PYTHON": sys.executable},
-                            capture_output=True, check=True, text=True)
+                            capture_output=True, check=True, text=True, encoding="utf-8")
     empty, targets = json.loads(result.stdout)
     assert {a["action"] for a in empty} == {"single", "long"}
     assert all(a["notApplicable"] for a in empty)

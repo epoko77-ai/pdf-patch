@@ -175,7 +175,7 @@ def _assert_glyphs(page, letters):
                 continue
             obj = pdfium.raw.FPDFText_GetTextObject(tp, i)
             face = pdfium.raw.FPDFTextObj_GetFont(obj)
-            size = ctypes.c_ulong()
+            size = ctypes.c_size_t()  # size_t*; c_ulong is 32-bit on Windows
             assert pdfium.raw.FPDFFont_GetFontData(face, None, 0, ctypes.byref(size))
             buf = (ctypes.c_ubyte * size.value)()
             assert pdfium.raw.FPDFFont_GetFontData(face, buf, len(buf), ctypes.byref(size))

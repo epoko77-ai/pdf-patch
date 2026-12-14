@@ -283,7 +283,7 @@ def test_scan_js_blank_rect_ignores_tiny_unread_specks_and_tightens_pady():
     const bdHeightPt = parseFloat(appended[0].style.height) * 600 / 100;
     console.log(JSON.stringify({{ h: Number(h.toFixed(2)), posts, bdHeightPt: Number(bdHeightPt.toFixed(2)) }}));
     """
-    proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=True)
+    proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
     data = json.loads(proc.stdout.strip())
     assert data["h"] > 35.0, f"expected ~40.7 pt blankRect ignoring 4.6 pt speck, got {data['h']}"
     assert [p["path"] for p in data["posts"]] == ["line-style"]

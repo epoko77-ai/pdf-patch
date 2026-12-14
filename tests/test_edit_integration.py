@@ -191,7 +191,7 @@ key(word,'Enter');await task;
 assert.deepEqual(writes.at(-1)[1].rect,words[0].rect);
 """
     result = subprocess.run([node, "--input-type=module", "-e", script, module.as_uri()],
-                            input=json.dumps(payload), capture_output=True, text=True)
+                            input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8")
     assert result.returncode == 0, result.stderr
 
 

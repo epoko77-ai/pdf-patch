@@ -52,7 +52,7 @@ def _run_node_module(script: str) -> dict:
         [node, "--input-type=module", "-e", script],
         cwd=ROOT,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         check=False,
         timeout=30,
     )
