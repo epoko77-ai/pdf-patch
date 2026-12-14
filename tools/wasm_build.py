@@ -73,7 +73,7 @@ def pack_python(path: Path) -> None:
             archive.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
         for src in sources:
             name = src.relative_to(PACKAGE.parent).as_posix()
-            if src.name.endswith(".ttf.xz"):
+            if src.name.endswith((".ttf.xz", ".json.xz")):
                 add(name.removesuffix(".xz"), lzma.decompress(src.read_bytes()))
             else:
                 add(name, src.read_bytes())

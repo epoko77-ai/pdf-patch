@@ -880,7 +880,7 @@ export function createScan({
         }
         close();
         changed(result, page);
-        status(result.warning?.message || t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
+        status(result.warning?.message || result.notice || t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
       } catch (error) {
         if (error?.code && SCAN_REFUSAL_CODES.includes(error.code)) {
           const msg = refusalMessage(error, getLang(), t);

@@ -181,6 +181,10 @@ const printedOpts = {
     listFields();
     refreshImages(page);
   },
+  uploadFont: (file) => {
+    if (file.size > 40 * 1024 * 1024) throw new Error(t("err.large", { mb: 40 }));
+    return uploadBytes("/api/font?name=" + encodeURIComponent(file.name || "font.ttf"), file, "application/octet-stream");
+  },
 };
 const printed = createPageEditor({ ...printedOpts, lang: () => lang, transport: () => window.pdfPatchTransport }, scanModule);
 const scan = printed.scan;

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import glob
 import os
 import sys
 from collections.abc import Iterable, Iterator
@@ -47,6 +48,9 @@ def font_dirs() -> list[str]:
             "/System/Library/Fonts/Supplemental",
             "/Library/Fonts",
             os.path.join(home, "Library", "Fonts"),
+            # Hancom Office for Mac bundles its faces inside the app.
+            *sorted(glob.glob("/Applications/Hancom*.app/Contents/Resources/Fonts")),
+            *sorted(glob.glob("/Applications/Hancom*/*.app/Contents/Resources/Fonts")),
         ]
     elif sys.platform.startswith("win"):
         windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
@@ -54,6 +58,10 @@ def font_dirs() -> list[str]:
         local = os.environ.get("LOCALAPPDATA")
         if local:
             sysd.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
+        # Hancom Office keeps its own faces (휴먼명조, HY신명조, 함초롬) outside Windows\Fonts.
+        for program in {os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")} - {None}:
+            sysd += sorted(glob.glob(os.path.join(program, "Hnc", "*", "*", "Shared", "TTF")))
+            sysd += sorted(glob.glob(os.path.join(program, "Hnc", "*", "Shared", "TTF")))
     else:
         sysd = [
             "/usr/share/fonts",
@@ -61,7 +69,9 @@ def font_dirs() -> list[str]:
             os.path.join(home, ".local", "share", "fonts"),
             os.path.join(home, ".fonts"),
         ]
-    return [here, *sysd]
+    from .font_catalog import cache_dir
+
+    return [here, *sysd, str(cache_dir())]
 
 
 @lru_cache(maxsize=1)

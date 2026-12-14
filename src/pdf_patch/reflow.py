@@ -495,6 +495,8 @@ class _Letter:
     family: str
     exact: bool = True
     fit: _Fit = _Fit()
+    # For a stand-in letter: the source face we recognised but could not use.
+    source: str = ""
 
 
 def _operators(page: pymupdf.Page, data: bytes, owner_xref: int | None = None):
@@ -897,15 +899,60 @@ def _encoded_subset(path: str, number: int, text: str) -> tuple[bytes, dict[str,
             cff.fontNames[0] = prefix + cff.fontNames[0]
         buf = io.BytesIO()
         tt.save(buf)
-    data = buf.getvalue()
+        data = buf.getvalue()
+        codes = _probe_codes(data, text)
+        if codes is None and "CFF " in tt:
+            # CID-keyed CFF (most CJK .otf) does not map back to Unicode once
+            # embedded; the same outlines as TrueType do.
+            _cff_to_glyf(tt)
+            buf = io.BytesIO()
+            tt.save(buf)
+            data = buf.getvalue()
+            codes = _probe_codes(data, text)
+    if codes is None:
+        raise _FontEncodingError("installed subset cannot encode the replacement")
+    return data, codes
+
+
+def _probe_codes(data: bytes, text: str) -> dict[str, int] | None:
     with pymupdf.open() as probe:
         page = probe.new_page()
         page.insert_font(fontname="Probe", fontbuffer=data)
         font = _Font.load(page, page.get_fonts()[0])
         codes = font.codes(text, [])
-        if len(codes) != len(set(text)):
-            raise _FontEncodingError("installed subset cannot encode the replacement")
-    return data, codes
+    return codes if len(codes) == len(set(text)) else None
+
+
+def _cff_to_glyf(tt) -> None:
+    """Replace CFF outlines with quadratic TrueType outlines in place."""
+    from fontTools.pens.cu2quPen import Cu2QuPen
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib import newTable
+
+    order = tt.getGlyphOrder()
+    glyph_set = tt.getGlyphSet()
+    glyphs = {}
+    for name in order:
+        pen = TTGlyphPen(glyph_set)
+        glyph_set[name].draw(Cu2QuPen(pen, 1.0, reverse_direction=True))
+        glyphs[name] = pen.glyph()
+    tt["loca"] = newTable("loca")
+    tt["glyf"] = glyf = newTable("glyf")
+    glyf.glyphOrder, glyf.glyphs = order, glyphs
+    for tag in ("CFF ", "VORG"):
+        if tag in tt:
+            del tt[tag]
+    tt["maxp"] = maxp = newTable("maxp")
+    maxp.tableVersion = 0x00010000
+    for key in ("maxZones", "maxTwilightPoints", "maxStorage", "maxFunctionDefs", "maxInstructionDefs",
+                "maxStackElements", "maxSizeOfInstructions", "maxComponentElements"):
+        setattr(maxp, key, 0)
+    maxp.maxZones = 1
+    tt["head"].indexToLocFormat = 0
+    tt["head"].glyphDataFormat = 0
+    post = tt["post"]
+    post.formatType, post.extraNames, post.mapping, post.glyphOrder = 2.0, [], {}, None
+    tt.sfntVersion = "\x00\x01\x00\x00"
 
 
 def _install_font(page: pymupdf.Page, data: bytes) -> _Font:
@@ -971,10 +1018,15 @@ def _fallback_install(
     samples: dict[str, fonts.Ink],
     missing: list[str],
     declared_weight,
+    only: tuple[str, int] | None = None,
 ) -> dict[str, _Letter]:
     from fontTools.ttLib import TTFont, TTLibError
 
     chain, groups = _fallback_groups(family, font_class)
+    if only is not None:
+        # The face was identified from the printed glyphs: use exactly it.
+        chain = fonts.FontChain((only[0],), True)
+        groups = [[only[0]]]
     hangul = [m for ch, m in samples.items() if "가" <= ch <= "힣"]
     remaining = dict.fromkeys(missing)
     result: dict[str, _Letter] = {}
@@ -982,7 +1034,10 @@ def _fallback_install(
     for group in groups:
         if not remaining:
             break
-        for _, path, number, fit in _rank_fallback_candidates(chain, group, samples, declared_weight):
+        ranked = _rank_fallback_candidates(chain, group, samples, declared_weight)
+        if only is not None:
+            ranked = [r for r in ranked if r[1:3] == tuple(only)] or [((False, 0.), only[0], only[1], _Fit())]
+        for _, path, number, fit in ranked:
             try:
                 with TTFont(fonts._source(path), fontNumber=number, lazy=True) as tt:
                     cmap = tt.getBestCmap() or {}
@@ -2171,6 +2226,31 @@ def _split_oversized_token(
     return chunks
 
 
+# Korean particles never stand alone after a space.
+_PARTICLES = frozenset("은 는 을 를 의 에 에서 에게 와 과 으로 로 까지 부터 처럼 보다 께서 라고 이라고 라는 이라는".split())
+
+
+def _line_glued(previous: str, word: str) -> bool:
+    """Whether ``word`` opens a line but continues the previous line's last word.
+
+    Chromium breaks Korean between syllables, and the PDF keeps no space
+    there; a particle at the start of a line is such a continuation.
+    """
+    core = word.rstrip(".,;:!?)]}」』’”'\"…")
+    return bool(previous) and "가" <= previous[-1] <= "힣" and core in _PARTICLES
+
+
+def _join_lines(lines: list[list[str]]) -> str:
+    text = ""
+    for words in lines:
+        if not words:
+            continue
+        if text:
+            text += "" if _line_glued(text.split(" ")[-1], words[0]) else " "
+        text += " ".join(words)
+    return text
+
+
 def _simulate_reflow(
     para_lines: list[list[Word]],
     target_idx: int,
@@ -2310,13 +2390,15 @@ def _simulate_reflow(
                 if (raw_gap is not None and 0.05 * w.size <= raw_gap <= 2.0 * space_width)
                 else space_width
             )
+            if wi == 0 and _line_glued(para_lines[line_i - 1][-1].text, w.text):
+                gap_b = 0.0
             ln_tokens.append(
                 _FlowToken(
                     text=w.text,
                     width=w.width,
                     is_replacement=False,
                     source_word=w,
-                    gap_before=gap_b if wi > 0 else None,
+                    gap_before=gap_b if wi > 0 or gap_b == 0.0 else None,
                     font=w.font,
                     size=w.size,
                     color=w.color,
@@ -3497,6 +3579,137 @@ def _translate_block(page: pymupdf.Page, plan: Plan, picked: list) -> dict:
     return dict(page=plan.page_number, status="ok", affected_rect=list(plan.affected_rect))
 
 
+def _type3_face(pg, anchor_font, anchor_span, known: set[str]) -> tuple[dict[str, dict], set[str]]:
+    """Group the Type3 pieces of the anchor's face across the document.
+
+    Chromium prints a font it cannot embed as many small Type3 fonts, each
+    holding a few glyphs of the same face. Pieces of one face never share a
+    character, sit in the same lines and share colour and glyph matrix; a
+    piece that repeats a character the face already has is another face.
+    """
+    doc = pg.parent
+    matrix = doc.xref_get_key(anchor_font.xref, "FontMatrix")
+    style = ("flags", "color", "opacity")
+    pieces: dict[str, dict] = {}
+    links: dict[str, dict[str, int]] = {}
+    for page in [pg, *(p for p in doc if p.number != pg.number)]:
+        lines: dict[tuple, set[str]] = {}
+        for span in page.get_texttrace():
+            name = span["font"]
+            m = re.fullmatch(r"Type3 \((\d+) 0 R\)", name)
+            # Headings at another size are usually another weight of the face.
+            if (not m or any(span[k] != anchor_span[k] for k in style)
+                    or abs(span["size"] - anchor_span["size"]) > .06 * anchor_span["size"]):
+                continue
+            if doc.xref_get_key(int(m.group(1)), "FontMatrix") != matrix:
+                continue
+            piece = pieces.setdefault(name, dict(xref=int(m.group(1)), chars={}))
+            for c in span["chars"]:
+                ch = chr(c[0])
+                if not ch.isspace():
+                    piece["chars"].setdefault(ch, c[1])
+            lines.setdefault((round(span["size"], 1), round(span["bbox"][3])), set()).add(name)
+        for names in lines.values():
+            for a in names:
+                for b in names - {a}:
+                    links.setdefault(a, {}).setdefault(b, 0)
+                    links[a][b] += 1
+    face = {n for n in known if n in pieces}
+    if not face:
+        return pieces, face
+    chars = set().union(*(pieces[n]["chars"] for n in face))
+    grown = True
+    while grown:
+        grown = False
+        ranked = sorted(((sum(links.get(n, {}).get(f, 0) for f in face), n) for n in pieces if n not in face),
+                        reverse=True)
+        for count, name in ranked:
+            if count and not chars & pieces[name]["chars"].keys():
+                face.add(name)
+                chars |= pieces[name]["chars"].keys()
+                grown = True
+                break
+    return pieces, face
+
+
+def _type3_face_letters(pg, pieces: dict[str, dict], face: set[str], wanted: list[str]) -> dict:
+    """Borrow ``wanted`` glyphs from other pieces of a Type3 face, binding them on this page."""
+    out = {}
+    pdf = pymupdf._as_pdf_document(pg.parent)
+    for ch in wanted:
+        name = next((n for n in face if ch in pieces[n]["chars"]), None)
+        if name is None:
+            continue
+        piece = pieces[name]
+        info = next((f for f in pg.get_fonts(full=True) if f[0] == piece["xref"]), None)
+        if info is None:
+            res = mupdf.pdf_page_resources(pymupdf._as_pdf_page(pg.this))
+            fonts_dict = res.pdf_dict_gets("Font")
+            if not fonts_dict.m_internal:
+                continue
+            taken = {f[4] for f in pg.get_fonts(full=True)}
+            alias = next(a for a in (f"F{piece['xref']}", *(f"PatchT3x{i}" for i in range(1000))) if a not in taken)
+            fonts_dict.pdf_dict_puts(alias, mupdf.pdf_new_indirect(pdf, piece["xref"], 0))
+            info = next((f for f in pg.get_fonts(full=True) if f[0] == piece["xref"]), None)
+            if info is None:
+                continue
+        font = _Font.load(pg, info)
+        code = font.codes(ch, []).get(ch, piece["chars"][ch])
+        out[ch] = _Letter(font, code, font.family)
+    return out
+
+
+def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, str, str]:
+    """Find the source face of printed glyphs: (path, number, name, source).
+
+    ``face`` names the PDF fonts that draw the face at ``size``. The path is
+    None when no installed or free face agrees closely enough.
+    """
+    from . import font_catalog
+
+    source = pg.parent
+    # The edited line is already erased in memory: read glyphs from the file as saved.
+    original = None
+    if source.name and os.path.isfile(source.name):
+        try:
+            original = pymupdf.open(source.name)
+            if original.page_count != source.page_count:
+                original.close()
+                original = None
+        except (RuntimeError, ValueError):
+            original = None
+    doc = original or source
+    prints = {}
+    try:
+        for number in [pg.number, *(n for n in range(doc.page_count) if n != pg.number)]:
+            if len(prints) >= 24:
+                break
+            page = doc[number]
+            chars = [(chr(c[0]), c[2], span["size"], c[3]) for span in page.get_texttrace()
+                     if span["font"] in face and abs(span["size"] - size) <= .06 * size
+                     for c in span["chars"] if chr(c[0]) in font_catalog.SAMPLE and chr(c[0]) not in prints]
+            prints.update(font_catalog.page_prints(page, chars))
+    finally:
+        if original is not None:
+            original.close()
+    if len(prints) < 4:
+        return None, 0, "", ""
+    ranked = font_catalog.identify(prints)
+    floor = max(font_catalog.MATCH, ranked[0].score - font_catalog.NEAR) if ranked else 1.
+    close = [m for m in ranked if m.score >= floor]
+    if not close:
+        return None, 0, ranked[0].family if ranked else "", "similar"
+    # Any close face already installed needs no download.
+    for match in sorted(close, key=lambda m: m.source != "installed"):
+        if match.source == "installed":
+            return match.path, match.number, match.family, "installed"
+        try:
+            return str(font_catalog.acquire(match.entry)), 0, f"{match.family} {match.weight}", "downloaded"
+        except Exception:  # noqa: BLE001 - offline or blocked: try the next close face
+            continue
+    return None, 0, close[0].family, "unavailable"
+
+
 def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_picked_indices, force_alpha):
     """Encode a run in its source row's face, paint and vertical em."""
     doc = pg.parent
@@ -3556,8 +3769,17 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
                     sibling_samples.setdefault(glyph.font.name, (glyph.font, {}))[1][ch] = glyph.code
                     if ch in new_chars:
                         mapping.setdefault(ch, _Letter(glyph.font, glyph.code, glyph.font.family))
+        face_fonts = {anchor_font.family}
+        if anchor_font.kind == "Type3":
+            known = {anchor_font.family, *(f.family for f, _ in sibling_samples.values())}
+            pieces, face = _type3_face(pg, anchor_font, anchor_span, known)
+            if any(ch not in mapping for ch in new_chars):
+                mapping.update(_type3_face_letters(pg, pieces, face, [ch for ch in new_chars if ch not in mapping]))
+            face_fonts |= face
         missing = [ch for ch in new_chars if ch not in mapping]
-        if missing:
+        recognised = ""
+
+        def _anchor_ink():
             samples = {
                 chr(c[0]): g.code
                 for (c, _), g in zip(picked, ordered_glyphs)
@@ -3566,8 +3788,27 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
             ink = _source_ink(anchor_font, dict(list(samples.items())[:12]))
             for other_font, examples in sibling_samples.values():
                 ink.update(_source_ink(other_font, examples))
-            mapping.update(_fallback_install(pg, family, _class_from_ink(anchor_font, ink), ink, missing,
-                                             anchor_font.declared_weight))
+            return ink
+
+        if missing and not fonts.resolve(family, "sans").exact:
+            source_face = _identify_face(pg, face_fonts, anchor_span["size"])
+            if source_face[0]:
+                try:
+                    found = _fallback_install(pg, family, "sans", _anchor_ink(), missing,
+                                              anchor_font.declared_weight, only=source_face[:2])
+                    mapping.update({ch: replace(letter, family=source_face[2], exact=True)
+                                    for ch, letter in found.items()})
+                except _FontEncodingError:
+                    pass
+            elif source_face[3] == "unavailable":
+                recognised = source_face[2]
+            missing = [ch for ch in new_chars if ch not in mapping]
+        if missing:
+            ink = _anchor_ink()
+            stand_ins = _fallback_install(pg, family, _class_from_ink(anchor_font, ink), ink, missing,
+                                          anchor_font.declared_weight)
+            mapping.update({ch: replace(letter, source=recognised) if recognised and not letter.exact else letter
+                            for ch, letter in stand_ins.items()})
             digits = [metric for ch, metric in ink.items() if ch.isdecimal()]
             numeric_style = bool(digits) and not any(ch.isalpha() for ch in ink)
             if numeric_style:
@@ -3752,6 +3993,7 @@ def apply_plan(
         "strategy": "installed" if added else "reuse",
         "font": main.family,
         "font_exact": all(t.exact for t in all_letters) if all_letters else True,
+        **_font_notes(anchor_font, chosen_new),
         "resource": main.font.name,
         "resources": resources,
         "scale_x": plan.scale_x,
@@ -3766,6 +4008,43 @@ def apply_plan(
         "right_bound_kind": plan.right_bound_kind,
         "affected_rect": list(plan.affected_rect),
     }
+
+
+def _font_notes(anchor_font, chosen_new) -> dict:
+    """Characters drawn in a stand-in face, and faces fetched to draw new ones."""
+    from . import font_catalog
+
+    stand_in = "".join(sorted({ch for (_, ch), t in chosen_new.items() if not t.exact and not ch.isspace()}))
+    found = sorted({t.family for (name, _), t in chosen_new.items()
+                    if t.exact and t.font.name != name and t.font.kind != "Type3" and t.family != anchor_font.family})
+    notes: dict[str, Any] = {}
+    if stand_in:
+        notes["stand_in_chars"] = stand_in
+        notes["stand_in_font"] = next(t.family for (_, ch), t in chosen_new.items() if ch in stand_in)
+        if owner := font_catalog.commercial(anchor_font.family):
+            notes["source_font"], notes["source_font_provider"] = owner
+        elif source := next((t.source for t in chosen_new.values() if t.source), ""):
+            notes["source_font"] = source
+    if found:
+        notes["found_fonts"] = found
+    return notes
+
+
+def merge_font_notes(reports) -> dict:
+    notes: dict[str, Any] = {}
+    for report in reports:
+        if not isinstance(report, dict):
+            continue
+        if report.get("stand_in_chars"):
+            notes["stand_in_chars"] = "".join(sorted(set(notes.get("stand_in_chars", "")) |
+                                                     set(report["stand_in_chars"])))
+            notes.setdefault("stand_in_font", report.get("stand_in_font"))
+            for key in ("source_font", "source_font_provider"):
+                if report.get(key):
+                    notes.setdefault(key, report[key])
+        if report.get("found_fonts"):
+            notes["found_fonts"] = sorted(set(notes.get("found_fonts", [])) | set(report["found_fonts"]))
+    return notes
 
 
 def verify_reflow(
@@ -4181,7 +4460,7 @@ def _paragraphs(page: pymupdf.Page, reading_dir):
         for ln in lines:
             if ln[0].x0 >= box.x1 and ln[0].y0 < box.y1 and ln[0].y1 > box.y0:
                 right = min(right, ln[0].x0 - .5 * em)
-        text = " ".join(w.text for ln in group for w in ln)
+        text = _join_lines([[w.text for w in ln] for ln in group])
         top = metrics[id(group[0])].y0 - box.y0
         bottom = metrics[id(group[-1])].y1 - box.y1
         box.y0 += top
@@ -4288,8 +4567,7 @@ def _apply_block_edits(page, frames, replacements, fit, scope, word_edit=None):
             scales.append((horizontal, font))
     before = page.get_displaylist()
     # Lower paragraphs vacate their source positions before earlier ones grow into them.
-    for plan in reversed(plans):
-        apply_plan(doc, plan)
+    applied = [apply_plan(doc, plan) for plan in reversed(plans)]
     region = _union(p.affected_rect for p in plans)
     for plan in plans:
         verify_reflow(before, doc[number-1], {"affected_rect": list(plan.affected_rect)}, plan.new_text)
@@ -4305,7 +4583,7 @@ def _apply_block_edits(page, frames, replacements, fit, scope, word_edit=None):
         if words != expected or "".join(words) != "".join(text.split()):
             raise EditNotApplied("whole paragraph did not read back in source order")
     return dict(page=number, status="ok", affected_rect=list(region), scale_x=min(s[0] for s in scales),
-                font_scale=min(s[1] for s in scales), blocks_changed=len(plans))
+                font_scale=min(s[1] for s in scales), blocks_changed=len(plans), **merge_font_notes(applied))
 
 
 def _word_block_plan(block, change, width, metrics, horizontal, font_scale, page_height):
@@ -4502,14 +4780,26 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
         shortfall = (max(.01, distance), axis)
         return None
 
-    def layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False, grid=False):
+    def layout(*args, **kwargs):
+        # A paragraph that grows pushes the next one by its growth, keeping
+        # the authored separation. Only when that runs out of room, close the
+        # gap evenly, down to a small reserve, before narrowing or shrinking any type.
+        for keep in (1., .75, .5, .25):
+            plans = _layout(*args, keep_gaps=keep, **kwargs)
+            if plans is not None:
+                return plans
+        return _layout(*args, **kwargs)
+
+    def _layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False, grid=False,
+                keep_gaps=0.):
         plans, occupied = [], []
         for i in sorted(range(len(blocks)), key=lambda n: blocks[n].box.y0):
             block = blocks[i]
             box = block.box
-            # Reserve a small inter-paragraph gap up to the original separation.
-            dy = max([0., *(dest.y1 - box.y0 + min(max(0., box.y0-orig.y1), .2*block.lines[0][0].size)
-                            for orig, dest in occupied if orig.y1 <= box.y0 + .01 and dest.y1 > box.y0
+            reserve = (lambda orig: keep_gaps * min(max(0., box.y0-orig.y1), block.lines[0][0].size)) if keep_gaps else (
+                lambda orig: min(max(0., box.y0-orig.y1), .2*block.lines[0][0].size))
+            dy = max([0., *(dest.y1 - box.y0 + reserve(orig)
+                            for orig, dest in occupied if orig.y1 <= box.y0 + .01 and dest.y1 + reserve(orig) > box.y0 + .01
                             and dest.x0 < box.x1 and box.x0 < dest.x1)])
             if not slide and i not in metrics and dy > .01 and clips[i] is not None:
                 return blocked(dy)

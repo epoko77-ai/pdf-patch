@@ -57,3 +57,16 @@ def scans_dir(tmp_path_factory, korean_font):
 def _english_messages(monkeypatch):
     """Message assertions are written in English; the host locale (e.g. ko_KR) must not change them."""
     monkeypatch.setenv("PDF_PATCH_LANG", "en")
+
+
+@pytest.fixture(autouse=True)
+def _no_font_downloads(monkeypatch, tmp_path_factory):
+    """Tests never fetch catalog fonts or write to the user's font cache."""
+    from pdf_patch import font_catalog
+
+    def offline(face):
+        raise OSError("font downloads are disabled in tests")
+
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path_factory.mktemp("font-cache")))
+    monkeypatch.setattr(font_catalog, "download", offline)
+    font_catalog.installed_faces.cache_clear()

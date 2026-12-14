@@ -38,3 +38,11 @@ From the repository root, choose the invocation that matches the source location
 ```
 
 Both the wheel and the PyInstaller one-folder spec include this directory. The application reads the subsets locally and unpacks them in memory on first use.
+
+## Recognising the source face
+
+`font_catalog.json.xz` holds glyph-shape fingerprints, not fonts. It covers 101 weights of 39 free Korean families: every Korean family on Google Fonts and Pretendard. All are SIL Open Font License 1.1. When an edit needs a character the PDF does not carry, `font_catalog.identify` compares printed glyphs with installed faces and this catalog. A close installed face is used as is. Otherwise the desktop app fetches the matching catalog file once into the user's cache (`~/Library/Caches/pdf-patch/fonts`, `%LOCALAPPDATA%\pdf-patch\fonts` or `~/.cache/pdf-patch/fonts`). It checks the pinned Git blob and SHA-256 before use. Variable files are cut to the matched weight.
+
+Commercial faces (Hancom's 휴먼명조, HY신명조 and 함초롬, Windows and Apple system faces) cannot be fetched. They are used when installed, including Hancom Office's own font folders. Otherwise the edit names the face and offers the closest free face or a font file the person uploads.
+
+`tools/font_catalog_sources.json` pins each source by repository, commit and blob. `tools/make_font_catalog.py` rebuilds the catalog from it.

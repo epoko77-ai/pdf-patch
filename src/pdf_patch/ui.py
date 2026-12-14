@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import struct
 import secrets
 import shutil
 import sys
@@ -52,6 +53,7 @@ THUMB_WIDTH_PX = 180.0
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MiB
 MAX_JSON_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_FONT_BYTES = 40 * 1024 * 1024
 PDF_MAGIC = b"%PDF-"
 CSP = (
     "default-src 'self'; "
@@ -2100,6 +2102,19 @@ class Session:
             result["tail"] = tail
             if tail["warning_code"]:
                 result["warning"] = {"code": tail["warning_code"], "message": tr("ui.marginOverrun")}
+        notes = self.report[-1]
+        if notes.get("stand_in_chars") and "warning" not in result:
+            values = dict(chars=notes["stand_in_chars"], stand_in=notes.get("stand_in_font") or "")
+            if notes.get("source_font_provider"):
+                message = tr("ui.fontMissingCommercial", font=notes["source_font"],
+                             provider=notes["source_font_provider"], **values)
+            elif notes.get("source_font"):
+                message = tr("ui.fontMissingFree", font=notes["source_font"], **values)
+            else:
+                message = tr("ui.fontStandIn", **values)
+            result["warning"] = {"code": "font_stand_in", "message": message, "chars": notes["stand_in_chars"]}
+        elif notes.get("found_fonts"):
+            result["notice"] = tr("ui.fontFound", fonts=", ".join(notes["found_fonts"]))
         if kind == "edit_printed":
             result["line_metrics"] = self.report[-1]["line_metrics"]
             if "scan_gate" in self.report[-1]:
@@ -2328,6 +2343,30 @@ class Session:
                 if f.kind == "free":
                     self._free_seq = max(self._free_seq, int(f.id.split("-u")[1]))
             return self._info_unlocked()
+
+    def add_font(self, raw: bytes, filename: str) -> dict:
+        """Keep a font file the person supplied, for new characters in their documents."""
+        from fontTools.ttLib import TTCollection, TTFont, TTLibError
+
+        from . import font_catalog, fonts
+
+        try:
+            if raw[:4] == b"ttcf":
+                with TTCollection(io.BytesIO(raw), lazy=True) as collection:
+                    names = [f["name"].getDebugName(4) for f in collection.fonts]
+            else:
+                with TTFont(io.BytesIO(raw), lazy=True) as face:
+                    names = [face["name"].getDebugName(4)]
+        except (TTLibError, KeyError, OSError, ValueError, struct.error):
+            raise UIError(tr("err.fontFile")) from None
+        stem = re.sub(r"[^\w.-]+", "_", Path(filename or "font").stem)[:80] or "font"
+        suffix = ".ttc" if raw[:4] == b"ttcf" else (".otf" if raw[:4] == b"OTTO" else ".ttf")
+        folder = font_catalog.cache_dir() / "user"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / (stem + suffix)).write_bytes(raw)
+        fonts._index.cache_clear()
+        font_catalog.installed_faces.cache_clear()
+        return {"font": ", ".join(n for n in names if n) or stem}
 
     def extract_seal(self, raw: bytes) -> dict:
         try:
@@ -3298,7 +3337,11 @@ def make_handler(session: Session, token: str, port: int):
         def _handle_upload(self, q: dict, path: str) -> None:
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             photo = path == "/api/seal"
-            if ctype not in (("image/png", "image/jpeg") if photo else ("application/pdf",)):
+            font = path == "/api/font"
+            allowed = (("image/png", "image/jpeg") if photo else
+                       ("application/octet-stream", "font/ttf", "font/otf", "font/collection", "font/sfnt")
+                       if font else ("application/pdf",))
+            if ctype not in allowed:
                 self._json({"error": tr("err.contentType")}, 415)
                 return
             try:
@@ -3312,7 +3355,8 @@ def make_handler(session: Session, token: str, port: int):
             if n == 0:
                 self._json({"error": tr("err.empty")}, 400)
                 return
-            limit = min(MAX_PHOTO_BYTES, session.max_upload_bytes) if photo else session.max_upload_bytes
+            limit = (min(MAX_PHOTO_BYTES, session.max_upload_bytes) if photo else
+                     MAX_FONT_BYTES if font else session.max_upload_bytes)
             if n > limit:
                 limit_mb = max(1, limit // (1024 * 1024))
                 self._json({"error": tr("err.large", mb=limit_mb)}, 413)
@@ -3327,6 +3371,8 @@ def make_handler(session: Session, token: str, port: int):
             try:
                 if path == "/api/upload":
                     info = session.load_upload(raw, filename=name_param)
+                elif font:
+                    info = session.add_font(raw, name_param)
                 else:
                     with session.lock:
                         if photo:
@@ -3413,7 +3459,7 @@ def make_handler(session: Session, token: str, port: int):
                 return self._json({"error": tr("err.forbidden")}, 403)
             if u.path == "/api/batch/upload":
                 return self._batch_upload(q)
-            if u.path in ("/api/upload", "/api/submission", "/api/seal"):
+            if u.path in ("/api/upload", "/api/submission", "/api/seal", "/api/font"):
                 return self._handle_upload(q, u.path)
 
             try:

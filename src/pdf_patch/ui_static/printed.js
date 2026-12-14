@@ -5,7 +5,7 @@ function outlineMessage(lang) {
     : "This lettering is drawn as vector outlines. Choose another word or a blank area.";
 }
 
-export function createPrinted({ state, post, t, action, commitEditor, openField, changed, status, lang, blankEditor, allowHover = () => true }) {
+export function createPrinted({ state, post, t, action, commitEditor, openField, changed, status, lang, blankEditor, allowHover = () => true, uploadFont }) {
   let draft = null, pendingClick = null;
   const pageEditors = new Map();
 
@@ -27,6 +27,30 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       el.append(button);
     }
     el.hidden = false;
+  }
+
+  // A character missing from the source face was drawn in a similar face.
+  // The person can supply the source font file and redo the same edit with it.
+  function offerFont(payload) {
+    recovery([["ui.uploadFont", () => new Promise((resolve, reject) => {
+      const picker = document.createElement("input");
+      picker.type = "file";
+      picker.accept = ".ttf,.otf,.ttc,font/ttf,font/otf,font/collection";
+      picker.onchange = async () => {
+        try {
+          const file = picker.files[0];
+          if (!file) return resolve();
+          await uploadFont(file);
+          await post("undo");
+          const result = await post("edit-text", payload);
+          changed(result, payload.page);
+          status(result.warning?.message || result.notice || t("ui.applied"));
+          if (result.warning?.code === "font_stand_in") offerFont(payload); else clearActions();
+          resolve();
+        } catch (error) { reject(error); }
+      };
+      picker.click();
+    })], ["ui.keepFont", clearActions]]);
   }
 
   function bounds(rects) {
@@ -86,12 +110,14 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
         if (draft?.input === input) status(t("ui.waitingEdit"));
       }, 4500);
       try {
+        const payload = { page, rect, value: input.value, layer_rect: layerRect, scope, fit };
         const result = scope === "blank"
           ? await post("blank", { page, x: at[0], y: at[1], rect, value: input.value })
-          : await post("edit-text", { page, rect, value: input.value, layer_rect: layerRect, scope, fit });
+          : await post("edit-text", payload);
         close();
         changed(result, page);
-        status(result.warning?.message || t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
+        status(result.warning?.message || result.notice || t(result.edit_overflow ? "ui.editOverflow" : "ui.applied"));
+        if (result.warning?.code === "font_stand_in" && uploadFont) offerFont(payload);
       } catch (error) {
         const options = [[error.code === "no_room" ? "ui.editShorter" : "ui.chooseWord", () => {
           if (error.code === "no_room") { input.focus(); input.select(); clearActions(); }

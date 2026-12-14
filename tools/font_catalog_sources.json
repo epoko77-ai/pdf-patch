@@ -1,0 +1,1052 @@
+[
+ {
+  "family": "Asta Sans",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/astasans/AstaSans[wght].ttf",
+  "blob": "40b58eb9177a7deb81912b4f1045b074c7702d54",
+  "size": 5771772,
+  "weights": [
+   300,
+   400,
+   500,
+   600,
+   700,
+   800
+  ],
+  "variable": true,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Bagel Fat One",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/bagelfatone/BagelFatOne-Regular.ttf",
+  "blob": "c5121669c567d0537c97bbed4d4549b0137648cf",
+  "size": 1585984,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Black And White Picture",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/blackandwhitepicture/BlackAndWhitePicture-Regular.ttf",
+  "blob": "99eeb08d24399efbc1fc876b1526432f366beb43",
+  "size": 9606352,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Black Han Sans",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/blackhansans/BlackHanSans-Regular.ttf",
+  "blob": "e0d7584294610df5ca721096e03a5c0b1dd2894e",
+  "size": 998424,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Cute Font",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/cutefont/CuteFont-Regular.ttf",
+  "blob": "2a6471827d63e62dc22add4371be748f6e6b8051",
+  "size": 1027936,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Diphylleia",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/diphylleia/Diphylleia-Regular.ttf",
+  "blob": "30adb9882e6a3048b3e32821578fc3dc25bca9ed",
+  "size": 1947768,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Do Hyeon",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/dohyeon/DoHyeon-Regular.ttf",
+  "blob": "25a2bec000b834f57887fe2b64225cd076b244d3",
+  "size": 879764,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Dokdo",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/dokdo/Dokdo-Regular.ttf",
+  "blob": "82c8350a940734276dfcd07d05fc456fd7ed89f4",
+  "size": 2150860,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Dongle",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/dongle/Dongle-Bold.ttf",
+  "blob": "e748825fa220c5df418cf66fcafb28d1917f2f72",
+  "size": 4476536,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Dongle",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/dongle/Dongle-Light.ttf",
+  "blob": "a01fe2ec9b0fa5d0ddda12ee4eb598dc6242086b",
+  "size": 4389060,
+  "weights": [
+   300
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Dongle",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/dongle/Dongle-Regular.ttf",
+  "blob": "4074c81cb64631fa4a0a8c2fed6482a23bda5b13",
+  "size": 4458600,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "East Sea Dokdo",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/eastseadokdo/EastSeaDokdo-Regular.ttf",
+  "blob": "e31915bc98e70e7190ce33f10e098a25cea68e1a",
+  "size": 3178684,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gaegu",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gaegu/Gaegu-Bold.ttf",
+  "blob": "ac7bdfe501dddf0d3fc59a6063d2ce8542f85d13",
+  "size": 2962664,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gaegu",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gaegu/Gaegu-Light.ttf",
+  "blob": "5cfd840e5cd1bba7383b5281699a1ccfd15435e2",
+  "size": 3213004,
+  "weights": [
+   300
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gaegu",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gaegu/Gaegu-Regular.ttf",
+  "blob": "1e28823982ecd330be1efa62c1ee56495ddae419",
+  "size": 3165816,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gamja Flower",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gamjaflower/GamjaFlower-Regular.ttf",
+  "blob": "02753cf3210529d630cf8bfeb1fde3e7895fb649",
+  "size": 12615444,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gasoek One",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gasoekone/GasoekOne-Regular.ttf",
+  "blob": "115f65e6e05995f4ed51e77fa9e22aa7f528be14",
+  "size": 1061372,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-Black.ttf",
+  "blob": "0b40efc3639b27819baa80eb897d8d0df756e16a",
+  "size": 2260752,
+  "weights": [
+   900
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-Bold.ttf",
+  "blob": "2513d58d80eae549ed176e0dfa9718e5e9899713",
+  "size": 2287068,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-ExtraBold.ttf",
+  "blob": "9a3e9394466fa002a334d53bd29a995769f1b121",
+  "size": 2281144,
+  "weights": [
+   800
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-ExtraLight.ttf",
+  "blob": "d6379329ac0adf7939fd51e24b81e5cb473c24d6",
+  "size": 2298392,
+  "weights": [
+   200
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-Light.ttf",
+  "blob": "0f950e30755ef429fe870eeb1bd71400db800823",
+  "size": 2298100,
+  "weights": [
+   300
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-Medium.ttf",
+  "blob": "0b3719130f3ec47889a0527747726970992d8a3d",
+  "size": 2288824,
+  "weights": [
+   500
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-Regular.ttf",
+  "blob": "f35bc30260e15fc76c97c79fbbc40d86b452c9f2",
+  "size": 2295400,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-SemiBold.ttf",
+  "blob": "1f943221d9fa845191bbd14a2fdd45ca6924200c",
+  "size": 2288560,
+  "weights": [
+   600
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gothic A1",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gothica1/GothicA1-Thin.ttf",
+  "blob": "fa7084ac287434de08b415f335149b8190d5310d",
+  "size": 2308312,
+  "weights": [
+   100
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gowun Batang",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gowunbatang/GowunBatang-Bold.ttf",
+  "blob": "5c89211eaffc15f718f050269e0ee8f76eefd644",
+  "size": 8178712,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gowun Batang",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gowunbatang/GowunBatang-Regular.ttf",
+  "blob": "f466518a681280c0d8ee1b35de520c4ea3127630",
+  "size": 8433296,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gowun Dodum",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gowundodum/GowunDodum-Regular.ttf",
+  "blob": "2d87cc83583a37bd7828c638eb9bab6df3cf596c",
+  "size": 7229088,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Grandiflora One",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/grandifloraone/GrandifloraOne-Regular.ttf",
+  "blob": "34c0a1e436233e24d7b99f1d90003112bda3b534",
+  "size": 2342680,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Gugi",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/gugi/Gugi-Regular.ttf",
+  "blob": "e610d01b29dc7643529a1c94d5be991f2f41da0c",
+  "size": 990856,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Hahmlet",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/hahmlet/Hahmlet[wght].ttf",
+  "blob": "f2802e6cb92f7e811d695875fc12a003cf11b7fe",
+  "size": 3559144,
+  "weights": [
+   100,
+   200,
+   300,
+   400,
+   500,
+   600,
+   700,
+   800,
+   900
+  ],
+  "variable": true,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Hi Melody",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/himelody/HiMelody-Regular.ttf",
+  "blob": "8724c5746b6b7255633e6cc97c06bdb96bba0b2a",
+  "size": 12623412,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "IBM Plex Sans KR",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/ibmplexsanskr/IBMPlexSansKR-Bold.ttf",
+  "blob": "b2d9d12b0639f4e37ec3387db727a32e54bb1563",
+  "size": 2875584,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "IBM Plex Sans KR",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/ibmplexsanskr/IBMPlexSansKR-ExtraLight.ttf",
+  "blob": "d062a6eac42d7bc1bc0f25166222ca0777b4d618",
+  "size": 2860324,
+  "weights": [
+   200
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "IBM Plex Sans KR",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/ibmplexsanskr/IBMPlexSansKR-Light.ttf",
+  "blob": "3d7dab09b1f40aa5e246c9e7893024b13061181a",
+  "size": 2803868,
+  "weights": [
+   300
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "IBM Plex Sans KR",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/ibmplexsanskr/IBMPlexSansKR-Medium.ttf",
+  "blob": "4f646f9e23a82ec8e8fd2eae4c24ff9446eb2880",
+  "size": 2866736,
+  "weights": [
+   500
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "IBM Plex Sans KR",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/ibmplexsanskr/IBMPlexSansKR-Regular.ttf",
+  "blob": "71f8a43b5763be2bc881c6d957c3111bd842d783",
+  "size": 2797100,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "IBM Plex Sans KR",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/ibmplexsanskr/IBMPlexSansKR-SemiBold.ttf",
+  "blob": "860bf04b2e79a1714f3dbeb725bc077620998fc5",
+  "size": 2854744,
+  "weights": [
+   600
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "IBM Plex Sans KR",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/ibmplexsanskr/IBMPlexSansKR-Thin.ttf",
+  "blob": "3919256a94a9db8000e74d478652bed9e429b52f",
+  "size": 2519952,
+  "weights": [
+   100
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Jua",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/jua/Jua-Regular.ttf",
+  "blob": "b2ac41e5b128d1455f3b49262a10a795f09f66d7",
+  "size": 2119352,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Kirang Haerang",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/kiranghaerang/KirangHaerang-Regular.ttf",
+  "blob": "e4fbe9707e017080154de72dade28d080d819668",
+  "size": 5995608,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Moirai One",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/moiraione/MoiraiOne-Regular.ttf",
+  "blob": "d1aa35f1d5b7cfb21b9ddd3ade504c55c451ea5e",
+  "size": 2102128,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Brush Script",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanumbrushscript/NanumBrushScript-Regular.ttf",
+  "blob": "ddebf3ab673d384dad7fa09475887e750563f52f",
+  "size": 3564804,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Gothic",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanumgothic/NanumGothic-Bold.ttf",
+  "blob": "79a9bdc1fa190b5786b247bb5db6a00893e620fb",
+  "size": 2073868,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Gothic",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanumgothic/NanumGothic-ExtraBold.ttf",
+  "blob": "71421fa852cec6dd4ebac084d5f790f933dd1b6c",
+  "size": 2112720,
+  "weights": [
+   800
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Gothic",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanumgothic/NanumGothic-Regular.ttf",
+  "blob": "2aa2b20905b4136808a0126d8e36e5c0f576715c",
+  "size": 2054744,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Gothic Coding",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanumgothiccoding/NanumGothicCoding-Bold.ttf",
+  "blob": "1e7e29dc53b54994d8e4b525028632c1fcac7751",
+  "size": 2246168,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Gothic Coding",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanumgothiccoding/NanumGothicCoding-Regular.ttf",
+  "blob": "9346104092819297f6adb86b00f627fe571a8a91",
+  "size": 2315852,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Myeongjo",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanummyeongjo/NanumMyeongjo-Bold.ttf",
+  "blob": "23b79de4816b8a302e2e1b9276d22a41ba1757c4",
+  "size": 3074720,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Myeongjo",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanummyeongjo/NanumMyeongjo-ExtraBold.ttf",
+  "blob": "563257513ddac64b1fe1d4423bbd9cacb85bbeb3",
+  "size": 3180888,
+  "weights": [
+   800
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Myeongjo",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanummyeongjo/NanumMyeongjo-Regular.ttf",
+  "blob": "8c1bb666acfac3668c6b433b8419cd70d9140045",
+  "size": 3058408,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Nanum Pen Script",
+  "category": "handwriting",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/nanumpenscript/NanumPenScript-Regular.ttf",
+  "blob": "565747d0573126bb057d0675151c894bf019d7a5",
+  "size": 3201664,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Noto Sans KR",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/notosanskr/NotoSansKR[wght].ttf",
+  "blob": "b386890ba945e1f39448a6b59f20c5d194f58808",
+  "size": 10414588,
+  "weights": [
+   100,
+   200,
+   300,
+   400,
+   500,
+   600,
+   700,
+   800,
+   900
+  ],
+  "variable": true,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Noto Serif KR",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/notoserifkr/NotoSerifKR[wght].ttf",
+  "blob": "cc85b383766708c9291f72baeeab05760774f492",
+  "size": 23795420,
+  "weights": [
+   200,
+   300,
+   400,
+   500,
+   600,
+   700,
+   800,
+   900
+  ],
+  "variable": true,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Orbit",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/orbit/Orbit-Regular.ttf",
+  "blob": "5f7f97f84a88e2fa34c4afdc3ba69b08f13d0783",
+  "size": 784480,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Poor Story",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/poorstory/PoorStory-Regular.ttf",
+  "blob": "ccd03e4977dd6ff4a8e53dc6c5bbd94b4a7f9125",
+  "size": 3966768,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Single Day",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/singleday/SingleDay-Regular.ttf",
+  "blob": "e870674a9a6f5d55444a918ec1f97bb044e2cc8d",
+  "size": 816524,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Song Myung",
+  "category": "serif",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/songmyung/SongMyung-Regular.ttf",
+  "blob": "b0732bf5c8d8cb25fdadc2320299e7bb84d757b4",
+  "size": 2035300,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Stylish",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/stylish/Stylish-Regular.ttf",
+  "blob": "56c3c7bf1e8649d7cd63a4456e6879ee895cbbae",
+  "size": 10854004,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Sunflower",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/sunflower/Sunflower-Bold.ttf",
+  "blob": "46be6991b1041bedc913848abbc7c1764f1c2783",
+  "size": 746300,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Sunflower",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/sunflower/Sunflower-Light.ttf",
+  "blob": "04567713aab64923688806184e1414016823a699",
+  "size": 758332,
+  "weights": [
+   300
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Sunflower",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/sunflower/Sunflower-Medium.ttf",
+  "blob": "8caaeeb5aa106659c266809c02c56ace7125ee7d",
+  "size": 770536,
+  "weights": [
+   500
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Yeon Sung",
+  "category": "display",
+  "license": "OFL-1.1",
+  "repo": "google/fonts",
+  "path": "ofl/yeonsung/YeonSung-Regular.ttf",
+  "blob": "992354452ca278fb1febb59f01475a64071c72f1",
+  "size": 2511004,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "97b86ff6f36da243cc5de16185f9e82eebec2970"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-Thin.otf",
+  "blob": "77e792d7d5fe6eb5d233a5a4deb2f99ae7618eff",
+  "size": 1487484,
+  "weights": [
+   100
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-ExtraLight.otf",
+  "blob": "40c8b69c8291f1186081d1f115938589556757ad",
+  "size": 1544180,
+  "weights": [
+   200
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-Light.otf",
+  "blob": "228679e93dbb5228503c7b1d5091b9cce501dbcc",
+  "size": 1599968,
+  "weights": [
+   300
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-Regular.otf",
+  "blob": "08bf4cfc2164a0bff74a4bf844128d3b843bbf87",
+  "size": 1574352,
+  "weights": [
+   400
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-Medium.otf",
+  "blob": "057506983f0a8b0438fc5f24382db64497bf6eae",
+  "size": 1584068,
+  "weights": [
+   500
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-SemiBold.otf",
+  "blob": "e7e36abc474796c8b6c383380ddd9f87655682ec",
+  "size": 1583704,
+  "weights": [
+   600
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-Bold.otf",
+  "blob": "8e5e30a28b4435359945cf08b261c86d0de8da53",
+  "size": 1576660,
+  "weights": [
+   700
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-ExtraBold.otf",
+  "blob": "388f3ca4ee6e949cd4e7aa25cd0a5995c2a90f70",
+  "size": 1568512,
+  "weights": [
+   800
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ },
+ {
+  "family": "Pretendard",
+  "category": "sans",
+  "license": "OFL-1.1",
+  "repo": "orioncactus/pretendard",
+  "path": "packages/pretendard/dist/public/static/Pretendard-Black.otf",
+  "blob": "a0d849e748cba07a672505cc6184f178587e03bd",
+  "size": 1559552,
+  "weights": [
+   900
+  ],
+  "variable": false,
+  "ref": "5c41199ea0024a9e0b2cb31735265056e5472d76"
+ }
+]
