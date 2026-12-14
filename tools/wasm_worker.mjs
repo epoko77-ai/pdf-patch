@@ -149,7 +149,9 @@ assert((await api('page/1')).subarray(0, 4).equals(Buffer.from([137, 80, 78, 71]
 
 async function issueAndFill(kind) {
   const form = await api('sample', { kind });
-  const field = form.fields[0];
+  // A scanned first page offers its fields after the first paint, as the app does (FIXR35).
+  const field = (form.fields.length ? form.fields
+    : (await api('analyze-page', { doc_id: form.doc_id, page: 1 })).fields.filter(f => f.page === 1))[0];
   const issued = await api('publish', { issuer: 'Demo', fields: [
     { id: field.id, name: 'Name', kind: 'text', role: 'applicant', required: true },
   ] });
@@ -182,13 +184,16 @@ for (const [pdf, expected] of [[good, 'pass'], [bad, 'failed']]) {
 assert(!progress.length, 'Native form processing initialized OCR');
 const scan = await api('sample', { kind: 'scan' });
 assert.deepEqual(scan.ocr_pages, [1], 'The scan sample must offer labels for page one');
+// Fields on a scanned first page are found after the first paint, as the app does (FIXR35).
+const scanFields = (await api('analyze-page', { doc_id: scan.doc_id, page: 1 })).fields.filter(f => f.page === 1);
+assert(scanFields.length, 'The scan sample has no fields on page one');
 assert.equal((await request('/api/ocr', { method: 'POST',
   body: JSON.stringify({ doc_id: scan.doc_id - 1, page: 1 }) })).status, 400, 'OCR accepted a stale document ID');
 assert.equal(progress.length, 0, 'A stale OCR request initialized the engine');
 const nativeFetches = offline.attempts.length - readyAttempts;
 assert.equal(nativeFetches, 0, 'Native editing or a stale OCR request used the network');
 const labels = await api('ocr', { doc_id: scan.doc_id, page: 1 });
-assert.equal(labels.labels[scan.fields[0].id], '성명', 'OCR did not recognize the name label');
+assert.equal(labels.labels[scanFields[0].id], '성명', 'OCR did not recognize the name label');
 const ocrTransfers = offline.requests.slice(readyRequests);
 assert.deepEqual(ocrTransfers.sort(), warm ? [] : Object.keys(inventory)
   .map(name => base + name).filter(ocrURL).sort(), 'Unexpected lazy OCR transfers');
