@@ -107,24 +107,26 @@ def publish_fonts(dest: Path) -> dict[str, dict]:
 
     out = dest / "fonts"
     out.mkdir(exist_ok=True)
-    # Only ever replace or remove files a build of this folder made: the catalog's own
-    # file names, and those an earlier build listed in its manifest.
+    # Only ever replace or remove files a build of this folder made (its manifest), or a
+    # catalog file already holding exactly the catalog's bytes.
     manifest = out / ".published.json"
     made = set(json.loads(manifest.read_text())) if manifest.is_file() else set()
-    names = {font_catalog.cached_path(face).name for face in font_catalog.catalog()}
-    foreign = [p.name for p in out.iterdir() if p.name != manifest.name and p.name not in names | made]
-    if foreign:
-        raise ValueError(f"fonts/ holds files this build did not make: {', '.join(sorted(foreign)[:5])}")
-    published = {}
+    published, sources = {}, {}
     for face in font_catalog.catalog():
         path = font_catalog.acquire(face)
         if path.name in published:
             raise ValueError(f"Two catalog faces share a file name: {path.name}")
         data = path.read_bytes()
-        target = out / path.name
-        if not target.is_file() or target.read_bytes() != data:
-            target.write_bytes(data)
+        sources[path.name] = path
         published[path.name] = {"size": len(data), "sha256": digest(data)}
+    foreign = [p.name for p in out.iterdir() if p.name != manifest.name and p.name not in made
+               and not (p.name in published and digest(p.read_bytes()) == published[p.name]["sha256"])]
+    if foreign:
+        raise ValueError(f"fonts/ holds files this build did not make: {', '.join(sorted(foreign)[:5])}")
+    for name, path in sources.items():
+        target = out / name
+        if not target.is_file() or digest(target.read_bytes()) != published[name]["sha256"]:
+            target.write_bytes(path.read_bytes())
     for stale in out.iterdir():
         if stale.name in made and stale.name not in published:
             stale.unlink()

@@ -580,10 +580,11 @@ def test_growing_paragraph_may_still_narrow_when_gaps_cannot_be_kept(offline):
         assert " ".join(saved[0].get_text().split()) == "Bravo Beta Lower Second"
 
 
-def test_web_build_keeps_font_files_it_did_not_make(tmp_path):
+def test_web_build_keeps_font_files_it_did_not_make(tmp_path, monkeypatch):
     sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
     import wasm_build
 
+    monkeypatch.setattr(font_catalog, "catalog", lambda: [])
     (tmp_path / "fonts").mkdir()
     for name in ("Local.ttf", "Local-400.ttf"):
         (tmp_path / "fonts" / name).write_bytes(b"mine")
@@ -649,7 +650,7 @@ def test_reloading_the_same_recipe_keeps_how_edits_were_drawn(offline, tmp_path,
     assert _page_pixels(session, 1) == page_one
 
 
-def test_field_values_keep_the_fonts_they_were_drawn_with(offline):
+def test_field_values_never_switch_to_a_supplied_face(offline):
     face = REALTEST / "Dokdo-Regular.ttf"
     if not face.exists():
         pytest.skip("Dokdo fixture")
@@ -725,3 +726,76 @@ def test_fetched_named_face_is_drawn_as_every_redraw_will(offline, monkeypatch):
     page_one = _page_pixels(session, 1)
     _edit(session, 2, "Alpha", "Bravo")
     assert _page_pixels(session, 1) == page_one
+
+
+def test_web_build_keeps_a_catalog_named_file_it_did_not_make(tmp_path, monkeypatch):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+    import wasm_build
+
+    faces = [{"family": "Dokdo", "weight": 400}]
+    monkeypatch.setattr(font_catalog, "catalog", lambda: faces)
+
+    def acquire(face):
+        path = font_catalog.cached_path(face)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"catalog")
+        return path
+
+    monkeypatch.setattr(font_catalog, "acquire", acquire)
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "cache"))
+    (tmp_path / "site" / "fonts").mkdir(parents=True)
+    (tmp_path / "site" / "fonts" / "Dokdo-400.ttf").write_bytes(b"someone else's")
+    with pytest.raises(ValueError):
+        wasm_build.publish_fonts(tmp_path / "site")
+    assert (tmp_path / "site" / "fonts" / "Dokdo-400.ttf").read_bytes() == b"someone else's"
+
+
+def test_supplied_file_weight_is_read_from_the_file(offline, tmp_path):
+    bold = tmp_path / "Gaegu-Bold (1).ttf"
+    with TTFont(BUNDLED / "NanumGothic-Regular.ttf") as tt:
+        tt["OS/2"].usWeightClass = 700
+        tt.save(bold)
+    _, found = fonts._primary({"gaegu-bold_1_-0123456789ab.ttf": str(bold),
+                               "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")},
+                              "ABCDEF+Gaegu-Regular", "sans")
+    assert not found
+
+
+@pytest.mark.parametrize("panel", ["stroke", "fill"])
+def test_word_appended_under_a_later_thick_line_is_refused(offline, panel):
+    from pdf_patch import native_edit
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=200)
+    page.insert_text((20, 40), "Alpha", fontname="helv", fontsize=12)
+    if panel == "stroke":
+        page.draw_line((52, 35.6), (220, 35.6), color=(.2, .4, .8), width=8.25)
+    else:
+        page.draw_rect(pymupdf.Rect(52, 31.5, 220, 39.75), color=None, fill=(.2, .4, .8))
+    session = Session()
+    session.load_upload(doc.tobytes(), "line.pdf")
+    with pytest.raises(native_edit.EditNotApplied):
+        _edit(session, 1, "Alpha", "Alpha Beta")
+
+
+def test_fetched_face_that_no_longer_fits_keeps_the_earlier_fonts(offline, monkeypatch):
+    face = REALTEST / "Dokdo-Regular.ttf"
+    if not face.exists():
+        pytest.skip("Dokdo fixture")
+    data = face.read_bytes()
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="DK", fontbuffer=data)
+        page.draw_rect(pymupdf.Rect(15, 20, 55, 48))
+        page.insert_text((20, 40), "신청인", fontname="DK", fontsize=16)
+        page.insert_text((20, 120), "신청인은 서류를 제출하고 기한을 지킨다", fontname="DK", fontsize=16)
+        page.insert_text((20, 170), "Alpha", fontname="helv", fontsize=12)
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "box.pdf")
+    _edit(session, 1, "신청인", "Illinois")
+    shown = _page_pixels(session, 1)
+    _edit(session, 1, "Alpha", "Bravo")  # a later redraw repeats the accepted edit
+    assert _page_pixels(session, 1)[:len(shown) // 2] == shown[:len(shown) // 2]

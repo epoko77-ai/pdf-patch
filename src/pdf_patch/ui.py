@@ -950,7 +950,7 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
             for gx in range(int(g.x0 // cell), int(g.x1 // cell) + 1):
                 for gy in range(int(g.y0 // cell), int(g.y1 // cell) + 1):
                     grid[gx, gy].append(i)
-        paint = [(kind, pymupdf.Rect(r)) for kind, r in page.get_bboxlog()]
+        paint = _PaintLog(page)
         found: list[list] = [[] for _ in placed]
         for t, r in words:
             c = (r.tl + r.br) / 2
@@ -969,7 +969,7 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
             if any(max(b.x0 - a.x1, b.y0 - a.y1) > .12 * em for (_, a), (_, b) in zip(pieces, pieces[1:])):
                 return False
             if new and not any(abs(r & box) >= .5 * abs(box) for r in before.get(text, ())) and (
-                    _covered_later(paint, box) or not _glyph_ink(box, text, saved, to_px, np, changed)):
+                    paint.covered_later(box) or not _glyph_ink(box, text, saved, to_px, np, changed)):
                 return False
         return True
     gate = report.get("scan_gate") or {}
@@ -1014,13 +1014,35 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
     return False
 
 
-def _covered_later(paint, box) -> bool:
-    """Whether artwork painted after the text in ``box`` covers part of it."""
-    text = [i for i, (kind, r) in enumerate(paint) if kind.endswith("-text") and abs(r & box) > .25 * abs(r)]
-    if not text:
-        return False
-    return any(kind in ("fill-path", "fill-image", "fill-imgmask", "fill-shade") and abs(r & box) > .05 * abs(box)
-               for kind, r in paint[max(text) + 1:])
+class _PaintLog:
+    """A page's paint operations in order, indexed by position."""
+
+    COVERING = ("fill-path", "stroke-path", "fill-image", "fill-imgmask", "fill-shade")
+
+    def __init__(self, page, cell: float = 24.):
+        self.items = [(kind, pymupdf.Rect(r)) for kind, r in page.get_bboxlog()]
+        self.cell, self.grid = cell, defaultdict(list)
+        for i, (_, r) in enumerate(self.items):
+            if r.is_empty or r.is_infinite or abs(r) > 4 * abs(page.rect):
+                continue
+            for key in self._cells(r):
+                self.grid[key].append(i)
+
+    def _cells(self, r):
+        c = self.cell
+        return ((x, y) for x in range(int(r.x0 // c), int(r.x1 // c) + 1)
+                for y in range(int(r.y0 // c), int(r.y1 // c) + 1))
+
+    def covered_later(self, box) -> bool:
+        """Whether artwork painted after the text in ``box`` covers part of it."""
+        near = sorted({i for key in self._cells(box) for i in self.grid.get(key, ())})
+        text = [i for i in near if self.items[i][0].endswith("-text")
+                and abs(self.items[i][1] & box) > .25 * abs(self.items[i][1])]
+        if not text:
+            return False
+        last = max(text)
+        return any(i > last and self.items[i][0] in self.COVERING and abs(self.items[i][1] & box) > .05 * abs(box)
+                   for i in near)
 
 
 def _glyph_ink(box, text, saved, to_px, np, changed=None) -> bool:
@@ -1237,8 +1259,6 @@ class Session:
         self.printed_scans: set[int] = set()
         self.backdrop_pages: set[int] = set()
         self.edits: dict[str, applicant.TextEdit] = {}
-        # When each field value was first drawn (see applicant.Entry.fonts_as_of).
-        self._entry_pins: dict[tuple[str, str], float] = {}
         self.marks: dict[tuple[str, str], dict] = {}
         self.ops: list[tuple[str, str]] = []  # (field ID, entry/seal/signature) in paint order
         self.resume_audit: dict | None = None
@@ -1514,7 +1534,6 @@ class Session:
                              and audit["revisions"]["post_policy_count"] else None)
         self.resumed = False
         self.edits = {}
-        self._entry_pins = {}
         self.ops = []
         self.marks, self.private, self.seal, self.publication = {}, set(), None, None
         self.detected = fields.copy()
@@ -2329,8 +2348,7 @@ class Session:
             if page and page != field.page:
                 continue
             if kind == "entry":
-                result.append(applicant.Entry(field, self.values[fid], fid in self.erase, self.overrides.get(fid),
-                                              self._entry_pins.get((fid, self.values[fid]))))
+                result.append(applicant.Entry(field, self.values[fid], fid in self.erase, self.overrides.get(fid)))
             else:
                 rec = self.marks[fid, kind]
                 result.append(applicant.Mark(field.page, rec.get("rect", field.rect), _artwork(rec)))
@@ -2355,17 +2373,31 @@ class Session:
         from . import font_catalog
 
         dst = self._next_preview()
+
+        def draw():
+            if self.enforce_scan_gate:
+                return applicant.apply(self.src, dst, self._operations(), enforce=True)
+            return applicant.apply(self.src, dst, self._operations())
+
         try:
-            for attempt in range(2):
-                cache = font_catalog.cache_signature()
-                if self.enforce_scan_gate:
-                    report = applicant.apply(self.src, dst, self._operations(), enforce=True)
-                else:
-                    report = applicant.apply(self.src, dst, self._operations())
-                # A face fetched part-way through the first draw: draw once more with it on
-                # hand from the start, as every later redraw of this state will.
-                if font_catalog.cache_signature() == cache:
-                    break
+            start, cache = time.time(), font_catalog.cache_signature()
+            report = draw()
+            # A face fetched part-way through the first draw: draw once more with it on hand
+            # from the start, as every later redraw of this state will.
+            if font_catalog.cache_signature() != cache:
+                try:
+                    report = draw()
+                except Exception:
+                    if text_edit is None or text_edit.fonts_as_of is not None:
+                        raise
+                    # The fetched face does not suit this edit (it no longer fits, say):
+                    # draw it, now and in every redraw, with the fonts there before.
+                    text_edit.fonts_as_of = start
+                    try:
+                        report = draw()
+                    except Exception:
+                        text_edit.fonts_as_of = None
+                        raise
             if text_edit is not None:
                 displayed = self._displayed_scan
                 old = (displayed[2] if displayed and previous is None and
@@ -2379,8 +2411,6 @@ class Session:
         for op in self.edits.values():
             if op.fonts_as_of is None:
                 op.fonts_as_of = moment
-        for fid, value in self.values.items():
-            self._entry_pins.setdefault((fid, value), moment)
         self._set_preview(dst, report)
 
     def _render_image(self, page: int, scale: float | None, original: bool) -> bytes:

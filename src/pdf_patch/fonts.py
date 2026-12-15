@@ -190,6 +190,14 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
             stem_family, stem_weight = _family_and_weight(re.sub(r"\.(ttf|otf|ttc)$", "", fname))
             if stem_family == family and weight and stem_weight and stem_weight != weight:
                 continue
+            # The file's own weight, whatever its name says ("Gaegu-Bold (1).ttf").
+            if weight and fname.endswith((".ttf", ".otf")):
+                try:
+                    own = _face_weight(path, 0)
+                except Exception:  # noqa: BLE001 - unreadable: not this face
+                    continue
+                if own and abs(own - weight) >= 100:
+                    continue
             # A cached catalog instance is named <Family>-<weight>: only that family at that
             # weight is the same face (not "NanumGothicCoding" for "NanumGothic").
             cached = re.fullmatch(r"([a-z0-9]+)-([1-9]00)\.ttf", fname)
