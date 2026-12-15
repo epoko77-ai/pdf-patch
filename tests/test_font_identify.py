@@ -95,8 +95,8 @@ def test_missing_glyph_uses_the_identified_face(offline, tmp_path):
 
 def test_downloaded_face_is_used_and_named_by_weight(offline, tmp_path, monkeypatch):
     """With no installed match the closest catalog face is fetched once and cached."""
-    face = dict(family="Test Gothic", weight=400, variable=False, sha256="unused")
     data = (BUNDLED / "NanumGothic-Regular.ttf").read_bytes()
+    face = dict(family="Test Gothic", weight=400, variable=False, sha256=hashlib.sha256(data).hexdigest())
     calls = []
 
     def fetch(entry):
@@ -191,8 +191,8 @@ def test_appending_whole_words_after_a_clicked_word_is_kept(offline, tmp_path):
 
 
 def test_damaged_cached_face_is_fetched_again(offline):
-    face = dict(family="Test Gothic", weight=400, variable=False, sha256="pinned")
     data = (BUNDLED / "NanumGothic-Regular.ttf").read_bytes()
+    face = dict(family="Test Gothic", weight=400, variable=False, sha256=hashlib.sha256(data).hexdigest())
     calls = []
     path = font_catalog.acquire(face, lambda entry: calls.append(entry) or data)
     path.write_bytes(data[:1000])  # damaged or replaced behind our back
@@ -211,40 +211,67 @@ def test_cached_weight_is_not_taken_for_another_weight(offline):
     assert fonts.resolve("TestGothic-Regular", "sans").exact
 
 
+@pytest.mark.parametrize("name, cached, exact", [
+    ("Pretendard-700", "Pretendard-700.ttf", True),
+    ("BlackHanSans-Regular", "BlackHanSans-400.ttf", True),
+    ("Gowun Batang Regular", "GowunBatang-400.ttf", True),
+    ("TestGothic-Regular", "TestGothicCoding-400.ttf", False),
+    ("Pretendard-Regular", "Pretendard-900.ttf", False),
+])
+def test_cached_catalog_files_match_family_and_weight(offline, name, cached, exact):
+    offline.mkdir(parents=True, exist_ok=True)
+    (offline / cached).write_bytes((BUNDLED / "NanumGothic-Regular.ttf").read_bytes())
+    _clear()
+    assert fonts._family_and_weight(name)[1] is not None
+    path, found = fonts._primary(fonts._index(tuple(fonts.font_dirs())), name, "sans")
+    assert (found and Path(path).name == cached) is exact
+
+
 def _stand_in_session(tmp_path, monkeypatch):
-    monkeypatch.setattr(font_catalog, "installed_faces", lambda: ())
     session = Session()
     info = session.load_upload(_document(tmp_path).read_bytes(), "source.pdf")
     word = next(w for w in session.word_targets(1) if w["text"] == "서류를")
     body = {"page": 1, "rect": word["rect"], "value": "똠방서류를", "layer_rect": word.get("layer_rect"),
             "scope": "word", "fit": "auto", "doc_id": info["doc_id"]}
-    first = session.correct_text({**body, "version": info["version"]})
+    with monkeypatch.context() as hidden:
+        hidden.setattr(font_catalog, "installed_faces", lambda: ())
+        first = session.correct_text({**body, "version": info["version"]})
     assert first["warning"]["code"] == "font_stand_in"
     return session, body, first
 
 
-def test_font_retry_replaces_the_stand_in_in_one_step(offline, tmp_path, monkeypatch):
+def test_font_retry_redraws_the_stand_in_in_place(offline, tmp_path, monkeypatch):
     session, body, first = _stand_in_session(tmp_path, monkeypatch)
-    monkeypatch.undo()  # the uploaded face becomes visible to recognition
     session.add_font((BUNDLED / "NanumGothic-Regular.ttf").read_bytes(), "NanumGothic.ttf")
-    _clear()
+    assert list((offline / "user").iterdir())  # kept in the test's own cache
     retried = session.retry_text_edit({**body, "version": first["version"]})
-    assert not retried.get("warning")
-    # One undo goes back to the original, not to the stand-in result.
+    assert not retried.get("warning") and retried["version"] == first["version"] + 1
+    # History is untouched: one undo goes back to the original, and there is nothing to redo.
     restored = session.history(redo=False)
+    assert restored["can_redo"] and not restored["can_undo"]
     with pymupdf.open(session.preview) as doc:
         assert "똠방" not in doc[0].get_text()
-    assert restored["version"] > retried["version"]
 
 
-def test_failed_font_retry_keeps_the_stand_in(offline, tmp_path, monkeypatch):
+def test_failed_font_retry_changes_nothing(offline, tmp_path, monkeypatch):
     session, body, first = _stand_in_session(tmp_path, monkeypatch)
 
-    def broken(_body):
+    def broken(*args, **kwargs):
         raise UIError("verification failed")
 
-    monkeypatch.setattr(session, "correct_text", broken)
+    monkeypatch.setattr(session, "_apply", broken)
     with pytest.raises(UIError):
         session.retry_text_edit({**body, "version": first["version"]})
+    info = session._info_unlocked()
+    assert info["version"] == first["version"] and info["can_undo"] and not info["can_redo"]
     with pymupdf.open(session.preview) as doc:
         assert "똠방서류를" in "".join(doc[0].get_text().split())
+
+
+def test_font_retry_refuses_after_another_change(offline, tmp_path, monkeypatch):
+    session, body, first = _stand_in_session(tmp_path, monkeypatch)
+    undone = session.history(redo=False)
+    with pytest.raises(Exception) as caught:
+        session.retry_text_edit({**body, "version": undone["version"]})
+    assert "stale" in type(caught.value).__name__.lower() or caught.value
+    assert session._info_unlocked()["can_redo"]  # the undone edit is still there to redo

@@ -919,6 +919,42 @@ def _region_words(page: pymupdf.Page, box: pymupdf.Rect) -> list[dict]:
     return [{"rect": list((pymupdf.Rect(w[:4]) + offset) & box), "text": w[4]} for w in result]
 
 
+def _appended_words_drawn(source, page, selected, area, clicked: str, added: str, pixels, changed, to_px) -> bool:
+    """Whole words appended after a clicked word that keeps its own print.
+
+    Reading the saved page inside the edited region, the clicked word must be
+    followed by exactly the added text (a long token may wrap into pieces), and each
+    of those words must be newly drawn: visible ink that changed, where the previous
+    revision had no such word.
+    """
+    tolerance = .5 * selected.height
+    region = area + (-tolerance, -tolerance, tolerance, tolerance)
+    words = [w for w in page.get_text("words", sort=True) if pymupdf.Rect(w[:4]).intersects(region)]
+    before = [(w[4], pymupdf.Rect(w[:4])) for w in source.get_text("words")]
+    for i, w in enumerate(words):
+        if w[4] != clicked or not pymupdf.Rect(w[:4]).intersects(selected):
+            continue
+        text, following = "", []
+        for f in words[i+1:]:
+            if len(text) >= len(added):
+                break
+            text += f[4]
+            following.append(pymupdf.Rect(f[:4]))
+            if any(t == f[4] and abs(r & following[-1]) > .5 * abs(r | following[-1]) for t, r in before):
+                return False
+        if text != added:
+            return False
+        for box in following:
+            r = (box * to_px).irect & pymupdf.IRect(0, 0, pixels.shape[1], pixels.shape[0])
+            if r.is_empty or not changed[r.y0:r.y1, r.x0:r.x1].any():
+                return False
+            ink = pixels[r.y0:r.y1, r.x0:r.x1].min(axis=2)
+            if int((ink < 160).sum()) < 4:
+                return False
+        return True
+    return False
+
+
 def _check_saved_edit(previous, candidate, edit, report, displayed=None):
     """Publish only a readable change at the selection in the saved revision."""
     import numpy as np
@@ -979,21 +1015,11 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
             # back at the click, and the saved text must carry the full new value.
             clicked = original or " ".join(w[4] for w in source.get_text("words")
                                            if pymupdf.Rect(w[:4]).intersects(selected))
-            added = edit.value[len(clicked):].split()
+            added = "".join(edit.value[len(clicked):].split())
             if (not joins and not appends and clicked and edit.value.startswith(clicked)
                     and edit.value[len(clicked):][:1].isspace() and added and crop(area).any()):
-                # In reading order, the clicked word must be followed by exactly the added
-                # words, each drawn with new ink inside the edited region.
-                words = page.get_text("words", sort=True)
-                last = clicked.split()[-1]
-                for i, w in enumerate(words):
-                    if w[4] != last or not pymupdf.Rect(w[:4]).intersects(selected):
-                        continue
-                    following = words[i+1:i+1+len(added)]
-                    appends = ([f[4] for f in following] == added
-                               and all(area.contains(pymupdf.Rect(f[:4])) and crop(pymupdf.Rect(f[:4])).any()
-                                       for f in following))
-                    break
+                appends = _appended_words_drawn(source, page, selected, area, clicked.split()[-1], added,
+                                                rgb(b), changed, page.rotation_matrix * matrix)
             if appends:
                 pass
             elif not joins:
@@ -1090,6 +1116,8 @@ class Session:
         self.scanned: list[int] = []
         self.overrides: dict[str, dict] = {}
         self._past: list[_Checkpoint] = []
+        # (doc_id, version, edit, kind) of a text edit that drew characters in a stand-in face.
+        self._stand_in: tuple | None = None
         self._future: list[_Checkpoint] = []
         self._free_seq = 0
         self.values: dict[str, str] = {}
@@ -2088,21 +2116,33 @@ class Session:
                                   blank_bounds, sample_text, sample_peers, line_style)
 
     def retry_text_edit(self, body: dict) -> dict:
-        """Apply the last text edit again now that a missing face is available.
+        """Redraw the latest text edit now that a missing face is available.
 
-        The stand-in result is undone and the same edit is applied; if that fails,
-        the stand-in result is restored so the document is as it was.
+        Only the edit that produced the stand-in, with nothing done since, can be
+        redrawn. It replaces that result in place: history is untouched, and on any
+        failure the document and its version stay exactly as they were.
         """
         with self.lock:
-            if not self._past:
-                raise UIError(tr("err.undo"))
-            undone = self.history(redo=False)
+            self._allow_design()
+            held = self._stand_in
+            if (not held or held[:2] != (self.doc_id, self.version) or not self._past
+                    or (body.get("doc_id"), body.get("version")) != (self.doc_id, self.version)):
+                raise StaleRequest(tr("err.stale"))
+            _, _, edit, kind = held
+            target = self._past[-1]
+            before = self.src
+            if target.revision is not None:
+                before = os.path.join(self.tmpdir, f"retry-{secrets.token_hex(6)}.pdf")
             try:
-                return self.correct_text({**body, "doc_id": undone.get("doc_id", body.get("doc_id")),
-                                          "version": undone.get("version", body.get("version"))})
-            except Exception:
-                self.history(redo=True)
-                raise
+                if target.revision is not None:
+                    shutil.copyfile(self.src, before)
+                    with open(target.revision, "rb") as tail, open(before, "ab") as stream:
+                        shutil.copyfileobj(tail, stream)
+                self._apply(edit, previous=before)
+            finally:
+                if before != self.src:
+                    _remove_quietly(before)
+            return self._text_result(edit, kind)
 
     def correct_text(self, body: dict) -> dict:
         if body.get("blank_fallback") and body.get("line_style") is not None:
@@ -2133,6 +2173,9 @@ class Session:
                                  body.get("scope", "word"), body.get("fit", "auto"), line_style=style)
         with self._edit(edit):
             self._append_text(edit)
+        return self._text_result(edit, kind)
+
+    def _text_result(self, edit: applicant.TextEdit, kind: str) -> dict:
         result = self._info_unlocked() | {"edit_overflow": self.report[-1].get("overflow", False)}
         if tail := self.report[-1].get("tail"):
             result["tail"] = tail
@@ -2153,6 +2196,8 @@ class Session:
                 result["warning"]["font_file"] = notes["source_file"]
         elif notes.get("found_fonts"):
             result["notice"] = tr("ui.fontFound", fonts=", ".join(notes["found_fonts"]))
+        stand_in = result.get("warning", {}).get("code") == "font_stand_in"
+        self._stand_in = (self.doc_id, self.version, edit, kind) if stand_in else None
         if kind == "edit_printed":
             result["line_metrics"] = self.report[-1]["line_metrics"]
             if "scan_gate" in self.report[-1]:
@@ -2191,7 +2236,7 @@ class Session:
         if old and old != self.src:
             _remove_quietly(old)
 
-    def _apply(self, text_edit: applicant.TextEdit | None = None) -> None:
+    def _apply(self, text_edit: applicant.TextEdit | None = None, previous: str | None = None) -> None:
         assert self.src is not None
         if not self.ops and not self.resumed:
             self._set_preview(self.src, [])
@@ -2204,9 +2249,9 @@ class Session:
                 report = applicant.apply(self.src, dst, self._operations())
             if text_edit is not None:
                 displayed = self._displayed_scan
-                old = (displayed[2] if displayed and
+                old = (displayed[2] if displayed and previous is None and
                        displayed[:2] == (self.preview, text_edit.page) else None)
-                _check_saved_edit(self.preview, dst, text_edit, report[-1], old)
+                _check_saved_edit(previous or self.preview, dst, text_edit, report[-1], old)
         except Exception:
             _remove_quietly(dst)
             raise

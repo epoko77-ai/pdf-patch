@@ -205,6 +205,9 @@ def installed_faces() -> tuple[tuple[str, int, str], ...]:
     for path in fonts._index(tuple(fonts.font_dirs())).values():
         if path.endswith(".xz") and not path.endswith(".ttf.xz"):
             continue
+        # A damaged or stale catalog file in the cache is not an installed face.
+        if (face := cached_face(path)) is not None and not _cached_ok(face, Path(path)):
+            continue
         try:
             if path.lower().endswith(".ttc"):
                 with TTCollection(path, lazy=True) as collection:
@@ -286,15 +289,48 @@ def _write_atomic(target: Path, data: bytes) -> None:
     os.replace(part.name, target)
 
 
+def _record(face: dict, data: bytes) -> dict:
+    return {"family": face["family"], "weight": face["weight"], "source": face["sha256"],
+            "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def _cached_ok(face: dict, target: Path) -> bool:
-    """A cached face counts only if it was made from the pinned source and is intact."""
-    record = target.with_name(target.name + ".json")
+    """A cached face counts only if it is the pinned file, or an instance made from it."""
     try:
-        meta = json.loads(record.read_text(encoding="utf-8"))
-        return (meta.get("source") == face["sha256"]
-                and meta.get("sha256") == hashlib.sha256(target.read_bytes()).hexdigest())
-    except (OSError, ValueError):
+        data = target.read_bytes()
+        if not face.get("variable"):
+            return hashlib.sha256(data).hexdigest() == face["sha256"]
+        meta = json.loads(target.with_name(target.name + ".json").read_text(encoding="utf-8"))
+        return isinstance(meta, dict) and meta == _record(face, data)
+    except (OSError, ValueError, KeyError):
         return False
+
+
+def cached_face(path: str | Path) -> dict | None:
+    """The catalog face a file in the font cache stands for, if it is one."""
+    path = Path(path)
+    if path.parent != cache_dir():
+        return None
+    return _cached_names().get(path.name)
+
+
+@lru_cache(maxsize=1)
+def _cached_names() -> dict[str, dict]:
+    return {cached_path(f).name: f for f in catalog()}
+
+
+def register(name: str, data: bytes) -> bool:
+    """Keep a face fetched elsewhere (the browser edition's site copy) as a cached catalog face."""
+    face = next((f for f in catalog() if cached_path(f).name == name), None)
+    if face is None or (not face.get("variable") and hashlib.sha256(data).hexdigest() != face["sha256"]):
+        return False
+    target = cached_path(face)
+    _write_atomic(target, data)
+    if face.get("variable"):
+        _write_atomic(target.with_name(target.name + ".json"), json.dumps(_record(face, data)).encode())
+    fonts._index.cache_clear()
+    installed_faces.cache_clear()
+    return True
 
 
 def download(face: dict) -> bytes:
@@ -358,8 +394,8 @@ def acquire(face: dict, fetch=fetch_bytes) -> Path:
             static.save(out)
             data = out.getvalue()
     _write_atomic(target, data)
-    _write_atomic(target.with_name(target.name + ".json"), json.dumps(
-        {"source": face["sha256"], "sha256": hashlib.sha256(data).hexdigest()}).encode())
+    if face.get("variable"):
+        _write_atomic(target.with_name(target.name + ".json"), json.dumps(_record(face, data)).encode())
     fonts._index.cache_clear()
     installed_faces.cache_clear()
     return target

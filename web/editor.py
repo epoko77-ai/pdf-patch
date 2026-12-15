@@ -273,16 +273,12 @@ async def _fetch_font(name: str) -> bool:
     fetch = getattr(js, "fetch_font", None)
     if not callable(fetch) or not _FONT_FILE.fullmatch(name or ""):
         return False
-    target = font_catalog.cache_dir() / name
-    if not target.is_file():
-        try:
-            data = bytes((await fetch(name)).to_py())
-        except Exception:  # noqa: BLE001 - offline, missing or failed integrity: keep the stand-in
-            return False
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    font_catalog.installed_faces.cache_clear()
-    return True
+    try:
+        data = bytes((await fetch(name)).to_py())
+    except Exception:  # noqa: BLE001 - offline, missing or failed integrity: keep the stand-in
+        return False
+    # The page checked the bytes against this release's manifest.
+    return font_catalog.register(name, data)
 
 
 def _stand_in_file(req) -> str:

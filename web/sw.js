@@ -139,7 +139,8 @@ self.addEventListener('fetch', event => {
   }
   // Published free faces are content-checked by the asset helper against the release manifest.
   if (url.href.startsWith(scope + 'fonts/') && !url.search && /^[A-Za-z0-9]+-[0-9]{3}\.ttf$/.test(url.href.slice(scope.length + 6))) {
-    event.respondWith(fetch(url.href, network));
+    // Forward the helper's own request so its cache mode (a reload after a bad copy) applies.
+    event.respondWith(fetch(req));
     return;
   }
   event.respondWith((async () => {

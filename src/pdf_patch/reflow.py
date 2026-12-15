@@ -3626,6 +3626,12 @@ def _type3_face(pg, anchor_font, anchor_span, known: set[str]) -> tuple[dict[str
     face = {n for n in known if n in pieces}
     if not face:
         return pieces, face
+    # Chromium gives every piece of one face the same font descriptor: that identity wins.
+    descriptor = doc.xref_get_key(anchor_font.xref, "FontDescriptor")
+    if descriptor[0] == "xref":
+        same = {n for n, p in pieces.items() if doc.xref_get_key(p["xref"], "FontDescriptor") == descriptor}
+        if face <= same:
+            return pieces, same
     chars = set().union(*(pieces[n]["chars"] for n in face))
     grown = True
     while grown:

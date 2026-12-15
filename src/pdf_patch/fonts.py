@@ -99,13 +99,23 @@ def _first(idx: dict[str, str], names: list[str]) -> str | None:
     return None
 
 
-_WEIGHT_WORDS = (("extralight", 200), ("ultralight", 200), ("semibold", 600), ("demibold", 600),
-                 ("extrabold", 800), ("ultrabold", 800), ("thin", 100), ("light", 300), ("medium", 500),
-                 ("bold", 700), ("black", 900), ("heavy", 900))
+_STYLE_WEIGHTS = {"thin": 100, "hairline": 100, "extralight": 200, "ultralight": 200, "light": 300,
+                  "regular": 400, "normal": 400, "book": 400, "roman": 400, "medium": 500, "semibold": 600,
+                  "demibold": 600, "bold": 700, "extrabold": 800, "ultrabold": 800, "black": 900, "heavy": 900}
 
 
-def _named_weight(name: str) -> int:
-    return next((w for word, w in _WEIGHT_WORDS if word in name), 400)
+def _family_and_weight(name: str) -> tuple[str, int | None]:
+    """Split a PDF font name such as ``ABCDEF+Pretendard-SemiBold`` into family and weight."""
+    name = re.sub(r"^[A-Za-z]{6}\+", "", name or "").lower()
+    family, _, style = name.rpartition("-") if "-" in name else (name, "", "")
+    words = re.split(r"[\s,_]+", family.strip())
+    if not style:
+        # "Gowun Batang Regular": a trailing style word, never one inside the family name.
+        while len(words) > 1 and words[-1] in _STYLE_WEIGHTS:
+            style = words.pop() + style
+    style = style.replace(" ", "")
+    weight = int(style) if re.fullmatch(r"[1-9]00", style) else _STYLE_WEIGHTS.get(style or "regular")
+    return re.sub(r"[^a-z0-9]", "", "".join(words)), weight
 
 
 def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str, bool]:
@@ -115,9 +125,10 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
         for fname, path in idx.items():
             if fname.endswith(".xz") or norm not in fname.replace(" ", "").replace("-", ""):
                 continue
-            # A cached catalog instance is named by weight: only the same weight is the same face.
-            cached = re.fullmatch(r"[a-z0-9]+-([1-9]00)\.ttf", fname)
-            if cached and int(cached.group(1)) != _named_weight(low):
+            # A cached catalog instance is named <Family>-<weight>: only that family at that
+            # weight is the same face (not "NanumGothicCoding" for "NanumGothic").
+            cached = re.fullmatch(r"([a-z0-9]+)-([1-9]00)\.ttf", fname)
+            if cached and (cached.group(1), int(cached.group(2))) != _family_and_weight(font_name):
                 continue
             return path, True
     for hint, files in NAME_FILES.items():
