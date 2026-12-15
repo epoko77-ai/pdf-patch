@@ -1283,3 +1283,115 @@ def test_supplied_wider_family_is_not_the_face(offline):
     for name in ("Arial", "ArialMT", "ABCDEF+Arial"):
         assert not fonts._primary(idx, name, "sans")[1]
     assert fonts._primary(idx, "ArialNarrow", "sans") == (str(narrow), True)
+
+
+def _cache_catalog_face(family: str, path: Path, monkeypatch) -> None:
+    data = path.read_bytes()
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    font_catalog.acquire([f for f in font_catalog.catalog() if f["family"] == family][0])
+    _clear()
+
+
+def test_an_edit_drawn_with_a_cached_face_stays_so_when_another_page_is_edited(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    data = (REALTEST / "Dokdo-Regular.ttf").read_bytes()
+    _cache_catalog_face("Dokdo", REALTEST / "Dokdo-Regular.ttf", monkeypatch)
+    with pymupdf.open() as doc:
+        for number in range(2):
+            page = doc.new_page(width=420, height=200)
+            if number == 0:
+                page.insert_font(fontname="DK", fontbuffer=data)
+                for _ in range(2):  # overprinted, as bold is sometimes made
+                    page.insert_text((20, 40), "신청인", fontname="DK", fontsize=16)
+            page.insert_text((20, 120), "Notes", fontname="helv", fontsize=12)
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "over.pdf")
+    _edit(session, 1, "신청인", "Test")
+    first = _page_pixels(session, 1)
+    _edit(session, 2, "Notes", "News")
+    assert _page_pixels(session, 1) == first
+    _edit(session, 1, "Notes", "News")  # the same page: not refused
+
+
+@pytest.mark.parametrize("value", ["신청인명", "신청인수"])
+def test_extension_with_a_cached_face_saves_as_in_0_5_1(offline, monkeypatch, value):
+    face = REALTEST / "GasoekOne-400.ttf"
+    if not face.exists():
+        pytest.skip("Gasoek One fixture")
+    _cache_catalog_face("Gasoek One", face, monkeypatch)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="GS", fontbuffer=face.read_bytes())
+        page.insert_text((20, 40), "신청인", fontname="GS", fontsize=16)
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "gasoek.pdf")
+    _edit(session, 1, "신청인", value)
+    with pymupdf.open(session.preview) as saved:
+        assert value in saved[0].get_text()
+
+
+def test_supplied_family_with_a_longer_name_is_not_the_face(offline):
+    face = REALTEST / "EastSeaDokdo-400.ttf"
+    if not face.exists():
+        pytest.skip("East Sea Dokdo fixture")
+    (offline / "user").mkdir(parents=True, exist_ok=True)
+    supplied = offline / "user" / "East_Sea_Dokdo-Regular-0123456789ab.ttf"
+    supplied.write_bytes(face.read_bytes())
+    idx = {supplied.name.lower(): str(supplied), "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")}
+    assert not fonts._primary(idx, "ABCDEF+Dokdo-Regular", "sans")[1]
+    assert fonts._primary(idx, "EastSeaDokdo-Regular", "sans") == (str(supplied), True)
+
+
+def test_recipe_replay_fetches_a_face_found_by_name(offline, monkeypatch, tmp_path):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    data = (REALTEST / "Dokdo-Regular.ttf").read_bytes()
+    _cache_catalog_face("Dokdo", REALTEST / "Dokdo-Regular.ttf", monkeypatch)
+    with pymupdf.open() as doc:  # too few letters to identify by shape: found by name
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="DK", fontbuffer=data)
+        page.insert_text((20, 40), "신청인", fontname="DK", fontsize=16)
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "named.pdf")
+    _edit(session, 1, "신청인", "신청금")
+    drawn = _page_pixels(session, 1)
+    recipe = json.loads(json.dumps(session.recipe()))
+    assert any("Dokdo-400.ttf" in e.get("catalog_used", []) for e in recipe["edits"].values())
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "elsewhere"))
+    _clear()
+    fresh = Session()
+    fresh.load_upload(raw, "named.pdf")
+    fresh.load_recipe(recipe)
+    assert _page_pixels(fresh, 1) == drawn
+
+
+def test_offline_replay_keeps_its_look_when_the_face_arrives_later(offline, monkeypatch, tmp_path):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=2)
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "신청금")  # with the fetched Dokdo
+    recipe = json.loads(json.dumps(session.recipe()))
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "elsewhere"))
+    _clear()
+
+    def offline_download(entry):
+        raise OSError("offline")
+
+    monkeypatch.setattr(font_catalog, "download", offline_download)
+    fresh = Session()
+    fresh.load_upload(raw, "boxes.pdf")
+    fresh.load_recipe(recipe)  # offline: drawn without Dokdo
+    replayed = _page_pixels(fresh, 1)
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)  # back online
+    _edit(fresh, 2, "신청인", "신청금")
+    assert _page_pixels(fresh, 1) == replayed

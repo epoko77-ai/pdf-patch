@@ -330,16 +330,15 @@ def _primary_cached(idx: dict[str, str], font_name: str) -> tuple[str, bool]:
     norm = low.split("+", 1)[-1].replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:
         for fname, path in idx.items():
-            # The family must open the file name, or a part of it after a separator
-            # ("DD5-NotoSerifKR-Bold"): "dokdo" is not "EastSeaDokdo".
+            # A quick screen; the whole file name must name the family (below).
             parts = re.split(r"[-_ ]+", fname)
             if fname.endswith(".xz") or not any("".join(parts[i:]).startswith(norm) for i in range(len(parts))):
                 continue
-            # The file names exactly this family, from its start or after a separator: not a
-            # wider family that begins with it ("Arial Narrow" is not "Arial").
+            # The whole file name names exactly this family, apart from weight and slant words:
+            # not a wider family ("Arial Narrow" is not "Arial", "East Sea Dokdo" not "Dokdo").
             stem = re.sub(r"-[0-9a-f]{12}$", "", re.sub(r"\.(ttf|otf|ttc)$", "", fname))
             pieces = [p for p in re.split(r"[-_ ]+", stem) if p]
-            if _bare(font_name) not in {_bare("".join(pieces[i:])) for i in range(len(pieces))}:
+            if _bare(font_name) != _bare("".join(pieces)):
                 continue
             # A file that names the same family in another weight is not this face.
             stem_family, stem_weight = _family_and_weight(re.sub(r"\.(ttf|otf|ttc)$", "", fname))
@@ -652,6 +651,7 @@ def _metrics(path: str) -> tuple[dict[str, float], float]:
 
 def subset_font(source: str | os.PathLike[str], text: str):
     """Subset only a face we add, leaving the original PDF's font objects intact."""
+    note_catalog_use(os.fspath(source))  # a downloaded face the edit draws with
     return _subset(os.fspath(source), "".join(sorted(set(text) | {" "})))
 
 

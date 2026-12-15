@@ -453,6 +453,20 @@ def _name_static(font, family: str, weight: int) -> None:
     font["OS/2"].usWeightClass = weight
 
 
+def ensure(names: set[str]) -> None:
+    """Fetch the named catalog files that are not cached, where that is possible."""
+    missing = {n for n in names if not (cache_dir() / n).is_file()}
+    if not missing:
+        return
+    with fonts.fonts_as_of(None):
+        for face in catalog():
+            if cached_path(face).name in missing:
+                try:
+                    acquire(face)
+                except Exception:  # noqa: BLE001 - offline or blocked: drawn without it
+                    pass
+
+
 def acquire(face: dict, fetch=fetch_bytes) -> Path:
     """Return a local static file for a catalog face, fetching it on first use."""
     target = cached_path(face)

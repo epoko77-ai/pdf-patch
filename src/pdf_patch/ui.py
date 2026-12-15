@@ -2230,6 +2230,10 @@ class Session:
             return applicant.apply(self.src, dst, self._operations())
 
         def settled():
+            # Downloaded faces the edits were first drawn with (a recipe from elsewhere, or a
+            # cleared cache): fetch them again where possible before drawing.
+            font_catalog.ensure({n for e in self.edits.values() if e.fonts_as_of is not None
+                                 for n in (e.catalog_used or ())})
             cache = font_catalog.cache_signature()
             report = draw()
             # A face fetched part-way through the first draw: draw once more with it on hand
@@ -2268,7 +2272,20 @@ class Session:
                 displayed = self._displayed_scan
                 old = (displayed[2] if displayed and previous is None and
                        displayed[:2] == (self.preview, text_edit.page) else None)
-                _check_saved_edit(previous or self.preview, dst, text_edit, report[-1], old)
+                try:
+                    _check_saved_edit(previous or self.preview, dst, text_edit, report[-1], old)
+                except Exception:
+                    # A new edit drawn with fetched or supplied faces on hand that does not
+                    # pass: draw it, now and in every redraw, as 0.5.1 would.
+                    if text_edit.fonts_as_of is not None or not font_catalog.cache_signature():
+                        raise
+                    text_edit.fonts_as_of, text_edit.catalog_used = 0., ()
+                    try:
+                        report = settled()
+                        _check_saved_edit(previous or self.preview, dst, text_edit, report[-1], old)
+                    except Exception:
+                        text_edit.fonts_as_of = text_edit.catalog_used = None
+                        raise
         except Exception:
             _remove_quietly(dst)
             raise
@@ -2278,6 +2295,10 @@ class Session:
             if op.fonts_as_of is None:
                 op.fonts_as_of = moment
                 op.catalog_used = tuple(op.catalog_used or ())
+            elif op.catalog_used:
+                # A recorded face that could not be had for this draw (offline, say): the edit
+                # was drawn without it, and stays so when the face arrives later.
+                op.catalog_used = tuple(n for n in op.catalog_used if (font_catalog.cache_dir() / n).is_file())
         self._set_preview(dst, report)
 
     def _render_image(self, page: int, scale: float | None, original: bool) -> bytes:
