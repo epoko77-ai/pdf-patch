@@ -205,11 +205,13 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
                     and _weighs(path, weight)):
                 return path, True
     low = (font_name or "").lower()
-    norm = low.replace(" ", "").replace("-", "").replace("regular", "")
+    norm = low.split("+", 1)[-1].replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:
         for fname, path in idx.items():
-            # The family must open the file name: "dokdo" is not "EastSeaDokdo".
-            if fname.endswith(".xz") or not fname.replace(" ", "").replace("-", "").startswith(norm):
+            # The family must open the file name, or a part of it after a separator
+            # ("DD5-NotoSerifKR-Bold"): "dokdo" is not "EastSeaDokdo".
+            parts = re.split(r"[-_ ]+", fname)
+            if fname.endswith(".xz") or not any("".join(parts[i:]).startswith(norm) for i in range(len(parts))):
                 continue
             # A file that names the same family in another weight is not this face.
             stem_family, stem_weight = _family_and_weight(re.sub(r"\.(ttf|otf|ttc)$", "", fname))

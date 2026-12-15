@@ -3650,7 +3650,9 @@ def _type3_face(pg, anchor_font, anchor_span, known: set[str]) -> tuple[dict[str
     style = ("flags", "color", "opacity")
     pieces: dict[str, dict] = {}
     links: dict[str, dict[str, int]] = {}
-    for page in [pg, *(p for p in doc if p.number != pg.number)]:
+    # The edited page and its nearest pages: a long document is not read through.
+    for number in sorted(range(doc.page_count), key=lambda n: (abs(n - pg.number), n))[:8]:
+        page = doc[number]
         lines: dict[tuple, set[str]] = {}
         for span in page.get_texttrace():
             name = span["font"]
@@ -4908,19 +4910,28 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
         shortfall = (max(.01, distance), axis)
         return None
 
+    moved: set[int] = set()
+
     def layout(*args, **kwargs):
-        # A paragraph that grows pushes the next one by its growth, keeping
-        # the authored separation. Only when that runs out of room, close the
-        # gap evenly, down to a small reserve, before narrowing or shrinking any type.
+        # 0.5.1's layout decides which paragraphs move: only those the growth reaches.
+        # Those keep as much of their authored separation as fits, closing the gap
+        # evenly down to 0.5.1's small reserve; no other paragraph moves for it.
+        base = _layout(*args, **kwargs)
+        if base is None:
+            return None
+        reached = set(moved)
+        if not reached:
+            return base
         for keep in (1., .75, .5, .25):
             plans = _layout(*args, keep_gaps=keep, **kwargs)
-            if plans is not None:
+            if plans is not None and moved <= reached:
                 return plans
         return _layout(*args, **kwargs)
 
     def _layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False, grid=False,
                 keep_gaps=0.):
         plans, occupied = [], []
+        moved.clear()
         for i in sorted(range(len(blocks)), key=lambda n: blocks[n].box.y0):
             block = blocks[i]
             box = block.box
@@ -4936,6 +4947,8 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
             if i not in metrics and dy < .01:
                 occupied.append((box, box))
                 continue
+            if i not in metrics:
+                moved.add(i)
             if not slide and dy > .01 and any(b is not block and (b.box.x1 <= box.x0 or b.box.x0 >= box.x1)
                     and abs(b.lines[0][0].baseline-block.lines[0][0].baseline) <= .2
                     and (b.box.x0 < box.x1 + block.lines[0][0].size*4

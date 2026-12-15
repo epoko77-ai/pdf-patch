@@ -939,6 +939,8 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
     for w in source.get_text("words"):
         before[w[4]].append(pymupdf.Rect(w[:4]))
     source_words = [r for rects in before.values() for r in rects]
+    saved_glyphs = [(ch["c"], pymupdf.Rect(ch["bbox"])) for b in page.get_text("rawdict")["blocks"]
+                    for ln in b.get("lines", ()) for sp in ln["spans"] for ch in sp["chars"]]
     placed = report.get("placed_words")
     if placed:
         boxes = [pymupdf.Rect(x0, y0, x1, y1) for _, x0, y0, x1, y1, _ in placed]
@@ -971,7 +973,8 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
             em = min(box.width, box.height) if len(text) > 1 else box.height
             if any(max(b.x0 - a.x1, b.y0 - a.y1) > .12 * em for (_, a), (_, b) in zip(pieces, pieces[1:])):
                 return False
-            alone = not any(r.intersects(box) for r in source_words)
+            alone = None if any(r.intersects(box) for r in source_words) else [
+                (c, g) for c, g in saved_glyphs if box.contains((g.tl + g.br) / 2)]
             if new and not any(abs(r & box) >= .5 * abs(box) for r in before.get(text, ())) and (
                     paint.covered_later(box) or not _glyph_ink(box, text, saved, to_px, np, changed, alone)):
                 return False
@@ -1049,7 +1052,7 @@ class _PaintLog:
                    for i in near)
 
 
-def _glyph_ink(box, text, saved, to_px, np, changed=None, alone=False) -> bool:
+def _glyph_ink(box, text, saved, to_px, np, changed=None, alone=None) -> bool:
     """Visible new glyphs inside a planned word box: not blank, invisible, a stray rule,
     or covered by later artwork. The save must have changed the box across the height of
     the type, so print or panels already on the page cannot stand in for the word."""
@@ -1079,14 +1082,23 @@ def _glyph_ink(box, text, saved, to_px, np, changed=None, alone=False) -> bool:
     if letters > 1:
         if not (extent(fresh, 1) >= .25 * h if w >= h else extent(fresh, 0) >= .25 * w):
             return False
-        if alone:
-            # A word where nothing was printed before: every letter shows new print
-            # (no white-on-white or clipped letter at either end or between).
-            along = fresh if w >= h else fresh.T
-            span = along.shape[1] / letters
-            for k in range(letters):
-                a, b = int((k + .25) * span), max(int((k + .75) * span), int((k + .25) * span) + 1)
-                if not along[:, a:b].any():
+        if alone is not None:
+            # A word where nothing was printed before: every letter, at the place the saved
+            # page prints it, shows new print (no white-on-white or clipped letter).
+            glyphs = [(c, g) for c, g in alone if not c.isspace()]
+            if len(glyphs) != letters:
+                return False
+            for c, g in glyphs:
+                if not c.isalnum():
+                    continue  # punctuation is small by nature
+                q = (g * to_px).irect
+                if w >= h:
+                    a, b = (q.x0 + q.x1) // 2 - q.width // 4 - r.x0, (q.x0 + q.x1) // 2 + q.width // 4 + 1 - r.x0
+                    part = fresh[:, max(0, a):max(0, b)]
+                else:
+                    a, b = (q.y0 + q.y1) // 2 - q.height // 4 - r.y0, (q.y0 + q.y1) // 2 + q.height // 4 + 1 - r.y0
+                    part = fresh[max(0, a):max(0, b), :]
+                if not part.any():
                     return False
         return True
     return extent(fresh, 1) >= .25 * h and extent(fresh, 0) >= .25 * w
@@ -2414,14 +2426,18 @@ class Session:
                     loose.append(text_edit)
                 if not loose:
                     raise
-                for e in loose:
-                    e.fonts_as_of = 0.
-                try:
-                    report = draw()
-                except Exception:
-                    for e in loose:
-                        e.fonts_as_of = None
-                    raise
+                # The fewest, latest edits first: earlier ones keep the faces they suit.
+                for count in range(1, len(loose) + 1):
+                    for e in loose[-count:]:
+                        e.fonts_as_of = 0.
+                    try:
+                        report = draw()
+                        break
+                    except Exception:
+                        if count == len(loose):
+                            for e in loose:
+                                e.fonts_as_of = None
+                            raise
             if text_edit is not None:
                 displayed = self._displayed_scan
                 old = (displayed[2] if displayed and previous is None and

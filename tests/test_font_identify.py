@@ -994,3 +994,66 @@ def test_growth_that_reaches_the_next_paragraph_keeps_their_gap(offline):
     four = next(l for l in lines if l[2] == "Four")
     second = next(l for l in lines if l[2] == "Second paragraph")
     assert second[0] - four[1] >= 6  # moved clear of the growth, not merely touching it
+
+
+@pytest.mark.parametrize("font, link", [("helv", True), ("heit", False), ("tiit", False), ("hebi", False)])
+def test_paragraph_growth_moves_no_paragraph_beyond_the_one_it_reaches(offline, font, link):
+    doc = pymupdf.open()
+    page = doc.new_page(width=260, height=215)
+    page.insert_text((20, 40), "Notes", fontname="helv", fontsize=12)
+    page.insert_text((20, 72), "Middle", fontname="helv", fontsize=12)
+    page.insert_text((20, 108), "Amount", fontname=font, fontsize=12)
+    if link:
+        page.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(20, 95.1, 60, 111.59),
+                          "uri": "https://example.com"})
+    session = Session()
+    session.load_upload(doc.tobytes(), "three.pdf")
+    _paragraph_edit(session, "Notes", "One\nTwo\nThree")
+    with pymupdf.open(session.preview) as saved:
+        spans = {s["text"].strip(): s["origin"][1] for b in saved[0].get_text("dict")["blocks"]
+                 for ln in b.get("lines", ()) for s in ln["spans"]}
+    assert abs(spans["Amount"] - 108) < .5
+
+
+def test_new_word_with_an_invisible_narrow_last_letter_is_refused(offline):
+    from pdf_patch import native_edit
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=200)
+    page.draw_rect(pymupdf.Rect(0, 0, 80, 80), color=None, fill=(0, 0, .5))
+    page.insert_text((20, 40), "New", fontname="helv", fontsize=12, color=(1, 1, 1))
+    session = Session()
+    session.load_upload(doc.tobytes(), "navy.pdf")
+    with pytest.raises(native_edit.EditNotApplied):
+        _edit(session, 1, "New", "New Report")
+
+
+def test_recipe_replay_falls_back_only_for_the_edit_that_needs_it(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=2)
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "신청금")
+    _edit(session, 2, "신청인", "Illinois")
+    page_one = _page_pixels(session, 1)
+    fresh = Session()
+    fresh.load_upload(raw, "boxes.pdf")
+    fresh.load_recipe(json.loads(json.dumps(session.recipe())))
+    assert _page_pixels(fresh, 1) == page_one
+
+
+def test_installed_file_with_a_prefix_before_the_family_is_the_face(tmp_path):
+    bold = tmp_path / "DD5-NotoSerifKR-Bold.ttf"
+    with TTFont(BUNDLED / "NanumGothic-Regular.ttf") as tt:
+        tt["OS/2"].usWeightClass = 700
+        tt.save(bold)
+    path, found = fonts._primary({"dd5-notoserifkr-bold.ttf": str(bold),
+                                  "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")},
+                                 "ABCDEF+NotoSerifKR-Bold", "serif")
+    assert found and path == str(bold)
+    _, other = fonts._primary({"eastseadokdo-regular.ttf": str(bold),
+                               "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")},
+                              "ABCDEF+Dokdo-Regular", "sans")
+    assert not other
