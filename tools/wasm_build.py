@@ -9,6 +9,7 @@ import json
 import lzma
 import re
 import shutil
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -99,6 +100,29 @@ def first_paint(template: str, catalogs: dict) -> str:
     return start + '<div id="workspace"' + rest
 
 
+def publish_fonts(dest: Path) -> dict[str, dict]:
+    """Static copies of every free catalog face, served from one release-independent folder."""
+    sys.path.insert(0, str(ROOT / "src"))
+    from pdf_patch import font_catalog
+
+    out = dest / "fonts"
+    out.mkdir(exist_ok=True)
+    published = {}
+    for face in font_catalog.catalog():
+        path = font_catalog.acquire(face)
+        if path.name in published:
+            raise ValueError(f"Two catalog faces share a file name: {path.name}")
+        data = path.read_bytes()
+        target = out / path.name
+        if not target.is_file() or target.read_bytes() != data:
+            target.write_bytes(data)
+        published[path.name] = {"size": len(data), "sha256": digest(data)}
+    for stale in out.iterdir():
+        if stale.name not in published:
+            stale.unlink()
+    return published
+
+
 def group(name: str) -> str:
     if name.startswith(("models/", "runtime/ort")) or name == "ocr.mjs":
         return "ocr"
@@ -107,12 +131,13 @@ def group(name: str) -> str:
     return "shell"
 
 
-def build(dest: Path, download: bool = False) -> None:
+def build(dest: Path, download: bool = False, fonts: bool = False) -> None:
     paths = artifacts(download)
     # A Pages upload includes the whole directory, so only reuse our own site root.
-    if dest.exists() and any(p.name not in {"v", "index.html", "sw.js"} for p in dest.iterdir()):
+    if dest.exists() and any(p.name not in {"v", "index.html", "sw.js", "fonts"} for p in dest.iterdir()):
         raise ValueError("Choose a directory dedicated to the generated Pages site")
     dest.mkdir(parents=True, exist_ok=True)
+    published = publish_fonts(dest) if fonts else {}
     with tempfile.TemporaryDirectory(dir=dest) as temp:
         stage = Path(temp) / "assets"
         runtime = stage / "runtime"
@@ -135,7 +160,7 @@ def build(dest: Path, download: bool = False) -> None:
         assets = {p.relative_to(stage).as_posix(): {"size": p.stat().st_size, "sha256": digest(p.read_bytes()),
                                                    "group": group(p.relative_to(stage).as_posix())}
                   for p in sorted(stage.rglob("*")) if p.is_file()}
-        manifest = {"assets": assets, "pymupdf": wheel}
+        manifest = {"assets": assets, "pymupdf": wheel, "fonts": published}
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
         catalogs = {}
         for lang, extra in json.loads((WEB / "messages.json").read_text(encoding="utf-8")).items():
@@ -182,12 +207,15 @@ def build(dest: Path, download: bool = False) -> None:
              for phase in ("shell", "core", "ocr")}
     sizes["shell"] += (dest / "sw.js").stat().st_size
     print(f"{version}: shell={sizes['shell']:,} editor={sizes['core']:,} OCR={sizes['ocr']:,} "
-          f"full={sum(sizes.values()):,} bytes")
+          f"full={sum(sizes.values()):,} bytes fonts={len(published)} "
+          f"({sum(item['size'] for item in published.values()):,} bytes, fetched one at a time)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="dedicated static site output directory")
     parser.add_argument("--download", action="store_true", help="fetch missing pinned inputs (CI only)")
+    parser.add_argument("--fonts", action="store_true",
+                        help="publish the free catalog faces under fonts/ (needs fontTools and network on first run)")
     args = parser.parse_args()
-    build(args.directory, args.download)
+    build(args.directory, args.download, args.fonts)

@@ -94,6 +94,16 @@ async function boot({ buffers, wheel, id }) {
       ocrActiveCalls--;
     }
   };
+  // Only a catalog file name leaves the worker; the page fetches that one free face from this site.
+  self.fetch_font = name => new Promise((resolve, reject) => {
+    if (!/^[A-Za-z0-9]+-[0-9]{3}\.ttf$/.test(name)) { reject(Error('Invalid font name')); return; }
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = ({ data }) => {
+      port1.close();
+      if (data.error) reject(Error(data.error)); else resolve(new Uint8Array(data.bytes));
+    };
+    self.postMessage({ font: name, port: port2 }, [port2]);
+  });
   dispatch = py.runPython("import sys; sys.path.insert(0, '/app'); import editor; editor.request");
   sealNetwork();
 }

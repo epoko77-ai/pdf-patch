@@ -52,6 +52,26 @@ async function readGroup({ group, persist }) {
   }
   self.postMessage({ buffers, wheel: manifest.pymupdf, persisted: !!cache }, Object.values(buffers));
 }
+// Free faces live outside the release folder so every release shares one cached copy.
+async function readFont({ font, persist }) {
+  if (!/^[A-Za-z0-9]+-[0-9]{3}\.ttf$/.test(font)) throw Error('Invalid font name');
+  manifest ??= await (await fetch(new URL('manifest.json', base), { cache: 'no-store', redirect: 'error', mode: 'same-origin' })).json();
+  const item = manifest.fonts?.[font];
+  if (!item) throw Error('Font not published: ' + font);
+  const url = new URL('../../fonts/' + font, base);
+  const cache = persist && await caches.open('pdf-patch:' + new URL('../../', base).href + ':fonts').catch(() => null);
+  let bytes = cache && await cache.match(url).then(r => r && r.arrayBuffer()).catch(() => null);
+  if (!bytes) {
+    const res = await fetch(url, { mode: 'same-origin', redirect: 'error', credentials: 'omit' });
+    if (!res.ok) throw Error('Missing font: ' + font);
+    bytes = await res.arrayBuffer();
+  }
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  if (bytes.byteLength !== item.size || Array.from(hash, b => b.toString(16).padStart(2, '0')).join('') !== item.sha256)
+    throw Error('Font integrity check failed: ' + font);
+  if (cache) await cache.put(url, new Response(bytes.slice(0), { headers: { 'Content-Type': 'font/ttf' } })).catch(() => {});
+  self.postMessage({ bytes }, [bytes]);
+}
 self.onmessage = ({ data }) => {
-  readGroup(data).catch(error => self.postMessage({ error: error.message }));
+  (data.font ? readFont(data) : readGroup(data)).catch(error => self.postMessage({ error: error.message }));
 };

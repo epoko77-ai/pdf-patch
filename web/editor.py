@@ -1,6 +1,7 @@
 """Dispatch browser messages through the desktop UI handler using only MEMFS and byte streams."""
 import io
 import json
+import re
 from collections import OrderedDict
 from concurrent.futures import Executor, Future
 from email.message import Message
@@ -14,7 +15,7 @@ import pymupdf
 from js import Object
 from pyodide.ffi import to_js
 
-from pdf_patch import inspector, ocr, ui, verify
+from pdf_patch import font_catalog, inspector, ocr, ui, verify
 from pdf_patch.geometry import page_box
 from observations import observed_pages
 
@@ -264,17 +265,63 @@ async def review_request(req: Handler, route: str) -> None:
         req.do_POST()
 
 
+_FONT_FILE = re.compile(r"[A-Za-z0-9]+-[0-9]{3}\.ttf")
+
+
+async def _fetch_font(name: str) -> bool:
+    """Ask the page to fetch one recognised free face from this site's fonts folder."""
+    fetch = getattr(js, "fetch_font", None)
+    if not callable(fetch) or not _FONT_FILE.fullmatch(name or ""):
+        return False
+    target = font_catalog.cache_dir() / name
+    if not target.is_file():
+        try:
+            data = bytes((await fetch(name)).to_py())
+        except Exception:  # noqa: BLE001 - offline, missing or failed integrity: keep the stand-in
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    font_catalog.installed_faces.cache_clear()
+    return True
+
+
+def _stand_in_file(req) -> str:
+    if req.status != 200:
+        return ""
+    try:
+        warning = json.loads(req.wfile.getvalue()).get("warning") or {}
+    except ValueError:
+        return ""
+    return warning.get("font_file", "") if warning.get("code") == "font_stand_in" else ""
+
+
 async def request(method, path, headers_json, payload):
+    headers = {k.lower(): v for k, v in json.loads(headers_json).items()}
+    body = bytes(payload.to_py())
+    req = await _dispatch(method, path, headers, body)
+    if method == "POST" and urlsplit(path).path == "/api/edit-text":
+        name = _stand_in_file(req)
+        if name and await _fetch_font(name):
+            # Same recovery as an uploaded font: take the stand-in back and apply the edit again.
+            undo = await _dispatch("POST", "/api/undo", {"content-type": "application/json"}, b"{}")
+            if undo.status == 200:
+                state = json.loads(undo.wfile.getvalue())
+                edit = json.loads(body)
+                edit.update({k: state[k] for k in ("doc_id", "version") if k in state})
+                req = await _dispatch(method, path, headers, json.dumps(edit).encode())
+    return to_js({"status": req.status, "headers": req.response_headers, "body": req.wfile.getvalue()},
+                 dict_converter=Object.fromEntries)
+
+
+async def _dispatch(method, path, headers, body):
     global review_document, review_source, review_pages
     route = urlsplit(path).path
     req = Handler.__new__(Handler)
     req.headers = Message()
-    headers = {k.lower(): v for k, v in json.loads(headers_json).items()}
     req.headers["Host"] = "127.0.0.1:1"
     req.headers["X-Token"] = "worker"
     req.headers["Content-Type"] = headers.get("content-type", "")
     req.headers["Accept-Language"] = headers.get("accept-language", "ko")
-    body = bytes(payload.to_py())
     req.headers["Content-Length"] = str(len(body))
     req.path, req.rfile, req.wfile = path, io.BytesIO(body), io.BytesIO()
     if not path.startswith("/api/") or route.startswith("/api/profile/") or route == "/api/save":
@@ -298,5 +345,4 @@ async def request(method, path, headers_json, payload):
             await req.finish_style()
     if review_document != session.doc_id:
         review_document, review_source, review_pages = None, None, {}
-    return to_js({"status": req.status, "headers": req.response_headers, "body": req.wfile.getvalue()},
-                 dict_converter=Object.fromEntries)
+    return req

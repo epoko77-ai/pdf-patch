@@ -6,7 +6,9 @@ blocked: catalog downloads go through a fake fetch.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import re
 from pathlib import Path
 
 import pymupdf
@@ -122,6 +124,32 @@ def test_unreachable_download_falls_back_to_a_stand_in_with_a_notice(offline, tm
     assert report["status"] == "ok"
     assert "똠" in report["stand_in_chars"] and report["stand_in_font"]
     assert "Nanum Gothic" in report["source_font"] and "source_font_provider" not in report
+    # The browser edition fetches this one published file instead.
+    assert re.fullmatch(r"NanumGothic-[0-9]{3}\.ttf", report["source_file"])
+
+
+def test_web_build_publishes_each_free_face_once(tmp_path, monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("wasm_build", Path(__file__).parents[1] / "tools/wasm_build.py")
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    faces = [{"family": "Nanum Gothic", "weight": 400}, {"family": "Gowun Batang", "weight": 700}]
+    monkeypatch.setattr(font_catalog, "catalog", lambda: faces)
+
+    def acquire(face):
+        path = font_catalog.cached_path(face)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(face["family"].encode())
+        return path
+
+    monkeypatch.setattr(font_catalog, "acquire", acquire)
+    (tmp_path / "fonts").mkdir()
+    (tmp_path / "fonts" / "Retired-400.ttf").write_bytes(b"old")
+    published = build.publish_fonts(tmp_path)
+    assert sorted(published) == ["GowunBatang-700.ttf", "NanumGothic-400.ttf"]
+    assert sorted(p.name for p in (tmp_path / "fonts").iterdir()) == sorted(published)
+    assert published["NanumGothic-400.ttf"]["sha256"] == hashlib.sha256(b"Nanum Gothic").hexdigest()
 
 
 def test_commercial_faces_are_named_with_their_provider():
@@ -147,3 +175,16 @@ def test_uploaded_font_is_kept_for_later_edits(offline, monkeypatch):
     assert len(kept) == 1 and kept[0].suffix == ".ttf"
     with pytest.raises(UIError):
         session.add_font(b"not a font", "bad.ttf")
+
+
+def test_appending_whole_words_after_a_clicked_word_is_kept(offline, tmp_path):
+    # The clicked word keeps every pixel; the added words must still count as the edit.
+    session = Session()
+    info = session.load_upload(_document(tmp_path).read_bytes(), "source.pdf")
+    word = next(w for w in session.word_targets(1) if w["text"] == "서류를")
+    result = session.correct_text({"page": 1, "rect": word["rect"], "value": "서류를 다시 냅니다",
+                                   "layer_rect": word.get("layer_rect"), "scope": "word", "fit": "auto",
+                                   "doc_id": info["doc_id"], "version": info["version"]})
+    assert result["version"] > info["version"]
+    with pymupdf.open(session.preview) as doc:
+        assert "서류를다시냅니다" in "".join(doc[0].get_text().split())

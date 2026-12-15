@@ -495,8 +495,10 @@ class _Letter:
     family: str
     exact: bool = True
     fit: _Fit = _Fit()
-    # For a stand-in letter: the source face we recognised but could not use.
+    # For a stand-in letter: the source face we recognised but could not use,
+    # and the catalog file that would supply it.
     source: str = ""
+    source_file: str = ""
 
 
 def _operators(page: pymupdf.Page, data: bytes, owner_xref: int | None = None):
@@ -3659,7 +3661,7 @@ def _type3_face_letters(pg, pieces: dict[str, dict], face: set[str], wanted: lis
     return out
 
 
-def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, str, str]:
+def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, str, str, str]:
     """Find the source face of printed glyphs: (path, number, name, source).
 
     ``face`` names the PDF fonts that draw the face at ``size``. The path is
@@ -3693,21 +3695,21 @@ def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, st
         if original is not None:
             original.close()
     if len(prints) < 4:
-        return None, 0, "", ""
+        return None, 0, "", "", ""
     ranked = font_catalog.identify(prints)
     floor = max(font_catalog.MATCH, ranked[0].score - font_catalog.NEAR) if ranked else 1.
     close = [m for m in ranked if m.score >= floor]
     if not close:
-        return None, 0, ranked[0].family if ranked else "", "similar"
+        return None, 0, ranked[0].family if ranked else "", "similar", ""
     # Any close face already installed needs no download.
     for match in sorted(close, key=lambda m: m.source != "installed"):
         if match.source == "installed":
-            return match.path, match.number, match.family, "installed"
+            return match.path, match.number, match.family, "installed", ""
         try:
-            return str(font_catalog.acquire(match.entry)), 0, f"{match.family} {match.weight}", "downloaded"
+            return str(font_catalog.acquire(match.entry)), 0, match.family, "downloaded", ""
         except Exception:  # noqa: BLE001 - offline or blocked: try the next close face
             continue
-    return None, 0, close[0].family, "unavailable"
+    return None, 0, close[0].family, "unavailable", font_catalog.cached_path(close[0].entry).name
 
 
 def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_picked_indices, force_alpha):
@@ -3777,7 +3779,7 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
                 mapping.update(_type3_face_letters(pg, pieces, face, [ch for ch in new_chars if ch not in mapping]))
             face_fonts |= face
         missing = [ch for ch in new_chars if ch not in mapping]
-        recognised = ""
+        recognised = recognised_file = ""
 
         def _anchor_ink():
             samples = {
@@ -3801,13 +3803,14 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
                 except _FontEncodingError:
                     pass
             elif source_face[3] == "unavailable":
-                recognised = source_face[2]
+                recognised, recognised_file = source_face[2], source_face[4]
             missing = [ch for ch in new_chars if ch not in mapping]
         if missing:
             ink = _anchor_ink()
             stand_ins = _fallback_install(pg, family, _class_from_ink(anchor_font, ink), ink, missing,
                                           anchor_font.declared_weight)
-            mapping.update({ch: replace(letter, source=recognised) if recognised and not letter.exact else letter
+            mapping.update({ch: replace(letter, source=recognised, source_file=recognised_file)
+                            if recognised and not letter.exact else letter
                             for ch, letter in stand_ins.items()})
             digits = [metric for ch, metric in ink.items() if ch.isdecimal()]
             numeric_style = bool(digits) and not any(ch.isalpha() for ch in ink)
@@ -4020,13 +4023,16 @@ def _font_notes(anchor_font, chosen_new) -> dict:
     notes: dict[str, Any] = {}
     if stand_in:
         notes["stand_in_chars"] = stand_in
-        notes["stand_in_font"] = next(t.family for (_, ch), t in chosen_new.items() if ch in stand_in)
+        notes["stand_in_font"] = font_catalog.display_name(
+            next(t.family for (_, ch), t in chosen_new.items() if ch in stand_in))
         if owner := font_catalog.commercial(anchor_font.family):
             notes["source_font"], notes["source_font_provider"] = owner
-        elif source := next((t.source for t in chosen_new.values() if t.source), ""):
-            notes["source_font"] = source
+        elif source := next((t for t in chosen_new.values() if t.source), None):
+            notes["source_font"] = source.source
+            if source.source_file:
+                notes["source_file"] = source.source_file
     if found:
-        notes["found_fonts"] = found
+        notes["found_fonts"] = sorted({font_catalog.display_name(name) for name in found})
     return notes
 
 
@@ -4039,7 +4045,7 @@ def merge_font_notes(reports) -> dict:
             notes["stand_in_chars"] = "".join(sorted(set(notes.get("stand_in_chars", "")) |
                                                      set(report["stand_in_chars"])))
             notes.setdefault("stand_in_font", report.get("stand_in_font"))
-            for key in ("source_font", "source_font_provider"):
+            for key in ("source_font", "source_font_provider", "source_file"):
                 if report.get(key):
                     notes.setdefault(key, report[key])
         if report.get("found_fonts"):

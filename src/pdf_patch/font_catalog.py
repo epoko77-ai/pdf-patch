@@ -332,6 +332,19 @@ def acquire(face: dict, fetch=fetch_bytes) -> Path:
     return target
 
 
+def display_name(name: str) -> str:
+    """A readable face name for messages, from a family or a font file name."""
+    if not re.search(r"\.(ttf|otf|ttc)(\.xz)?$", name or "", re.I):
+        return name
+    file = Path(name).name
+    face = next((f for f in catalog() if cached_path(f).name == file), None)
+    if face:
+        return face["family"]
+    stem = re.sub(r"\.(ttf|otf|ttc)(\.xz)?$", "", file, flags=re.I)
+    alias = {"formsanskr": "Noto Sans KR", "formserifkr": "Noto Serif KR"}.get(stem.lower())
+    return alias or re.sub(r"[-_](Regular|Normal)$", "", stem)
+
+
 def commercial(name: str) -> tuple[str, str] | None:
     """Name and provider of a known commercial face, from a PDF font name."""
     key = re.sub(r"^[A-Z]{6}\+", "", name or "").lower().replace(" ", "").replace("-", "")

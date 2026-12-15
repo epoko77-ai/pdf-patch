@@ -22,7 +22,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: python -I tools/wasm_build.py --download out/pages
+      - uses: actions/cache@v4
+        with:
+          path: out/font-cache
+          key: web-fonts-${{ hashFiles('src/pdf_patch/assets/fonts/font_catalog.json.xz', 'src/pdf_patch/font_catalog.py') }}
+      - run: python -m pip install "fonttools>=4.47" numpy pillow
+      - run: python -I tools/wasm_build.py --download --fonts out/pages
+        env:
+          PDF_PATCH_FONT_CACHE: ${{ github.workspace }}/out/font-cache
       - run: node --experimental-vm-modules tools/wasm_worker.mjs out/pages
       - run: node --experimental-vm-modules tools/wasm_worker.mjs out/pages --offline
       - run: node --experimental-vm-modules tools/wasm_worker.mjs out/pages --temporary

@@ -975,6 +975,16 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
             appends = (not joins and len(edit.value) > len(original) > 0 and edit.value.startswith(original)
                        and crop(area).any() and any(w.intersects(selected) and w.x1 > selected.x1
                                                     for w in saved_words))
+            # Appending whole words keeps the clicked word as it was: it must still read
+            # back at the click, and the saved text must carry the full new value.
+            clicked = original or " ".join(w[4] for w in source.get_text("words")
+                                           if pymupdf.Rect(w[:4]).intersects(selected))
+            added = edit.value[len(clicked):]
+            if (not joins and not appends and clicked and edit.value.startswith(clicked)
+                    and added[:1].isspace() and added.strip() and crop(area).any()):
+                kept = any(pymupdf.Rect(w[:4]).intersects(selected) and w[4] == clicked.split()[-1]
+                           for w in page.get_text("words"))
+                appends = kept and "".join(edit.value.split()) in "".join(page.get_text().split())
             if appends:
                 pass
             elif not joins:
@@ -2113,6 +2123,8 @@ class Session:
             else:
                 message = tr("ui.fontStandIn", **values)
             result["warning"] = {"code": "font_stand_in", "message": message, "chars": notes["stand_in_chars"]}
+            if notes.get("source_file") and not notes.get("source_font_provider"):
+                result["warning"]["font_file"] = notes["source_file"]
         elif notes.get("found_fonts"):
             result["notice"] = tr("ui.fontFound", fonts=", ".join(notes["found_fonts"]))
         if kind == "edit_printed":

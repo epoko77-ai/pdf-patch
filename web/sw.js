@@ -33,7 +33,8 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
   const workers = await self.clients.matchAll({ type: 'worker', includeUncontrolled: true });
   const live = new Set(workers.map(client => releaseFor(client.url)));
   for (const key of await caches.keys()) {
-    if (!key.startsWith(prefix) || key === cacheName || live.has(key.slice(prefix.length))) continue;
+    if (!key.startsWith(prefix) || key === cacheName || key === prefix + 'fonts' ||
+        live.has(key.slice(prefix.length))) continue;
     await caches.delete(key);
   }
   await self.clients.claim();
@@ -134,6 +135,11 @@ self.addEventListener('fetch', event => {
   const key = req.mode === 'navigate' && (path === scope || path === index) ? index : url.href;
   if (req.method !== 'GET') {
     event.respondWith(Response.error());
+    return;
+  }
+  // Published free faces are content-checked by the asset helper against the release manifest.
+  if (url.href.startsWith(scope + 'fonts/') && !url.search && /^[A-Za-z0-9]+-[0-9]{3}\.ttf$/.test(url.href.slice(scope.length + 6))) {
+    event.respondWith(fetch(url.href, network));
     return;
   }
   event.respondWith((async () => {

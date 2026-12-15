@@ -142,6 +142,21 @@ async function readAssets(group) {
   return result;
 }
 
+// A recognised free face comes from this site's fonts folder through a helper that never sees the document.
+async function readFont(name) {
+  if (!/^[A-Za-z0-9]+-[0-9]{3}\.ttf$/.test(name)) throw Error('Invalid font name');
+  const persist = await storage;
+  const helper = new Worker(new URL('assets.js', base), { name: 'pdf-patch-font' });
+  try {
+    return await new Promise((resolve, reject) => {
+      helper.onerror = e => reject(Error(e.message || 'Font loader stopped'));
+      helper.onmessageerror = () => reject(Error('Unreadable font'));
+      helper.onmessage = ({ data }) => data.error ? reject(Error(data.error)) : data.bytes && resolve(data.bytes);
+      helper.postMessage({ font: name, persist });
+    });
+  } finally { helper.terminate(); }
+}
+
 function stop(error) {
   failed = error;
   clearTimeout(watchdog);
@@ -194,6 +209,14 @@ async function boot() {
         data.port.postMessage({ buffers }, Object.values(buffers));
       } catch (error) { data.port.postMessage({ error: error.message }); }
       finally { data.port.close(); }
+      return;
+    }
+    if (data.font) {
+      try {
+        const bytes = await readFont(data.font);
+        data.port.postMessage({ bytes }, [bytes]);
+      } catch (error) { data.port.postMessage({ error: error.message }); }
+      finally { data.port.close(); resetWatchdog(); }
       return;
     }
     if (data.ocr === 'progress') { ocrProgress(data.progress); return; }
