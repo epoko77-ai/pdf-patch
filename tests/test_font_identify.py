@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sys
 import re
 from pathlib import Path
@@ -1151,3 +1152,78 @@ def test_web_build_refuses_a_linked_font_file(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         wasm_build.publish_fonts(tmp_path / "site")
     assert outside.read_bytes() == b"keep me"
+
+
+def test_slanted_bold_new_percentage_must_show(offline):
+    from pdf_patch import native_edit
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=200)
+    page.draw_rect(pymupdf.Rect(0, 0, 65, 80), color=None, fill=(0, 0, .5))
+    page.insert_text((20, 40), "Save", fontname="hebi", fontsize=12, color=(1, 1, 1))
+    session = Session()
+    session.load_upload(doc.tobytes(), "save.pdf")
+    with pytest.raises(native_edit.EditNotApplied):
+        _edit(session, 1, "Save", "Save 10%")
+
+
+def test_weight_on_another_scale_says_nothing(tmp_path):
+    odd = tmp_path / "Skia.ttf"
+    with TTFont(BUNDLED / "NanumGothic-Regular.ttf") as tt:
+        tt["OS/2"].usWeightClass = 5
+        tt.save(odd)
+    assert fonts._weighs(str(odd), 400)
+
+
+@pytest.mark.skipif(not Path("/System/Library/Fonts/Supplemental/Skia.ttf").exists(), reason="macOS Skia")
+def test_installed_skia_face_is_found(offline, monkeypatch):
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", "/System/Library/Fonts/Supplemental:" + str(BUNDLED))
+    _clear()
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_font(fontname="SK", fontfile="/System/Library/Fonts/Supplemental/Skia.ttf")
+    page.insert_text((30, 50), "Test", fontname="SK", fontsize=12)
+    doc.subset_fonts()
+    session = Session()
+    session.load_upload(doc.tobytes(), "skia.pdf")
+    assert not _edit(session, 1, "Test", "Text").get("warning")
+
+
+def test_recipe_keeps_the_fonts_each_edit_was_drawn_with(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=2)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "신청금")  # offline: a stand-in
+    page_one = _page_pixels(session, 1)
+    session.add_font(data, "Dokdo-Regular.ttf")
+    _edit(session, 2, "신청인", "신청금")  # now in Dokdo
+    recipe = json.loads(json.dumps(session.recipe()))
+    fresh = Session()
+    fresh.load_upload(raw, "boxes.pdf")
+    fresh.load_recipe(recipe)
+    assert _page_pixels(fresh, 1) == page_one
+
+
+def test_named_lookups_are_reused():
+    fonts._index.cache_clear()
+    fonts.resolve("TimesNewRomanPSMT", "serif")
+    hits = fonts._primary_for.cache_info().hits
+    fonts.resolve("TimesNewRomanPSMT", "serif")
+    assert fonts._primary_for.cache_info().hits > hits
+
+
+def test_web_build_does_not_write_through_a_linked_manifest(tmp_path, monkeypatch):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+    import wasm_build
+
+    monkeypatch.setattr(font_catalog, "catalog", lambda: [])
+    outside = tmp_path / "outside.json"
+    outside.write_text("[]")
+    fonts_dir = tmp_path / "site" / "fonts"
+    fonts_dir.mkdir(parents=True)
+    os.link(outside, fonts_dir / ".published.json")
+    wasm_build.publish_fonts(tmp_path / "site")
+    assert outside.read_text() == "[]"
+    assert os.stat(fonts_dir / ".published.json").st_ino != os.stat(outside).st_ino

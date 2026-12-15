@@ -145,6 +145,8 @@ def _index_all(directories: tuple[str, ...]) -> dict[str, str]:
 def _clear_index() -> None:
     _index_all.cache_clear()
     _index_as_of.cache_clear()
+    if "_primary_for" in globals():
+        _primary_for.cache_clear()
 
 
 _index.cache_clear = _clear_index  # type: ignore[attr-defined]
@@ -205,7 +207,8 @@ def _weighs(path: str, weight: int | None, number: int | None = None) -> bool:
         own = _face_weight(path, number or 0)
     except Exception:  # noqa: BLE001 - no readable weight: the name decides
         return True
-    return not own or abs(own - weight) < 100
+    # Some faces use another scale (Skia says 5): such a value says nothing here.
+    return not 100 <= own <= 1000 or abs(own - weight) < 100
 
 
 def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str, bool]:
@@ -332,15 +335,23 @@ class FontChain:
         return runs
 
 
+@lru_cache(maxsize=512)
+def _primary_for(directories: tuple[str, ...], moment: float | None, font_name: str,
+                 font_class: str) -> tuple[str, bool]:
+    # Cleared with the index: the same name finds the same file until the fonts change.
+    return _primary(_index(directories), font_name, font_class)
+
+
 def resolve(font_name: str, font_class: str) -> FontChain:
     """Resolve a form face, same-class Nanum and the bundled coverage fallbacks."""
-    idx = _index(tuple(font_dirs()))
-    primary, exact = _primary(idx, font_name, font_class)
+    directories = tuple(font_dirs())
+    idx = _index(directories)
+    primary, exact = _primary_for(directories, _FONTS_AS_OF.get(), font_name, font_class)
     if not font_catalog_valid(primary):
         # A cached catalog file changed after it was indexed: look again without it.
         _index.cache_clear()
-        idx = _index(tuple(font_dirs()))
-        primary, exact = _primary(idx, font_name, font_class)
+        idx = _index(directories)
+        primary, exact = _primary_for(directories, _FONTS_AS_OF.get(), font_name, font_class)
     korean = ["FormSerifKR", "FormSansKR"]
     if font_class != "serif":
         korean.reverse()

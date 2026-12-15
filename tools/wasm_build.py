@@ -122,7 +122,7 @@ def publish_fonts(dest: Path) -> dict[str, dict]:
         published[path.name] = {"size": len(data), "sha256": digest(data)}
     # Links are never ours: writing through one would change a file outside the site.
     linked = [p.name for p in out.iterdir() if p.is_symlink() or not (p.is_file() or p.name == manifest.name)]
-    if linked or manifest.is_symlink():
+    if linked or manifest.is_symlink() or (manifest.exists() and not manifest.is_file()):
         raise ValueError(f"fonts/ holds links or folders this build did not make: {', '.join(sorted(linked)[:5])}")
     foreign = [p.name for p in out.iterdir() if p.name != manifest.name and p.name not in made
                and not (p.name in published and digest(p.read_bytes()) == published[p.name]["sha256"])]
@@ -137,7 +137,10 @@ def publish_fonts(dest: Path) -> dict[str, dict]:
     for stale in out.iterdir():
         if stale.name in made and stale.name not in published:
             stale.unlink()
-    manifest.write_text(json.dumps(sorted(published)))
+    # A new file in its place: never write through a link to somewhere else.
+    staged = manifest.with_name(manifest.name + ".part")
+    staged.write_text(json.dumps(sorted(published)))
+    os.replace(staged, manifest)
     return published
 
 

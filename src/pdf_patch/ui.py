@@ -18,6 +18,7 @@ import struct
 import secrets
 import unicodedata
 import shutil
+import math
 import sys
 import tempfile
 import threading
@@ -1095,13 +1096,14 @@ def _glyph_ink(box, text, saved, to_px, np, changed=None, alone=None) -> bool:
             ys = [(q.y0 + q.y1) / 2 for _, q in boxes]
             across = max(xs) - min(xs) >= max(ys) - min(ys) if len(boxes) > 1 else True
             for c, q in boxes:
-                # The middle half of a letter's advance; all of it for punctuation.
+                # The middle half of each letter's advance: a slanted neighbour reaches
+                # into the edges of a letter's advance, not its middle.
                 if across:
-                    cut = q.width // 4 if c.isalnum() else 0
+                    cut = q.width // 4
                     a, b = q.x0 + cut - r.x0, q.x1 - cut - r.x0
                     part = fresh[:, max(0, a):max(0, b, a + 1)]
                 else:
-                    cut = q.height // 4 if c.isalnum() else 0
+                    cut = q.height // 4
                     a, b = q.y0 + cut - r.y0, q.y1 - cut - r.y0
                     part = fresh[max(0, a):max(0, b, a + 1), :]
                 if not part.any():
@@ -2509,7 +2511,7 @@ class Session:
                 "values": {k: v for k, v in self.values.items() if k not in self.private},
                 "marks": {fid: items[0] if len(items) == 1 else items for fid, items in marks.items()},
                 # When an edit was first drawn belongs to this session's font cache, not the recipe.
-                "edits": {key: {k: v for k, v in vars(edit).items() if k != "fonts_as_of"}
+                "edits": {key: {k: v for k, v in vars(edit).items() if k != "fonts_as_of" or v is not None}
                           for key, edit in self.edits.items()},
                 "operations": [{"id": fid, "kind": kind}
                                for fid, kind in self.ops if kind != "entry" or fid not in self.private],
@@ -2622,7 +2624,15 @@ class Session:
                 for key, record in recipe.get("edits", {}).items():
                     if not re.fullmatch(r"edit-[a-f0-9]{16}", key):
                         raise UIError(tr("err.recipeId"))
+                    record = dict(record)
+                    # The fonts on hand when the edit was first drawn; an older recipe's edits
+                    # were drawn with the bundled and installed faces only (0.5.1).
+                    drawn = record.pop("fonts_as_of", 0.)
+                    if (not isinstance(drawn, (int, float)) or isinstance(drawn, bool)
+                            or not math.isfinite(drawn) or drawn < 0):
+                        raise UIError(tr("err.recipeValue"))
                     self.edits[key] = self._text_record(**record)
+                    self.edits[key].fonts_as_of = float(drawn)
                     # The same edit again stays the one drawn here: its fonts, and a pending retry.
                     if key in earlier and replace(earlier[key], fonts_as_of=None) == self.edits[key]:
                         self.edits[key] = earlier[key]
