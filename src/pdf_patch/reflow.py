@@ -3462,6 +3462,11 @@ def _verify_replacement_ink(page, stripped, plan):
     stripped.verify(page, words)
 
 
+def placed_words(plan) -> list[list]:
+    """Where each word of a written plan was placed (page space), for the saved-revision check."""
+    return [[p.text, *map(float, p.unrot_rect), p.is_replacement] for p in plan.placements]
+
+
 def _fallback_plan(page, plan, picked, spans, word_indices):
     """Replay the planned positions with installed subsets when source codes are unusable."""
     from . import native_edit
@@ -3507,7 +3512,8 @@ def _fallback_plan(page, plan, picked, spans, word_indices):
     provenance.write_log(doc, [provenance.log_entry(page=plan.page_number, rect=plan.affected_rect,
                                                     mode=NATIVE_MODE_NAME)])
     return dict(page=plan.page_number, status=plan.status, strategy="installed", scale_x=plan.scale_x,
-                affected_rect=list(plan.affected_rect), wrapped_lines=plan.wrapped_lines, overflow=False)
+                affected_rect=list(plan.affected_rect), wrapped_lines=plan.wrapped_lines, overflow=False,
+                placed_words=placed_words(plan))
 
 
 def _translate_source_glyphs(page, picked, vectors, *, hidden=False):
@@ -3623,20 +3629,20 @@ def _type3_face(pg, anchor_font, anchor_span, known: set[str]) -> tuple[dict[str
                     for x, y in ((a, b), (b, a)):
                         links.setdefault(x, {}).setdefault(y, 0)
                         links[x][y] += 1
-    face = {n for n in known if n in pieces}
-    if not face:
-        return pieces, face
     # Chromium gives every piece of one face the same font descriptor. A piece whose
     # descriptor says the same thing (a copy) is that face; one that names another
-    # face, weight or style never joins it.
+    # face, weight or style never joins it, even if it sits in the edited run.
     anchor = _descriptor_identity(doc, anchor_font.xref)
+    conflicting = {n for n, p in pieces.items()
+                   if anchor is not None and (other := _descriptor_identity(doc, p["xref"])) is not None
+                   and other != anchor}
+    face = {n for n in known if n in pieces and n not in conflicting}
+    if not face:
+        return pieces, face
     if anchor is not None:
         same = {n for n, p in pieces.items() if _descriptor_identity(doc, p["xref"]) == anchor}
         if face <= same:
             face = same
-    conflicting = {n for n, p in pieces.items()
-                   if anchor is not None and (other := _descriptor_identity(doc, p["xref"])) is not None
-                   and other != anchor}
     chars = set().union(*(pieces[n]["chars"] for n in face))
     grown = True
     while grown:
@@ -3658,13 +3664,12 @@ _DESCRIPTOR_KEYS = ("FontName", "FontFamily", "FontWeight", "FontStretch", "Flag
 
 def _descriptor_identity(doc, xref: int) -> tuple | None:
     """What a Type3 piece's font descriptor says about its face, or None without one."""
-    ref = doc.xref_get_key(xref, "FontDescriptor")
-    if ref[0] != "xref":
+    if doc.xref_get_key(xref, "FontDescriptor")[0] not in ("xref", "dict"):
         return None
-    target = int(ref[1].split()[0])
     values = []
     for key in _DESCRIPTOR_KEYS:
-        kind, value = doc.xref_get_key(target, key)
+        # Read through an indirect reference or an inline dictionary alike.
+        kind, value = doc.xref_get_key(xref, f"FontDescriptor/{key}")
         if key == "FontName" and kind == "name":
             value = re.sub(r"^/?[A-Z]{6}\+", "", value.lstrip("/"))  # subset tags differ per piece
         values.append(value if kind != "null" else None)
@@ -3801,10 +3806,14 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
         }
         sibling_samples = {}
         if anchor_font.kind == "Type3":
+            anchor_id = _descriptor_identity(pg.parent, anchor_font.xref)
             for (char, style), glyph in zip(picked, ordered_glyphs):
                 ch = chr(char[0])
                 if (glyph.font.kind == "Type3" and glyph.font.name != anchor_font.name
                         and all(anchor_span[k] == style[k] for k in ("size", "flags", "color", "dir", "opacity", "type"))
+                        # A piece whose descriptor names another face lends nothing.
+                        and (anchor_id is None
+                             or _descriptor_identity(pg.parent, glyph.font.xref) in (None, anchor_id))
                         and _unicode_glyph(glyph.font, char[0], glyph.code)):
                     sibling_samples.setdefault(glyph.font.name, (glyph.font, {}))[1][ch] = glyph.code
                     if ch in new_chars:
@@ -4044,7 +4053,7 @@ def apply_plan(
         "removed": len(ordered_glyphs),
         "placed": len(plan.placements),
         # Where each word was planned (page space), for the saved-revision check.
-        "placed_words": [[p.text, *map(float, p.unrot_rect), p.is_replacement] for p in plan.placements],
+        "placed_words": placed_words(plan),
         "overflow": False,
         "extra_width_pt": 0.0,
         "suggestion": "",
@@ -4630,7 +4639,9 @@ def _apply_block_edits(page, frames, replacements, fit, scope, word_edit=None):
             raise EditNotApplied("whole paragraph did not read back in source order")
     return dict(page=number, status="ok", affected_rect=list(region), scale_x=min(s[0] for s in scales),
                 font_scale=min(s[1] for s in scales), blocks_changed=len(plans), **merge_font_notes(applied),
-                placed_words=[w for r in applied for w in r.get("placed_words", ())])
+                # Only a plan for every changed block can be checked word by word.
+                **({"placed_words": [w for r in applied for w in r["placed_words"]]}
+                   if all(r.get("placed_words") for r in applied) else {}))
 
 
 def _word_block_plan(block, change, width, metrics, horizontal, font_scale, page_height):

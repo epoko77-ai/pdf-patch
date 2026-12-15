@@ -129,6 +129,12 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
     family, weight = _family_and_weight(font_name)
     if family and weight and (path := idx.get(f"{family}-{weight}.ttf")):
         return path, True
+    # An installed file named for the same family and weight ("NanumGothic-Regular.ttf").
+    if family and weight:
+        for fname, path in idx.items():
+            stem = re.sub(r"\.(ttf|otf|ttc)(\.xz)?$", "", fname)
+            if not re.fullmatch(r"[a-z0-9]+-[1-9]00", stem) and _family_and_weight(stem) == (family, weight):
+                return path, True
     low = (font_name or "").lower()
     norm = low.replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:

@@ -24,7 +24,7 @@ LINES = ["신청인은 본 서류를 기한 내에 제출할 것을 서약하고
 
 
 def _clear():
-    for cached in (fonts._index, font_catalog.installed_faces, font_catalog._installed_prints, font_catalog._cmap):
+    for cached in (fonts._index, font_catalog.installed_faces, font_catalog._prints_as_of, font_catalog._cmap):
         getattr(cached, "cache_clear", lambda: None)()
 
 
@@ -436,3 +436,50 @@ def test_type3_piece_naming_another_face_is_not_borrowed(offline, tmp_path):
         number, rect = next((p.number + 1, r) for p in d for r in p.search_for("운영비"))
     report = reflow.reflow_text(str(tmp_path / "conflict.pdf"), str(tmp_path / "out.pdf"), number, rect, "운금비")
     assert "금" in report.get("stand_in_chars", "")
+
+
+@pytest.mark.parametrize("before, after, value, kept", [
+    ([ALPHA], [ALPHA, BETA], "Alpha Beta", True),
+    ([ALPHA, (56, 40, "Gamma")], [ALPHA, BETA, (87, 40, "Gamma")], "Alpha Beta", True),
+    ([ALPHA, BETA, (87, 40, "news")], [ALPHA, BETA, (95, 40, "news")], "Alpha Beta", False),
+    ([ALPHA], [ALPHA, (56, 40, "Betamax")], "Alpha Beta max", False),
+    ([ALPHA], [ALPHA, (251, 40, "Beta")], "Alpha Beta", False),
+    ([ALPHA], [ALPHA, (56, 40, "Be"), (75, 40, "ta")], "Alpha Beta", False),
+    ([ALPHA], [ALPHA, (56, 40, "Beta", {"render_mode": 3})], "Alpha Beta", False),
+], ids=["append", "append-before-next", "missing-repeat", "merged-tokens", "far-along-line", "split-on-one-line",
+        "invisible"])
+def test_saved_append_without_a_plan_reads_back_the_whole_line(tmp_path, before, after, value, kept):
+    from types import SimpleNamespace
+
+    from pdf_patch import native_edit, ui
+
+    previous, saved = _saved_pair(tmp_path, before, after)
+    with pymupdf.open(previous) as doc:
+        rect = doc[0].search_for("Alpha")[0]
+    edit = SimpleNamespace(page=1, rect=list(rect), value=value, scope="word", kind="edit_text",
+                           line_style=None, blank_bounds=None)
+    check = lambda: ui._check_saved_edit(previous, saved, edit, {"affected_rect": [10, 15, 320, 76]})
+    if kept:
+        check()
+    else:
+        with pytest.raises(native_edit.EditNotApplied):
+            check()
+
+
+@pytest.mark.parametrize("creator, backdrop", [("Microsoft PowerPoint", False), (None, True)])
+def test_one_line_writer_appends_are_kept(offline, creator, backdrop):
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=200)
+    if backdrop:
+        page.draw_rect(page.rect, color=None, fill=(.95, .97, 1.0))
+    page.insert_text((20, 40), "i Alpha Gamma", fontname="helv", fontsize=9)
+    if creator:
+        doc.set_metadata({"creator": creator, "producer": creator})
+    session = Session()
+    info = session.load_upload(doc.tobytes(), "slide.pdf")
+    word = next(w for w in session.word_targets(1) if w["text"] == "Alpha")
+    session.correct_text({"page": 1, "rect": word["rect"], "value": "Alpha Hi there",
+                          "layer_rect": word.get("layer_rect"), "scope": "word", "fit": "auto",
+                          "doc_id": info["doc_id"], "version": info["version"]})
+    with pymupdf.open(session.preview) as saved:
+        assert " ".join(saved[0].get_text().split()) == "i Alpha Hi there Gamma"

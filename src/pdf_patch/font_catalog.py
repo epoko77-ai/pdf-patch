@@ -226,8 +226,12 @@ def installed_faces() -> tuple[tuple[str, int, str], ...]:
     return tuple(found)
 
 
-@lru_cache(maxsize=512)
 def _installed_prints(path: str, number: int) -> dict[str, Print]:
+    return _prints_as_of(path, number, file_identity(path))
+
+
+@lru_cache(maxsize=512)
+def _prints_as_of(path: str, number: int, identity: tuple | None) -> dict[str, Print]:
     try:
         return face_prints(path, number)
     except Exception:  # noqa: BLE001
@@ -238,6 +242,8 @@ def identify(samples: dict[str, Print], *, minimum: int = 4) -> list[Match]:
     """Rank installed and catalog faces by agreement with the printed samples."""
     ranked = []
     for path, number, name in installed_faces():
+        if not cached_valid(path):  # changed or removed since it was listed
+            continue
         score, shared = similarity(samples, _installed_prints(path, number))
         if shared >= minimum:
             ranked.append(Match(score, name, fonts._face_weight(path, number), "installed", path, number))
@@ -319,14 +325,26 @@ def cached_valid(path: str | Path) -> bool:
     try:
         if cached_face(path) is None:
             return True
-        st = os.stat(path)
-    except (OSError, ValueError):
+    except ValueError:
         return True
-    return _valid_as_of(str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+    identity = file_identity(path)
+    return identity is not None and _valid_as_of(str(path), identity)
+
+
+def file_identity(path: str | Path) -> tuple | None:
+    """What changes when a cached face or its record changes (None if it is gone)."""
+    def sig(p):
+        try:
+            st = os.stat(p)
+            return st.st_ino, st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+    main = sig(path)
+    return None if main is None else (main, sig(str(path) + ".json"))
 
 
 @lru_cache(maxsize=256)
-def _valid_as_of(path: str, inode: int, mtime: int, size: int) -> bool:
+def _valid_as_of(path: str, identity: tuple) -> bool:
     face = cached_face(path)
     return face is None or _cached_ok(face, Path(path))
 
