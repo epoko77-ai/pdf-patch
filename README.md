@@ -17,8 +17,8 @@
 ## 내려받아 써 보기
 
 <a href="https://github.com/epoko77-ai/pdf-patch/releases/latest"><kbd> 최신 릴리스 </kbd></a>
-<a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.5.1/pdf-patch-v0.5.1-macos-arm64.zip"><kbd> ↓ macOS · Apple Silicon </kbd></a>
-<a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.5.1/pdf-patch-v0.5.1-windows-x64.zip"><kbd> ↓ Windows · x64 </kbd></a>
+<a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.5.2/pdf-patch-v0.5.2-macos-arm64.zip"><kbd> ↓ macOS · Apple Silicon </kbd></a>
+<a href="https://github.com/epoko77-ai/pdf-patch/releases/download/v0.5.2/pdf-patch-v0.5.2-windows-x64.zip"><kbd> ↓ Windows · x64 </kbd></a>
 <a href="https://epoko77-ai.github.io/pdf-patch/"><kbd> ▶ 설치 없이 브라우저에서 </kbd></a>
 
 **브라우저판**은 PDF를 서버로 보내지 않고 브라우저 안에서 처리합니다(첫 방문 시 편집기 약 90 MB를 내려받아 저장하고, 다음부터는 오프라인으로도 열립니다). 내 정보 저장과 "원본 옆에 저장"은 설치판에서만 됩니다.
@@ -27,7 +27,7 @@
 
 실행 파일은 아직 코드 서명 전이라 처음 열 때 운영체제 경고가 뜰 수 있습니다. ZIP의 체크섬은 릴리스의 `SHA256SUMS.txt`에서 확인하세요. [첫 실행 안내](docs/USER-GUIDE.md)
 
-**위 GIF와 아래 화면은 v0.5.1 실행 파일과 브라우저판에 모두 들어 있습니다.** 소스에서 바로 실행하려면 Python 3.11 이상 환경에서 다음을 실행하세요.
+**위 GIF와 아래 화면은 v0.5.2 실행 파일과 브라우저판에 모두 들어 있습니다.** 소스에서 바로 실행하려면 Python 3.11 이상 환경에서 다음을 실행하세요.
 
 ```sh
 python -m pip install .
