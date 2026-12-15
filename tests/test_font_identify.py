@@ -16,7 +16,7 @@ import pytest
 from fontTools.ttLib import TTFont
 
 from pdf_patch import font_catalog, fonts, reflow
-from pdf_patch.ui import Session, UIError
+from pdf_patch.ui import Session, StaleRequest, UIError
 
 BUNDLED = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
 LINES = ["신청인은 본 서류를 기한 내에 제출할 것을 서약하고", "보고합니다."]
@@ -217,12 +217,16 @@ def test_cached_weight_is_not_taken_for_another_weight(offline):
     ("Gowun Batang Regular", "GowunBatang-400.ttf", True),
     ("TestGothic-Regular", "TestGothicCoding-400.ttf", False),
     ("Pretendard-Regular", "Pretendard-900.ttf", False),
+    ("Pretendard-Bold", "Pretendard-700.ttf", True),
+    ("Jua-Regular", "Jua-400.ttf", True),
 ])
-def test_cached_catalog_files_match_family_and_weight(offline, name, cached, exact):
+def test_cached_catalog_files_match_family_and_weight(offline, monkeypatch, name, cached, exact):
+    monkeypatch.setattr(font_catalog, "_cached_ok", lambda face, path: True)  # stand-in bytes
     offline.mkdir(parents=True, exist_ok=True)
     (offline / cached).write_bytes((BUNDLED / "NanumGothic-Regular.ttf").read_bytes())
     _clear()
     assert fonts._family_and_weight(name)[1] is not None
+    fonts._index.cache_clear()
     path, found = fonts._primary(fonts._index(tuple(fonts.font_dirs())), name, "sans")
     assert (found and Path(path).name == cached) is exact
 
@@ -243,7 +247,12 @@ def _stand_in_session(tmp_path, monkeypatch):
 def test_font_retry_redraws_the_stand_in_in_place(offline, tmp_path, monkeypatch):
     session, body, first = _stand_in_session(tmp_path, monkeypatch)
     session.add_font((BUNDLED / "NanumGothic-Regular.ttf").read_bytes(), "NanumGothic.ttf")
-    assert list((offline / "user").iterdir())  # kept in the test's own cache
+    uploaded = list((offline / "user").iterdir())
+    assert len(uploaded) == 1  # kept in the test's own cache
+    real = font_catalog.installed_faces
+    # Only the uploaded copy may supply the face, not the bundled one.
+    monkeypatch.setattr(font_catalog, "installed_faces",
+                        lambda: tuple(f for f in real() if Path(f[0]).parent == uploaded[0].parent))
     retried = session.retry_text_edit({**body, "version": first["version"]})
     assert not retried.get("warning") and retried["version"] == first["version"] + 1
     # History is untouched: one undo goes back to the original, and there is nothing to redo.
@@ -271,7 +280,70 @@ def test_failed_font_retry_changes_nothing(offline, tmp_path, monkeypatch):
 def test_font_retry_refuses_after_another_change(offline, tmp_path, monkeypatch):
     session, body, first = _stand_in_session(tmp_path, monkeypatch)
     undone = session.history(redo=False)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(StaleRequest):
         session.retry_text_edit({**body, "version": undone["version"]})
-    assert "stale" in type(caught.value).__name__.lower() or caught.value
     assert session._info_unlocked()["can_redo"]  # the undone edit is still there to redo
+
+
+def _saved_pair(tmp_path, before, after):
+    paths = []
+    for name, items in (("a", before), ("b", after)):
+        doc = pymupdf.open()
+        page = doc.new_page(width=400, height=200)
+        page.insert_font(fontname="NG", fontfile=str(BUNDLED / "NanumGothic-Regular.ttf"))
+        for x, y, text, *style in items:
+            if text == "MARK":
+                page.draw_rect(pymupdf.Rect(x, y, x + 2, y + 2), color=(0, 0, 0), fill=(0, 0, 0))
+            else:
+                page.insert_text((x, y), text, fontname="NG", fontsize=12, **(style[0] if style else {}))
+        doc.save(tmp_path / f"{name}.pdf")
+        paths.append(str(tmp_path / f"{name}.pdf"))
+    return paths
+
+
+ALPHA = (20, 40, "Alpha")
+
+
+@pytest.mark.parametrize("before, after, value, kept", [
+    ([ALPHA], [ALPHA, (56, 40, "Beta")], "Alpha Beta", True),
+    ([ALPHA], [ALPHA, (56, 40, "Be"), (20, 58, "ta")], "Alpha Beta", True),
+    ([(20, 40, "Alpha", {"color": (.7, .7, .7)})],
+     [(20, 40, "Alpha", {"color": (.7, .7, .7)}), (56, 40, "Beta", {"color": (.7, .7, .7)})], "Alpha Beta", True),
+    ([ALPHA], [ALPHA, (56, 40, "Be"), (75, 40, "ta")], "Alpha Beta", False),
+    ([ALPHA], [ALPHA, (56, 40, "Betamax")], "Alpha Beta max", False),
+    ([ALPHA], [ALPHA, (251, 40, "Beta")], "Alpha Beta", False),
+    ([ALPHA, (56, 40, "Beta")], [ALPHA, (56, 40, "Beta"), (60, 35, "MARK")], "Alpha Beta", False),
+    ([ALPHA], [ALPHA, (56, 40, "Beta", {"render_mode": 3}), (60, 35, "MARK")], "Alpha Beta", False),
+], ids=["append", "wrapped-token", "light-ink", "split-on-one-line", "merged-tokens", "far-column",
+        "old-word-and-mark", "invisible-and-mark"])
+def test_saved_append_needs_the_words_newly_drawn_after_the_click(tmp_path, before, after, value, kept):
+    from types import SimpleNamespace
+
+    from pdf_patch import native_edit, ui
+
+    previous, saved = _saved_pair(tmp_path, before, after)
+    with pymupdf.open(previous) as doc:
+        rect = doc[0].search_for("Alpha")[0]
+    edit = SimpleNamespace(page=1, rect=list(rect), value=value, scope="word", kind="edit_printed",
+                           line_style=None, blank_bounds=None)
+    check = lambda: ui._check_saved_edit(previous, saved, edit, {"affected_rect": [10, 15, 320, 76]})
+    if kept:
+        check()
+    else:
+        with pytest.raises(native_edit.EditNotApplied):
+            check()
+
+
+@pytest.mark.parametrize("original, value", [("Alpha old old", "Alpha old"), ("Alpha New York", "Alpha New")])
+def test_appending_a_word_that_repeats_the_next_one_is_kept(offline, tmp_path, original, value):
+    doc = pymupdf.open()
+    page = doc.new_page(width=160, height=200)
+    page.insert_font(fontname="NG", fontfile=str(BUNDLED / "NanumGothic-Regular.ttf"))
+    page.insert_text((10, 40), original, fontname="NG", fontsize=12)
+    session = Session()
+    info = session.load_upload(doc.tobytes(), "repeat.pdf")
+    word = next(w for w in session.word_targets(1) if w["text"] == "Alpha")
+    session.correct_text({"page": 1, "rect": word["rect"], "value": value, "layer_rect": word.get("layer_rect"),
+                          "scope": "word", "fit": "auto", "doc_id": info["doc_id"], "version": info["version"]})
+    with pymupdf.open(session.preview) as saved:
+        assert " ".join(saved[0].get_text().split()) == f"{value} {original.split(' ', 1)[1]}"

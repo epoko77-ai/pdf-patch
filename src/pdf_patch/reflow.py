@@ -3631,7 +3631,7 @@ def _type3_face(pg, anchor_font, anchor_span, known: set[str]) -> tuple[dict[str
     if descriptor[0] == "xref":
         same = {n for n, p in pieces.items() if doc.xref_get_key(p["xref"], "FontDescriptor") == descriptor}
         if face <= same:
-            return pieces, same
+            face = same  # pieces with an equivalent copy of the descriptor can still join below
     chars = set().union(*(pieces[n]["chars"] for n in face))
     grown = True
     while grown:

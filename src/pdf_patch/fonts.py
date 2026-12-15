@@ -80,6 +80,8 @@ def font_dirs() -> list[str]:
 
 @lru_cache(maxsize=1)
 def _index(directories: tuple[str, ...]) -> dict[str, str]:
+    from . import font_catalog
+
     idx: dict[str, str] = {}
     for d in directories:
         if not os.path.isdir(d):
@@ -87,7 +89,12 @@ def _index(directories: tuple[str, ...]) -> dict[str, str]:
         for root, _, files in os.walk(d):
             for f in files:
                 if f.lower().endswith((".ttf", ".ttc", ".otf", ".ttf.xz")):
-                    idx.setdefault(f.lower(), os.path.join(root, f))
+                    path = os.path.join(root, f)
+                    # A catalog file in the cache that fails its check is not a usable face.
+                    face = font_catalog.cached_face(path)
+                    if face is not None and not font_catalog._cached_ok(face, Path(path)):
+                        continue
+                    idx.setdefault(f.lower(), path)
     return idx
 
 
@@ -119,7 +126,11 @@ def _family_and_weight(name: str) -> tuple[str, int | None]:
 
 
 def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str, bool]:
-    low = (font_name or "").lower()
+    # A cached catalog face named for exactly this family and weight ("Jua-Regular" -> Jua-400).
+    family, weight = _family_and_weight(font_name)
+    if family and weight and (path := idx.get(f"{family}-{weight}.ttf")):
+        return path, True
+    low = re.sub(r"^[a-z]{6}\+", "", (font_name or "").lower())
     norm = low.replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:
         for fname, path in idx.items():

@@ -275,10 +275,10 @@ async def _fetch_font(name: str) -> bool:
         return False
     try:
         data = bytes((await fetch(name)).to_py())
-    except Exception:  # noqa: BLE001 - offline, missing or failed integrity: keep the stand-in
+        # The page checked the bytes against this release's manifest.
+        return font_catalog.register(name, data)
+    except Exception:  # noqa: BLE001 - offline, failed integrity or a cache write: keep the stand-in
         return False
-    # The page checked the bytes against this release's manifest.
-    return font_catalog.register(name, data)
 
 
 def _stand_in_file(req) -> str:
