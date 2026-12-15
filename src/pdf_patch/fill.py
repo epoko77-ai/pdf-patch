@@ -679,12 +679,14 @@ def fill(src: str, dst: str, values: dict[str, str], fields: list[Field] | None 
     (scanned pages: own entries / guide text are erased, rules and paper grain kept).
     An empty value with erase = erase only. Per-field overrides use displayed points for
     size_delta, dx and dy, plus align, font_class and ink_darkness (0–100 percent)."""
-    with pymupdf.open(src) as original:
-        entries, erase_ids = _prepare_entries(original, values, fields, erase, ocr, overrides)
-    with overlay.open_copy(src, dst, operation=pdfsec.OP_FILL) as doc:
-        report, log = _paint_entries(doc, entries, erase_ids)
-        overlay.write_raster_log(doc, log)
-        overlay.save_incremental(doc)
+    # Field values use the bundled and installed faces only, as in 0.5.1 (see fill_document).
+    with fonts.fonts_as_of(0.):
+        with pymupdf.open(src) as original:
+            entries, erase_ids = _prepare_entries(original, values, fields, erase, ocr, overrides)
+        with overlay.open_copy(src, dst, operation=pdfsec.OP_FILL) as doc:
+            report, log = _paint_entries(doc, entries, erase_ids)
+            overlay.write_raster_log(doc, log)
+            overlay.save_incremental(doc)
     return report
 
 
@@ -692,8 +694,11 @@ def fill_document(doc: pymupdf.Document, values: dict[str, str], fields: list[Fi
                   erase: set[str] | None = None, *, ocr: bool = False,
                   overrides: dict[str, dict] | None = None) -> tuple[list[dict], list[dict]]:
     """Paint ordered entries and return their report and pending provenance entries."""
-    entries, erase_ids = _prepare_entries(doc, values, fields, erase, ocr, overrides)
-    return _paint_entries(doc, entries, erase_ids)
+    # Field values use the bundled and installed faces only, never one fetched or supplied
+    # for a text edit, as in 0.5.1 (the applicant view draws them the same way).
+    with fonts.fonts_as_of(0.):
+        entries, erase_ids = _prepare_entries(doc, values, fields, erase, ocr, overrides)
+        return _paint_entries(doc, entries, erase_ids)
 
 
 @dataclass

@@ -1465,3 +1465,101 @@ def test_direct_writers_fall_back_as_in_0_5_1(offline, monkeypatch, tmp_path):
     for name in ("a.pdf", "b.pdf", "c.pdf"):
         with pymupdf.open(tmp_path / name) as saved:
             assert "Illinois" in saved[0].get_text()
+
+
+def _render(path, page=0, zoom=4):
+    with pymupdf.open(path) as doc:
+        return doc[page].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).samples
+
+
+def _without_cache(monkeypatch, tmp_path, run):
+    """What the same call gives with no downloaded or supplied face on hand (0.5.1)."""
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "empty-cache"))
+    _clear()
+    try:
+        return run()
+    finally:
+        monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "cache-back"))
+
+
+def test_cli_fill_with_a_cached_face_writes_as_in_0_5_1(offline, monkeypatch, tmp_path):
+    from pdf_patch import fill as fill_mod
+
+    face = REALTEST / "GasoekOne-400.ttf"
+    if not face.exists():
+        pytest.skip("Gasoek One fixture")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="GS", fontbuffer=face.read_bytes())
+        page.insert_text((20, 40), "생년월일", fontname="GS", fontsize=16)
+        page.draw_rect(pymupdf.Rect(100, 24, 150, 46))
+        page.insert_text((153, 40), "접수번호", fontname="GS", fontsize=16)
+        page.draw_rect(pymupdf.Rect(230, 24, 330, 46))
+        doc.subset_fonts()
+        src = tmp_path / "form.pdf"
+        doc.save(src)
+    fields = fill_mod.detect(str(src)) if hasattr(fill_mod, "detect") else None
+    ids = [f.id for f in fields] if fields else ["p1-f01"]
+    values = {i: "19901231" for i in ids}
+    _without_cache(monkeypatch, tmp_path, lambda: fill_mod.fill(str(src), str(tmp_path / "plain.pdf"), values))
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(offline))
+    _clear()
+    _cache_catalog_face("Gasoek One", face, monkeypatch)
+    fill_mod.fill(str(src), str(tmp_path / "cached.pdf"), values)
+    assert _render(tmp_path / "cached.pdf") == _render(tmp_path / "plain.pdf")
+
+
+@pytest.mark.parametrize("fixture, family", [("GasoekOne-400.ttf", "Gasoek One"), ("Dokdo-Regular.ttf", "Dokdo")])
+def test_a_face_that_shaped_the_fallback_is_kept_for_redraws(offline, monkeypatch, fixture, family):
+    face = REALTEST / fixture
+    if not face.exists():
+        pytest.skip(f"{family} fixture")
+    data = face.read_bytes()
+    _cache_catalog_face(family, face, monkeypatch)
+    with pymupdf.open() as doc:
+        for number in range(2):
+            page = doc.new_page(width=420, height=200)
+            if number == 0:
+                page.insert_font(fontname="FF", fontbuffer=data)
+                page.insert_text((20, 40), "신청인", fontname="FF", fontsize=16)
+            page.insert_text((20, 120), "Notes", fontname="helv", fontsize=12)
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "mark.pdf")
+    _edit(session, 1, "신청인", "※신청인")
+    first = _page_pixels(session, 1)
+    _edit(session, 2, "Notes", "News")
+    assert _page_pixels(session, 1) == first
+    _edit(session, 1, "Notes", "News")  # the same page: not refused
+
+
+@pytest.mark.parametrize("writer", ["native", "session"])
+def test_text_past_its_space_with_a_cached_face_writes_as_in_0_5_1(offline, monkeypatch, tmp_path, writer):
+    from pdf_patch import native_edit
+    from pdf_patch.session import TextEdit, apply
+
+    face = REALTEST / "Jua-400.ttf"
+    if not face.exists():
+        pytest.skip("Jua fixture")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="JU", fontbuffer=face.read_bytes())
+        page.insert_text((20, 40), "Ohio", fontname="JU", fontsize=16)
+        page.insert_text((74, 40), "Code", fontname="helv", fontsize=16)
+        doc.subset_fonts()
+        src = tmp_path / "words.pdf"
+        doc.save(src)
+        rect = list(pymupdf.Rect([w for w in page.get_text("words") if w[4] == "Ohio"][0][:4]))
+
+    def run(dst):
+        if writer == "native":
+            return native_edit.edit_text(str(src), str(dst), 1, rect, "Tennessee")
+        return apply(src, dst, [TextEdit(page=1, rect=rect, value="Tennessee", kind="edit_text", scope="line")])
+
+    _without_cache(monkeypatch, tmp_path, lambda: run(tmp_path / "plain.pdf"))
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(offline))
+    _clear()
+    _cache_catalog_face("Jua", face, monkeypatch)
+    run(tmp_path / "cached.pdf")
+    assert _render(tmp_path / "cached.pdf", zoom=8) == _render(tmp_path / "plain.pdf", zoom=8)

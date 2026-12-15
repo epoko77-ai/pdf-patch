@@ -142,7 +142,13 @@ def released_fallback(run):
             raise
         with fonts_as_of(0.):
             return run()
-    if isinstance(result, dict) and result.get("status") == "no_room" and cache_signature():
+    def refused(report) -> bool:
+        reports = report if isinstance(report, list) else [report]
+        return any(isinstance(r, dict) and (r.get("status") == "no_room" or r.get("overflow"))
+                   for r in reports)
+
+    if refused(result) and cache_signature():
+        # No room, or text past its space: what 0.5.1 would have written instead.
         with fonts_as_of(0.):
             return run()
     return result
@@ -484,7 +490,12 @@ def resolve(font_name: str, font_class: str) -> FontChain:
     paths.extend(_first(idx, [name + ".ttf.xz", name + ".ttf"]) for name in [*korean, "FormLatin", "FormSymbols"])
     if any(p and Path(p).name.startswith("Form") for p in paths):
         paths.append("korea")  # MuPDF's packaged face also covers legacy CJK punctuation.
-    return FontChain(tuple(dict.fromkeys(p for p in paths if p)), exact)
+    chain = FontChain(tuple(dict.fromkeys(p for p in paths if p)), exact)
+    # A downloaded or supplied face that decided this chain is part of how the edit is drawn,
+    # whether or not it ends up holding a letter: a redraw sees it too.
+    for p in chain.paths:
+        note_catalog_use(p)
+    return chain
 
 
 def coverage(text: str, font_class: str) -> set[str]:
