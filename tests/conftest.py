@@ -70,3 +70,4 @@ def _no_font_downloads(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path_factory.mktemp("font-cache")))
     monkeypatch.setattr(font_catalog, "download", offline)
     font_catalog.installed_faces.cache_clear()
+    font_catalog._file_faces.cache_clear()

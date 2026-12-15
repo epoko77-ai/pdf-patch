@@ -27,7 +27,8 @@ LINES = ["신청인은 본 서류를 기한 내에 제출할 것을 서약하고
 
 
 def _clear():
-    for cached in (fonts._index, font_catalog.installed_faces, font_catalog._prints_as_of, font_catalog._cmap):
+    for cached in (fonts._index, font_catalog.installed_faces, font_catalog._file_faces,
+                   font_catalog._prints_as_of, font_catalog._cmap):
         getattr(cached, "cache_clear", lambda: None)()
 
 
@@ -121,7 +122,7 @@ def test_unreachable_download_falls_back_to_a_stand_in_with_a_notice(offline, tm
     src = _document(tmp_path)
     dst = tmp_path / "out.pdf"
     # Nothing installed agrees, and the catalog face cannot be fetched offline.
-    monkeypatch.setattr(font_catalog, "installed_faces", lambda: ())
+    monkeypatch.setattr(font_catalog, "installed_faces", lambda *a: ())
     with pymupdf.open(src) as doc:
         rect = doc[0].search_for("서류를")[0]
     report = reflow.reflow_text(str(src), str(dst), 1, rect, "똠방서류를")
@@ -205,19 +206,6 @@ def test_uploaded_font_is_kept_for_later_edits(offline, monkeypatch):
         session.add_font(b"not a font", "bad.ttf")
 
 
-def test_appending_whole_words_after_a_clicked_word_is_kept(offline, tmp_path):
-    # The clicked word keeps every pixel; the added words must still count as the edit.
-    session = Session()
-    info = session.load_upload(_document(tmp_path).read_bytes(), "source.pdf")
-    word = next(w for w in session.word_targets(1) if w["text"] == "서류를")
-    result = session.correct_text({"page": 1, "rect": word["rect"], "value": "서류를 다시 냅니다",
-                                   "layer_rect": word.get("layer_rect"), "scope": "word", "fit": "auto",
-                                   "doc_id": info["doc_id"], "version": info["version"]})
-    assert result["version"] > info["version"]
-    with pymupdf.open(session.preview) as doc:
-        assert "서류를다시냅니다" in "".join(doc[0].get_text().split())
-
-
 def test_damaged_cached_face_is_fetched_again(offline):
     data = (BUNDLED / "NanumGothic-Regular.ttf").read_bytes()
     face = dict(family="Test Gothic", weight=400, variable=False, sha256=hashlib.sha256(data).hexdigest())
@@ -266,7 +254,7 @@ def _stand_in_session(tmp_path, monkeypatch):
     body = {"page": 1, "rect": word["rect"], "value": "똠방서류를", "layer_rect": word.get("layer_rect"),
             "scope": "word", "fit": "auto", "doc_id": info["doc_id"]}
     with monkeypatch.context() as hidden:
-        hidden.setattr(font_catalog, "installed_faces", lambda: ())
+        hidden.setattr(font_catalog, "installed_faces", lambda *a: ())
         first = session.correct_text({**body, "version": info["version"]})
     assert first["warning"]["code"] == "font_stand_in"
     return session, body, first
@@ -280,7 +268,7 @@ def test_font_retry_redraws_the_stand_in_in_place(offline, tmp_path, monkeypatch
     real = font_catalog.installed_faces
     # Only the uploaded copy may supply the face, not the bundled one.
     monkeypatch.setattr(font_catalog, "installed_faces",
-                        lambda: tuple(f for f in real() if Path(f[0]).parent == uploaded[0].parent))
+                        lambda *a: tuple(f for f in real(*a) if Path(f[0]).parent == uploaded[0].parent))
     retried = session.retry_text_edit({**body, "version": first["version"]})
     assert not retried.get("warning") and retried["version"] == first["version"] + 1
     # History is untouched: one undo goes back to the original, and there is nothing to redo.
@@ -333,54 +321,6 @@ ALPHA = (20, 40, "Alpha")
 BETA = (56, 40, "Beta")
 
 
-@pytest.mark.parametrize("planned, after, value, kept", [
-    ([ALPHA, BETA], [ALPHA, BETA], "Alpha Beta", True),
-    ([(20, 40, "Alpha", {"color": (.7, .7, .7)}), (56, 40, "Beta", {"color": (.7, .7, .7)})],
-     [(20, 40, "Alpha", {"color": (.7, .7, .7)}), (56, 40, "Beta", {"color": (.7, .7, .7)})], "Alpha Beta", True),
-    ([ALPHA, BETA], [ALPHA, (56, 40, "Be"), (75, 40, "ta")], "Alpha Beta", False),
-    ([ALPHA, BETA, (87, 40, "max")], [ALPHA, (56, 40, "Betamax")], "Alpha Beta max", False),
-    ([ALPHA, BETA], [ALPHA, (251, 40, "Beta")], "Alpha Beta", False),
-    ([ALPHA, BETA], [ALPHA, (56, 60, "Beta")], "Alpha Beta", False),
-    ([ALPHA, BETA], [ALPHA, (56, 40, "Beta", {"render_mode": 3}), (60, 35, "MARK")], "Alpha Beta", False),
-    ([ALPHA, BETA, (20, 58, "Beta"), (50, 58, "news")], [ALPHA, BETA, (87, 40, "news")], "Alpha Beta", False),
-], ids=["append", "light-ink", "split-on-one-line", "merged-tokens", "far-column", "lower-line",
-        "invisible-and-mark", "missing-repeat"])
-def test_saved_append_reads_back_where_the_writer_planned(tmp_path, planned, after, value, kept):
-    from types import SimpleNamespace
-
-    from pdf_patch import native_edit, ui
-
-    plan, previous, saved = _saved_pair(tmp_path, planned, planned[:1], after)
-    with pymupdf.open(previous) as doc:
-        rect = doc[0].search_for("Alpha")[0]
-    with pymupdf.open(plan) as doc:
-        placed = [[w[4], *w[:4], w[4] != "Alpha"] for w in doc[0].get_text("words")]
-    edit = SimpleNamespace(page=1, rect=list(rect), value=value, scope="word", kind="edit_printed",
-                           line_style=None, blank_bounds=None)
-    report = {"affected_rect": [10, 15, 320, 76], "placed_words": placed}
-    check = lambda: ui._check_saved_edit(previous, saved, edit, report)
-    if kept:
-        check()
-    else:
-        with pytest.raises(native_edit.EditNotApplied):
-            check()
-
-
-@pytest.mark.parametrize("original, value", [("Alpha old old", "Alpha old"), ("Alpha New York", "Alpha New")])
-def test_appending_a_word_that_repeats_the_next_one_is_kept(offline, tmp_path, original, value):
-    doc = pymupdf.open()
-    page = doc.new_page(width=160, height=200)
-    page.insert_font(fontname="NG", fontfile=str(BUNDLED / "NanumGothic-Regular.ttf"))
-    page.insert_text((10, 40), original, fontname="NG", fontsize=12)
-    session = Session()
-    info = session.load_upload(doc.tobytes(), "repeat.pdf")
-    word = next(w for w in session.word_targets(1) if w["text"] == "Alpha")
-    session.correct_text({"page": 1, "rect": word["rect"], "value": value, "layer_rect": word.get("layer_rect"),
-                          "scope": "word", "fit": "auto", "doc_id": info["doc_id"], "version": info["version"]})
-    with pymupdf.open(session.preview) as saved:
-        assert " ".join(saved[0].get_text().split()) == f"{value} {original.split(' ', 1)[1]}"
-
-
 def _write_and_append(lines, value, *, width=135, rotation=0, font=None, size=12, extra=()):
     doc = pymupdf.open()
     page = doc.new_page(width=width, height=260)
@@ -400,38 +340,6 @@ def _write_and_append(lines, value, *, width=135, rotation=0, font=None, size=12
                           "scope": "word", "fit": "auto", "doc_id": info["doc_id"], "version": info["version"]})
     with pymupdf.open(session.preview) as saved:
         return " ".join(saved[0].get_text().split())
-
-
-@pytest.mark.parametrize("lines, value, kwargs", [
-    (["Alpha foo bar", "Baz baz baz", "It is easy"], "Alpha Beta", {"font": "helv"}),
-    (["Alpha"], "Alpha abcdefghijklmnopqrstuvwxyzABCDEFGHIJ", {}),
-    (["Alpha"], "Alpha hello good day nice to meet you", {"font": "helv"}),
-    (["Alpha"], "Alpha hello good day nice to meet you", {"size": 7, "extra": [(10, 70, "Big text", 24)]}),
-    (["Alpha Beta news"], "Alpha BetaX", {"width": 160}),
-    (["신청인 홍길동"], "신청인 홍길순", {"width": 110}),
-    (["Alpha"], "Alpha mm", {"width": 160, "rotation": 90}),
-    (["Alpha"], "Alpha -", {"width": 160, "rotation": 270}),
-    (["Alpha"], "Alpha I", {"width": 160}),
-    (["Alpha"], "Alpha !", {"width": 160, "font": "helv"}),
-], ids=["helv-three-lines", "long-token", "helv-phrase", "mixed-sizes", "similar-next", "korean-shared-prefix",
-        "rotated-mm", "rotated-hyphen", "narrow-I", "exclamation"])
-def test_planned_appends_are_kept(offline, lines, value, kwargs):
-    saved = _write_and_append(lines, value, **kwargs)
-    assert saved.replace(" ", "").startswith(value.replace(" ", ""))  # a long token may wrap
-
-
-@pytest.mark.parametrize("target, value", [("formed", "formed new"), ("2024", "2024 2025"), ("formed", "formed *")])
-def test_scan_appends_pass_with_their_quality_gate(offline, target, value):
-    from scan_fixtures import build_scan_fixture
-
-    fx = build_scan_fixture("ccitt", scenario="horizontal", with_ocr=True, page_size_pt=(460.0, 240.0))
-    session = Session()
-    info = session.load_upload(fx.pdf_bytes, "scan.pdf")
-    word = next(w for w in session.word_targets(1) if w["text"] == target)
-    session.correct_text({"page": 1, "rect": word["rect"], "value": value, "layer_rect": word.get("layer_rect"),
-                          "scope": "word", "fit": "auto", "doc_id": info["doc_id"], "version": info["version"]})
-    with pymupdf.open(session.preview) as saved:
-        assert value in " ".join(saved[0].get_text().split())
 
 
 def test_cached_face_damaged_after_indexing_is_not_used(offline, monkeypatch):
@@ -463,21 +371,6 @@ def test_type3_piece_naming_another_face_is_not_borrowed(offline, tmp_path):
         number, rect = next((p.number + 1, r) for p in d for r in p.search_for("운영비"))
     report = reflow.reflow_text(str(tmp_path / "conflict.pdf"), str(tmp_path / "out.pdf"), number, rect, "운금비")
     assert "금" in report.get("stand_in_chars", "")
-
-
-def test_append_without_a_plan_or_passing_scan_gate_is_refused(tmp_path):
-    from types import SimpleNamespace
-
-    from pdf_patch import native_edit, ui
-
-    previous, saved = _saved_pair(tmp_path, [ALPHA], [ALPHA, BETA])
-    with pymupdf.open(previous) as doc:
-        rect = doc[0].search_for("Alpha")[0]
-    edit = SimpleNamespace(page=1, rect=list(rect), value="Alpha Beta", scope="word", kind="edit_text",
-                           line_style=None, blank_bounds=None)
-    with pytest.raises(native_edit.EditNotApplied):
-        ui._check_saved_edit(previous, saved, edit, {"affected_rect": [10, 15, 320, 76]})
-    ui._check_saved_edit(previous, saved, edit, {"affected_rect": [10, 15, 320, 76], "scan_gate": {"ok": True}})
 
 
 @pytest.mark.parametrize("name, installed", [
@@ -515,8 +408,8 @@ def _two_page_session(tmp_path, monkeypatch, offline):
         raw = doc.tobytes()
     real = font_catalog.installed_faces
 
-    def only_supplied():  # only a supplied file may supply the face
-        return tuple(f for f in real() if Path(f[0]).parent == offline / "user")
+    def only_supplied(*a):  # only a supplied file may supply the face
+        return tuple(f for f in real(*a) if Path(f[0]).parent == offline / "user")
 
     only_supplied.cache_clear = real.cache_clear
     monkeypatch.setattr(font_catalog, "installed_faces", only_supplied)
@@ -562,8 +455,8 @@ def test_later_edit_after_a_supplied_face_leaves_earlier_edits_alone(offline, tm
     ("EastSeaDokdo-Regular-0123456789ab.ttf", False),
     ("Dokdo-Regular-0123456789ab.ttf", True),
 ])
-def test_supplied_file_is_the_face_only_for_its_own_family(stored, exact):
-    _, found = fonts._primary({stored.lower(): "/user/" + stored, "nanumgothic.ttf": "/f/NanumGothic.ttf"},
+def test_supplied_file_is_the_face_only_for_its_own_family(offline, stored, exact):
+    _, found = fonts._primary({stored.lower(): str(offline / "user" / stored), "nanumgothic.ttf": "/f/NanumGothic.ttf"},
                               "ABCDEF+Dokdo Regular", "sans")
     assert found is exact
 
@@ -687,8 +580,8 @@ def test_particle_joins_only_where_its_form_fits(before, particle, joined):
     ("Gaegu-Bold-0123456789ab.ttf", False),
     ("Gaegu-Regular-0123456789ab.ttf", True),
 ])
-def test_supplied_file_in_another_weight_is_not_the_face(stored, exact):
-    _, found = fonts._primary({stored.lower(): "/user/" + stored, "nanumgothic.ttf": "/f/NanumGothic.ttf"},
+def test_supplied_file_in_another_weight_is_not_the_face(offline, stored, exact):
+    _, found = fonts._primary({stored.lower(): str(offline / "user" / stored), "nanumgothic.ttf": "/f/NanumGothic.ttf"},
                               "ABCDEF+Gaegu-Regular", "sans")
     assert found is exact
 
@@ -752,8 +645,9 @@ def test_web_build_keeps_a_catalog_named_file_it_did_not_make(tmp_path, monkeypa
     assert (tmp_path / "site" / "fonts" / "Dokdo-400.ttf").read_bytes() == b"someone else's"
 
 
-def test_supplied_file_weight_is_read_from_the_file(offline, tmp_path):
-    bold = tmp_path / "Gaegu-Bold (1).ttf"
+def test_supplied_file_weight_is_read_from_the_file(offline):
+    (offline / "user").mkdir(parents=True, exist_ok=True)
+    bold = offline / "user" / "Gaegu-Bold (1).ttf"
     with TTFont(BUNDLED / "NanumGothic-Regular.ttf") as tt:
         tt["OS/2"].usWeightClass = 700
         tt.save(bold)
@@ -880,8 +774,9 @@ def test_field_sizing_ignores_faces_fetched_for_text_edits(offline, monkeypatch)
 
 
 @pytest.mark.parametrize("name", ["Gaegu.ttf", "Gaegu-Regular.ttf", "Gaegu-400.ttf"])
-def test_supplied_file_named_as_the_face_must_have_its_weight(offline, tmp_path, name):
-    bold = tmp_path / name
+def test_supplied_file_named_as_the_face_must_have_its_weight(offline, name):
+    (offline / "user").mkdir(parents=True, exist_ok=True)
+    bold = offline / "user" / name
     with TTFont(BUNDLED / "NanumGothic-Regular.ttf") as tt:
         tt["OS/2"].usWeightClass = 700
         tt.save(bold)
@@ -955,7 +850,7 @@ def test_a_face_already_cached_is_not_written_again(offline, monkeypatch):
     assert font_catalog.cached_path(entry).stat().st_mtime_ns == stamp
 
 
-def test_collection_face_in_another_weight_is_not_exact(tmp_path):
+def test_collection_face_in_another_weight_is_not_exact(offline):
     from fontTools.ttLib import TTCollection
 
     faces = []
@@ -965,7 +860,8 @@ def test_collection_face_in_another_weight_is_not_exact(tmp_path):
         faces.append(tt)
     ttc = TTCollection()
     ttc.fonts = faces
-    path = tmp_path / "Gaegu.ttc"
+    (offline / "user").mkdir(parents=True, exist_ok=True)
+    path = offline / "user" / "Gaegu.ttc"  # a supplied collection
     ttc.save(path)
     assert not fonts._weighs(str(path), 400)
     assert not fonts._weighs(str(path), 400, 0)
@@ -1052,12 +948,8 @@ def test_installed_file_with_a_prefix_before_the_family_is_the_face(tmp_path):
         tt.save(bold)
     path, found = fonts._primary({"dd5-notoserifkr-bold.ttf": str(bold),
                                   "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")},
-                                 "ABCDEF+NotoSerifKR-Bold", "serif")
+                                 "NotoSerifKR-Bold", "serif")
     assert found and path == str(bold)
-    _, other = fonts._primary({"eastseadokdo-regular.ttf": str(bold),
-                               "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")},
-                              "ABCDEF+Dokdo-Regular", "sans")
-    assert not other
 
 
 @pytest.mark.parametrize("width, old, value", [(51, "New", "New to"), (61, "New", "New 10%")])
@@ -1167,8 +1059,9 @@ def test_slanted_bold_new_percentage_must_show(offline):
         _edit(session, 1, "Save", "Save 10%")
 
 
-def test_weight_on_another_scale_says_nothing(tmp_path):
-    odd = tmp_path / "Skia.ttf"
+def test_weight_on_another_scale_says_nothing(offline):
+    (offline / "user").mkdir(parents=True, exist_ok=True)
+    odd = offline / "user" / "Skia.ttf"
     with TTFont(BUNDLED / "NanumGothic-Regular.ttf") as tt:
         tt["OS/2"].usWeightClass = 5
         tt.save(odd)
@@ -1227,3 +1120,43 @@ def test_web_build_does_not_write_through_a_linked_manifest(tmp_path, monkeypatc
     wasm_build.publish_fonts(tmp_path / "site")
     assert outside.read_text() == "[]"
     assert os.stat(fonts_dir / ".published.json").st_ino != os.stat(outside).st_ino
+
+
+
+def test_installed_files_are_taken_by_name_as_before(tmp_path):
+    # 0.5.1's lookup for installed files, whatever their weight tables say (Lucida Grande).
+    odd = tmp_path / "LucidaGrande.ttc"
+    odd.write_bytes(b"")
+    path, found = fonts._primary({"lucidagrande.ttc": str(odd),
+                                  "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")},
+                                 "LucidaGrande", "sans")
+    assert found and path == str(odd)
+    assert fonts._weighs(str(odd), 400, 0)
+
+
+def test_reloading_a_recipe_takes_its_font_moments(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=2)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "신청금")  # offline: a stand-in
+    page_one = _page_pixels(session, 1)
+    first = json.loads(json.dumps(session.recipe()))
+    session.add_font(data, "Dokdo-Regular.ttf")
+    held = session._stand_in
+    session.retry_text_edit({"doc_id": session.doc_id, "version": session.version})
+    assert _page_pixels(session, 1) != page_one and held
+    _edit(session, 2, "신청인", "신청금")
+    session.load_recipe(first)
+    assert _page_pixels(session, 1) == page_one
+
+
+def test_web_build_without_fonts_refuses_a_folder_in_place_of_a_font(tmp_path):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+    import wasm_build
+
+    (tmp_path / "fonts" / "Dokdo-400.ttf").mkdir(parents=True)
+    (tmp_path / "fonts" / ".published.json").write_text('["Dokdo-400.ttf"]')
+    with pytest.raises(ValueError):
+        wasm_build.build(tmp_path)

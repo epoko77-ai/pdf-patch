@@ -194,15 +194,26 @@ def catalog() -> list[dict]:
     return faces
 
 
-@lru_cache(maxsize=1)
-def installed_faces() -> tuple[tuple[str, int, str], ...]:
-    """Installed faces that cover Hangul, as (path, number, name)."""
+@lru_cache(maxsize=64)
+def installed_faces(families: frozenset[str] | None = None) -> tuple[tuple[str, int, str], ...]:
+    """Installed faces that cover Hangul, as (path, number, name); with ``families``, only
+    those whose file names carry one of these normalised family names."""
+    found = []
+    for name, path in fonts._index_all(tuple(fonts.font_dirs())).items():
+        key = re.sub(r"[\W_]", "", name.lower())
+        if families is None or any(f and f in key for f in families):
+            found.extend(_file_faces(path))
+    return tuple(found)
+
+
+@lru_cache(maxsize=2048)
+def _file_faces(path: str) -> tuple[tuple[str, int, str], ...]:
     from fontTools.ttLib import TTCollection, TTFont
 
     found = []
     # Many system faces carry harmless table quirks that fontTools logs.
     logging.getLogger("fontTools").setLevel(logging.ERROR)
-    for path in fonts._index_all(tuple(fonts.font_dirs())).values():
+    for path in (path,):
         if path.endswith(".xz") and not path.endswith(".ttf.xz"):
             continue
         # A damaged or stale catalog file in the cache is not an installed face.
@@ -241,16 +252,24 @@ def _prints_as_of(path: str, number: int, identity: tuple | None) -> dict[str, P
 def identify(samples: dict[str, Print], *, minimum: int = 4) -> list[Match]:
     """Rank installed and catalog faces by agreement with the printed samples."""
     ranked = []
-    for path, number, name in installed_faces():
+    known = []
+    for face in catalog():
+        score, shared = similarity(samples, face["prints"])
+        if shared >= minimum:
+            known.append(Match(score, face["family"], face["weight"], "catalog", entry=face))
+    best = max((m.score for m in known), default=0.)
+    # A face the catalog knows: look only for installed copies of it (reading every
+    # installed face is slow on a first edit). Otherwise compare every installed face.
+    candidates = (installed_faces(frozenset(re.sub(r"[\W_]", "", m.family.lower()) for m in known
+                                            if m.score >= best - NEAR))
+                  if best >= MATCH else installed_faces())
+    for path, number, name in candidates:
         if not cached_valid(path) or not fonts.visible(path):  # changed, removed or added since
             continue
         score, shared = similarity(samples, _installed_prints(path, number))
         if shared >= minimum:
             ranked.append(Match(score, name, fonts._face_weight(path, number), "installed", path, number))
-    for face in catalog():
-        score, shared = similarity(samples, face["prints"])
-        if shared >= minimum:
-            ranked.append(Match(score, face["family"], face["weight"], "catalog", entry=face))
+    ranked.extend(known)
     # The same face installed and in the catalog scores within rounding: prefer
     # the copy already on this computer.
     ranked.sort(key=lambda m: (-round(m.score, 2), m.source != "installed", -m.score))
@@ -383,6 +402,7 @@ def register(name: str, data: bytes) -> bool:
         _write_atomic(target.with_name(target.name + ".json"), json.dumps(_record(face, data)).encode())
     fonts._index.cache_clear()
     installed_faces.cache_clear()
+    _file_faces.cache_clear()
     return True
 
 
@@ -453,6 +473,7 @@ def acquire(face: dict, fetch=fetch_bytes) -> Path:
         _write_atomic(target.with_name(target.name + ".json"), json.dumps(_record(face, data)).encode())
     fonts._index.cache_clear()
     installed_faces.cache_clear()
+    _file_faces.cache_clear()
     return target
 
 

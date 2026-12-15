@@ -16,7 +16,6 @@ import os
 import re
 import struct
 import secrets
-import unicodedata
 import shutil
 import math
 import sys
@@ -924,194 +923,6 @@ def _region_words(page: pymupdf.Page, box: pymupdf.Rect) -> list[dict]:
     return [{"rect": list((pymupdf.Rect(w[:4]) + offset) & box), "text": w[4]} for w in result]
 
 
-def _appended_words_drawn(source, page, selected, area, clicked: str, added: list[str], report: dict, saved,
-                          to_px, changed=None) -> bool:
-    """Whole words appended after a clicked word that keeps its own print.
-
-    With the writer's plan, every planned word must read back at its planned place
-    and each new word must show visible glyph ink there. Without a plan, only a scan
-    edit whose own quality gate passed is read back in order after the click; other
-    writers keep refusing such appends, as before.
-    """
-    import numpy as np
-
-    words = [(w[4], pymupdf.Rect(w[:4])) for w in page.get_text("words")]
-    before: dict[str, list] = defaultdict(list)  # source words by text
-    for w in source.get_text("words"):
-        before[w[4]].append(pymupdf.Rect(w[:4]))
-    source_words = [r for rects in before.values() for r in rects]
-    saved_glyphs = [(ch["c"], pymupdf.Rect(ch["bbox"])) for b in page.get_text("rawdict")["blocks"]
-                    for ln in b.get("lines", ()) for sp in ln["spans"] for ch in sp["chars"]]
-    placed = report.get("placed_words")
-    if placed:
-        boxes = [pymupdf.Rect(x0, y0, x1, y1) for _, x0, y0, x1, y1, _ in placed]
-        # Planned boxes in a coarse grid, to look only at the few near a printed word.
-        cell = 2 * max(max(b.height for b in boxes), 1.)
-        grid: dict[tuple[int, int], list[int]] = defaultdict(list)
-        grown = []
-        for i, b in enumerate(boxes):
-            pad = .15 * b.height
-            g = b + (-pad, -pad, pad, pad)
-            grown.append(g)
-            for gx in range(int(g.x0 // cell), int(g.x1 // cell) + 1):
-                for gy in range(int(g.y0 // cell), int(g.y1 // cell) + 1):
-                    grid[gx, gy].append(i)
-        paint = _PaintLog(page)
-        found: list[list] = [[] for _ in placed]
-        for t, r in words:
-            c = (r.tl + r.br) / 2
-            # A printed word belongs to the planned word whose box holds its centre and
-            # that it overlaps most; untouched neighbours (above, below or beside) do not.
-            near = [i for i in grid.get((int(c.x // cell), int(c.y // cell)), ()) if grown[i].contains(c)]
-            if near:
-                i = max(near, key=lambda i: abs(r & boxes[i]))
-                found[i].append((t, r))
-        for (text, *_, new), box, pieces in zip(placed, boxes, found):
-            pieces.sort(key=lambda w: (w[1].x0, w[1].y0))
-            if "".join(t for t, _ in pieces) != "".join(text.split()):
-                return False
-            # One planned word is one printed word: no visible space inside it.
-            em = min(box.width, box.height) if len(text) > 1 else box.height
-            if any(max(b.x0 - a.x1, b.y0 - a.y1) > .12 * em for (_, a), (_, b) in zip(pieces, pieces[1:])):
-                return False
-            alone = None if any(r.intersects(box) for r in source_words) else [
-                (c, g) for c, g in saved_glyphs if box.contains((g.tl + g.br) / 2)]
-            if new and not any(abs(r & box) >= .5 * abs(box) for r in before.get(text, ())) and (
-                    paint.covered_later(box) or not _glyph_ink(box, text, saved, to_px, np, changed, alone)):
-                return False
-        return True
-    gate = report.get("scan_gate") or {}
-    if gate.get("ok") is not True:
-        return False
-    tolerance = .5 * selected.height
-    region = area + (-tolerance, -tolerance, tolerance, tolerance)
-    pool = [(t, r) for t, r in words if r.intersects(region)]
-
-    def same_line(a, b):
-        return min(a.y1, b.y1) - max(a.y0, b.y0) > .3 * min(a.height, b.height)
-
-    def following(prev):
-        # Reading order: the next word to the right on this line, else the first on the next line.
-        right = [w for w in pool if same_line(w[1], prev) and w[1].x0 >= prev.x1 - 1]
-        if right:
-            return min(right, key=lambda w: w[1].x0), True
-        below = [w for w in pool if w[1].y0 > (prev.y0 + prev.y1) / 2 and not same_line(w[1], prev)]
-        if not below:
-            return None, False
-        line = [w for w in below if same_line(w[1], min(below, key=lambda w: w[1].y0)[1])]
-        return min(line, key=lambda w: w[1].x0), False
-
-    for t, r in pool:
-        if t != clicked or not r.intersects(selected):
-            continue
-        prev = r
-        for token in added:
-            text = ""
-            while len(text) < len(token):
-                nxt, on_line = following(prev)
-                if nxt is None:
-                    return False
-                piece, box = nxt
-                if on_line and (text or box.x0 - prev.x1 > 1.5 * selected.height):
-                    return False  # a token split by a space, or a word far off in another column
-                text += piece
-                prev = box
-            if text != token:
-                return False
-        return True
-    return False
-
-
-class _PaintLog:
-    """A page's paint operations in order, indexed by position."""
-
-    COVERING = ("fill-path", "stroke-path", "fill-image", "fill-imgmask", "fill-shade")
-
-    def __init__(self, page, cell: float = 24.):
-        self.items = [(kind, pymupdf.Rect(r)) for kind, r in page.get_bboxlog()]
-        self.cell, self.grid = cell, defaultdict(list)
-        for i, (_, r) in enumerate(self.items):
-            if r.is_empty or r.is_infinite or abs(r) > 4 * abs(page.rect):
-                continue
-            for key in self._cells(r):
-                self.grid[key].append(i)
-
-    def _cells(self, r):
-        c = self.cell
-        return ((x, y) for x in range(int(r.x0 // c), int(r.x1 // c) + 1)
-                for y in range(int(r.y0 // c), int(r.y1 // c) + 1))
-
-    def covered_later(self, box) -> bool:
-        """Whether artwork painted after the text in ``box`` covers part of it."""
-        near = sorted({i for key in self._cells(box) for i in self.grid.get(key, ())})
-        text = [i for i in near if self.items[i][0].endswith("-text")
-                and abs(self.items[i][1] & box) > .25 * abs(self.items[i][1])]
-        if not text:
-            return False
-        last = max(text)
-        return any(i > last and self.items[i][0] in self.COVERING and abs(self.items[i][1] & box) > .05 * abs(box)
-                   for i in near)
-
-
-def _glyph_ink(box, text, saved, to_px, np, changed=None, alone=None) -> bool:
-    """Visible new glyphs inside a planned word box: not blank, invisible, a stray rule,
-    or covered by later artwork. The save must have changed the box across the height of
-    the type, so print or panels already on the page cannot stand in for the word."""
-    r = (box * to_px).irect & pymupdf.IRect(0, 0, saved.shape[1], saved.shape[0])
-    if r.is_empty:
-        return False
-    now = saved[r.y0:r.y1, r.x0:r.x1].astype(int)
-    background = np.median(now.reshape(-1, 3), axis=0)
-    ink = np.abs(now - background).max(axis=2) > 24  # light and coloured print too
-    fresh = ink & changed[r.y0:r.y1, r.x0:r.x1] if changed is not None else ink
-    if not ink.any() or not fresh.any():
-        return False
-    if not any(ch.isalnum() for ch in text):
-        return True  # punctuation such as "-" or "." is small by nature
-
-    def extent(mask, axis):
-        hits = np.flatnonzero(mask.any(axis=axis))
-        return hits[-1] - hits[0] + 1 if hits.size else 0
-
-    h, w = ink.shape
-    # Letters fill a good part of their box both ways, whatever the text direction.
-    if extent(ink, 1) < .25 * h or extent(ink, 0) < .25 * w:
-        return False
-    # The new print spans the type's height (across the line), though a letter it shares
-    # with a word printed there before ("Beta" -> "BetaX") may leave some columns alike.
-    letters = sum(not ch.isspace() for ch in text)
-    if letters > 1:
-        if not (extent(fresh, 1) >= .25 * h if w >= h else extent(fresh, 0) >= .25 * w):
-            return False
-        if alone is not None:
-            # A word where nothing was printed before: every letter, at the place the saved
-            # page prints it, shows new print (no white-on-white or clipped letter).
-            glyphs = [(c, g) for c, g in alone if not c.isspace()]
-            if len(glyphs) != letters:
-                return False
-            boxes = [(c, (g * to_px).irect) for c, g in glyphs]
-            # The writing direction from where the letters sit, not from the box's shape
-            # (a short word such as "to" is taller than it is wide).
-            xs = [(q.x0 + q.x1) / 2 for _, q in boxes]
-            ys = [(q.y0 + q.y1) / 2 for _, q in boxes]
-            across = max(xs) - min(xs) >= max(ys) - min(ys) if len(boxes) > 1 else True
-            for c, q in boxes:
-                # The middle half of each letter's advance: a slanted neighbour reaches
-                # into the edges of a letter's advance, not its middle.
-                if across:
-                    cut = q.width // 4
-                    a, b = q.x0 + cut - r.x0, q.x1 - cut - r.x0
-                    part = fresh[:, max(0, a):max(0, b, a + 1)]
-                else:
-                    cut = q.height // 4
-                    a, b = q.y0 + cut - r.y0, q.y1 - cut - r.y0
-                    part = fresh[max(0, a):max(0, b, a + 1), :]
-                if not part.any():
-                    return False
-        return True
-    return extent(fresh, 1) >= .25 * h and extent(fresh, 0) >= .25 * w
-
-
 def _check_saved_edit(previous, candidate, edit, report, displayed=None):
     """Publish only a readable change at the selection in the saved revision."""
     import numpy as np
@@ -1168,19 +979,6 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
             appends = (not joins and len(edit.value) > len(original) > 0 and edit.value.startswith(original)
                        and crop(area).any() and any(w.intersects(selected) and w.x1 > selected.x1
                                                     for w in saved_words))
-            # Appending whole words keeps the clicked word as it was: it must still read
-            # back at the click, and the saved text must carry the full new value.
-            # The clicked word is the one centred in the selection (font boxes of the
-            # neighbouring lines overlap it).
-            clicked = original or " ".join(w[4] for w in source.get_text("words")
-                                           if selected.contains(pymupdf.Point((w[0]+w[2])/2, (w[1]+w[3])/2)))
-            added = edit.value[len(clicked):].split()
-            # Right-to-left text is laid out left to right by our writers: never accept growth.
-            rtl = any(unicodedata.bidirectional(ch) in ("R", "AL") for ch in edit.value)
-            if (not joins and not appends and not rtl and clicked and edit.value.startswith(clicked)
-                    and edit.value[len(clicked):][:1].isspace() and added and crop(area).any()):
-                appends = _appended_words_drawn(source, page, selected, area, clicked.split()[-1], added, report,
-                                                rgb(b), page.rotation_matrix * matrix, changed)
             if appends:
                 pass
             elif not joins:
@@ -2635,6 +2433,7 @@ class Session:
                     self.edits[key].fonts_as_of = float(drawn)
                     # The same edit again stays the one drawn here: its fonts, and a pending retry.
                     if key in earlier and replace(earlier[key], fonts_as_of=None) == self.edits[key]:
+                        earlier[key].fonts_as_of = self.edits[key].fonts_as_of  # as the recipe says
                         self.edits[key] = earlier[key]
                 # Legacy recipes always painted text first, followed by the marks.
                 active = self.ops + list(self.marks) + [(k, e.kind) for k, e in self.edits.items()]
@@ -2671,7 +2470,8 @@ class Session:
         target = folder / f"{stem}-{hashlib.sha256(raw).hexdigest()[:12]}{suffix}"
         if not target.is_file():  # the same file again: keep its time, which earlier edits rely on
             target.write_bytes(raw)
-        for cached in (fonts._index, font_catalog.installed_faces, font_catalog._prints_as_of, font_catalog._cmap):
+        for cached in (fonts._index, font_catalog.installed_faces, font_catalog._file_faces,
+                       font_catalog._prints_as_of, font_catalog._cmap):
             cached.cache_clear()
         return {"font": ", ".join(n for n in names if n) or stem}
 

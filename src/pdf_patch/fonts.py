@@ -193,7 +193,12 @@ def _family_and_weight(name: str) -> tuple[str, int | None]:
 
 def _weighs(path: str, weight: int | None, number: int | None = None) -> bool:
     """Whether a font file's own OS/2 weight is the requested one, whatever its name says.
-    A collection counts by the given face, else by whether any face has the weight."""
+    A collection counts by the given face, else by whether any face has the weight.
+    Only files in this app's cache are judged: installed files are taken by name, as in 0.5.1."""
+    from .font_catalog import cache_dir
+
+    if not os.path.abspath(path).startswith(os.path.abspath(cache_dir()) + os.sep):
+        return True
     if not weight or path.endswith(".xz") or not path.lower().endswith((".ttf", ".otf", ".ttc", ".otc")):
         return True
     if number is None and path.lower().endswith((".ttc", ".otc")):
@@ -212,6 +217,39 @@ def _weighs(path: str, weight: int | None, number: int | None = None) -> bool:
 
 
 def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str, bool]:
+    # Installed files are looked up exactly as in 0.5.1. The stricter rules below are for
+    # files this app keeps in its own cache: catalog downloads and supplied files.
+    from .font_catalog import cache_dir
+
+    cache = os.path.abspath(cache_dir()) + os.sep
+    installed = {f: p for f, p in idx.items() if not os.path.abspath(p).startswith(cache)}
+    low = (font_name or "").lower()
+    norm = low.replace(" ", "").replace("-", "").replace("regular", "")
+    if len(norm) >= 4:
+        for fname, path in installed.items():
+            if not fname.endswith(".xz") and norm in fname.replace(" ", "").replace("-", ""):
+                return path, True
+    idx = {f: p for f, p in idx.items() if f not in installed}
+    path, exact = _primary_cached(idx, font_name)
+    if exact:
+        return path, exact
+    for hint, files in NAME_FILES.items():
+        if hint in low:
+            p = _first(installed, files)
+            if p:
+                return p, True
+    idx = installed
+    p = nanum_fallback(font_class) or _first(idx, SERIF_FILES if font_class == "serif" else SANS_FILES)
+    if p:
+        return p, False
+    p = _first(idx, SANS_FILES if font_class == "serif" else SERIF_FILES)
+    if p:
+        return p, False
+    return _primary_tail(idx, font_class)
+
+
+def _primary_cached(idx: dict[str, str], font_name: str) -> tuple[str, bool]:
+    """A face in this app's cache that is exactly the named one, or ("", False)."""
     # A cached catalog face named for exactly this family and weight ("Jua-Regular" -> Jua-400).
     family, weight = _family_and_weight(font_name)
     if family and weight and (path := idx.get(f"{family}-{weight}.ttf")):
@@ -250,17 +288,10 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
             if cached and (cached.group(1), int(cached.group(2))) != _family_and_weight(font_name):
                 continue
             return path, True
-    for hint, files in NAME_FILES.items():
-        if hint in low:
-            p = _first(idx, files)
-            if p:
-                return p, True
-    p = nanum_fallback(font_class) or _first(idx, SERIF_FILES if font_class == "serif" else SANS_FILES)
-    if p:
-        return p, False
-    p = _first(idx, SANS_FILES if font_class == "serif" else SERIF_FILES)
-    if p:
-        return p, False
+    return "", False
+
+
+def _primary_tail(idx: dict[str, str], font_class: str) -> tuple[str, bool]:
     bundled = ["FormSerifKR", "FormSansKR"]
     if font_class != "serif":
         bundled.reverse()
