@@ -1483,6 +1483,14 @@ def edit_display_paragraph(page: pymupdf.Page, rect, text: str) -> dict:
 def edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
                        allow_identity: bool = False, reflow: bool = False, fit_selection: bool = False) -> dict:
     """Edit one horizontal run on the current revision and append its provenance."""
+    # A face fetched part-way through is used from the next draw, laid out with it.
+    with fonts.drawing():
+        return _edit_text_document(doc, page, rect, new_text, align=align, allow_identity=allow_identity,
+                                   reflow=reflow, fit_selection=fit_selection)
+
+
+def _edit_text_document(doc: pymupdf.Document, page: int, rect, new_text: str, *, align: str = "auto",
+                        allow_identity: bool = False, reflow: bool = False, fit_selection: bool = False) -> dict:
     rect = pymupdf.Rect(rect)
     if rect.is_empty or rect.is_infinite or not all(map(math.isfinite, rect)):
         raise ValueError("a finite nonempty selection is required")
@@ -1538,7 +1546,7 @@ def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str 
     if Path(src).resolve() == Path(dst).resolve() or (os.path.exists(dst) and os.path.samefile(src, dst)):
         raise ValueError("refusing to edit the input file in place")
 
-    def once() -> dict:
+    def once(dst: str) -> dict:
         # Publish only complete, incrementally saved edits, including on retries.
         with tempfile.TemporaryDirectory(dir=Path(dst).parent) as tmp:
             staged = os.path.join(tmp, "edit.pdf")
@@ -1552,4 +1560,4 @@ def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str 
         return report
 
     # Refused with downloaded or supplied faces on hand: as 0.5.1 would write it.
-    return fonts.released_fallback(once, dst)
+    return fonts.released_fallback(once, src, dst)

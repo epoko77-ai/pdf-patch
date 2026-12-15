@@ -3814,9 +3814,15 @@ def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, st
         if match.source == "installed":
             return match.path, match.number, match.family, "installed", ""
         try:
-            return str(font_catalog.acquire(match.entry)), 0, match.family, "downloaded", ""
+            fresh = not font_catalog.cached_path(match.entry).is_file()
+            path = str(font_catalog.acquire(match.entry))
         except Exception:  # noqa: BLE001 - offline or blocked: try the next close face
             continue
+        if fresh:
+            # Fetched only now: this line was laid out without it. Drawn with stand-ins
+            # this time; a redraw (the app draws again when a face arrives) uses it.
+            return None, 0, match.family, "fetched", ""
+        return path, 0, match.family, "downloaded", ""
     return None, 0, close[0].family, "unavailable", font_catalog.cached_path(close[0].entry).name
 
 
@@ -4347,6 +4353,12 @@ def edit_native_document(
     If there is no room even at ``min_scale_x``, returns a ``status="no_room"``
     report with ``suggestion`` and leaves ``doc`` unmodified.
     """
+    with fonts.drawing():
+        return _edit_native_document(doc, page, rect, new_text, align=align, min_scale_x=min_scale_x,
+                                     within_block=within_block)
+
+
+def _edit_native_document(doc, page, rect, new_text, *, align, min_scale_x, within_block):
     if not 1 <= page <= len(doc):
         raise ValueError("page number outside document")
     pg = doc[page - 1]
@@ -5152,8 +5164,8 @@ def reflow_text(
     dst_parent = Path(dst).resolve().parent
     dst_parent.mkdir(parents=True, exist_ok=True)
 
-    def once() -> dict[str, Any]:
-        with tempfile.TemporaryDirectory(dir=dst_parent) as tmp:
+    def once(dst: str) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(dir=Path(dst).parent) as tmp:
             staged = os.path.join(tmp, "reflow.pdf")
             with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
                 report = edit_native_document(
@@ -5166,7 +5178,7 @@ def reflow_text(
         return report
 
     # Refused with downloaded or supplied faces on hand: as 0.5.1 would write it.
-    return fonts.released_fallback(once, dst)
+    return fonts.released_fallback(once, src, dst)
 
 
 # ------------------------------------------------------------------ scan line shift models & helpers

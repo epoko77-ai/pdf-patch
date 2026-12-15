@@ -471,6 +471,8 @@ def ensure(names: set[str]) -> None:
 def acquire(face: dict, fetch=fetch_bytes) -> Path:
     """Return a local static file for a catalog face, fetching it on first use."""
     target = cached_path(face)
+    if fonts.fetched_now(str(target)):
+        raise OSError("fetched during this draw: used from the next one")
     if target.is_file() and _cached_ok(face, target) and fonts.visible(str(target)):
         fonts.note_catalog_use(str(target))
         return target
@@ -498,6 +500,7 @@ def acquire(face: dict, fetch=fetch_bytes) -> Path:
     fonts._index.cache_clear()
     installed_faces.cache_clear()
     _file_faces.cache_clear()
+    fonts.note_fetched(str(target))
     fonts.note_catalog_use(str(target))
     return target
 

@@ -1654,3 +1654,105 @@ def test_a_recipe_keeps_a_supplied_name_with_dots(offline, monkeypatch, tmp_path
     fresh.load_upload(raw, "boxes.pdf")
     fresh.load_recipe(recipe)
     assert _page_pixels(fresh, 1) == _page_pixels(session, 1)
+
+
+def test_document_writer_on_first_use_does_not_run_into_the_next_word(offline, monkeypatch, tmp_path):
+    from pdf_patch import reflow
+
+    src, rect, data = _gasoek_line(tmp_path, "등록번호 확인", "신청인은 서류를 제출하고 기한을 지킨다")
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)  # fetched during the edit
+    with pymupdf.open(src) as doc:
+        reflow.edit_native_document(doc, 1, rect, "1234567890")
+        doc.save(tmp_path / "doc.pdf")
+    with pymupdf.open(tmp_path / "doc.pdf") as saved:
+        words = {w[4]: w for w in saved[0].get_text("words") if w[1] < 60}
+        assert words["1234567890"][2] <= words["확인"][0] + .5
+
+
+def test_edits_need_no_hard_links(offline, monkeypatch):
+    face = REALTEST / "GasoekOne-400.ttf"
+    if not face.exists():
+        pytest.skip("Gasoek One fixture")
+    _cache_catalog_face("Gasoek One", face, monkeypatch)
+    monkeypatch.delattr(os, "link")  # as in Pyodide
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="GS", fontbuffer=face.read_bytes())
+        page.insert_text((20, 40), "신청인", fontname="GS", fontsize=16)
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "gasoek.pdf")
+    _edit(session, 1, "신청인", "신청인명")
+    with pymupdf.open(session.preview) as saved:
+        assert "신청인명" in saved[0].get_text()
+
+
+def test_an_interrupted_retry_leaves_the_previous_output_and_its_neighbours(offline, monkeypatch, tmp_path):
+    from pdf_patch import native_edit
+
+    face = REALTEST / "Jua-400.ttf"
+    if not face.exists():
+        pytest.skip("Jua fixture")
+    _cache_catalog_face("Jua", face, monkeypatch)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="JU", fontbuffer=face.read_bytes())
+        page.insert_text((20, 40), "Ohio", fontname="JU", fontsize=16)
+        page.insert_text((74, 40), "Code", fontname="helv", fontsize=16)
+        doc.subset_fonts()
+        src = tmp_path / "words.pdf"
+        doc.save(src)
+        rect = list(pymupdf.Rect([w for w in page.get_text("words") if w[4] == "Ohio"][0][:4]))
+    dst = tmp_path / ("n" * 240 + ".pdf")  # a long name is fine
+    dst.write_bytes(b"previous output")
+    neighbour = tmp_path / f"{dst.name[:200]}.{os.getpid()}.kept"
+    neighbour.write_bytes(b"someone else's file")
+    real = native_edit.edit_text_document
+    calls = []
+
+    def interrupted(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:  # the 0.5.1 retry
+            raise KeyboardInterrupt
+        return real(*a, **k)
+
+    monkeypatch.setattr(native_edit, "edit_text_document", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        native_edit.edit_text(str(src), str(dst), 1, rect, "Tennessee")
+    assert dst.read_bytes() == b"previous output"
+    assert neighbour.read_bytes() == b"someone else's file"
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name != "font-cache") == sorted(
+        [src.name, dst.name, neighbour.name])
+    monkeypatch.setattr(native_edit, "edit_text_document", real)
+    native_edit.edit_text(str(src), str(dst), 1, rect, "Tennessee")
+    assert dst.read_bytes().startswith(b"%PDF")
+
+
+def test_a_supplied_collection_is_not_taken_as_the_named_face(offline):
+    supplied = offline / "user" / "Avenir_Next-0123456789ab.ttc"
+    collection = Path("/System/Library/Fonts/Avenir Next.ttc")
+    if not collection.exists():
+        pytest.skip("macOS Avenir Next collection")
+    supplied.parent.mkdir(parents=True, exist_ok=True)
+    supplied.write_bytes(collection.read_bytes())
+    idx = {supplied.name.lower(): str(supplied), "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")}
+    assert not fonts._primary(idx, "AvenirNext-Regular", "sans")[1]
+
+
+def test_scan_retries_are_not_refusals(offline, monkeypatch, tmp_path):
+    from pdf_patch import scan_face
+
+    face = REALTEST / "Jua-400.ttf"
+    if not face.exists():
+        pytest.skip("Jua fixture")
+    _cache_catalog_face("Jua", face, monkeypatch)
+    calls = []
+
+    def run(out):
+        calls.append(fonts._FONTS_AS_OF.get())
+        raise scan_face._RetryWeight(0, {})
+
+    with pytest.raises(scan_face._RetryWeight):
+        fonts.released_fallback(run, tmp_path / "a.pdf", tmp_path / "b.pdf", passthrough=scan_face.RETRIES)
+    assert calls == [None]

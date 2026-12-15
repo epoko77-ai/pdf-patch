@@ -859,7 +859,8 @@ def apply(
 ) -> list[dict]:
     """Replay active operations in paint order and publish one complete revision."""
     # Refused with downloaded or supplied faces on hand: as 0.5.1 would draw it.
-    return fonts.released_fallback(lambda: _apply_once(src, dst, ops, enforce=enforce, rsr=rsr), dst)
+    return fonts.released_fallback(lambda out: _apply_once(src, out, ops, enforce=enforce, rsr=rsr), src, dst,
+                                   passthrough=scan_face.RETRIES)
 
 
 def _apply_once(
@@ -947,7 +948,7 @@ def _apply_once(
                           op.catalog_used = []  # filled while it is first drawn
                       used = op.catalog_used if op.fonts_as_of is None else (
                           tuple(op.catalog_used) if op.catalog_used is not None else None)
-                      with fonts.fonts_as_of(moment, used), _blamed(op):
+                      with fonts.fonts_as_of(moment, used), fonts.drawing(), _blamed(op):
                         snapshot = None
                         if op.kind in ("edit_printed", "type_scan"):
                             source_revision = op.line_style["source_revision"] if op.line_style else scanstyle.revision_id(doc)

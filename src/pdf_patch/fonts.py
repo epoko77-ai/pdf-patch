@@ -88,6 +88,34 @@ _FONTS_AS_OF: ContextVar[float | None] = ContextVar("fonts_as_of", default=None)
 # fetched (a recipe replayed elsewhere fetches them again). While an edit is first drawn,
 # a list that collects the faces it draws with.
 _CATALOG_USED: ContextVar[tuple[str, ...] | list | None] = ContextVar("catalog_used", default=None)
+# Faces fetched during the draw under way: its lines were laid out without them, so they
+# stay out of it (the app draws again once a face arrives).
+_FETCHED_NOW: ContextVar[set | None] = ContextVar("fetched_now", default=None)
+
+
+@contextmanager
+def drawing():
+    """One draw: a face fetched part-way through is not used until the next draw."""
+    if _FETCHED_NOW.get() is not None:
+        yield
+        return
+    token = _FETCHED_NOW.set(set())
+    try:
+        yield
+    finally:
+        _FETCHED_NOW.reset(token)
+
+
+def note_fetched(path: str) -> None:
+    fetched = _FETCHED_NOW.get()
+    if fetched is not None:
+        fetched.add(os.path.abspath(path))
+        _index.cache_clear()
+
+
+def fetched_now(path: str) -> bool:
+    fetched = _FETCHED_NOW.get()
+    return bool(fetched) and os.path.abspath(path) in fetched
 
 
 @contextmanager
@@ -103,7 +131,8 @@ def fonts_as_of(moment: float | None, used: tuple[str, ...] | list | None = None
 
 def _used_key() -> tuple | None:
     used = _CATALOG_USED.get()
-    return used if isinstance(used, tuple) else None
+    fetched = _FETCHED_NOW.get()
+    return (used if isinstance(used, tuple) else None, frozenset(fetched or ()))
 
 
 def _cache_name(path: str) -> str | None:
@@ -128,71 +157,70 @@ def note_catalog_use(path: str) -> None:
         used.append(name)
 
 
-def released_fallback(run, dst=None):
-    """Run a writer. If it refuses while downloaded or supplied faces are on hand, run it
-    again with the bundled and installed faces only, as 0.5.1 would. If that run fails
-    too, ``dst`` is left as it was before the first run."""
+def released_fallback(run, src, dst, passthrough: tuple = ()):
+    """Run a writer, ``run(path)``, into a private file and publish it at ``dst`` only once
+    it is final. If the writer refuses (raises, no room, or text past its space) while
+    downloaded or supplied faces are on hand, it runs again with the bundled and installed
+    faces only, as 0.5.1 would. ``dst`` is untouched until then, and on any failure."""
+    import tempfile
+
     from .font_catalog import cache_signature
 
-    if _FONTS_AS_OF.get() is not None:
-        return run()
-    existed = dst is not None and os.path.isfile(dst)
-    kept = None
-    if existed:
-        # The first run may publish over dst before it is found wanting: keep the old file.
-        kept = f"{os.fspath(dst)}.{os.getpid()}.kept"
-        try:
-            os.link(dst, kept)
-        except OSError:
-            import shutil
-
-            shutil.copy2(dst, kept)
+    src, dst = os.fspath(src), os.fspath(dst)
+    if os.path.realpath(src) == os.path.realpath(dst) or (os.path.exists(dst) and os.path.samefile(src, dst)):
+        raise ValueError("refusing to edit the input file in place")
+    parent = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(parent, exist_ok=True)
 
     def refused(report) -> bool:
         reports = report if isinstance(report, list) else [report]
         return any(isinstance(r, dict) and (r.get("status") == "no_room" or r.get("overflow"))
                    for r in reports)
 
-    def released():
-        try:
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".pdf-patch-") as tmp:
+        out = os.path.join(tmp, "out.pdf")
+
+        def attempt():
+            if os.path.exists(out):
+                os.remove(out)
+            return run(out)
+
+        def settled():
+            before = cache_signature()
+            result = attempt()
+            # A face fetched part-way through: the layout was measured without it. Draw
+            # again with it on hand from the start, as every later run will.
+            return attempt() if cache_signature() != before else result
+
+        def released():
             with fonts_as_of(0.):
-                return run()
-        except BaseException:
-            if kept is not None:
-                os.replace(kept, dst)
-            elif dst is not None and not existed:
-                try:
-                    os.remove(dst)
-                except OSError:
-                    pass
-            raise
+                return attempt()
 
-    def settled():
-        before = cache_signature()
-        result = run()
-        # A face fetched part-way through: the layout was measured without it. Draw again
-        # with it on hand from the start, as every later run will.
-        return run() if cache_signature() != before else result
-
-    try:
-        try:
-            result = settled()
-        except Exception:
-            if not cache_signature():
+        if _FONTS_AS_OF.get() is not None:
+            result = attempt()
+        else:
+            try:
+                result = settled()
+            except passthrough:
                 raise
-            return released()
-        if refused(result) and cache_signature():
-            # No room, or text past its space: what 0.5.1 would have written instead.
-            return released()
+            except Exception:
+                if not cache_signature():
+                    raise
+                result = released()
+            else:
+                if refused(result) and cache_signature():
+                    # What 0.5.1 would have written instead.
+                    result = released()
+        if os.path.exists(out):
+            os.replace(out, dst)
         return result
-    finally:
-        if kept is not None and os.path.exists(kept):
-            os.remove(kept)
 
 
 def visible(path: str) -> bool:
     """Whether a font file was there for the edit being drawn (always, for a new edit)."""
     moment = _FONTS_AS_OF.get()
+    if fetched_now(path):
+        return False
     if moment is None:
         return True
     from .font_catalog import cache_dir
@@ -210,6 +238,9 @@ def visible(path: str) -> bool:
 
 def _index(directories: tuple[str, ...]) -> dict[str, str]:
     moment = _FONTS_AS_OF.get()
+    fetched = _FETCHED_NOW.get()
+    if moment is None and fetched:
+        return {f: p for f, p in _index_all(directories).items() if os.path.abspath(p) not in fetched}
     if moment is None:
         return _index_all(directories)
     used = _CATALOG_USED.get()
@@ -374,6 +405,9 @@ def _slanted(path: str) -> bool | None:
 
 def _primary_cached(idx: dict[str, str], font_name: str) -> tuple[str, bool]:
     """A face in this app's cache that is exactly the named one, or ("", False)."""
+    # A collection draws its first face, whose weight and slant this cannot tell apart
+    # from its other members: none is taken as the named face.
+    idx = {f: p for f, p in idx.items() if _face_count(p) <= 1}
     # A slanted file is not an upright face, nor the other way round, whatever its name.
     upright = not re.search(r"italic|oblique|kursiv", (font_name or "").lower())
 

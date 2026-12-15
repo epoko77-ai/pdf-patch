@@ -1126,3 +1126,7 @@ def choose(renderer, window, reg, chars, parts, hints, held, revision, cache):
         fit = fit or Fit(original, 0., 1., len(controls))
     cache[site] = fit
     return fit
+
+
+# Raised inside a verified write to ask for another attempt: not a refusal.
+RETRIES = (_RetryFace, _RetryWeight, _RetryWithoutTail)
