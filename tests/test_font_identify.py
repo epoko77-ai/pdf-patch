@@ -878,21 +878,6 @@ def test_web_build_refuses_a_fonts_file(tmp_path):
     assert (tmp_path / "fonts").read_bytes() == b"not ours"
 
 
-def test_growth_that_reaches_the_next_paragraph_keeps_their_gap(offline):
-    def lower(page):
-        page.insert_text((20, 72), "Second paragraph", fontname="helv", fontsize=12)
-
-    session = Session()
-    session.load_upload(_notes_page(lower), "push.pdf")
-    _paragraph_edit(session, "Notes", "One\nTwo\nThree\nFour")
-    with pymupdf.open(session.preview) as doc:
-        lines = sorted((ln["bbox"][1], ln["bbox"][3], "".join(s["text"] for s in ln["spans"]))
-                       for b in doc[0].get_text("dict")["blocks"] for ln in b.get("lines", ()))
-    four = next(l for l in lines if l[2] == "Four")
-    second = next(l for l in lines if l[2] == "Second paragraph")
-    assert second[0] - four[1] >= 6  # moved clear of the growth, not merely touching it
-
-
 @pytest.mark.parametrize("font, link", [("helv", True), ("heit", False), ("tiit", False), ("hebi", False)])
 def test_paragraph_growth_moves_no_paragraph_beyond_the_one_it_reaches(offline, font, link):
     doc = pymupdf.open()
@@ -1232,3 +1217,69 @@ def test_identification_reads_only_installed_files_it_has_reason_to(monkeypatch)
     monkeypatch.setattr(font_catalog, "catalog", lambda: [])
     font_catalog.identify({}, names=frozenset({"ABCDEF+HYSinMyeongJo-Medium", "T3"}))
     assert asked and asked[-1] is not None and "hysinmyeongjo" in asked[-1]
+
+
+def test_recipe_replayed_with_an_empty_font_cache_fetches_the_faces_it_used(offline, monkeypatch, tmp_path):
+    face = REALTEST / "Dokdo-Regular.ttf"
+    if not face.exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=1)
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "신청금")  # draws with the fetched Dokdo
+    drawn = _page_pixels(session, 1)
+    recipe = json.loads(json.dumps(session.recipe()))
+    assert any("Dokdo-400.ttf" in e.get("catalog_used", []) for e in recipe["edits"].values())
+    # Another computer, or a fresh browser tab: nothing cached yet.
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "elsewhere"))
+    _clear()
+    fresh = Session()
+    fresh.load_upload(raw, "boxes.pdf")
+    fresh.load_recipe(recipe)
+    assert _page_pixels(fresh, 1) == drawn
+
+
+def test_edit_drawn_before_a_fetch_does_not_use_the_face_on_replay(offline, monkeypatch, tmp_path):
+    face = REALTEST / "Dokdo-Regular.ttf"
+    if not face.exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=2)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "신청금")  # offline: a stand-in
+    stand_in = _page_pixels(session, 1)
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    _edit(session, 2, "신청인", "신청금")  # now fetched
+    recipe = json.loads(json.dumps(session.recipe()))
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "elsewhere"))
+    _clear()
+    fresh = Session()
+    fresh.load_upload(raw, "boxes.pdf")
+    fresh.load_recipe(recipe)
+    assert _page_pixels(fresh, 1) == stand_in
+
+
+def test_growing_paragraph_leaves_a_label_on_its_panel(offline):
+    doc = pymupdf.open()
+    page = doc.new_page(width=260, height=215)
+    page.insert_text((20, 40), "Notes", fontname="helv", fontsize=12)
+    page.draw_rect(pymupdf.Rect(10, 74, 100, 90), color=None, fill=(0, 0, .5))
+    page.insert_text((20, 86), "SALE", fontname="helv", fontsize=12, color=(1, 1, 1))
+    session = Session()
+    session.load_upload(doc.tobytes(), "panel.pdf")
+    _paragraph_edit(session, "Notes", "One\nTwo\nThree")
+    with pymupdf.open(session.preview) as saved:
+        label = pymupdf.Rect([w for w in saved[0].get_text("words") if w[4] == "SALE"][0][:4])
+    assert label.y1 < 95  # pushed 2.9 pt as in 0.5.1, still mostly on the navy panel (to 90)
+
+
+@pytest.mark.skipif(not Path("/System/Library/Fonts/Supplemental/Arial Narrow.ttf").exists(), reason="macOS Arial")
+def test_supplied_wider_family_is_not_the_face(offline):
+    (offline / "user").mkdir(parents=True, exist_ok=True)
+    narrow = offline / "user" / "Arial_Narrow-0123456789ab.ttf"
+    narrow.write_bytes(Path("/System/Library/Fonts/Supplemental/Arial Narrow.ttf").read_bytes())
+    idx = {narrow.name.lower(): str(narrow), "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")}
+    for name in ("Arial", "ArialMT", "ABCDEF+Arial"):
+        assert not fonts._primary(idx, name, "sans")[1]
+    assert fonts._primary(idx, "ArialNarrow", "sans") == (str(narrow), True)

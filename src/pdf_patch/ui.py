@@ -1447,8 +1447,9 @@ class Session:
     @staticmethod
     def _same(state: tuple, other: tuple) -> bool:
         # Equal edits drawn with other fonts are not the same document.
-        return state == other and all(edit.fonts_as_of == other[-1][key].fonts_as_of
-                                      for key, edit in state[-1].items())
+        return state == other and all(
+            (edit.fonts_as_of, edit.catalog_used) == (other[-1][key].fonts_as_of, other[-1][key].catalog_used)
+            for key, edit in state[-1].items())
 
     def _checkpoint(self, state: tuple) -> _Checkpoint:
         # Every preview has the same source prefix. Retain just its accepted
@@ -2103,6 +2104,7 @@ class Session:
             if edit is None:
                 raise StaleRequest(tr("err.stale"))
             pinned, edit.fonts_as_of = edit.fonts_as_of, None  # this edit may use the new face
+            pinned_used = edit.catalog_used
             target = self._past[-1]
             before = self.src
             if target.revision is not None:
@@ -2114,7 +2116,7 @@ class Session:
                         shutil.copyfileobj(tail, stream)
                 self._apply(edit, previous=before)
             except BaseException:
-                edit.fonts_as_of = pinned
+                edit.fonts_as_of, edit.catalog_used = pinned, pinned_used
                 raise
             finally:
                 if before != self.src:
@@ -2255,7 +2257,7 @@ class Session:
                         for e in pinned:
                             e.fonts_as_of = None
                         raise failure
-                    culprit.fonts_as_of = 0.
+                    culprit.fonts_as_of, culprit.catalog_used = 0., ()
                     pinned.append(culprit)
                     try:
                         report = settled()
@@ -2275,6 +2277,7 @@ class Session:
         for op in self.edits.values():
             if op.fonts_as_of is None:
                 op.fonts_as_of = moment
+                op.catalog_used = tuple(op.catalog_used or ())
         self._set_preview(dst, report)
 
     def _render_image(self, page: int, scale: float | None, original: bool) -> bytes:
@@ -2323,7 +2326,8 @@ class Session:
                 "values": {k: v for k, v in self.values.items() if k not in self.private},
                 "marks": {fid: items[0] if len(items) == 1 else items for fid, items in marks.items()},
                 # When an edit was first drawn belongs to this session's font cache, not the recipe.
-                "edits": {key: {k: v for k, v in vars(edit).items() if k != "fonts_as_of" or v is not None}
+                "edits": {key: {k: (list(v) if k == "catalog_used" else v) for k, v in vars(edit).items()
+                                if k not in ("fonts_as_of", "catalog_used") or v is not None}
                           for key, edit in self.edits.items()},
                 "operations": [{"id": fid, "kind": kind}
                                for fid, kind in self.ops if kind != "entry" or fid not in self.private],
@@ -2443,11 +2447,18 @@ class Session:
                     if (not isinstance(drawn, (int, float)) or isinstance(drawn, bool)
                             or not math.isfinite(drawn) or drawn < 0):
                         raise UIError(tr("err.recipeValue"))
+                    # The downloaded faces it was drawn with, by file name (fetched again if needed).
+                    used = record.pop("catalog_used", None)
+                    if used is not None and (not isinstance(used, list) or len(used) > 64 or not all(
+                            isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9]+-[0-9]{3}\.ttf", n) for n in used)):
+                        raise UIError(tr("err.recipeValue"))
                     self.edits[key] = self._text_record(**record)
                     self.edits[key].fonts_as_of = float(drawn)
+                    self.edits[key].catalog_used = tuple(used) if used is not None else None
                     # The same edit again stays the one drawn here: its fonts, and a pending retry.
                     if key in earlier and replace(earlier[key], fonts_as_of=None) == self.edits[key]:
                         earlier[key].fonts_as_of = self.edits[key].fonts_as_of  # as the recipe says
+                        earlier[key].catalog_used = self.edits[key].catalog_used
                         self.edits[key] = earlier[key]
                 # Legacy recipes always painted text first, followed by the marks.
                 active = self.ops + list(self.marks) + [(k, e.kind) for k, e in self.edits.items()]

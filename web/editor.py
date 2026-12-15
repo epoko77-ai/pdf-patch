@@ -281,6 +281,19 @@ async def _fetch_font(name: str) -> bool:
         return False
 
 
+async def _fetch_recipe_fonts(body: bytes) -> None:
+    """Fetch the free faces a saved recipe's edits were drawn with, before it is replayed."""
+    try:
+        edits = (json.loads(body).get("recipe") or {}).get("edits") or {}
+        names = {n for e in edits.values() if isinstance(e, dict)
+                 for n in (e.get("catalog_used") or []) if isinstance(n, str)}
+    except (ValueError, AttributeError):
+        return
+    for name in sorted(names)[:64]:
+        if _FONT_FILE.fullmatch(name) and not (font_catalog.cache_dir() / name).is_file():
+            await _fetch_font(name)
+
+
 def _stand_in_file(req) -> str:
     if req.status != 200:
         return ""
@@ -294,6 +307,8 @@ def _stand_in_file(req) -> str:
 async def request(method, path, headers_json, payload):
     headers = {k.lower(): v for k, v in json.loads(headers_json).items()}
     body = bytes(payload.to_py())
+    if method == "POST" and urlsplit(path).path == "/api/recipe":
+        await _fetch_recipe_fonts(body)
     req = await _dispatch(method, path, headers, body)
     if method == "POST" and urlsplit(path).path == "/api/edit-text":
         name = _stand_in_file(req)

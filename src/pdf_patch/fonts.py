@@ -84,15 +84,39 @@ def font_dirs() -> list[str]:
 # drawn. Every edit is redrawn from the source on each change, and a face supplied or
 # fetched later must not silently restyle an edit the person already accepted.
 _FONTS_AS_OF: ContextVar[float | None] = ContextVar("fonts_as_of", default=None)
+# Downloaded catalog faces: those the edit was first drawn with, by file name, whenever
+# fetched (a recipe replayed elsewhere fetches them again). While an edit is first drawn,
+# a list that collects the faces it draws with.
+_CATALOG_USED: ContextVar[tuple[str, ...] | list | None] = ContextVar("catalog_used", default=None)
 
 
 @contextmanager
-def fonts_as_of(moment: float | None):
+def fonts_as_of(moment: float | None, used: tuple[str, ...] | list | None = None):
     token = _FONTS_AS_OF.set(moment)
+    used_token = _CATALOG_USED.set(used)
     try:
         yield
     finally:
+        _CATALOG_USED.reset(used_token)
         _FONTS_AS_OF.reset(token)
+
+
+def _used_key() -> tuple | None:
+    used = _CATALOG_USED.get()
+    return used if isinstance(used, tuple) else None
+
+
+def _catalog_file(path: str) -> bool:
+    from .font_catalog import cache_dir
+
+    return os.path.dirname(os.path.abspath(path)) == os.path.abspath(cache_dir())
+
+
+def note_catalog_use(path: str) -> None:
+    """Record that the edit being first drawn uses this downloaded catalog face."""
+    used = _CATALOG_USED.get()
+    if isinstance(used, list) and _catalog_file(path) and os.path.basename(path) not in used:
+        used.append(os.path.basename(path))
 
 
 def visible(path: str) -> bool:
@@ -104,6 +128,9 @@ def visible(path: str) -> bool:
 
     if not os.path.abspath(path).startswith(os.path.abspath(cache_dir()) + os.sep):
         return True
+    used = _CATALOG_USED.get()
+    if isinstance(used, tuple) and _catalog_file(path):
+        return os.path.basename(path) in used and os.path.isfile(path)
     try:
         return os.stat(path).st_mtime <= moment
     except OSError:
@@ -114,11 +141,12 @@ def _index(directories: tuple[str, ...]) -> dict[str, str]:
     moment = _FONTS_AS_OF.get()
     if moment is None:
         return _index_all(directories)
-    return _index_as_of(directories, moment)
+    used = _CATALOG_USED.get()
+    return _index_as_of(directories, moment, used if isinstance(used, tuple) else None)
 
 
 @lru_cache(maxsize=32)
-def _index_as_of(directories: tuple[str, ...], moment: float) -> dict[str, str]:
+def _index_as_of(directories: tuple[str, ...], moment: float, used: tuple | None = None) -> dict[str, str]:
     # Cleared with _index_all: the files and their times only change with the cache.
     return {name: path for name, path in _index_all(directories).items() if visible(path)}
 
@@ -248,6 +276,19 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
     return _primary_tail(idx, font_class)
 
 
+_STYLE_END = re.compile(r"(regular|normal|book|roman|thin|hairline|extralight|ultralight|light|medium|semibold"
+                        r"|demibold|extrabold|ultrabold|bold|black|heavy|italic|oblique|kursiv|mt|ps|[1-9]00)$")
+
+
+def _bare(name: str) -> str:
+    """A font name without subset tag, separators, or trailing weight and slant words:
+    "ABCDEF+Arial-BoldItalicMT" -> "arial", but "Arial Narrow" stays "arialnarrow"."""
+    bare = re.sub(r"[\W_]", "", re.sub(r"^[A-Za-z]{6}\+", "", name or "").lower())
+    while (shorter := _STYLE_END.sub("", bare)) != bare and shorter:
+        bare = shorter
+    return bare
+
+
 def _slanted(path: str) -> bool | None:
     """Whether a font file's own face is italic or oblique; None if unreadable."""
     try:
@@ -293,6 +334,12 @@ def _primary_cached(idx: dict[str, str], font_name: str) -> tuple[str, bool]:
             # ("DD5-NotoSerifKR-Bold"): "dokdo" is not "EastSeaDokdo".
             parts = re.split(r"[-_ ]+", fname)
             if fname.endswith(".xz") or not any("".join(parts[i:]).startswith(norm) for i in range(len(parts))):
+                continue
+            # The file names exactly this family, from its start or after a separator: not a
+            # wider family that begins with it ("Arial Narrow" is not "Arial").
+            stem = re.sub(r"-[0-9a-f]{12}$", "", re.sub(r"\.(ttf|otf|ttc)$", "", fname))
+            pieces = [p for p in re.split(r"[-_ ]+", stem) if p]
+            if _bare(font_name) not in {_bare("".join(pieces[i:])) for i in range(len(pieces))}:
                 continue
             # A file that names the same family in another weight is not this face.
             stem_family, stem_weight = _family_and_weight(re.sub(r"\.(ttf|otf|ttc)$", "", fname))
@@ -387,7 +434,7 @@ class FontChain:
 
 @lru_cache(maxsize=512)
 def _primary_for(directories: tuple[str, ...], moment: float | None, font_name: str,
-                 font_class: str) -> tuple[str, bool]:
+                 font_class: str, used: tuple | None = None) -> tuple[str, bool]:
     # Cleared with the index: the same name finds the same file until the fonts change.
     return _primary(_index(directories), font_name, font_class)
 
@@ -396,12 +443,12 @@ def resolve(font_name: str, font_class: str) -> FontChain:
     """Resolve a form face, same-class Nanum and the bundled coverage fallbacks."""
     directories = tuple(font_dirs())
     idx = _index(directories)
-    primary, exact = _primary_for(directories, _FONTS_AS_OF.get(), font_name, font_class)
+    primary, exact = _primary_for(directories, _FONTS_AS_OF.get(), font_name, font_class, _used_key())
     if not font_catalog_valid(primary):
         # A cached catalog file changed after it was indexed: look again without it.
         _index.cache_clear()
         idx = _index(directories)
-        primary, exact = _primary_for(directories, _FONTS_AS_OF.get(), font_name, font_class)
+        primary, exact = _primary_for(directories, _FONTS_AS_OF.get(), font_name, font_class, _used_key())
     korean = ["FormSerifKR", "FormSansKR"]
     if font_class != "serif":
         korean.reverse()

@@ -1054,6 +1054,7 @@ def _fallback_install(
                 continue
             try:
                 data, codes = _encoded_subset(path, number, letters)
+                fonts.note_catalog_use(path)  # a downloaded face this edit now draws with
             except (_FontEncodingError, OSError, TTLibError) as exc:
                 error = exc
                 continue
@@ -4910,49 +4911,20 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
         shortfall = (max(.01, distance), axis)
         return None
 
-    moved: set[int] = set()
-    anchored = [pymupdf.Rect(link["from"]) * forward for link in page.get_links()]
-    anchored += [a.rect * forward for a in (page.annots() or ())]
-
-    def layout(*args, **kwargs):
-        # 0.5.1's layout decides which paragraphs move: only those the growth reaches.
-        # Those keep as much of their authored separation as fits, closing the gap
-        # evenly down to 0.5.1's small reserve; no other paragraph moves for it.
-        base = _layout(*args, **kwargs)
-        if base is None:
-            return None
-        reached = set(moved)
-        # A paragraph under a link or annotation moves only as far as 0.5.1 moved it:
-        # those areas stay where they are, and a longer move leaves them behind.
-        if not reached or any(blocks[i].box.intersects(r) for i in reached for r in anchored):
-            return base
-        for keep in (1., .75, .5, .25):
-            plans = _layout(*args, keep_gaps=keep, **kwargs)
-            if plans is not None and moved <= reached:
-                return plans
-        return _layout(*args, **kwargs)
-
-    def _layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False, grid=False,
-                keep_gaps=0.):
+    def layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False, grid=False):
         plans, occupied = [], []
-        moved.clear()
         for i in sorted(range(len(blocks)), key=lambda n: blocks[n].box.y0):
             block = blocks[i]
             box = block.box
-            reserve = (lambda orig: keep_gaps * min(max(0., box.y0-orig.y1), block.lines[0][0].size)) if keep_gaps else (
-                lambda orig: min(max(0., box.y0-orig.y1), .2*block.lines[0][0].size))
-            dy = max([0., *(dest.y1 - box.y0 + reserve(orig)
-                            # Only a paragraph the growth reaches moves (0.5.1); the kept gap sets how far.
-                            for orig, dest in occupied if orig.y1 <= box.y0 + .01
-                            and dest.y1 > box.y0
+            # Reserve a small inter-paragraph gap up to the original separation.
+            dy = max([0., *(dest.y1 - box.y0 + min(max(0., box.y0-orig.y1), .2*block.lines[0][0].size)
+                            for orig, dest in occupied if orig.y1 <= box.y0 + .01 and dest.y1 > box.y0
                             and dest.x0 < box.x1 and box.x0 < dest.x1)])
             if not slide and i not in metrics and dy > .01 and clips[i] is not None:
                 return blocked(dy)
             if i not in metrics and dy < .01:
                 occupied.append((box, box))
                 continue
-            if i not in metrics:
-                moved.add(i)
             if not slide and dy > .01 and any(b is not block and (b.box.x1 <= box.x0 or b.box.x0 >= box.x1)
                     and abs(b.lines[0][0].baseline-block.lines[0][0].baseline) <= .2
                     and (b.box.x0 < box.x1 + block.lines[0][0].size*4

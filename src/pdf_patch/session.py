@@ -363,6 +363,8 @@ class TextEdit:
     line_style: dict | None = None
     # When the edit was first drawn: later redraws use only the fonts there then.
     fonts_as_of: float | None = field(default=None, compare=False)
+    # The downloaded catalog faces it was first drawn with, by file name.
+    catalog_used: tuple[str, ...] | None = field(default=None, compare=False)
 
 
 class NoRoom(ValueError):
@@ -926,7 +928,11 @@ def apply(
                         overlay.write_raster_log(doc, log)
                         log.clear()
                     for op in group:
-                      with fonts.fonts_as_of(op.fonts_as_of), _blamed(op):
+                      if op.fonts_as_of is None:
+                          op.catalog_used = []  # filled while it is first drawn
+                      used = op.catalog_used if op.fonts_as_of is None else (
+                          tuple(op.catalog_used) if op.catalog_used is not None else None)
+                      with fonts.fonts_as_of(op.fonts_as_of, used), _blamed(op):
                         snapshot = None
                         if op.kind in ("edit_printed", "type_scan"):
                             source_revision = op.line_style["source_revision"] if op.line_style else scanstyle.revision_id(doc)

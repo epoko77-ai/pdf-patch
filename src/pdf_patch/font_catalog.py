@@ -457,8 +457,10 @@ def acquire(face: dict, fetch=fetch_bytes) -> Path:
     """Return a local static file for a catalog face, fetching it on first use."""
     target = cached_path(face)
     if target.is_file() and _cached_ok(face, target) and fonts.visible(str(target)):
+        fonts.note_catalog_use(str(target))
         return target
-    if fonts._FONTS_AS_OF.get() is not None:
+    used = fonts._CATALOG_USED.get()
+    if fonts._FONTS_AS_OF.get() is not None and not (isinstance(used, tuple) and target.name in used):
         raise OSError("this edit was drawn before the face was available")
     data = fetch(face)
     if face.get("variable"):
@@ -481,6 +483,7 @@ def acquire(face: dict, fetch=fetch_bytes) -> Path:
     fonts._index.cache_clear()
     installed_faces.cache_clear()
     _file_faces.cache_clear()
+    fonts.note_catalog_use(str(target))
     return target
 
 

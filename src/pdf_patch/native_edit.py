@@ -658,6 +658,7 @@ def _fallback(pg, source, font_class, samples, missing):
                 continue
             try:
                 data, codes = _encoded_subset(path, number, letters)
+                fonts.note_catalog_use(path)  # a downloaded face this edit now draws with
             except _FontEncodingError as exc:
                 error = exc
                 continue
