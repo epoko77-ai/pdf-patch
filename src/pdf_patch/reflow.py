@@ -1026,6 +1026,9 @@ def _fallback_install(
     from fontTools.ttLib import TTFont, TTLibError
 
     chain, groups = _fallback_groups(family, font_class)
+    # The weight the PDF's font asks for, by name or as declared.
+    wanted = fonts._family_and_weight(family)[1] or (
+        round(declared_weight[0]) if declared_weight and declared_weight[0] else None)
     if only is not None:
         # The face was identified from the printed glyphs: use exactly it.
         chain = fonts.FontChain((only[0],), True)
@@ -1055,7 +1058,8 @@ def _fallback_install(
                 error = exc
                 continue
             face = _install_font(pg, data)
-            exact_face = chain.exact and path == chain.primary
+            exact_face = chain.exact and path == chain.primary and (
+                not path.lower().endswith((".ttc", ".otc")) or fonts._weighs(path, wanted, number))
             exact_identity = (
                 exact_face
                 and number == 0
@@ -3769,7 +3773,9 @@ def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, st
     doc = original or source
     prints = {}
     try:
-        for number in [pg.number, *(n for n in range(doc.page_count) if n != pg.number)]:
+        # The edited page first, then the nearest few: a long document is not read through.
+        nearest = sorted(range(doc.page_count), key=lambda n: (abs(n - pg.number), n))[:8]
+        for number in nearest:
             if len(prints) >= 24:
                 break
             page = doc[number]
@@ -4921,9 +4927,9 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
             reserve = (lambda orig: keep_gaps * min(max(0., box.y0-orig.y1), block.lines[0][0].size)) if keep_gaps else (
                 lambda orig: min(max(0., box.y0-orig.y1), .2*block.lines[0][0].size))
             dy = max([0., *(dest.y1 - box.y0 + reserve(orig)
-                            # The last try is 0.5.1's rule: move only a paragraph the growth reaches.
+                            # Only a paragraph the growth reaches moves (0.5.1); the kept gap sets how far.
                             for orig, dest in occupied if orig.y1 <= box.y0 + .01
-                            and (dest.y1 + reserve(orig) > box.y0 + .01 if keep_gaps else dest.y1 > box.y0)
+                            and dest.y1 > box.y0
                             and dest.x0 < box.x1 and box.x0 < dest.x1)])
             if not slide and i not in metrics and dy > .01 and clips[i] is not None:
                 return blocked(dy)

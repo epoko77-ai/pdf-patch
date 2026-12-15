@@ -374,6 +374,10 @@ def register(name: str, data: bytes) -> bool:
     if face is None or (not face.get("variable") and hashlib.sha256(data).hexdigest() != face["sha256"]):
         return False
     target = cached_path(face)
+    if target.is_file() and _cached_ok(face, target):
+        # Already here: nothing new to retry with, and rewriting it would change which
+        # earlier edits count it as there when they were drawn.
+        return False
     _write_atomic(target, data)
     if face.get("variable"):
         _write_atomic(target.with_name(target.name + ".json"), json.dumps(_record(face, data)).encode())

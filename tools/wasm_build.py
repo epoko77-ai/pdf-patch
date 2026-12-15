@@ -148,6 +148,8 @@ def build(dest: Path, download: bool = False, fonts: bool = False) -> None:
         raise ValueError("Choose a directory dedicated to the generated Pages site")
     # Without --fonts, fonts/ may only hold what an earlier font build published.
     folder = dest / "fonts"
+    if folder.exists() and not folder.is_dir():
+        raise ValueError("fonts in the site folder is not a folder this build made")
     if not fonts and folder.is_dir():
         manifest = folder / ".published.json"
         made = set(json.loads(manifest.read_text())) if manifest.is_file() else set()

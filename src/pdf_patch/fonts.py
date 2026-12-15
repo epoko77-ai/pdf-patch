@@ -16,7 +16,7 @@ from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
 
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTCollection, TTFont
 
 # font name hints -> candidate files, most faithful first (Windows names, Hancom, macOS, OFL)
 SERIF_FILES = ["batang.ttc", "HANBatang.ttf", "HBATANG.TTF", "H2MJRE.TTF", "HMKMMAG.TTF",
@@ -168,12 +168,20 @@ def _family_and_weight(name: str) -> tuple[str, int | None]:
     return re.sub(r"[\W_]", "", "".join(words)), weight
 
 
-def _weighs(path: str, weight: int | None) -> bool:
-    """Whether a font file's own OS/2 weight is the requested one, whatever its name says."""
-    if not weight or path.endswith(".xz") or not path.lower().endswith((".ttf", ".otf")):
+def _weighs(path: str, weight: int | None, number: int | None = None) -> bool:
+    """Whether a font file's own OS/2 weight is the requested one, whatever its name says.
+    A collection counts by the given face, else by whether any face has the weight."""
+    if not weight or path.endswith(".xz") or not path.lower().endswith((".ttf", ".otf", ".ttc", ".otc")):
         return True
+    if number is None and path.lower().endswith((".ttc", ".otc")):
+        try:
+            with TTCollection(_source(path), lazy=True) as ttc:
+                count = len(ttc.fonts)
+        except Exception:  # noqa: BLE001 - no readable weight: the name decides
+            return True
+        return any(_weighs(path, weight, n) for n in range(count))
     try:
-        own = _face_weight(path, 0)
+        own = _face_weight(path, number or 0)
     except Exception:  # noqa: BLE001 - no readable weight: the name decides
         return True
     return not own or abs(own - weight) < 100

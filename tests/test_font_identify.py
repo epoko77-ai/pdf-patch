@@ -901,3 +901,96 @@ def test_web_build_without_fonts_refuses_files_it_did_not_make(tmp_path, monkeyp
     with pytest.raises(ValueError):
         wasm_build.build(tmp_path)
     assert (tmp_path / "fonts" / "Local-400.ttf").read_bytes() == b"mine"
+
+
+def _notes_page(lower):
+    doc = pymupdf.open()
+    page = doc.new_page(width=260, height=200)
+    page.insert_text((20, 40), "Notes", fontname="helv", fontsize=12)
+    lower(page)
+    return doc.tobytes()
+
+
+def _paragraph_edit(session, old, value):
+    w = next(x for x in session.word_targets(1) if x["text"] == old)
+    return session.correct_text({"page": 1, "rect": w["rect"], "value": value, "layer_rect": w.get("layer_rect"),
+                                 "scope": "paragraph", "fit": "auto", "doc_id": session.doc_id,
+                                 "version": session.version})
+
+
+def test_growth_that_fits_above_the_next_paragraph_leaves_it_alone(offline):
+    def lower(page):
+        page.insert_text((20, 72), "25 m", fontname="helv", fontsize=12)
+        page.insert_text((44, 68), "2", fontname="helv", fontsize=8)
+
+    session = Session()
+    session.load_upload(_notes_page(lower), "notes.pdf")
+    _paragraph_edit(session, "Notes", "First\nNext")
+    with pymupdf.open(session.preview) as doc:
+        spans = {s["text"].strip(): s["origin"][1] for b in doc[0].get_text("dict")["blocks"]
+                 for ln in b.get("lines", ()) for s in ln["spans"]}
+    assert abs(spans["25 m"] - 72) < .5 and abs(spans["2"] - 68) < .5
+
+
+@pytest.mark.parametrize("font", ["Helvetica-Oblique", "Times-Italic", "Helvetica-BoldOblique"])
+def test_growth_that_fits_is_accepted_above_slanted_text(offline, font):
+    short = {"Helvetica-Oblique": "heit", "Times-Italic": "tiit", "Helvetica-BoldOblique": "hebi"}[font]
+    session = Session()
+    session.load_upload(_notes_page(lambda p: p.insert_text((20, 72), "Amount", fontname=short, fontsize=12)),
+                        "slanted.pdf")
+    _paragraph_edit(session, "Notes", "First\nNext")
+
+
+def test_a_face_already_cached_is_not_written_again(offline, monkeypatch):
+    face = REALTEST / "Dokdo-Regular.ttf"
+    if not face.exists():
+        pytest.skip("Dokdo fixture")
+    data = face.read_bytes()
+    entry = [f for f in font_catalog.catalog() if f["family"] == "Dokdo"][0]
+    name = font_catalog.cached_path(entry).name
+    assert font_catalog.register(name, data)
+    stamp = font_catalog.cached_path(entry).stat().st_mtime_ns
+    assert not font_catalog.register(name, data)  # nothing new to retry with
+    assert font_catalog.cached_path(entry).stat().st_mtime_ns == stamp
+
+
+def test_collection_face_in_another_weight_is_not_exact(tmp_path):
+    from fontTools.ttLib import TTCollection
+
+    faces = []
+    for weight in (700, 300):
+        tt = TTFont(BUNDLED / "NanumGothic-Regular.ttf")
+        tt["OS/2"].usWeightClass = weight
+        faces.append(tt)
+    ttc = TTCollection()
+    ttc.fonts = faces
+    path = tmp_path / "Gaegu.ttc"
+    ttc.save(path)
+    assert not fonts._weighs(str(path), 400)
+    assert not fonts._weighs(str(path), 400, 0)
+    assert fonts._weighs(str(path), 700, 0)
+
+
+def test_web_build_refuses_a_fonts_file(tmp_path):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+    import wasm_build
+
+    (tmp_path / "fonts").write_bytes(b"not ours")
+    with pytest.raises(ValueError):
+        wasm_build.build(tmp_path)
+    assert (tmp_path / "fonts").read_bytes() == b"not ours"
+
+
+def test_growth_that_reaches_the_next_paragraph_keeps_their_gap(offline):
+    def lower(page):
+        page.insert_text((20, 72), "Second paragraph", fontname="helv", fontsize=12)
+
+    session = Session()
+    session.load_upload(_notes_page(lower), "push.pdf")
+    _paragraph_edit(session, "Notes", "One\nTwo\nThree\nFour")
+    with pymupdf.open(session.preview) as doc:
+        lines = sorted((ln["bbox"][1], ln["bbox"][3], "".join(s["text"] for s in ln["spans"]))
+                       for b in doc[0].get_text("dict")["blocks"] for ln in b.get("lines", ()))
+    four = next(l for l in lines if l[2] == "Four")
+    second = next(l for l in lines if l[2] == "Second paragraph")
+    assert second[0] - four[1] >= 6  # moved clear of the growth, not merely touching it
