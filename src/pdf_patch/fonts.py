@@ -91,8 +91,7 @@ def _index(directories: tuple[str, ...]) -> dict[str, str]:
                 if f.lower().endswith((".ttf", ".ttc", ".otf", ".ttf.xz")):
                     path = os.path.join(root, f)
                     # A catalog file in the cache that fails its check is not a usable face.
-                    face = font_catalog.cached_face(path)
-                    if face is not None and not font_catalog._cached_ok(face, Path(path)):
+                    if not font_catalog.cached_valid(path):
                         continue
                     idx.setdefault(f.lower(), path)
     return idx
@@ -130,7 +129,7 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
     family, weight = _family_and_weight(font_name)
     if family and weight and (path := idx.get(f"{family}-{weight}.ttf")):
         return path, True
-    low = re.sub(r"^[a-z]{6}\+", "", (font_name or "").lower())
+    low = (font_name or "").lower()
     norm = low.replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:
         for fname, path in idx.items():
@@ -162,6 +161,12 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
     if sys.platform == "emscripten":
         return "korea", False
     raise FileNotFoundError("no Korean font found; install Nanum fonts or put one in pdf_patch/assets/fonts")
+
+
+def font_catalog_valid(path: str) -> bool:
+    from . import font_catalog
+
+    return font_catalog.cached_valid(path)
 
 
 def nanum_fallback(font_class: str) -> str | None:
@@ -225,6 +230,11 @@ def resolve(font_name: str, font_class: str) -> FontChain:
     """Resolve a form face, same-class Nanum and the bundled coverage fallbacks."""
     idx = _index(tuple(font_dirs()))
     primary, exact = _primary(idx, font_name, font_class)
+    if not font_catalog_valid(primary):
+        # A cached catalog file changed after it was indexed: look again without it.
+        _index.cache_clear()
+        idx = _index(tuple(font_dirs()))
+        primary, exact = _primary(idx, font_name, font_class)
     korean = ["FormSerifKR", "FormSansKR"]
     if font_class != "serif":
         korean.reverse()

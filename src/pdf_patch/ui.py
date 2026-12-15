@@ -919,72 +919,96 @@ def _region_words(page: pymupdf.Page, box: pymupdf.Rect) -> list[dict]:
     return [{"rect": list((pymupdf.Rect(w[:4]) + offset) & box), "text": w[4]} for w in result]
 
 
-def _appended_words_drawn(source, page, selected, area, clicked: str, added: list[str], saved, before,
+def _appended_words_drawn(page, selected, area, clicked: str, added: list[str], report: dict, saved,
                           to_px) -> bool:
     """Whole words appended after a clicked word that keeps its own print.
 
-    Reading the saved page inside the edited region, the clicked word must be
-    followed by exactly the added words: each word on the same line close after
-    the previous one, or starting a later line. A word may continue on the next
-    line only as the line's first piece. Together the added words must show new,
-    visible glyph ink against the page background.
+    With the writer's plan, every planned word must read back at its planned place,
+    and each new word must show visible glyph ink there. Without a plan, only a scan
+    edit whose own quality gate passed is read back in order after the click.
     """
     import numpy as np
 
+    words = [(w[4], pymupdf.Rect(w[:4])) for w in page.get_text("words")]
+    placed = report.get("placed_words")
+    if placed:
+        boxes = [pymupdf.Rect(x0, y0, x1, y1) for _, x0, y0, x1, y1, _ in placed]
+        zones = [b + (-(m := .3 * min(b.width, b.height) + 1), -m, m, m) for b in boxes]
+        found: list[list] = [[] for _ in placed]
+        for t, r in words:
+            centre = (r.tl + r.br) / 2
+            near = [i for i, z in enumerate(zones) if z.contains(centre)]
+            if near:  # each printed word belongs to the nearest planned word
+                i = min(near, key=lambda i: abs((boxes[i].tl + boxes[i].br) / 2 - centre))
+                found[i].append((t, r))
+        for (text, *_, new), box, pieces in zip(placed, boxes, found):
+            pieces.sort(key=lambda w: (w[1].x0, w[1].y0))
+            if "".join(t for t, _ in pieces) != "".join(text.split()):
+                return False
+            # One planned word is one printed word: no visible space inside it.
+            em = min(box.width, box.height) if len(text) > 1 else box.height
+            if any(max(b.x0 - a.x1, b.y0 - a.y1) > .12 * em for (_, a), (_, b) in zip(pieces, pieces[1:])):
+                return False
+            if new and not _glyph_ink(box, text, saved, to_px, np):
+                return False
+        return True
+    gate = report.get("scan_gate") or {}
+    if gate.get("ok") is not True:
+        return False
     tolerance = .5 * selected.height
     region = area + (-tolerance, -tolerance, tolerance, tolerance)
-    words = [w for w in page.get_text("words", sort=True) if pymupdf.Rect(w[:4]).intersects(region)]
-    gap = 1.5 * selected.height
-    for i, w in enumerate(words):
-        if w[4] != clicked or not pymupdf.Rect(w[:4]).intersects(selected):
+    pool = [(t, r) for t, r in words if r.intersects(region)]
+
+    def same_line(a, b):
+        return min(a.y1, b.y1) - max(a.y0, b.y0) > .3 * min(a.height, b.height)
+
+    def following(prev):
+        # Reading order: the next word to the right on this line, else the first on the next line.
+        right = [w for w in pool if same_line(w[1], prev) and w[1].x0 >= prev.x1 - 1]
+        if right:
+            return min(right, key=lambda w: w[1].x0), True
+        below = [w for w in pool if w[1].y0 > (prev.y0 + prev.y1) / 2 and not same_line(w[1], prev)]
+        if not below:
+            return None, False
+        line = [w for w in below if same_line(w[1], min(below, key=lambda w: w[1].y0)[1])]
+        return min(line, key=lambda w: w[1].x0), False
+
+    for t, r in pool:
+        if t != clicked or not r.intersects(selected):
             continue
-        prev, boxes, pieces, k = pymupdf.Rect(w[:4]), [], [], i + 1
+        prev = r
         for token in added:
             text = ""
-            while len(text) < len(token) and k < len(words):
-                box = pymupdf.Rect(words[k][:4])
-                same_line = abs(box.y1 - prev.y1) < .5 * prev.height
-                if same_line and (box.x0 < prev.x1 - 1 or box.x0 - prev.x1 > gap):
-                    return False  # out of order, or far off in another column
-                if same_line and text:
-                    return False  # one token drawn as two words on one line
-                if not same_line and box.y0 < prev.y1 - 1:
+            while len(text) < len(token):
+                nxt, on_line = following(prev)
+                if nxt is None:
                     return False
-                text += words[k][4]
-                boxes.append(box)
-                pieces.append(words[k][4])
-                prev, k = box, k + 1
+                piece, box = nxt
+                if on_line and (text or box.x0 - prev.x1 > 1.5 * selected.height):
+                    return False  # a token split by a space, or a word far off in another column
+                text += piece
+                prev = box
             if text != token:
-                return False
-        # New glyph ink: the added words and any later words that moved to make room. A word
-        # still where the same word was before (a repeated word) proves nothing either way.
-        earlier = [(t[4], pymupdf.Rect(t[:4])) for t in source.get_text("words")]
-
-        def kept(text, box):
-            return any(t == text and abs(r & box) > .5 * abs(r | box) for t, r in earlier)
-
-        def new_ink(box):
-            r = (box * to_px).irect & pymupdf.IRect(0, 0, saved.shape[1], saved.shape[0])
-            if r.is_empty:
-                return False
-            now = saved[r.y0:r.y1, r.x0:r.x1].astype(int)
-            was = before[r.y0:r.y1, r.x0:r.x1].astype(int)
-            background = np.median(now.reshape(-1, 3), axis=0)
-            glyph = np.abs(now - background).max(axis=2) > 24  # light and coloured ink too
-            fresh = glyph & (np.abs(now - was).max(axis=2) > 24)
-            # Glyphs across the word, mostly new: not a stray mark, not old print.
-            return fresh.any(axis=0).mean() >= .4 and fresh.sum() >= .5 * glyph.sum() > 0
-
-        drawn = [box for box, text in zip(boxes, pieces) if not kept(text, box)]
-        if not all(new_ink(box) for box in drawn):
-            return False
-        if not drawn:
-            # Every added word sits where the same word was: the words after it must have moved.
-            moved = [pymupdf.Rect(m[:4]) for m in words[k:] if not kept(m[4], pymupdf.Rect(m[:4]))]
-            if not any(new_ink(box) for box in moved):
                 return False
         return True
     return False
+
+
+def _glyph_ink(box, text, saved, to_px, np) -> bool:
+    """Visible glyphs inside a planned word box: not blank, invisible or a stray rule."""
+    r = (box * to_px).irect & pymupdf.IRect(0, 0, saved.shape[1], saved.shape[0])
+    if r.is_empty:
+        return False
+    now = saved[r.y0:r.y1, r.x0:r.x1].astype(int)
+    background = np.median(now.reshape(-1, 3), axis=0)
+    ink = np.abs(now - background).max(axis=2) > 24  # light and coloured print too
+    if not ink.any():
+        return False
+    if not any(ch.isalnum() for ch in text):
+        return True  # punctuation such as "-" or "." is small by nature
+    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    # Letters fill a good part of their box both ways, whatever the text direction.
+    return (rows[-1] - rows[0] + 1) >= .25 * ink.shape[0] and (cols[-1] - cols[0] + 1) >= .25 * ink.shape[1]
 
 
 def _check_saved_edit(previous, candidate, edit, report, displayed=None):
@@ -1045,13 +1069,15 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
                                                     for w in saved_words))
             # Appending whole words keeps the clicked word as it was: it must still read
             # back at the click, and the saved text must carry the full new value.
+            # The clicked word is the one centred in the selection (font boxes of the
+            # neighbouring lines overlap it).
             clicked = original or " ".join(w[4] for w in source.get_text("words")
-                                           if pymupdf.Rect(w[:4]).intersects(selected))
+                                           if selected.contains(pymupdf.Point((w[0]+w[2])/2, (w[1]+w[3])/2)))
             added = edit.value[len(clicked):].split()
             if (not joins and not appends and clicked and edit.value.startswith(clicked)
                     and edit.value[len(clicked):][:1].isspace() and added and crop(area).any()):
-                appends = _appended_words_drawn(source, page, selected, area, clicked.split()[-1], added,
-                                                rgb(b), rgb(a), page.rotation_matrix * matrix)
+                appends = _appended_words_drawn(page, selected, area, clicked.split()[-1], added, report,
+                                                rgb(b), page.rotation_matrix * matrix)
             if appends:
                 pass
             elif not joins:

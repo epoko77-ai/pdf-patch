@@ -19,6 +19,7 @@ from pdf_patch import font_catalog, fonts, reflow
 from pdf_patch.ui import Session, StaleRequest, UIError
 
 BUNDLED = Path(fonts.__file__).resolve().parent / "assets" / "fonts"
+REALTEST = Path(__file__).resolve().parent.parent / "out" / "realtest"
 LINES = ["신청인은 본 서류를 기한 내에 제출할 것을 서약하고", "보고합니다."]
 
 
@@ -285,9 +286,9 @@ def test_font_retry_refuses_after_another_change(offline, tmp_path, monkeypatch)
     assert session._info_unlocked()["can_redo"]  # the undone edit is still there to redo
 
 
-def _saved_pair(tmp_path, before, after):
+def _saved_pair(tmp_path, *versions):
     paths = []
-    for name, items in (("a", before), ("b", after)):
+    for name, items in zip("pab", versions):
         doc = pymupdf.open()
         page = doc.new_page(width=400, height=200)
         page.insert_font(fontname="NG", fontfile=str(BUNDLED / "NanumGothic-Regular.ttf"))
@@ -302,31 +303,35 @@ def _saved_pair(tmp_path, before, after):
 
 
 ALPHA = (20, 40, "Alpha")
+BETA = (56, 40, "Beta")
 
 
-@pytest.mark.parametrize("before, after, value, kept", [
-    ([ALPHA], [ALPHA, (56, 40, "Beta")], "Alpha Beta", True),
-    ([ALPHA], [ALPHA, (56, 40, "Be"), (20, 58, "ta")], "Alpha Beta", True),
-    ([(20, 40, "Alpha", {"color": (.7, .7, .7)})],
+@pytest.mark.parametrize("planned, after, value, kept", [
+    ([ALPHA, BETA], [ALPHA, BETA], "Alpha Beta", True),
+    ([(20, 40, "Alpha", {"color": (.7, .7, .7)}), (56, 40, "Beta", {"color": (.7, .7, .7)})],
      [(20, 40, "Alpha", {"color": (.7, .7, .7)}), (56, 40, "Beta", {"color": (.7, .7, .7)})], "Alpha Beta", True),
-    ([ALPHA], [ALPHA, (56, 40, "Be"), (75, 40, "ta")], "Alpha Beta", False),
-    ([ALPHA], [ALPHA, (56, 40, "Betamax")], "Alpha Beta max", False),
-    ([ALPHA], [ALPHA, (251, 40, "Beta")], "Alpha Beta", False),
-    ([ALPHA, (56, 40, "Beta")], [ALPHA, (56, 40, "Beta"), (60, 35, "MARK")], "Alpha Beta", False),
-    ([ALPHA], [ALPHA, (56, 40, "Beta", {"render_mode": 3}), (60, 35, "MARK")], "Alpha Beta", False),
-], ids=["append", "wrapped-token", "light-ink", "split-on-one-line", "merged-tokens", "far-column",
-        "old-word-and-mark", "invisible-and-mark"])
-def test_saved_append_needs_the_words_newly_drawn_after_the_click(tmp_path, before, after, value, kept):
+    ([ALPHA, BETA], [ALPHA, (56, 40, "Be"), (75, 40, "ta")], "Alpha Beta", False),
+    ([ALPHA, BETA, (87, 40, "max")], [ALPHA, (56, 40, "Betamax")], "Alpha Beta max", False),
+    ([ALPHA, BETA], [ALPHA, (251, 40, "Beta")], "Alpha Beta", False),
+    ([ALPHA, BETA], [ALPHA, (56, 60, "Beta")], "Alpha Beta", False),
+    ([ALPHA, BETA], [ALPHA, (56, 40, "Beta", {"render_mode": 3}), (60, 35, "MARK")], "Alpha Beta", False),
+    ([ALPHA, BETA, (20, 58, "Beta"), (50, 58, "news")], [ALPHA, BETA, (87, 40, "news")], "Alpha Beta", False),
+], ids=["append", "light-ink", "split-on-one-line", "merged-tokens", "far-column", "lower-line",
+        "invisible-and-mark", "missing-repeat"])
+def test_saved_append_reads_back_where_the_writer_planned(tmp_path, planned, after, value, kept):
     from types import SimpleNamespace
 
     from pdf_patch import native_edit, ui
 
-    previous, saved = _saved_pair(tmp_path, before, after)
+    plan, previous, saved = _saved_pair(tmp_path, planned, planned[:1], after)
     with pymupdf.open(previous) as doc:
         rect = doc[0].search_for("Alpha")[0]
+    with pymupdf.open(plan) as doc:
+        placed = [[w[4], *w[:4], w[4] != "Alpha"] for w in doc[0].get_text("words")]
     edit = SimpleNamespace(page=1, rect=list(rect), value=value, scope="word", kind="edit_printed",
                            line_style=None, blank_bounds=None)
-    check = lambda: ui._check_saved_edit(previous, saved, edit, {"affected_rect": [10, 15, 320, 76]})
+    report = {"affected_rect": [10, 15, 320, 76], "placed_words": placed}
+    check = lambda: ui._check_saved_edit(previous, saved, edit, report)
     if kept:
         check()
     else:
@@ -347,3 +352,87 @@ def test_appending_a_word_that_repeats_the_next_one_is_kept(offline, tmp_path, o
                           "scope": "word", "fit": "auto", "doc_id": info["doc_id"], "version": info["version"]})
     with pymupdf.open(session.preview) as saved:
         assert " ".join(saved[0].get_text().split()) == f"{value} {original.split(' ', 1)[1]}"
+
+
+def _write_and_append(lines, value, *, width=135, rotation=0, font=None, size=12, extra=()):
+    doc = pymupdf.open()
+    page = doc.new_page(width=width, height=260)
+    name = font or "NG"
+    if font is None:
+        page.insert_font(fontname="NG", fontfile=str(BUNDLED / "NanumGothic-Regular.ttf"))
+    for i, line in enumerate(lines):
+        page.insert_text((10, 40 + i * size * 1.25), line, fontname=name, fontsize=size)
+    for x, y, text, big in extra:
+        page.insert_text((x, y), text, fontname=name, fontsize=big)
+    page.set_rotation(rotation)
+    session = Session()
+    info = session.load_upload(doc.tobytes(), "append.pdf")
+    clicked = value.split()[0]
+    word = next(w for w in session.word_targets(1) if w["text"] == clicked)
+    session.correct_text({"page": 1, "rect": word["rect"], "value": value, "layer_rect": word.get("layer_rect"),
+                          "scope": "word", "fit": "auto", "doc_id": info["doc_id"], "version": info["version"]})
+    with pymupdf.open(session.preview) as saved:
+        return " ".join(saved[0].get_text().split())
+
+
+@pytest.mark.parametrize("lines, value, kwargs", [
+    (["Alpha foo bar", "Baz baz baz", "It is easy"], "Alpha Beta", {"font": "helv"}),
+    (["Alpha"], "Alpha abcdefghijklmnopqrstuvwxyzABCDEFGHIJ", {}),
+    (["Alpha"], "Alpha hello good day nice to meet you", {"font": "helv"}),
+    (["Alpha"], "Alpha hello good day nice to meet you", {"size": 7, "extra": [(10, 70, "Big text", 24)]}),
+    (["Alpha Beta news"], "Alpha BetaX", {"width": 160}),
+    (["신청인 홍길동"], "신청인 홍길순", {"width": 110}),
+    (["Alpha"], "Alpha mm", {"width": 160, "rotation": 90}),
+    (["Alpha"], "Alpha -", {"width": 160, "rotation": 270}),
+    (["Alpha"], "Alpha I", {"width": 160}),
+    (["Alpha"], "Alpha !", {"width": 160, "font": "helv"}),
+], ids=["helv-three-lines", "long-token", "helv-phrase", "mixed-sizes", "similar-next", "korean-shared-prefix",
+        "rotated-mm", "rotated-hyphen", "narrow-I", "exclamation"])
+def test_planned_appends_are_kept(offline, lines, value, kwargs):
+    saved = _write_and_append(lines, value, **kwargs)
+    assert saved.replace(" ", "").startswith(value.replace(" ", ""))  # a long token may wrap
+
+
+@pytest.mark.parametrize("target, value", [("formed", "formed new"), ("2024", "2024 2025"), ("formed", "formed *")])
+def test_scan_appends_pass_with_their_quality_gate(offline, target, value):
+    from scan_fixtures import build_scan_fixture
+
+    fx = build_scan_fixture("ccitt", scenario="horizontal", with_ocr=True, page_size_pt=(460.0, 240.0))
+    session = Session()
+    info = session.load_upload(fx.pdf_bytes, "scan.pdf")
+    word = next(w for w in session.word_targets(1) if w["text"] == target)
+    session.correct_text({"page": 1, "rect": word["rect"], "value": value, "layer_rect": word.get("layer_rect"),
+                          "scope": "word", "fit": "auto", "doc_id": info["doc_id"], "version": info["version"]})
+    with pymupdf.open(session.preview) as saved:
+        assert value in " ".join(saved[0].get_text().split())
+
+
+def test_cached_face_damaged_after_indexing_is_not_used(offline, monkeypatch):
+    data = (BUNDLED / "NanumGothic-Regular.ttf").read_bytes()
+    face = dict(family="Do Hyeon", weight=400, variable=False, sha256=hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(font_catalog, "_cached_names", lambda: {"DoHyeon-400.ttf": face})
+    target = font_catalog.cache_dir() / "DoHyeon-400.ttf"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    _clear()
+    assert fonts.resolve("DoHyeon-Regular", "sans").exact
+    target.write_bytes(data[:-10] + b"corrupted!")
+    assert not fonts.resolve("DoHyeon-Regular", "sans").exact
+
+
+def test_type3_piece_naming_another_face_is_not_borrowed(offline, tmp_path):
+    src = REALTEST / "chrome-saved.pdf"
+    if not src.exists():
+        pytest.skip("private Chrome fixture")
+    doc = pymupdf.open(src)
+    descriptor = int(doc.xref_get_key(26, "FontDescriptor")[1].split()[0])
+    other = doc.get_new_xref()
+    doc.update_object(other, doc.xref_object(descriptor))
+    doc.xref_set_key(other, "FontWeight", "900")
+    doc.xref_set_key(other, "FontName", "/Other-Black")
+    doc.xref_set_key(26, "FontDescriptor", f"{other} 0 R")
+    doc.save(tmp_path / "conflict.pdf")
+    with pymupdf.open(tmp_path / "conflict.pdf") as d:
+        number, rect = next((p.number + 1, r) for p in d for r in p.search_for("운영비"))
+    report = reflow.reflow_text(str(tmp_path / "conflict.pdf"), str(tmp_path / "out.pdf"), number, rect, "운금비")
+    assert "금" in report.get("stand_in_chars", "")

@@ -3626,18 +3626,23 @@ def _type3_face(pg, anchor_font, anchor_span, known: set[str]) -> tuple[dict[str
     face = {n for n in known if n in pieces}
     if not face:
         return pieces, face
-    # Chromium gives every piece of one face the same font descriptor: that identity wins.
-    descriptor = doc.xref_get_key(anchor_font.xref, "FontDescriptor")
-    if descriptor[0] == "xref":
-        same = {n for n, p in pieces.items() if doc.xref_get_key(p["xref"], "FontDescriptor") == descriptor}
+    # Chromium gives every piece of one face the same font descriptor. A piece whose
+    # descriptor says the same thing (a copy) is that face; one that names another
+    # face, weight or style never joins it.
+    anchor = _descriptor_identity(doc, anchor_font.xref)
+    if anchor is not None:
+        same = {n for n, p in pieces.items() if _descriptor_identity(doc, p["xref"]) == anchor}
         if face <= same:
-            face = same  # pieces with an equivalent copy of the descriptor can still join below
+            face = same
+    conflicting = {n for n, p in pieces.items()
+                   if anchor is not None and (other := _descriptor_identity(doc, p["xref"])) is not None
+                   and other != anchor}
     chars = set().union(*(pieces[n]["chars"] for n in face))
     grown = True
     while grown:
         grown = False
-        ranked = sorted(((sum(links.get(n, {}).get(f, 0) for f in face), n) for n in pieces if n not in face),
-                        reverse=True)
+        ranked = sorted(((sum(links.get(n, {}).get(f, 0) for f in face), n) for n in pieces
+                         if n not in face and n not in conflicting), reverse=True)
         for count, name in ranked:
             if count and not chars & pieces[name]["chars"].keys():
                 face.add(name)
@@ -3645,6 +3650,25 @@ def _type3_face(pg, anchor_font, anchor_span, known: set[str]) -> tuple[dict[str
                 grown = True
                 break
     return pieces, face
+
+
+_DESCRIPTOR_KEYS = ("FontName", "FontFamily", "FontWeight", "FontStretch", "Flags", "ItalicAngle",
+                    "Ascent", "Descent", "CapHeight", "StemV")
+
+
+def _descriptor_identity(doc, xref: int) -> tuple | None:
+    """What a Type3 piece's font descriptor says about its face, or None without one."""
+    ref = doc.xref_get_key(xref, "FontDescriptor")
+    if ref[0] != "xref":
+        return None
+    target = int(ref[1].split()[0])
+    values = []
+    for key in _DESCRIPTOR_KEYS:
+        kind, value = doc.xref_get_key(target, key)
+        if key == "FontName" and kind == "name":
+            value = re.sub(r"^/?[A-Z]{6}\+", "", value.lstrip("/"))  # subset tags differ per piece
+        values.append(value if kind != "null" else None)
+    return tuple(values)
 
 
 def _type3_face_letters(pg, pieces: dict[str, dict], face: set[str], wanted: list[str]) -> dict:
@@ -4019,6 +4043,8 @@ def apply_plan(
         "pulled_left": plan.pulled_left,
         "removed": len(ordered_glyphs),
         "placed": len(plan.placements),
+        # Where each word was planned (page space), for the saved-revision check.
+        "placed_words": [[p.text, *map(float, p.unrot_rect), p.is_replacement] for p in plan.placements],
         "overflow": False,
         "extra_width_pt": 0.0,
         "suggestion": "",
@@ -4603,7 +4629,8 @@ def _apply_block_edits(page, frames, replacements, fit, scope, word_edit=None):
         if words != expected or "".join(words) != "".join(text.split()):
             raise EditNotApplied("whole paragraph did not read back in source order")
     return dict(page=number, status="ok", affected_rect=list(region), scale_x=min(s[0] for s in scales),
-                font_scale=min(s[1] for s in scales), blocks_changed=len(plans), **merge_font_notes(applied))
+                font_scale=min(s[1] for s in scales), blocks_changed=len(plans), **merge_font_notes(applied),
+                placed_words=[w for r in applied for w in r.get("placed_words", ())])
 
 
 def _word_block_plan(block, change, width, metrics, horizontal, font_scale, page_height):

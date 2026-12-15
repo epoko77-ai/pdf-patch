@@ -206,7 +206,7 @@ def installed_faces() -> tuple[tuple[str, int, str], ...]:
         if path.endswith(".xz") and not path.endswith(".ttf.xz"):
             continue
         # A damaged or stale catalog file in the cache is not an installed face.
-        if (face := cached_face(path)) is not None and not _cached_ok(face, Path(path)):
+        if not cached_valid(path):
             continue
         try:
             if path.lower().endswith(".ttc"):
@@ -312,6 +312,23 @@ def cached_face(path: str | Path) -> dict | None:
     if path.parent != cache_dir():
         return None
     return _cached_names().get(path.name)
+
+
+def cached_valid(path: str | Path) -> bool:
+    """False only for a catalog file in the cache that fails its check, as it is now."""
+    try:
+        if cached_face(path) is None:
+            return True
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return True
+    return _valid_as_of(str(path), st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+@lru_cache(maxsize=256)
+def _valid_as_of(path: str, inode: int, mtime: int, size: int) -> bool:
+    face = cached_face(path)
+    return face is None or _cached_ok(face, Path(path))
 
 
 @lru_cache(maxsize=1)
