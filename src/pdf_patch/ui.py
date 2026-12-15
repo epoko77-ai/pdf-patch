@@ -16,6 +16,7 @@ import os
 import re
 import struct
 import secrets
+import unicodedata
 import shutil
 import sys
 import tempfile
@@ -923,29 +924,35 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
                           to_px) -> bool:
     """Whole words appended after a clicked word that keeps its own print.
 
-    With the writer's plan, every planned word must read back at its planned place.
-    Without one, the edited region must read back exactly as before with the clicked
-    word followed by the added words (no word lost, none repeated or dropped). Each
-    new word must show visible glyph ink.
+    With the writer's plan, every planned word must read back at its planned place
+    and each new word must show visible glyph ink there. Without a plan, only a scan
+    edit whose own quality gate passed is read back in order after the click; other
+    writers keep refusing such appends, as before.
     """
+    import bisect
+
     import numpy as np
 
     words = [(w[4], pymupdf.Rect(w[:4])) for w in page.get_text("words")]
     placed = report.get("placed_words")
     if placed:
         boxes = [pymupdf.Rect(x0, y0, x1, y1) for _, x0, y0, x1, y1, _ in placed]
-        span = pymupdf.Rect(boxes[0])
-        for b in boxes[1:]:
-            span |= b
+        # Planned boxes by their top edge, to look only at the few near a printed word.
+        order = sorted(range(len(boxes)), key=lambda i: boxes[i].y0)
+        tops = [boxes[i].y0 for i in order]
+        tallest = max(b.height for b in boxes)
         found: list[list] = [[] for _ in placed]
         for t, r in words:
-            if not r.intersects(span):
-                continue
-            # Each printed word belongs to the planned word it overlaps most; a word
-            # that overlaps none (an untouched neighbour) is not part of the plan.
-            share = [(abs(r & b) / max(min(abs(r), abs(b)), 1e-6), i) for i, b in enumerate(boxes)]
-            best, i = max(share)
-            if best >= .3:
+            c = (r.tl + r.br) / 2
+            lo = bisect.bisect_left(tops, c.y - tallest - 1)
+            hi = bisect.bisect_right(tops, c.y + 1)
+            # A printed word belongs to the planned word whose box holds its centre and
+            # that it overlaps most; untouched neighbours (above, below or beside) do not.
+            near = [i for i in order[lo:hi]
+                    if (boxes[i] + (-.15 * boxes[i].height, -.15 * boxes[i].height,
+                                    .15 * boxes[i].height, .15 * boxes[i].height)).contains(c)]
+            if near:
+                i = max(near, key=lambda i: abs(r & boxes[i]))
                 found[i].append((t, r))
         for (text, *_, new), box, pieces in zip(placed, boxes, found):
             pieces.sort(key=lambda w: (w[1].x0, w[1].y0))
@@ -958,85 +965,46 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
             if new and not _glyph_ink(box, text, saved, to_px, np):
                 return False
         return True
-    centre = lambda r: (r.tl + r.br) / 2
-    # The clicked line's writing direction (page space), for reading order and reach.
-    dx, dy = 1., 0.
-    for block in source.get_text("dict")["blocks"]:
-        for line in block.get("lines", ()):
-            if pymupdf.Rect(line["bbox"]).contains(centre(selected)):
-                dx, dy = line["dir"]
-    em = min(selected.width, selected.height) if abs(dx) < abs(dy) else selected.height
-    region = area + (-.5 * em, -.5 * em, .5 * em, .5 * em)
-    if not report.get("affected_rect"):
-        # A one-line writer: the rest of the clicked line, to the page edge.
-        edge = page.cropbox if page.rotation == 0 else page.mediabox
-        if abs(dx) >= abs(dy):
-            region |= pymupdf.Rect(edge.x0 if dx < 0 else selected.x0, selected.y0,
-                                   selected.x1 if dx < 0 else edge.x1, selected.y1)
-        else:
-            region |= pymupdf.Rect(selected.x0, edge.y0 if dy < 0 else selected.y0,
-                                   selected.x1, selected.y1 if dy < 0 else edge.y1)
-
-    def along(r):
-        c = centre(r)
-        return c.x * dx + c.y * dy
-
-    def across(r):
-        lo = min(r.x0 * -dy + r.y0 * dx, r.x1 * -dy + r.y1 * dx)
-        hi = max(r.x0 * -dy + r.y0 * dx, r.x1 * -dy + r.y1 * dx)
-        return lo, hi
-
-    def reading(items):
-        # Lines in order across the writing direction (a word joins a line it overlaps),
-        # words in order along it.
-        lines: list[list] = []
-        for t, r in sorted(items, key=lambda w: sum(across(w[1]))):
-            lo, hi = across(r)
-            line = next((ln for ln in lines if min(hi, across(ln[0][1])[1]) - max(lo, across(ln[0][1])[0])
-                         > .3 * min(hi - lo, across(ln[0][1])[1] - across(ln[0][1])[0])), None)
-            (line.append((t, r)) if line is not None else lines.append([(t, r)]))
-        return [sorted(ln, key=lambda w: along(w[1])) for ln in sorted(lines, key=lambda ln: across(ln[0][1])[0])]
-
-    before = [(t, r) for t, r in ((w[4], pymupdf.Rect(w[:4])) for w in source.get_text("words"))
-              if region.contains(centre(r))]
-    after = [(t, r) for t, r in words if region.contains(centre(r))]
-    expected, first_added = [], None
-    for t, r in (w for line in reading(before) for w in line):
-        expected.append(t)
-        if first_added is None and t == clicked and selected.contains(centre(r)):
-            first_added = len(expected)
-            expected.extend(added)
-    if first_added is None:
+    gate = report.get("scan_gate") or {}
+    if gate.get("ok") is not True:
         return False
-    # Saved pieces in reading order; one expected word may continue onto the next line.
-    new_boxes = []
-    lines = reading(after)
-    flat = [(t, r, n, k == 0) for n, line in enumerate(lines) for k, (t, r) in enumerate(line)]
-    def extent(r):
-        ends = [x * dx + y * dy for x in (r.x0, r.x1) for y in (r.y0, r.y1)]
-        return min(ends), max(ends)
+    tolerance = .5 * selected.height
+    region = area + (-tolerance, -tolerance, tolerance, tolerance)
+    pool = [(t, r) for t, r in words if r.intersects(region)]
 
-    j, prev = 0, None
-    for n, token in enumerate(expected):
-        text, boxes = "", []
-        while len(text) < len(token) and j < len(flat):
-            t, r, line_no, starts_line = flat[j]
-            if text and not starts_line:
-                return False  # a space inside one word
-            # An added word on the line it follows sits right after it, not far along.
-            if (first_added <= n < first_added + len(added) and prev is not None and prev[1] == line_no
-                    and extent(r)[0] - extent(prev[0])[1] > 1.5 * em):
+    def same_line(a, b):
+        return min(a.y1, b.y1) - max(a.y0, b.y0) > .3 * min(a.height, b.height)
+
+    def following(prev):
+        # Reading order: the next word to the right on this line, else the first on the next line.
+        right = [w for w in pool if same_line(w[1], prev) and w[1].x0 >= prev.x1 - 1]
+        if right:
+            return min(right, key=lambda w: w[1].x0), True
+        below = [w for w in pool if w[1].y0 > (prev.y0 + prev.y1) / 2 and not same_line(w[1], prev)]
+        if not below:
+            return None, False
+        line = [w for w in below if same_line(w[1], min(below, key=lambda w: w[1].y0)[1])]
+        return min(line, key=lambda w: w[1].x0), False
+
+    for t, r in pool:
+        if t != clicked or not r.intersects(selected):
+            continue
+        prev = r
+        for token in added:
+            text = ""
+            while len(text) < len(token):
+                nxt, on_line = following(prev)
+                if nxt is None:
+                    return False
+                piece, box = nxt
+                if on_line and (text or box.x0 - prev.x1 > 1.5 * selected.height):
+                    return False  # a token split by a space, or a word far off in another column
+                text += piece
+                prev = box
+            if text != token:
                 return False
-            text, j = text + t, j + 1
-            boxes.append(r)
-            prev = (r, line_no)
-        if text != token:
-            return False
-        if first_added <= n < first_added + len(added):
-            new_boxes.extend(zip([token] * len(boxes), boxes))
-    if j != len(flat):
-        return False
-    return all(_glyph_ink(box, text, saved, to_px, np) for text, box in new_boxes)
+        return True
+    return False
 
 
 def _glyph_ink(box, text, saved, to_px, np) -> bool:
@@ -1119,8 +1087,10 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
             clicked = original or " ".join(w[4] for w in source.get_text("words")
                                            if selected.contains(pymupdf.Point((w[0]+w[2])/2, (w[1]+w[3])/2)))
             added = edit.value[len(clicked):].split()
-            if (not joins and not appends and clicked and edit.value.startswith(clicked)
-                    and edit.value[len(clicked):][:1].isspace() and added and changed.any()):
+            # Right-to-left text is laid out left to right by our writers: never accept growth.
+            rtl = any(unicodedata.bidirectional(ch) in ("R", "AL") for ch in edit.value)
+            if (not joins and not appends and not rtl and clicked and edit.value.startswith(clicked)
+                    and edit.value[len(clicked):][:1].isspace() and added and crop(area).any()):
                 appends = _appended_words_drawn(source, page, selected, area, clicked.split()[-1], added, report,
                                                 rgb(b), page.rotation_matrix * matrix)
             if appends:

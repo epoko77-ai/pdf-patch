@@ -121,7 +121,8 @@ def _family_and_weight(name: str) -> tuple[str, int | None]:
             style = words.pop() + style
     style = style.replace(" ", "")
     weight = int(style) if re.fullmatch(r"[1-9]00", style) else _STYLE_WEIGHTS.get(style or "regular")
-    return re.sub(r"[^a-z0-9]", "", "".join(words)), weight
+    # Keep every letter (Hangul too): "KCC간판체" is not "KCC은영체".
+    return re.sub(r"[\W_]", "", "".join(words)), weight
 
 
 def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str, bool]:
