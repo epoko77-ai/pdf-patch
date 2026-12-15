@@ -1563,3 +1563,94 @@ def test_text_past_its_space_with_a_cached_face_writes_as_in_0_5_1(offline, monk
     _cache_catalog_face("Jua", face, monkeypatch)
     run(tmp_path / "cached.pdf")
     assert _render(tmp_path / "cached.pdf", zoom=8) == _render(tmp_path / "plain.pdf", zoom=8)
+
+
+def _gasoek_line(tmp_path, first, second, *, helv_at=None):
+    face = REALTEST / "GasoekOne-400.ttf"
+    if not face.exists():
+        pytest.skip("Gasoek One fixture")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="GS", fontbuffer=face.read_bytes())
+        page.insert_text((20, 40), first, fontname="GS", fontsize=16)
+        if helv_at:
+            page.insert_text((helv_at, 40), second, fontname="helv", fontsize=16)
+        else:
+            page.insert_text((20, 120), second, fontname="GS", fontsize=16)
+        doc.subset_fonts()
+        src = tmp_path / "line.pdf"
+        doc.save(src)
+        word = first.split()[0]
+        rect = list(pymupdf.Rect([w for w in page.get_text("words") if w[4] == word][0][:4]))
+    return src, rect, face.read_bytes()
+
+
+@pytest.mark.parametrize("writer", ["native", "session"])
+def test_a_failed_fallback_leaves_the_previous_output(offline, monkeypatch, tmp_path, writer):
+    from pdf_patch import native_edit
+    from pdf_patch.session import TextEdit, apply
+
+    src, rect, _ = _gasoek_line(tmp_path, "100", "Code", helv_at=69)
+    _cache_catalog_face("Gasoek One", REALTEST / "GasoekOne-400.ttf", monkeypatch)
+    dst = tmp_path / "out.pdf"
+    dst.write_bytes(b"previous output")
+    with pytest.raises(Exception):
+        if writer == "native":
+            native_edit.edit_text(str(src), str(dst), 1, rect, "−123456")
+        else:
+            apply(src, dst, [TextEdit(page=1, rect=rect, value="−123456", kind="edit_text", scope="fixed")])
+    assert dst.read_bytes() == b"previous output"
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".kept")] == []
+
+
+def test_a_face_fetched_while_drawing_does_not_run_into_the_next_word(offline, monkeypatch, tmp_path):
+    from pdf_patch import reflow
+
+    src, rect, data = _gasoek_line(tmp_path, "등록번호 확인", "신청인은 서류를 제출하고 기한을 지킨다")
+
+    def unavailable(entry):
+        raise OSError("offline")
+
+    monkeypatch.setattr(font_catalog, "download", unavailable)
+    reflow.reflow_text(str(src), str(tmp_path / "plain.pdf"), 1, rect, "1234567890")
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "fresh-cache"))
+    _clear()
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)  # first use: fetched mid-draw
+    reflow.reflow_text(str(src), str(tmp_path / "fetched.pdf"), 1, rect, "1234567890")
+    for name in ("plain.pdf", "fetched.pdf"):
+        with pymupdf.open(tmp_path / name) as saved:
+            words = {w[4]: w for w in saved[0].get_text("words") if w[1] < 60}
+            assert words["1234567890"][2] <= words["확인"][0] + .5, name  # laid out with the face drawn
+
+
+def test_a_supplied_collection_does_not_lend_an_italic_face(offline):
+    collection = Path("/System/Library/Fonts/Helvetica.ttc")
+    if not collection.exists():
+        pytest.skip("macOS Helvetica collection")
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_text((20, 40), "City", fontname="helv", fontsize=16)
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "city.pdf")
+    session.add_font(collection.read_bytes(), "Helvetica.ttc")
+    _edit(session, 1, "City", "Gdańsk")
+    with pymupdf.open(session.preview) as saved:
+        for _, _, _, name, _, _ in [f for f in saved[0].get_fonts()]:
+            assert "Oblique" not in name and "Italic" not in name
+
+
+def test_a_recipe_keeps_a_supplied_name_with_dots(offline, monkeypatch, tmp_path):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=1)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    session.add_font(data, "Dokdo...ttf")
+    _edit(session, 1, "신청인", "신청금")
+    recipe = json.loads(json.dumps(session.recipe()))
+    fresh = Session()
+    fresh.add_font(data, "Dokdo...ttf")
+    fresh.load_upload(raw, "boxes.pdf")
+    fresh.load_recipe(recipe)
+    assert _page_pixels(fresh, 1) == _page_pixels(session, 1)

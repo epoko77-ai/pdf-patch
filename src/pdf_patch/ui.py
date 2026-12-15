@@ -2472,7 +2472,7 @@ class Session:
                     used = record.pop("catalog_used", None)
                     if used is not None and (not isinstance(used, list) or len(used) > 64 or not all(
                             isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9]+-[0-9]{3}\.ttf|user/[^/\\]{1,120}", n)
-                            and ".." not in n for n in used)):
+                            and n not in ("user/.", "user/..") for n in used)):
                         raise UIError(tr("err.recipeValue"))
                     self.edits[key] = self._text_record(**record)
                     self.edits[key].fonts_as_of = float(drawn)

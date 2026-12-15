@@ -3918,6 +3918,13 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
                 try:
                     found = _fallback_install(pg, family, "sans", _anchor_ink(), missing,
                                               anchor_font.declared_weight, only=source_face[:2], partial=True)
+                    # The line was laid out with the stand-ins' widths: a wider source face
+                    # would run into the next word, so it is used only where it fits them.
+                    ink = _anchor_ink()
+                    planned = _fallback_measure_em(family, _class_from_ink(anchor_font, ink), ink,
+                                                   list(found), anchor_font.declared_weight)
+                    found = {ch: letter for ch, letter in found.items()
+                             if letter.font.width(letter.code) / 1000. <= planned.get(ch, 0.) + .01}
                     mapping.update({ch: replace(letter, family=source_face[2], exact=True)
                                     for ch, letter in found.items()})
                 except _FontEncodingError:
@@ -5159,7 +5166,7 @@ def reflow_text(
         return report
 
     # Refused with downloaded or supplied faces on hand: as 0.5.1 would write it.
-    return fonts.released_fallback(once)
+    return fonts.released_fallback(once, dst)
 
 
 # ------------------------------------------------------------------ scan line shift models & helpers

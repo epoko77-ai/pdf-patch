@@ -1552,4 +1552,4 @@ def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str 
         return report
 
     # Refused with downloaded or supplied faces on hand: as 0.5.1 would write it.
-    return fonts.released_fallback(once)
+    return fonts.released_fallback(once, dst)

@@ -859,7 +859,7 @@ def apply(
 ) -> list[dict]:
     """Replay active operations in paint order and publish one complete revision."""
     # Refused with downloaded or supplied faces on hand: as 0.5.1 would draw it.
-    return fonts.released_fallback(lambda: _apply_once(src, dst, ops, enforce=enforce, rsr=rsr))
+    return fonts.released_fallback(lambda: _apply_once(src, dst, ops, enforce=enforce, rsr=rsr), dst)
 
 
 def _apply_once(

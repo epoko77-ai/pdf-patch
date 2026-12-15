@@ -128,30 +128,66 @@ def note_catalog_use(path: str) -> None:
         used.append(name)
 
 
-def released_fallback(run):
+def released_fallback(run, dst=None):
     """Run a writer. If it refuses while downloaded or supplied faces are on hand, run it
-    again with the bundled and installed faces only, as 0.5.1 would."""
+    again with the bundled and installed faces only, as 0.5.1 would. If that run fails
+    too, ``dst`` is left as it was before the first run."""
     from .font_catalog import cache_signature
 
     if _FONTS_AS_OF.get() is not None:
         return run()
-    try:
-        result = run()
-    except Exception:
-        if not cache_signature():
-            raise
-        with fonts_as_of(0.):
-            return run()
+    existed = dst is not None and os.path.isfile(dst)
+    kept = None
+    if existed:
+        # The first run may publish over dst before it is found wanting: keep the old file.
+        kept = f"{os.fspath(dst)}.{os.getpid()}.kept"
+        try:
+            os.link(dst, kept)
+        except OSError:
+            import shutil
+
+            shutil.copy2(dst, kept)
+
     def refused(report) -> bool:
         reports = report if isinstance(report, list) else [report]
         return any(isinstance(r, dict) and (r.get("status") == "no_room" or r.get("overflow"))
                    for r in reports)
 
-    if refused(result) and cache_signature():
-        # No room, or text past its space: what 0.5.1 would have written instead.
-        with fonts_as_of(0.):
-            return run()
-    return result
+    def released():
+        try:
+            with fonts_as_of(0.):
+                return run()
+        except BaseException:
+            if kept is not None:
+                os.replace(kept, dst)
+            elif dst is not None and not existed:
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+            raise
+
+    def settled():
+        before = cache_signature()
+        result = run()
+        # A face fetched part-way through: the layout was measured without it. Draw again
+        # with it on hand from the start, as every later run will.
+        return run() if cache_signature() != before else result
+
+    try:
+        try:
+            result = settled()
+        except Exception:
+            if not cache_signature():
+                raise
+            return released()
+        if refused(result) and cache_signature():
+            # No room, or text past its space: what 0.5.1 would have written instead.
+            return released()
+        return result
+    finally:
+        if kept is not None and os.path.exists(kept):
+            os.remove(kept)
 
 
 def visible(path: str) -> bool:
@@ -626,7 +662,9 @@ def style_faces(path: str) -> Iterator[tuple[str, int]]:
         if name in names:
             candidates.append(candidate)
     for candidate in dict.fromkeys(candidates):
-        for number in range(_face_count(candidate)):
+        # A downloaded or supplied collection: only the face its style was checked on.
+        count = 1 if _cache_name(candidate) else _face_count(candidate)
+        for number in range(count):
             yield candidate, number
 
 
