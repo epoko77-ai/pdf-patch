@@ -1150,6 +1150,10 @@ class Word:
     line_no: int = 0
     block_no: int = 0
     chars: tuple[dict[str, Any], ...] = ()
+    # Last word of a line: True when the PDF prints a space after it, False when the
+    # line runs to its column edge with none (a producer breaking inside a word),
+    # None when the line break says nothing.
+    space_after: bool | None = None
 
     @property
     def x0(self) -> float:
@@ -1523,6 +1527,7 @@ def _build_lines_from_chars(
     """Group visible trace characters aligned with ``reading_dir`` into lines and words."""
     # Filter characters along reading_dir.
     char_recs: list[dict[str, Any]] = []
+    spaces: list[tuple[float, float]] = []  # (x, baseline) of printed spaces, reading space
     for char, span in visible_chars:
         if span.get("wmode"):
             continue
@@ -1530,6 +1535,8 @@ def _build_lines_from_chars(
             continue
         ch_str = chr(char[0])
         if ch_str.isspace():
+            o = pymupdf.Point(char[2]) * to_reading
+            spaces.append((float(o.x), float(o.y)))
             continue
         r_unrot = pymupdf.Rect(char[3])
         r_read = _glyph_box(char, to_reading)
@@ -1651,7 +1658,14 @@ def _build_lines_from_chars(
                 lines.append(words)
 
     lines.sort(key=lambda ln: (median(w.baseline for w in ln), ln[0].x0))
-    return lines
+    # A printed space after a line's last word means the line wraps at a space.
+    out = []
+    for ln in lines:
+        last = ln[-1]
+        if any(x >= last.rect[2] - .5 and abs(y - last.baseline) <= .28 * last.size for x, y in spaces):
+            ln = ln[:-1] + [replace(last, space_after=True)]
+        out.append(ln)
+    return out
 
 
 def extract_page_lines(
@@ -1672,6 +1686,14 @@ def extract_page_lines(
     rdir, to_read, from_read, rsize = _reading_frame(page, reading_dir)
     v_rules, _ = _extract_vector_rules(page, to_read, rsize)
     lines = _build_lines_from_chars(visible, rdir, to_read, from_read, v_rules)
+    if lines:
+        # A line that runs to the column edge without a printed space may break inside a
+        # word; one that stops short of it broke at a space. The edge mirrors the left
+        # margin, so a narrower column (two-column pages) keeps its spaces.
+        edge = max(rsize[0] - min(ln[0].rect[0] for ln in lines), max(ln[-1].rect[2] for ln in lines))
+        lines = [ln[:-1] + [replace(ln[-1], space_after=False)]
+                 if ln[-1].space_after is None and ln[-1].rect[2] >= edge - 1.5 * ln[-1].size else ln
+                 for ln in lines]
     return lines, rdir, to_read, from_read, rsize
 
 
@@ -2234,24 +2256,29 @@ def _split_oversized_token(
 _PARTICLES = frozenset("은 는 을 를 의 에 에서 에게 와 과 으로 로 까지 부터 처럼 께서 라고 이라고 라는 이라는".split())
 
 
-def _line_glued(previous: str, word: str) -> bool:
+def _line_glued(previous: Word, word: str) -> bool:
     """Whether ``word`` opens a line but continues the previous line's last word.
 
-    Chromium breaks Korean between syllables, and the PDF keeps no space
-    there; a particle at the start of a line is such a continuation.
+    Chromium breaks Korean between syllables and prints no space there, while it
+    prints the space where a line wraps between words. Only on such a page, and
+    only after a line that ends without a space, is a particle opening the next
+    line a continuation ("네이버" / "는"). Elsewhere a line break is a space.
     """
     core = word.rstrip(".,;:!?)]}」』’”'\"…")
-    return bool(previous) and "가" <= previous[-1] <= "힣" and core in _PARTICLES
+    text = previous.text
+    return (previous.space_after is False and bool(text) and "가" <= text[-1] <= "힣"
+            and core in _PARTICLES)
 
 
-def _join_lines(lines: list[list[str]]) -> str:
-    text = ""
+def _join_lines(lines: list[list[Word]]) -> str:
+    text, last = "", None
     for words in lines:
         if not words:
             continue
         if text:
-            text += "" if _line_glued(text.split(" ")[-1], words[0]) else " "
-        text += " ".join(words)
+            text += "" if _line_glued(last, words[0].text) else " "
+        text += " ".join(w.text for w in words)
+        last = words[-1]
     return text
 
 
@@ -2394,7 +2421,7 @@ def _simulate_reflow(
                 if (raw_gap is not None and 0.05 * w.size <= raw_gap <= 2.0 * space_width)
                 else space_width
             )
-            if wi == 0 and _line_glued(para_lines[line_i - 1][-1].text, w.text):
+            if wi == 0 and _line_glued(para_lines[line_i - 1][-1], w.text):
                 gap_b = 0.0
             ln_tokens.append(
                 _FlowToken(
@@ -3741,6 +3768,14 @@ def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, st
     ranked = font_catalog.identify(prints)
     floor = max(font_catalog.MATCH, ranked[0].score - font_catalog.NEAR) if ranked else 1.
     close = [m for m in ranked if m.score >= floor]
+    # The PDF names a known free family ("Dokdo-Regular"): only that family is the source
+    # face, however alike another one looks ("East Sea Dokdo").
+    from .fonts import _family_and_weight
+
+    named = {_family_and_weight(n)[0] for n in face} & {_family_and_weight(e["family"])[0]
+                                                       for e in font_catalog.catalog()}
+    if named:
+        close = [m for m in close if _family_and_weight(m.family)[0] in named]
     if not close:
         return None, 0, ranked[0].family if ranked else "", "similar", ""
     # An installed face saves a download only when it is practically as good as the best match.
@@ -3806,6 +3841,14 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
         }
         sibling_samples = {}
         if anchor_font.kind == "Type3":
+            # A character the edited words already print keeps that very glyph, whatever
+            # piece of the face holds it; the rules below are for borrowing new ones.
+            for (char, style), glyph in zip(picked, ordered_glyphs):
+                ch = chr(char[0])
+                if (ch in new_chars and ch not in mapping and glyph.font.kind == "Type3"
+                        and abs(style["size"] - anchor_span["size"]) <= .01
+                        and _unicode_glyph(glyph.font, char[0], glyph.code)):
+                    mapping[ch] = _Letter(glyph.font, glyph.code, glyph.font.family)
             anchor_id = _descriptor_identity(pg.parent, anchor_font.xref)
             for (char, style), glyph in zip(picked, ordered_glyphs):
                 ch = chr(char[0])
@@ -4515,7 +4558,7 @@ def _paragraphs(page: pymupdf.Page, reading_dir):
         for ln in lines:
             if ln[0].x0 >= box.x1 and ln[0].y0 < box.y1 and ln[0].y1 > box.y0:
                 right = min(right, ln[0].x0 - .5 * em)
-        text = _join_lines([[w.text for w in ln] for ln in group])
+        text = _join_lines(group)
         top = metrics[id(group[0])].y0 - box.y0
         bottom = metrics[id(group[-1])].y1 - box.y1
         box.y0 += top
@@ -4857,7 +4900,9 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
             reserve = (lambda orig: keep_gaps * min(max(0., box.y0-orig.y1), block.lines[0][0].size)) if keep_gaps else (
                 lambda orig: min(max(0., box.y0-orig.y1), .2*block.lines[0][0].size))
             dy = max([0., *(dest.y1 - box.y0 + reserve(orig)
-                            for orig, dest in occupied if orig.y1 <= box.y0 + .01 and dest.y1 + reserve(orig) > box.y0 + .01
+                            # The last try is 0.5.1's rule: move only a paragraph the growth reaches.
+                            for orig, dest in occupied if orig.y1 <= box.y0 + .01
+                            and (dest.y1 + reserve(orig) > box.y0 + .01 if keep_gaps else dest.y1 > box.y0)
                             and dest.x0 < box.x1 and box.x0 < dest.x1)])
             if not slide and i not in metrics and dy > .01 and clips[i] is not None:
                 return blocked(dy)

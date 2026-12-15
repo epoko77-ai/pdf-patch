@@ -361,6 +361,8 @@ class TextEdit:
     sample_text: str | None = None
     sample_peers: list | None = None
     line_style: dict | None = None
+    # When the edit was first drawn: later redraws use only the fonts there then.
+    fonts_as_of: float | None = field(default=None, compare=False)
 
 
 class NoRoom(ValueError):
@@ -907,6 +909,7 @@ def apply(
                         overlay.write_raster_log(doc, log)
                         log.clear()
                     for op in group:
+                      with fonts.fonts_as_of(op.fonts_as_of):
                         snapshot = None
                         if op.kind in ("edit_printed", "type_scan"):
                             source_revision = op.line_style["source_revision"] if op.line_style else scanstyle.revision_id(doc)

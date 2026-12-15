@@ -202,7 +202,7 @@ def installed_faces() -> tuple[tuple[str, int, str], ...]:
     found = []
     # Many system faces carry harmless table quirks that fontTools logs.
     logging.getLogger("fontTools").setLevel(logging.ERROR)
-    for path in fonts._index(tuple(fonts.font_dirs())).values():
+    for path in fonts._index_all(tuple(fonts.font_dirs())).values():
         if path.endswith(".xz") and not path.endswith(".ttf.xz"):
             continue
         # A damaged or stale catalog file in the cache is not an installed face.
@@ -242,7 +242,7 @@ def identify(samples: dict[str, Print], *, minimum: int = 4) -> list[Match]:
     """Rank installed and catalog faces by agreement with the printed samples."""
     ranked = []
     for path, number, name in installed_faces():
-        if not cached_valid(path):  # changed or removed since it was listed
+        if not cached_valid(path) or not fonts.visible(path):  # changed, removed or added since
             continue
         score, shared = similarity(samples, _installed_prints(path, number))
         if shared >= minimum:
@@ -411,8 +411,10 @@ def _name_static(font, family: str, weight: int) -> None:
 def acquire(face: dict, fetch=fetch_bytes) -> Path:
     """Return a local static file for a catalog face, fetching it on first use."""
     target = cached_path(face)
-    if target.is_file() and _cached_ok(face, target):
+    if target.is_file() and _cached_ok(face, target) and fonts.visible(str(target)):
         return target
+    if fonts._FONTS_AS_OF.get() is not None:
+        raise OSError("this edit was drawn before the face was available")
     data = fetch(face)
     if face.get("variable"):
         from fontTools.ttLib import TTFont
@@ -445,6 +447,7 @@ def display_name(name: str) -> str:
     if face:
         return face["family"]
     stem = re.sub(r"\.(ttf|otf|ttc)(\.xz)?$", "", file, flags=re.I)
+    stem = re.sub(r"-[0-9a-f]{12}$", "", stem)  # a supplied file's content tag
     alias = {"formsanskr": "Noto Sans KR", "formserifkr": "Noto Serif KR"}.get(stem.lower())
     return alias or re.sub(r"[-_](Regular|Normal)$", "", stem)
 

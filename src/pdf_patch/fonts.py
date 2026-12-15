@@ -10,6 +10,8 @@ import re
 import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
@@ -78,8 +80,45 @@ def font_dirs() -> list[str]:
     return [here, *sysd, str(cache_dir())]
 
 
-@lru_cache(maxsize=1)
+# Fonts an edit may use: those already in the font cache when the edit was first
+# drawn. Every edit is redrawn from the source on each change, and a face supplied or
+# fetched later must not silently restyle an edit the person already accepted.
+_FONTS_AS_OF: ContextVar[float | None] = ContextVar("fonts_as_of", default=None)
+
+
+@contextmanager
+def fonts_as_of(moment: float | None):
+    token = _FONTS_AS_OF.set(moment)
+    try:
+        yield
+    finally:
+        _FONTS_AS_OF.reset(token)
+
+
+def visible(path: str) -> bool:
+    """Whether a font file was there for the edit being drawn (always, for a new edit)."""
+    moment = _FONTS_AS_OF.get()
+    if moment is None:
+        return True
+    from .font_catalog import cache_dir
+
+    if not os.path.abspath(path).startswith(os.path.abspath(cache_dir()) + os.sep):
+        return True
+    try:
+        return os.stat(path).st_mtime <= moment
+    except OSError:
+        return False
+
+
 def _index(directories: tuple[str, ...]) -> dict[str, str]:
+    idx = _index_all(directories)
+    if _FONTS_AS_OF.get() is None:
+        return idx
+    return {name: path for name, path in idx.items() if visible(path)}
+
+
+@lru_cache(maxsize=1)
+def _index_all(directories: tuple[str, ...]) -> dict[str, str]:
     from . import font_catalog
 
     idx: dict[str, str] = {}
@@ -95,6 +134,9 @@ def _index(directories: tuple[str, ...]) -> dict[str, str]:
                         continue
                     idx.setdefault(f.lower(), path)
     return idx
+
+
+_index.cache_clear = _index_all.cache_clear  # type: ignore[attr-defined]
 
 
 def _first(idx: dict[str, str], names: list[str]) -> str | None:
@@ -113,6 +155,7 @@ _STYLE_WEIGHTS = {"thin": 100, "hairline": 100, "extralight": 200, "ultralight":
 def _family_and_weight(name: str) -> tuple[str, int | None]:
     """Split a PDF font name such as ``ABCDEF+Pretendard-SemiBold`` into family and weight."""
     name = re.sub(r"^[A-Za-z]{6}\+", "", name or "").lower()
+    name = re.sub(r"-[0-9a-f]{12}$", "", name)  # a supplied file is stored as <name>-<sha256[:12]>
     family, _, style = name.rpartition("-") if "-" in name else (name, "", "")
     words = re.split(r"[\s,_]+", family.strip())
     if not style:
@@ -140,7 +183,8 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
     norm = low.replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:
         for fname, path in idx.items():
-            if fname.endswith(".xz") or norm not in fname.replace(" ", "").replace("-", ""):
+            # The family must open the file name: "dokdo" is not "EastSeaDokdo".
+            if fname.endswith(".xz") or not fname.replace(" ", "").replace("-", "").startswith(norm):
                 continue
             # A cached catalog instance is named <Family>-<weight>: only that family at that
             # weight is the same face (not "NanumGothicCoding" for "NanumGothic").

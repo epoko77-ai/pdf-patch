@@ -107,6 +107,10 @@ def publish_fonts(dest: Path) -> dict[str, dict]:
 
     out = dest / "fonts"
     out.mkdir(exist_ok=True)
+    # Only ever replace or remove files an earlier build of this folder made.
+    foreign = [p.name for p in out.iterdir() if not re.fullmatch(r"[A-Za-z0-9]+-[1-9]00\.ttf", p.name)]
+    if foreign:
+        raise ValueError(f"fonts/ holds files this build did not make: {', '.join(sorted(foreign)[:5])}")
     published = {}
     for face in font_catalog.catalog():
         path = font_catalog.acquire(face)

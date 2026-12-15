@@ -21,6 +21,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import webbrowser
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Generator, Iterator
@@ -921,7 +922,7 @@ def _region_words(page: pymupdf.Page, box: pymupdf.Rect) -> list[dict]:
 
 
 def _appended_words_drawn(source, page, selected, area, clicked: str, added: list[str], report: dict, saved,
-                          to_px) -> bool:
+                          to_px, changed=None) -> bool:
     """Whole words appended after a clicked word that keeps its own print.
 
     With the writer's plan, every planned word must read back at its planned place
@@ -929,28 +930,30 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
     edit whose own quality gate passed is read back in order after the click; other
     writers keep refusing such appends, as before.
     """
-    import bisect
-
     import numpy as np
 
     words = [(w[4], pymupdf.Rect(w[:4])) for w in page.get_text("words")]
+    before = [(w[4], pymupdf.Rect(w[:4])) for w in source.get_text("words")]
     placed = report.get("placed_words")
     if placed:
         boxes = [pymupdf.Rect(x0, y0, x1, y1) for _, x0, y0, x1, y1, _ in placed]
-        # Planned boxes by their top edge, to look only at the few near a printed word.
-        order = sorted(range(len(boxes)), key=lambda i: boxes[i].y0)
-        tops = [boxes[i].y0 for i in order]
-        tallest = max(b.height for b in boxes)
+        # Planned boxes in a coarse grid, to look only at the few near a printed word.
+        cell = 2 * max(max(b.height for b in boxes), 1.)
+        grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+        grown = []
+        for i, b in enumerate(boxes):
+            pad = .15 * b.height
+            g = b + (-pad, -pad, pad, pad)
+            grown.append(g)
+            for gx in range(int(g.x0 // cell), int(g.x1 // cell) + 1):
+                for gy in range(int(g.y0 // cell), int(g.y1 // cell) + 1):
+                    grid[gx, gy].append(i)
         found: list[list] = [[] for _ in placed]
         for t, r in words:
             c = (r.tl + r.br) / 2
-            lo = bisect.bisect_left(tops, c.y - tallest - 1)
-            hi = bisect.bisect_right(tops, c.y + 1)
             # A printed word belongs to the planned word whose box holds its centre and
             # that it overlaps most; untouched neighbours (above, below or beside) do not.
-            near = [i for i in order[lo:hi]
-                    if (boxes[i] + (-.15 * boxes[i].height, -.15 * boxes[i].height,
-                                    .15 * boxes[i].height, .15 * boxes[i].height)).contains(c)]
+            near = [i for i in grid.get((int(c.x // cell), int(c.y // cell)), ()) if grown[i].contains(c)]
             if near:
                 i = max(near, key=lambda i: abs(r & boxes[i]))
                 found[i].append((t, r))
@@ -962,7 +965,8 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
             em = min(box.width, box.height) if len(text) > 1 else box.height
             if any(max(b.x0 - a.x1, b.y0 - a.y1) > .12 * em for (_, a), (_, b) in zip(pieces, pieces[1:])):
                 return False
-            if new and not _glyph_ink(box, text, saved, to_px, np):
+            if new and not any(t == text and abs(r & box) >= .5 * abs(box) for t, r in before) \
+                    and not _glyph_ink(box, text, saved, to_px, np, changed):
                 return False
         return True
     gate = report.get("scan_gate") or {}
@@ -1007,21 +1011,35 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
     return False
 
 
-def _glyph_ink(box, text, saved, to_px, np) -> bool:
-    """Visible glyphs inside a planned word box: not blank, invisible or a stray rule."""
+def _glyph_ink(box, text, saved, to_px, np, changed=None) -> bool:
+    """Visible new glyphs inside a planned word box: not blank, invisible, a stray rule,
+    or covered by later artwork. The save must have changed the box across the height of
+    the type, so print or panels already on the page cannot stand in for the word."""
     r = (box * to_px).irect & pymupdf.IRect(0, 0, saved.shape[1], saved.shape[0])
     if r.is_empty:
         return False
     now = saved[r.y0:r.y1, r.x0:r.x1].astype(int)
     background = np.median(now.reshape(-1, 3), axis=0)
     ink = np.abs(now - background).max(axis=2) > 24  # light and coloured print too
-    if not ink.any():
+    fresh = ink & changed[r.y0:r.y1, r.x0:r.x1] if changed is not None else ink
+    if not ink.any() or not fresh.any():
         return False
     if not any(ch.isalnum() for ch in text):
         return True  # punctuation such as "-" or "." is small by nature
-    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+
+    def extent(mask, axis):
+        hits = np.flatnonzero(mask.any(axis=axis))
+        return hits[-1] - hits[0] + 1 if hits.size else 0
+
+    h, w = ink.shape
     # Letters fill a good part of their box both ways, whatever the text direction.
-    return (rows[-1] - rows[0] + 1) >= .25 * ink.shape[0] and (cols[-1] - cols[0] + 1) >= .25 * ink.shape[1]
+    if extent(ink, 1) < .25 * h or extent(ink, 0) < .25 * w:
+        return False
+    # The new print spans the type's height (across the line), though a letter it shares
+    # with a word printed there before ("Beta" -> "BetaX") may leave some columns alike.
+    if sum(ch.isalnum() for ch in text) > 1:
+        return extent(fresh, 1) >= .25 * h if w >= h else extent(fresh, 0) >= .25 * w
+    return extent(fresh, 1) >= .25 * h and extent(fresh, 0) >= .25 * w
 
 
 def _check_saved_edit(previous, candidate, edit, report, displayed=None):
@@ -1092,7 +1110,7 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
             if (not joins and not appends and not rtl and clicked and edit.value.startswith(clicked)
                     and edit.value[len(clicked):][:1].isspace() and added and crop(area).any()):
                 appends = _appended_words_drawn(source, page, selected, area, clicked.split()[-1], added, report,
-                                                rgb(b), page.rotation_matrix * matrix)
+                                                rgb(b), page.rotation_matrix * matrix, changed)
             if appends:
                 pass
             elif not joins:
@@ -2202,6 +2220,7 @@ class Session:
                     or (body.get("doc_id"), body.get("version")) != (self.doc_id, self.version)):
                 raise StaleRequest(tr("err.stale"))
             _, _, edit, kind = held
+            pinned, edit.fonts_as_of = edit.fonts_as_of, None  # this edit may use the new face
             target = self._past[-1]
             before = self.src
             if target.revision is not None:
@@ -2212,6 +2231,9 @@ class Session:
                     with open(target.revision, "rb") as tail, open(before, "ab") as stream:
                         shutil.copyfileobj(tail, stream)
                 self._apply(edit, previous=before)
+            except BaseException:
+                edit.fonts_as_of = pinned
+                raise
             finally:
                 if before != self.src:
                     _remove_quietly(before)
@@ -2328,6 +2350,11 @@ class Session:
         except Exception:
             _remove_quietly(dst)
             raise
+        # Edits drawn now keep the fonts they were drawn with in every later redraw.
+        moment = time.time()
+        for op in self.edits.values():
+            if op.fonts_as_of is None:
+                op.fonts_as_of = moment
         self._set_preview(dst, report)
 
     def _render_image(self, page: int, scale: float | None, original: bool) -> bytes:
@@ -2375,7 +2402,9 @@ class Session:
                 "source": self.filename if self.uploaded or self.resumed else os.path.abspath(self.src),
                 "values": {k: v for k, v in self.values.items() if k not in self.private},
                 "marks": {fid: items[0] if len(items) == 1 else items for fid, items in marks.items()},
-                "edits": {key: vars(edit).copy() for key, edit in self.edits.items()},
+                # When an edit was first drawn belongs to this session's font cache, not the recipe.
+                "edits": {key: {k: v for k, v in vars(edit).items() if k != "fonts_as_of"}
+                          for key, edit in self.edits.items()},
                 "operations": [{"id": fid, "kind": kind}
                                for fid, kind in self.ops if kind != "entry" or fid not in self.private],
                 "erase": sorted(self.erase - self.private),
@@ -2520,7 +2549,9 @@ class Session:
         folder = font_catalog.cache_dir() / "user"
         folder.mkdir(parents=True, exist_ok=True)
         # Named by content: a different file under the same name never reuses old fingerprints.
-        (folder / f"{stem}-{hashlib.sha256(raw).hexdigest()[:12]}{suffix}").write_bytes(raw)
+        target = folder / f"{stem}-{hashlib.sha256(raw).hexdigest()[:12]}{suffix}"
+        if not target.is_file():  # the same file again: keep its time, which earlier edits rely on
+            target.write_bytes(raw)
         for cached in (fonts._index, font_catalog.installed_faces, font_catalog._prints_as_of, font_catalog._cmap):
             cached.cache_clear()
         return {"font": ", ".join(n for n in names if n) or stem}

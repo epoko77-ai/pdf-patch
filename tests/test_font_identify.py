@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import sys
 import re
 from pathlib import Path
 
@@ -159,13 +160,36 @@ def test_commercial_faces_are_named_with_their_provider():
     assert font_catalog.commercial("NanumGothic") is None
 
 
+def _w(text, space_after=False):
+    return reflow.Word(text=text, rect=(0, 0, 1, 1), unrot_rect=(0, 0, 1, 1), baseline=1, font="", size=10,
+                       space_after=space_after)
+
+
 def test_glued_particle_stays_attached_when_lines_reflow():
-    assert reflow._line_glued("네이버", "는")
-    assert reflow._line_glued("서류", "를,")
-    assert not reflow._line_glued("중요한", "이")
-    assert not reflow._line_glued("AI", "는")
-    assert reflow._join_lines([["플랫폼", "네이버"], ["는", "로그인을"]]) == "플랫폼 네이버는 로그인을"
-    assert reflow._join_lines([["제출할"], ["것을"]]) == "제출할 것을"
+    assert reflow._line_glued(_w("네이버"), "는")
+    assert reflow._line_glued(_w("서류"), "를,")
+    assert not reflow._line_glued(_w("중요한"), "이")
+    assert not reflow._line_glued(_w("AI"), "는")
+    # A printed space at the line end, or a page that never prints one, means a real space.
+    assert not reflow._line_glued(_w("금과", True), "은")
+    assert not reflow._line_glued(_w("금과", None), "은")
+    assert reflow._join_lines([[_w("플랫폼"), _w("네이버")], [_w("는"), _w("로그인을")]]) == "플랫폼 네이버는 로그인을"
+    assert reflow._join_lines([[_w("제출할")], [_w("것을")]]) == "제출할 것을"
+
+
+def test_line_break_without_space_evidence_keeps_the_space(offline):
+    doc = pymupdf.open()
+    page = doc.new_page(width=220, height=200)
+    page.insert_font(fontname="NG", fontfile=str(BUNDLED / "NanumGothic-Regular.ttf"))
+    page.insert_text((20, 40), "오늘 시장에서 금과", fontname="NG", fontsize=12)
+    page.insert_text((20, 55), "은 가격이 올랐다", fontname="NG", fontsize=12)
+    session = Session()
+    info = session.load_upload(doc.tobytes(), "silver.pdf")
+    word = next(w for w in session.word_targets(1) if w["text"] == "오늘")
+    session.correct_text({"page": 1, "rect": word["rect"], "value": "지난주보다", "layer_rect": word.get("layer_rect"),
+                          "scope": "word", "fit": "auto", "doc_id": info["doc_id"], "version": info["version"]})
+    with pymupdf.open(session.preview) as saved:
+        assert "금과 은" in " ".join(saved[0].get_text().split())
 
 
 def test_uploaded_font_is_kept_for_later_edits(offline, monkeypatch):
@@ -475,3 +499,123 @@ def test_right_to_left_growth_is_not_accepted(tmp_path):
                            line_style=None, blank_bounds=None)
     with pytest.raises(native_edit.EditNotApplied):
         ui._check_saved_edit(previous, saved, edit, {"affected_rect": [10, 15, 320, 76]})
+
+
+def _two_page_session(tmp_path, monkeypatch, offline):
+    data = _anonymous_subset("NanumGothic-Regular.ttf", "".join(LINES) + " ")
+    with pymupdf.open() as doc:
+        for _ in range(2):
+            page = doc.new_page(width=595, height=240)
+            page.insert_font(fontname="KorF", fontbuffer=data)
+            for i, line in enumerate(LINES):
+                page.insert_text((40, 90 + i * 20), line, fontname="KorF", fontsize=12)
+        raw = doc.tobytes()
+    real = font_catalog.installed_faces
+
+    def only_supplied():  # only a supplied file may supply the face
+        return tuple(f for f in real() if Path(f[0]).parent == offline / "user")
+
+    only_supplied.cache_clear = real.cache_clear
+    monkeypatch.setattr(font_catalog, "installed_faces", only_supplied)
+    session = Session()
+    session.load_upload(raw, "two.pdf")
+    return session
+
+
+def _edit(session, page, text, value):
+    word = next(w for w in session.word_targets(page) if w["text"] == text)
+    return session.correct_text({"page": page, "rect": word["rect"], "value": value,
+                                 "layer_rect": word.get("layer_rect"), "scope": "word", "fit": "auto",
+                                 "doc_id": session.doc_id, "version": session.version})
+
+
+def _page_pixels(session, number):
+    with pymupdf.open(session.preview) as doc:
+        return doc[number - 1].get_pixmap(dpi=72).samples
+
+
+def test_font_retry_leaves_earlier_edits_as_they_were(offline, tmp_path, monkeypatch):
+    session = _two_page_session(tmp_path, monkeypatch, offline)
+    assert _edit(session, 1, "서류를", "똠방서류를")["warning"]["code"] == "font_stand_in"
+    page_one = _page_pixels(session, 1)
+    second = _edit(session, 2, "서류를", "뷁서류를")
+    assert second["warning"]["code"] == "font_stand_in"
+    session.add_font((BUNDLED / "NanumGothic-Regular.ttf").read_bytes(), "NanumGothic.ttf")
+    retried = session.retry_text_edit({"doc_id": session.doc_id, "version": second["version"]})
+    assert not retried.get("warning")
+    assert _page_pixels(session, 1) == page_one  # the accepted page-1 edit is not redrawn
+
+
+def test_later_edit_after_a_supplied_face_leaves_earlier_edits_alone(offline, tmp_path, monkeypatch):
+    session = _two_page_session(tmp_path, monkeypatch, offline)
+    _edit(session, 1, "서류를", "똠방서류를")
+    before = _page_pixels(session, 1)
+    session.add_font((BUNDLED / "NanumGothic-Regular.ttf").read_bytes(), "NanumGothic.ttf")
+    _edit(session, 2, "서류를", "뷁서류를")
+    assert _page_pixels(session, 1) == before
+
+
+@pytest.mark.parametrize("stored, exact", [
+    ("EastSeaDokdo-Regular-0123456789ab.ttf", False),
+    ("Dokdo-Regular-0123456789ab.ttf", True),
+])
+def test_supplied_file_is_the_face_only_for_its_own_family(stored, exact):
+    _, found = fonts._primary({stored.lower(): "/user/" + stored, "nanumgothic.ttf": "/f/NanumGothic.ttf"},
+                              "ABCDEF+Dokdo Regular", "sans")
+    assert found is exact
+
+
+def test_word_appended_under_later_artwork_is_refused(offline):
+    from pdf_patch import native_edit
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=200)
+    page.insert_text((20, 40), "Alpha", fontname="helv", fontsize=12)
+    page.draw_rect(pymupdf.Rect(52, 5, 220, 39.75), color=None, fill=(.2, .4, .8))
+    session = Session()
+    session.load_upload(doc.tobytes(), "panel.pdf")
+    with pytest.raises(native_edit.EditNotApplied):
+        _edit(session, 1, "Alpha", "Alpha Beta")
+
+
+def test_growing_paragraph_may_still_narrow_when_gaps_cannot_be_kept(offline):
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=200)
+    for x, y, text in ((20, 40, "Alpha"), (20, 72, "Lower"), (78, 72, "Second")):
+        page.insert_text((x, y), text, fontname="helv", fontsize=12)
+    session = Session()
+    session.load_upload(doc.tobytes(), "p.pdf")
+    word = next(w for w in session.word_targets(1) if w["text"] == "Alpha")
+    session.correct_text({"page": 1, "rect": word["rect"], "value": "Bravo\nBeta", "layer_rect": word.get("layer_rect"),
+                          "scope": "paragraph", "fit": "auto", "doc_id": session.doc_id, "version": session.version})
+    with pymupdf.open(session.preview) as saved:
+        assert " ".join(saved[0].get_text().split()) == "Bravo Beta Lower Second"
+
+
+def test_web_build_keeps_font_files_it_did_not_make(tmp_path):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+    import wasm_build
+
+    (tmp_path / "fonts").mkdir()
+    (tmp_path / "fonts" / "Local.ttf").write_bytes(b"mine")
+    with pytest.raises(ValueError):
+        wasm_build.publish_fonts(tmp_path)
+    assert (tmp_path / "fonts" / "Local.ttf").read_bytes() == b"mine"
+
+
+def test_type3_glyph_the_word_already_prints_is_kept(offline, tmp_path):
+    src = REALTEST / "chrome-saved.pdf"
+    if not src.exists():
+        pytest.skip("private Chrome fixture")
+    doc = pymupdf.open(src)
+    descriptor = int(doc.xref_get_key(26, "FontDescriptor")[1].split()[0])
+    other = doc.get_new_xref()
+    doc.update_object(other, doc.xref_object(descriptor))
+    doc.xref_set_key(other, "FontWeight", "900")
+    doc.xref_set_key(other, "FontName", "/Other-Black")
+    doc.xref_set_key(26, "FontDescriptor", f"{other} 0 R")
+    doc.save(tmp_path / "conflict.pdf")
+    with pymupdf.open(tmp_path / "conflict.pdf") as d:
+        number, rect = next((p.number + 1, r) for p in d for r in p.search_for("인건비"))
+    report = reflow.reflow_text(str(tmp_path / "conflict.pdf"), str(tmp_path / "out.pdf"), number, rect, "항건비")
+    assert "건" not in report.get("stand_in_chars", "")
