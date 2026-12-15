@@ -111,10 +111,16 @@ def visible(path: str) -> bool:
 
 
 def _index(directories: tuple[str, ...]) -> dict[str, str]:
-    idx = _index_all(directories)
-    if _FONTS_AS_OF.get() is None:
-        return idx
-    return {name: path for name, path in idx.items() if visible(path)}
+    moment = _FONTS_AS_OF.get()
+    if moment is None:
+        return _index_all(directories)
+    return _index_as_of(directories, moment)
+
+
+@lru_cache(maxsize=32)
+def _index_as_of(directories: tuple[str, ...], moment: float) -> dict[str, str]:
+    # Cleared with _index_all: the files and their times only change with the cache.
+    return {name: path for name, path in _index_all(directories).items() if visible(path)}
 
 
 @lru_cache(maxsize=1)
@@ -136,7 +142,12 @@ def _index_all(directories: tuple[str, ...]) -> dict[str, str]:
     return idx
 
 
-_index.cache_clear = _index_all.cache_clear  # type: ignore[attr-defined]
+def _clear_index() -> None:
+    _index_all.cache_clear()
+    _index_as_of.cache_clear()
+
+
+_index.cache_clear = _clear_index  # type: ignore[attr-defined]
 
 
 def _first(idx: dict[str, str], names: list[str]) -> str | None:
@@ -152,6 +163,9 @@ _STYLE_WEIGHTS = {"thin": 100, "hairline": 100, "extralight": 200, "ultralight":
                   "demibold": 600, "bold": 700, "extrabold": 800, "ultrabold": 800, "black": 900, "heavy": 900}
 
 
+_STYLE_EXTRAS = ("italic", "oblique", "mt", "ps")
+
+
 def _family_and_weight(name: str) -> tuple[str, int | None]:
     """Split a PDF font name such as ``ABCDEF+Pretendard-SemiBold`` into family and weight."""
     name = re.sub(r"^[A-Za-z]{6}\+", "", name or "").lower()
@@ -159,13 +173,20 @@ def _family_and_weight(name: str) -> tuple[str, int | None]:
     family, _, style = name.rpartition("-") if "-" in name else (name, "", "")
     words = re.split(r"[\s,_]+", family.strip())
     if not style:
-        # "Gowun Batang Regular": a trailing style word, never one inside the family name.
-        while len(words) > 1 and words[-1] in _STYLE_WEIGHTS:
+        # "Gowun Batang Regular", "Arial Bold Italic": trailing style words, never one inside
+        # the family name.
+        while len(words) > 1 and (words[-1] in _STYLE_WEIGHTS or words[-1] in _STYLE_EXTRAS):
             style = words.pop() + style
-    style = style.replace(" ", "")
+    style = re.sub(r"(mt|ps)$", "", style.replace(" ", ""))
+    # A slanted face is another face of its family: "Arial Bold Italic" is not "Arial Bold".
+    slant = ""
+    for word in ("italic", "oblique"):
+        if style.endswith(word):
+            style, slant = style[:-len(word)], "italic"
+            break
     weight = int(style) if re.fullmatch(r"[1-9]00", style) else _STYLE_WEIGHTS.get(style or "regular")
     # Keep every letter (Hangul too): "KCC간판체" is not "KCC은영체".
-    return re.sub(r"[\W_]", "", "".join(words)), weight
+    return re.sub(r"[\W_]", "", "".join(words)) + slant, weight
 
 
 def _weighs(path: str, weight: int | None, number: int | None = None) -> bool:

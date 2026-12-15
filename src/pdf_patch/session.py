@@ -624,6 +624,20 @@ def _type_scan(page: pymupdf.Page, op: TextEdit) -> dict:
     return result
 
 
+@contextmanager
+def _blamed(op):
+    """Name the text edit a failed draw stopped at (see ui.Session._apply)."""
+    try:
+        yield
+    except Exception as exc:
+        if getattr(exc, "text_edit", None) is None:
+            try:
+                exc.text_edit = op
+            except AttributeError:
+                pass
+        raise
+
+
 def _paint_group(op):
     if (isinstance(op, Entry) and op.field.kind == "free" and op.field.style.get("size_pt")
             and "baseline_offset" in op.field.style
@@ -912,7 +926,7 @@ def apply(
                         overlay.write_raster_log(doc, log)
                         log.clear()
                     for op in group:
-                      with fonts.fonts_as_of(op.fonts_as_of):
+                      with fonts.fonts_as_of(op.fonts_as_of), _blamed(op):
                         snapshot = None
                         if op.kind in ("edit_printed", "type_scan"):
                             source_revision = op.line_style["source_revision"] if op.line_style else scanstyle.revision_id(doc)

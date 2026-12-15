@@ -7,6 +7,7 @@ import hashlib
 import html as markup
 import json
 import lzma
+import os
 import re
 import shutil
 import sys
@@ -119,6 +120,10 @@ def publish_fonts(dest: Path) -> dict[str, dict]:
         data = path.read_bytes()
         sources[path.name] = path
         published[path.name] = {"size": len(data), "sha256": digest(data)}
+    # Links are never ours: writing through one would change a file outside the site.
+    linked = [p.name for p in out.iterdir() if p.is_symlink() or not (p.is_file() or p.name == manifest.name)]
+    if linked or manifest.is_symlink():
+        raise ValueError(f"fonts/ holds links or folders this build did not make: {', '.join(sorted(linked)[:5])}")
     foreign = [p.name for p in out.iterdir() if p.name != manifest.name and p.name not in made
                and not (p.name in published and digest(p.read_bytes()) == published[p.name]["sha256"])]
     if foreign:
@@ -126,7 +131,9 @@ def publish_fonts(dest: Path) -> dict[str, dict]:
     for name, path in sources.items():
         target = out / name
         if not target.is_file() or digest(target.read_bytes()) != published[name]["sha256"]:
-            target.write_bytes(path.read_bytes())
+            staged = target.with_name(target.name + ".part")
+            staged.write_bytes(path.read_bytes())
+            os.replace(staged, target)
     for stale in out.iterdir():
         if stale.name in made and stale.name not in published:
             stale.unlink()
@@ -148,7 +155,7 @@ def build(dest: Path, download: bool = False, fonts: bool = False) -> None:
         raise ValueError("Choose a directory dedicated to the generated Pages site")
     # Without --fonts, fonts/ may only hold what an earlier font build published.
     folder = dest / "fonts"
-    if folder.exists() and not folder.is_dir():
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
         raise ValueError("fonts in the site folder is not a folder this build made")
     if not fonts and folder.is_dir():
         manifest = folder / ".published.json"

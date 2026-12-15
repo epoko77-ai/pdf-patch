@@ -1057,3 +1057,97 @@ def test_installed_file_with_a_prefix_before_the_family_is_the_face(tmp_path):
                                "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")},
                               "ABCDEF+Dokdo-Regular", "sans")
     assert not other
+
+
+@pytest.mark.parametrize("width, old, value", [(51, "New", "New to"), (61, "New", "New 10%")])
+def test_short_new_word_with_an_invisible_letter_is_refused(offline, width, old, value):
+    from pdf_patch import native_edit
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=200)
+    page.draw_rect(pymupdf.Rect(0, 0, width, 80), color=None, fill=(0, 0, .5))
+    page.insert_text((20, 40), old, fontname="helv", fontsize=12, color=(1, 1, 1))
+    session = Session()
+    session.load_upload(doc.tobytes(), "short.pdf")
+    with pytest.raises(native_edit.EditNotApplied):
+        _edit(session, 1, old, value)
+
+
+@pytest.mark.parametrize("name, parsed", [
+    ("ABCDEF+Arial Bold Italic", ("arialitalic", 700)),
+    ("Arial-BoldItalicMT", ("arialitalic", 700)),
+    ("arial bold italic", ("arialitalic", 700)),
+    ("Arial Bold", ("arial", 700)),
+    ("Times-Italic", ("timesitalic", 400)),
+    ("Gowun Batang Regular", ("gowunbatang", 400)),
+])
+def test_slanted_faces_are_their_own_faces(name, parsed):
+    assert fonts._family_and_weight(name) == parsed
+
+
+@pytest.mark.skipif(not Path("/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf").exists(),
+                    reason="macOS Arial Bold Italic")
+def test_installed_bold_italic_face_is_found(offline, monkeypatch):
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", "/System/Library/Fonts/Supplemental:" + str(BUNDLED))
+    _clear()
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_font(fontname="AB", fontfile="/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf")
+    page.insert_text((30, 50), "Test", fontname="AB", fontsize=12)
+    doc.subset_fonts()
+    session = Session()
+    session.load_upload(doc.tobytes(), "arial.pdf")
+    result = _edit(session, 1, "Test", "Text")
+    assert not result.get("warning")
+    with pymupdf.open(session.preview) as saved:
+        assert all("Arial Bold Italic" in f[3] for f in saved[0].get_fonts())
+
+
+def test_recipe_replay_falls_back_only_for_the_edit_that_needs_it_in_any_order(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=2)
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "Illinois")
+    _edit(session, 2, "신청인", "신청금")
+    page_two = _page_pixels(session, 2)
+    fresh = Session()
+    fresh.load_upload(raw, "boxes.pdf")
+    fresh.load_recipe(json.loads(json.dumps(session.recipe())))
+    assert _page_pixels(fresh, 2) == page_two
+
+
+def test_index_filtered_for_a_moment_is_reused():
+    fonts._index.cache_clear()
+    dirs = tuple(fonts.font_dirs())
+    with fonts.fonts_as_of(0.):
+        first = fonts._index(dirs)
+        assert fonts._index(dirs) is first
+
+
+def test_web_build_refuses_a_linked_font_file(tmp_path, monkeypatch):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+    import wasm_build
+
+    faces = [{"family": "Dokdo", "weight": 400}]
+    monkeypatch.setattr(font_catalog, "catalog", lambda: faces)
+
+    def acquire(face):
+        path = font_catalog.cached_path(face)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"catalog")
+        return path
+
+    monkeypatch.setattr(font_catalog, "acquire", acquire)
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(tmp_path / "cache"))
+    outside = tmp_path / "outside.ttf"
+    outside.write_bytes(b"keep me")
+    fonts_dir = tmp_path / "site" / "fonts"
+    fonts_dir.mkdir(parents=True)
+    (fonts_dir / ".published.json").write_text('["Dokdo-400.ttf"]')
+    (fonts_dir / "Dokdo-400.ttf").symlink_to(outside)
+    with pytest.raises(ValueError):
+        wasm_build.publish_fonts(tmp_path / "site")
+    assert outside.read_bytes() == b"keep me"

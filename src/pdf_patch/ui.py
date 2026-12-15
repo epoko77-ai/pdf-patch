@@ -1088,16 +1088,22 @@ def _glyph_ink(box, text, saved, to_px, np, changed=None, alone=None) -> bool:
             glyphs = [(c, g) for c, g in alone if not c.isspace()]
             if len(glyphs) != letters:
                 return False
-            for c, g in glyphs:
-                if not c.isalnum():
-                    continue  # punctuation is small by nature
-                q = (g * to_px).irect
-                if w >= h:
-                    a, b = (q.x0 + q.x1) // 2 - q.width // 4 - r.x0, (q.x0 + q.x1) // 2 + q.width // 4 + 1 - r.x0
-                    part = fresh[:, max(0, a):max(0, b)]
+            boxes = [(c, (g * to_px).irect) for c, g in glyphs]
+            # The writing direction from where the letters sit, not from the box's shape
+            # (a short word such as "to" is taller than it is wide).
+            xs = [(q.x0 + q.x1) / 2 for _, q in boxes]
+            ys = [(q.y0 + q.y1) / 2 for _, q in boxes]
+            across = max(xs) - min(xs) >= max(ys) - min(ys) if len(boxes) > 1 else True
+            for c, q in boxes:
+                # The middle half of a letter's advance; all of it for punctuation.
+                if across:
+                    cut = q.width // 4 if c.isalnum() else 0
+                    a, b = q.x0 + cut - r.x0, q.x1 - cut - r.x0
+                    part = fresh[:, max(0, a):max(0, b, a + 1)]
                 else:
-                    a, b = (q.y0 + q.y1) // 2 - q.height // 4 - r.y0, (q.y0 + q.y1) // 2 + q.height // 4 + 1 - r.y0
-                    part = fresh[max(0, a):max(0, b), :]
+                    cut = q.height // 4 if c.isalnum() else 0
+                    a, b = q.y0 + cut - r.y0, q.y1 - cut - r.y0
+                    part = fresh[max(0, a):max(0, b, a + 1), :]
                 if not part.any():
                     return False
         return True
@@ -2426,18 +2432,22 @@ class Session:
                     loose.append(text_edit)
                 if not loose:
                     raise
-                # The fewest, latest edits first: earlier ones keep the faces they suit.
-                for count in range(1, len(loose) + 1):
-                    for e in loose[-count:]:
-                        e.fonts_as_of = 0.
+                # Only the edits a draw stops at: the others keep the faces they suit.
+                pinned: list = []
+                failure = sys.exc_info()[1]
+                while True:
+                    culprit = getattr(failure, "text_edit", None)
+                    if not any(culprit is e for e in loose) or any(culprit is e for e in pinned):
+                        for e in pinned:
+                            e.fonts_as_of = None
+                        raise failure
+                    culprit.fonts_as_of = 0.
+                    pinned.append(culprit)
                     try:
-                        report = draw()
+                        report = settled()
                         break
-                    except Exception:
-                        if count == len(loose):
-                            for e in loose:
-                                e.fonts_as_of = None
-                            raise
+                    except Exception as exc:  # noqa: BLE001 - the next edit to fall back, if any
+                        failure = exc
             if text_edit is not None:
                 displayed = self._displayed_scan
                 old = (displayed[2] if displayed and previous is None and
