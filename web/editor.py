@@ -302,13 +302,14 @@ async def request(method, path, headers_json, payload):
     if method == "POST" and urlsplit(path).path == "/api/edit-text":
         name = _stand_in_file(req)
         if name and await _fetch_font(name):
-            # Same recovery as an uploaded font: take the stand-in back and apply the edit again.
-            undo = await _dispatch("POST", "/api/undo", {"content-type": "application/json"}, b"{}")
-            if undo.status == 200:
-                state = json.loads(undo.wfile.getvalue())
-                edit = json.loads(body)
-                edit.update({k: state[k] for k in ("doc_id", "version") if k in state})
-                req = await _dispatch(method, path, headers, json.dumps(edit).encode())
+            # Same recovery as an uploaded font: the server swaps the stand-in result for the
+            # edit in the fetched face, or keeps the stand-in if that fails.
+            state = json.loads(req.wfile.getvalue())
+            edit = {**json.loads(body), "retry_font": True,
+                    **{k: state[k] for k in ("doc_id", "version") if k in state}}
+            retried = await _dispatch(method, path, headers, json.dumps(edit).encode())
+            if retried.status == 200:
+                req = retried
     return to_js({"status": req.status, "headers": req.response_headers, "body": req.wfile.getvalue()},
                  dict_converter=Object.fromEntries)
 

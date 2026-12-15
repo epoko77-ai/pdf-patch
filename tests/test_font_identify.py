@@ -188,3 +188,63 @@ def test_appending_whole_words_after_a_clicked_word_is_kept(offline, tmp_path):
     assert result["version"] > info["version"]
     with pymupdf.open(session.preview) as doc:
         assert "서류를다시냅니다" in "".join(doc[0].get_text().split())
+
+
+def test_damaged_cached_face_is_fetched_again(offline):
+    face = dict(family="Test Gothic", weight=400, variable=False, sha256="pinned")
+    data = (BUNDLED / "NanumGothic-Regular.ttf").read_bytes()
+    calls = []
+    path = font_catalog.acquire(face, lambda entry: calls.append(entry) or data)
+    path.write_bytes(data[:1000])  # damaged or replaced behind our back
+    assert font_catalog.acquire(face, lambda entry: calls.append(entry) or data).read_bytes() == data
+    assert len(calls) == 2
+    assert not list(offline.glob("*.part"))
+
+
+def test_cached_weight_is_not_taken_for_another_weight(offline):
+    offline.mkdir(parents=True, exist_ok=True)
+    (offline / "TestGothic-900.ttf").write_bytes((BUNDLED / "NanumGothic-Regular.ttf").read_bytes())
+    _clear()
+    assert not fonts.resolve("TestGothic-Regular", "sans").exact
+    (offline / "TestGothic-400.ttf").write_bytes((BUNDLED / "NanumGothic-Regular.ttf").read_bytes())
+    _clear()
+    assert fonts.resolve("TestGothic-Regular", "sans").exact
+
+
+def _stand_in_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(font_catalog, "installed_faces", lambda: ())
+    session = Session()
+    info = session.load_upload(_document(tmp_path).read_bytes(), "source.pdf")
+    word = next(w for w in session.word_targets(1) if w["text"] == "서류를")
+    body = {"page": 1, "rect": word["rect"], "value": "똠방서류를", "layer_rect": word.get("layer_rect"),
+            "scope": "word", "fit": "auto", "doc_id": info["doc_id"]}
+    first = session.correct_text({**body, "version": info["version"]})
+    assert first["warning"]["code"] == "font_stand_in"
+    return session, body, first
+
+
+def test_font_retry_replaces_the_stand_in_in_one_step(offline, tmp_path, monkeypatch):
+    session, body, first = _stand_in_session(tmp_path, monkeypatch)
+    monkeypatch.undo()  # the uploaded face becomes visible to recognition
+    session.add_font((BUNDLED / "NanumGothic-Regular.ttf").read_bytes(), "NanumGothic.ttf")
+    _clear()
+    retried = session.retry_text_edit({**body, "version": first["version"]})
+    assert not retried.get("warning")
+    # One undo goes back to the original, not to the stand-in result.
+    restored = session.history(redo=False)
+    with pymupdf.open(session.preview) as doc:
+        assert "똠방" not in doc[0].get_text()
+    assert restored["version"] > retried["version"]
+
+
+def test_failed_font_retry_keeps_the_stand_in(offline, tmp_path, monkeypatch):
+    session, body, first = _stand_in_session(tmp_path, monkeypatch)
+
+    def broken(_body):
+        raise UIError("verification failed")
+
+    monkeypatch.setattr(session, "correct_text", broken)
+    with pytest.raises(UIError):
+        session.retry_text_edit({**body, "version": first["version"]})
+    with pymupdf.open(session.preview) as doc:
+        assert "똠방서류를" in "".join(doc[0].get_text().split())

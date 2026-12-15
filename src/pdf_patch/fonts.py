@@ -6,6 +6,7 @@ import io
 import logging
 import glob
 import os
+import re
 import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -39,7 +40,10 @@ NAME_FILES = {
 def font_dirs() -> list[str]:
     override = os.environ.get("PDF_PATCH_FONT_DIRS")
     if override is not None:
-        return [os.path.abspath(os.path.expanduser(d)) for d in override.split(os.pathsep) if d]
+        from .font_catalog import cache_dir
+
+        # Fetched and uploaded faces live in the cache, also in the browser edition.
+        return [*(os.path.abspath(os.path.expanduser(d)) for d in override.split(os.pathsep) if d), str(cache_dir())]
     here = os.path.join(os.path.dirname(__file__), "assets", "fonts")
     home = os.path.expanduser("~")
     if sys.platform == "darwin":
@@ -95,13 +99,27 @@ def _first(idx: dict[str, str], names: list[str]) -> str | None:
     return None
 
 
+_WEIGHT_WORDS = (("extralight", 200), ("ultralight", 200), ("semibold", 600), ("demibold", 600),
+                 ("extrabold", 800), ("ultrabold", 800), ("thin", 100), ("light", 300), ("medium", 500),
+                 ("bold", 700), ("black", 900), ("heavy", 900))
+
+
+def _named_weight(name: str) -> int:
+    return next((w for word, w in _WEIGHT_WORDS if word in name), 400)
+
+
 def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str, bool]:
     low = (font_name or "").lower()
     norm = low.replace(" ", "").replace("-", "").replace("regular", "")
     if len(norm) >= 4:
         for fname, path in idx.items():
-            if not fname.endswith(".xz") and norm in fname.replace(" ", "").replace("-", ""):
-                return path, True
+            if fname.endswith(".xz") or norm not in fname.replace(" ", "").replace("-", ""):
+                continue
+            # A cached catalog instance is named by weight: only the same weight is the same face.
+            cached = re.fullmatch(r"[a-z0-9]+-([1-9]00)\.ttf", fname)
+            if cached and int(cached.group(1)) != _named_weight(low):
+                continue
+            return path, True
     for hint, files in NAME_FILES.items():
         if hint in low:
             p = _first(idx, files)

@@ -149,6 +149,8 @@ async function readFont(name) {
   const helper = new Worker(new URL('assets.js', base), { name: 'pdf-patch-font' });
   try {
     return await new Promise((resolve, reject) => {
+      // Give up well before the editor watchdog so a slow transfer keeps the stand-in, not the session.
+      setTimeout(() => reject(Error('Font download timed out')), 35000);
       helper.onerror = e => reject(Error(e.message || 'Font loader stopped'));
       helper.onmessageerror = () => reject(Error('Unreadable font'));
       helper.onmessage = ({ data }) => data.error ? reject(Error(data.error)) : data.bytes && resolve(data.bytes);

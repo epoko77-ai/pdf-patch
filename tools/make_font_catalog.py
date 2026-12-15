@@ -36,6 +36,8 @@ def main() -> None:
             data = _download(source)
             blob.write_bytes(data)
         data = blob.read_bytes()
+        if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != source["blob"]:
+            raise SystemExit(f"{source['path']}: cached blob does not match its pinned Git blob id")
         if len(data) != source["size"]:
             raise SystemExit(f"{source['path']}: size {len(data)} != {source['size']}")
         sha = hashlib.sha256(data).hexdigest()

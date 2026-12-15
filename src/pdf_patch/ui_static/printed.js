@@ -36,13 +36,15 @@ export function createPrinted({ state, post, t, action, commitEditor, openField,
       const picker = document.createElement("input");
       picker.type = "file";
       picker.accept = ".ttf,.otf,.ttc,font/ttf,font/otf,font/collection";
+      // Closing the dialog without a file must not leave the editor busy.
+      picker.addEventListener("cancel", () => resolve());
       picker.onchange = async () => {
         try {
           const file = picker.files[0];
           if (!file) return resolve();
           await uploadFont(file);
-          await post("undo");
-          const result = await post("edit-text", payload);
+          // The server takes the stand-in back and applies the edit again, or keeps it on failure.
+          const result = await post("edit-text", { ...payload, retry_font: true });
           changed(result, payload.page);
           status(result.warning?.message || result.notice || t("ui.applied"));
           if (result.warning?.code === "font_stand_in") offerFont(payload); else clearActions();

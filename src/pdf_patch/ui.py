@@ -979,12 +979,21 @@ def _check_saved_edit(previous, candidate, edit, report, displayed=None):
             # back at the click, and the saved text must carry the full new value.
             clicked = original or " ".join(w[4] for w in source.get_text("words")
                                            if pymupdf.Rect(w[:4]).intersects(selected))
-            added = edit.value[len(clicked):]
+            added = edit.value[len(clicked):].split()
             if (not joins and not appends and clicked and edit.value.startswith(clicked)
-                    and added[:1].isspace() and added.strip() and crop(area).any()):
-                kept = any(pymupdf.Rect(w[:4]).intersects(selected) and w[4] == clicked.split()[-1]
-                           for w in page.get_text("words"))
-                appends = kept and "".join(edit.value.split()) in "".join(page.get_text().split())
+                    and edit.value[len(clicked):][:1].isspace() and added and crop(area).any()):
+                # In reading order, the clicked word must be followed by exactly the added
+                # words, each drawn with new ink inside the edited region.
+                words = page.get_text("words", sort=True)
+                last = clicked.split()[-1]
+                for i, w in enumerate(words):
+                    if w[4] != last or not pymupdf.Rect(w[:4]).intersects(selected):
+                        continue
+                    following = words[i+1:i+1+len(added)]
+                    appends = ([f[4] for f in following] == added
+                               and all(area.contains(pymupdf.Rect(f[:4])) and crop(pymupdf.Rect(f[:4])).any()
+                                       for f in following))
+                    break
             if appends:
                 pass
             elif not joins:
@@ -2078,6 +2087,23 @@ class Session:
         return applicant.TextEdit(page, list(box), value, kind, layer_rect, scope, fit, sample_rect,
                                   blank_bounds, sample_text, sample_peers, line_style)
 
+    def retry_text_edit(self, body: dict) -> dict:
+        """Apply the last text edit again now that a missing face is available.
+
+        The stand-in result is undone and the same edit is applied; if that fails,
+        the stand-in result is restored so the document is as it was.
+        """
+        with self.lock:
+            if not self._past:
+                raise UIError(tr("err.undo"))
+            undone = self.history(redo=False)
+            try:
+                return self.correct_text({**body, "doc_id": undone.get("doc_id", body.get("doc_id")),
+                                          "version": undone.get("version", body.get("version"))})
+            except Exception:
+                self.history(redo=True)
+                raise
+
     def correct_text(self, body: dict) -> dict:
         if body.get("blank_fallback") and body.get("line_style") is not None:
             return self.type_blank(body)
@@ -2371,13 +2397,14 @@ class Session:
                     names = [face["name"].getDebugName(4)]
         except (TTLibError, KeyError, OSError, ValueError, struct.error):
             raise UIError(tr("err.fontFile")) from None
-        stem = re.sub(r"[^\w.-]+", "_", Path(filename or "font").stem)[:80] or "font"
+        stem = re.sub(r"[^\w.-]+", "_", Path(filename or "font").stem)[:64] or "font"
         suffix = ".ttc" if raw[:4] == b"ttcf" else (".otf" if raw[:4] == b"OTTO" else ".ttf")
         folder = font_catalog.cache_dir() / "user"
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / (stem + suffix)).write_bytes(raw)
-        fonts._index.cache_clear()
-        font_catalog.installed_faces.cache_clear()
+        # Named by content: a different file under the same name never reuses old fingerprints.
+        (folder / f"{stem}-{hashlib.sha256(raw).hexdigest()[:12]}{suffix}").write_bytes(raw)
+        for cached in (fonts._index, font_catalog.installed_faces, font_catalog._installed_prints, font_catalog._cmap):
+            cached.cache_clear()
         return {"font": ", ".join(n for n in names if n) or stem}
 
     def extract_seal(self, raw: bytes) -> dict:
@@ -3545,7 +3572,8 @@ def make_handler(session: Session, token: str, port: int):
                     elif u.path == "/api/words":
                         result = {"words": session.word_targets(body["page"])}
                     elif u.path == "/api/edit-text":
-                        result = session.correct_text(body)
+                        result = (session.retry_text_edit(body) if body.get("retry_font")
+                                  else session.correct_text(body))
                     elif u.path == "/api/verify-sample":
                         result = session.receipt_sample()
                     elif u.path == "/api/design-submission":

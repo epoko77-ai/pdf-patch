@@ -73,7 +73,6 @@ _EXCLUDED_BINARY_SUBPATHS = (
     "numpy/f2py/",
     "numpy/fft/",
     "numpy/polynomial/",
-    "fonttools/cu2qu/",
     "fonttools/qu2cu/",
     "fonttools/varlib/avar/",
     "fonttools/fealib/lexer.",
@@ -155,7 +154,6 @@ _EXCLUDED_DATA_SUBPATHS = (
     "numpy/linalg/tests/",
     "numpy/random/tests/",
     "numpy/typing/tests/",
-    "fonttools/cu2qu/",
     "fonttools/qu2cu/",
     "fonttools/ufolib/",
     "fonttools/svglib/",
@@ -328,8 +326,8 @@ excludes = [
     "numpy.polynomial",
     "numpy.polynomial.tests",
     "numpy.typing.tests",
-    # Unused fontTools converters, compilers, and GUI pens
-    "fontTools.cu2qu",
+    # Unused fontTools converters, compilers, and GUI pens. Keep cu2qu (CFF -> glyf for
+    # downloaded faces) and varLib.instancer (static instances of variable catalog faces).
     "fontTools.qu2cu",
     "fontTools.feaLib.lexer",
     "fontTools.feaLib.parser",
@@ -343,7 +341,6 @@ excludes = [
     "fontTools.pens.freetypePen",
     "fontTools.pens.cairoPen",
     "fontTools.varLib.avar",
-    "fontTools.varLib.instancer",
     "fontTools.varLib.interpolatable",
     "fontTools.varLib.plot",
     "fontTools.ufoLib",

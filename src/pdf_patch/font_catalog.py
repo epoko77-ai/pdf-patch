@@ -265,13 +265,45 @@ def cached_path(face: dict) -> Path:
     return cache_dir() / f"{stem}-{face['weight']}.ttf"
 
 
+def _tls():
+    """Bundled CA roots when available: a frozen app may not find the system store."""
+    import ssl
+
+    try:
+        import certifi
+    except ImportError:
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _write_atomic(target: Path, data: bytes) -> None:
+    import tempfile
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + ".", suffix=".part",
+                                     delete=False) as part:
+        part.write(data)
+    os.replace(part.name, target)
+
+
+def _cached_ok(face: dict, target: Path) -> bool:
+    """A cached face counts only if it was made from the pinned source and is intact."""
+    record = target.with_name(target.name + ".json")
+    try:
+        meta = json.loads(record.read_text(encoding="utf-8"))
+        return (meta.get("source") == face["sha256"]
+                and meta.get("sha256") == hashlib.sha256(target.read_bytes()).hexdigest())
+    except (OSError, ValueError):
+        return False
+
+
 def download(face: dict) -> bytes:
     """Fetch a catalog file at its pinned commit and check its Git blob id."""
     from urllib.parse import quote
 
     url = f"https://raw.githubusercontent.com/{face['repo']}/{face['ref']}/{quote(face['path'])}"
     request = urllib.request.Request(url, headers={"User-Agent": "pdf-patch"})
-    with urllib.request.urlopen(request, timeout=180) as response:
+    with urllib.request.urlopen(request, timeout=60, context=_tls()) as response:
         data = response.read()
     if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != face["blob"]:
         raise ValueError(f"{face['path']} does not match its pinned Git blob")
@@ -308,25 +340,26 @@ def _name_static(font, family: str, weight: int) -> None:
 def acquire(face: dict, fetch=fetch_bytes) -> Path:
     """Return a local static file for a catalog face, fetching it on first use."""
     target = cached_path(face)
-    if target.is_file():
+    if target.is_file() and _cached_ok(face, target):
         return target
     data = fetch(face)
     if face.get("variable"):
         from fontTools.ttLib import TTFont
         from fontTools.varLib import instancer
 
-        with TTFont(io.BytesIO(data)) as tt:
+        # No timestamp recalculation: the same source must give the same bytes.
+        with TTFont(io.BytesIO(data), recalcTimestamp=False) as tt:
             axis = next(a for a in tt["fvar"].axes if a.axisTag == "wght")
             static = instancer.instantiateVariableFont(
                 tt, {"wght": min(max(face["weight"], axis.minValue), axis.maxValue)})
             _name_static(static, face["family"], face["weight"])
             out = io.BytesIO()
+            static.recalcTimestamp = False
             static.save(out)
             data = out.getvalue()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_suffix(".part")
-    partial.write_bytes(data)
-    os.replace(partial, target)
+    _write_atomic(target, data)
+    _write_atomic(target.with_name(target.name + ".json"), json.dumps(
+        {"source": face["sha256"], "sha256": hashlib.sha256(data).hexdigest()}).encode())
     fonts._index.cache_clear()
     installed_faces.cache_clear()
     return target

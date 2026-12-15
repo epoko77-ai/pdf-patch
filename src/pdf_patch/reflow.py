@@ -1021,6 +1021,7 @@ def _fallback_install(
     missing: list[str],
     declared_weight,
     only: tuple[str, int] | None = None,
+    partial: bool = False,
 ) -> dict[str, _Letter]:
     from fontTools.ttLib import TTFont, TTLibError
 
@@ -1070,7 +1071,7 @@ def _fallback_install(
                 del remaining[ch]
             if not remaining:
                 break
-    if remaining:
+    if remaining and not (partial and result):
         raise error or _FontEncodingError(
             "installed font lacks " + ", ".join(f"U+{ord(ch):04X}" for ch in remaining)
         )
@@ -2229,7 +2230,8 @@ def _split_oversized_token(
 
 
 # Korean particles never stand alone after a space.
-_PARTICLES = frozenset("은 는 을 를 의 에 에서 에게 와 과 으로 로 까지 부터 처럼 보다 께서 라고 이라고 라는 이라는".split())
+# "보다" is left out: at a line start it is as often the adverb ("보다 쉽게") as the particle.
+_PARTICLES = frozenset("은 는 을 를 의 에 에서 에게 와 과 으로 로 까지 부터 처럼 께서 라고 이라고 라는 이라는".split())
 
 
 def _line_glued(previous: str, word: str) -> bool:
@@ -3610,12 +3612,17 @@ def _type3_face(pg, anchor_font, anchor_span, known: set[str]) -> tuple[dict[str
                 ch = chr(c[0])
                 if not ch.isspace():
                     piece["chars"].setdefault(ch, c[1])
-            lines.setdefault((round(span["size"], 1), round(span["bbox"][3])), set()).add(name)
-        for names in lines.values():
-            for a in names:
-                for b in names - {a}:
-                    links.setdefault(a, {}).setdefault(b, 0)
-                    links[a][b] += 1
+            lines.setdefault((round(span["size"], 1), round(span["bbox"][3])), []).append(
+                (span["bbox"][0], span["bbox"][2], name))
+        # Pieces of one face alternate within a run of text; a same-size face in another
+        # column on the same baseline is not adjacent to it.
+        for spans in lines.values():
+            spans.sort()
+            for (_, right, a), (left, _, b) in zip(spans, spans[1:]):
+                if a != b and left - right <= anchor_span["size"]:
+                    for x, y in ((a, b), (b, a)):
+                        links.setdefault(x, {}).setdefault(y, 0)
+                        links[x][y] += 1
     face = {n for n in known if n in pieces}
     if not face:
         return pieces, face
@@ -3701,8 +3708,9 @@ def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, st
     close = [m for m in ranked if m.score >= floor]
     if not close:
         return None, 0, ranked[0].family if ranked else "", "similar", ""
-    # Any close face already installed needs no download.
-    for match in sorted(close, key=lambda m: m.source != "installed"):
+    # An installed face saves a download only when it is practically as good as the best match.
+    tie = [m for m in close if m.source == "installed" and m.score >= close[0].score - .02]
+    for match in [*tie, *(m for m in close if m not in tie)]:
         if match.source == "installed":
             return match.path, match.number, match.family, "installed", ""
         try:
@@ -3797,7 +3805,7 @@ def _write_style_run(pg, plan, source_word, picked, spans, ordered_glyphs, word_
             if source_face[0]:
                 try:
                     found = _fallback_install(pg, family, "sans", _anchor_ink(), missing,
-                                              anchor_font.declared_weight, only=source_face[:2])
+                                              anchor_font.declared_weight, only=source_face[:2], partial=True)
                     mapping.update({ch: replace(letter, family=source_face[2], exact=True)
                                     for ch, letter in found.items()})
                 except _FontEncodingError:
