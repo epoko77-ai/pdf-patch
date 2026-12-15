@@ -248,8 +248,27 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
     return _primary_tail(idx, font_class)
 
 
+def _slanted(path: str) -> bool | None:
+    """Whether a font file's own face is italic or oblique; None if unreadable."""
+    try:
+        from fontTools.ttLib import TTFont
+
+        with TTFont(_source(path), fontNumber=0, lazy=True) as tt:
+            return bool(tt["OS/2"].fsSelection & 1 or tt["head"].macStyle & 2
+                        or abs(getattr(tt.get("post"), "italicAngle", 0) or 0) > .5)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _primary_cached(idx: dict[str, str], font_name: str) -> tuple[str, bool]:
     """A face in this app's cache that is exactly the named one, or ("", False)."""
+    # A slanted file is not an upright face, nor the other way round, whatever its name.
+    upright = not re.search(r"italic|oblique|kursiv", (font_name or "").lower())
+
+    def slant_fits(path: str) -> bool:
+        own = _slanted(path)
+        return own is None or own != upright
+
     # A cached catalog face named for exactly this family and weight ("Jua-Regular" -> Jua-400).
     family, weight = _family_and_weight(font_name)
     if family and weight and (path := idx.get(f"{family}-{weight}.ttf")):
@@ -264,7 +283,7 @@ def _primary_cached(idx: dict[str, str], font_name: str) -> tuple[str, bool]:
         for fname, path in idx.items():
             stem = re.sub(r"\.(ttf|otf|ttc)(\.xz)?$", "", fname)
             if (not re.fullmatch(r"[a-z0-9]+-[1-9]00", stem) and _family_and_weight(stem) == (family, weight)
-                    and _weighs(path, weight)):
+                    and _weighs(path, weight) and slant_fits(path)):
                 return path, True
     low = (font_name or "").lower()
     norm = low.split("+", 1)[-1].replace(" ", "").replace("-", "").replace("regular", "")
@@ -279,8 +298,8 @@ def _primary_cached(idx: dict[str, str], font_name: str) -> tuple[str, bool]:
             stem_family, stem_weight = _family_and_weight(re.sub(r"\.(ttf|otf|ttc)$", "", fname))
             if stem_family == family and weight and stem_weight and stem_weight != weight:
                 continue
-            # The file's own weight, whatever its name says ("Gaegu-Bold (1).ttf").
-            if not _weighs(path, weight):
+            # The file's own weight and slant, whatever its name says ("Gaegu-Bold (1).ttf").
+            if not _weighs(path, weight) or not slant_fits(path):
                 continue
             # A cached catalog instance is named <Family>-<weight>: only that family at that
             # weight is the same face (not "NanumGothicCoding" for "NanumGothic").

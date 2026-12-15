@@ -199,9 +199,12 @@ def installed_faces(families: frozenset[str] | None = None) -> tuple[tuple[str, 
     """Installed faces that cover Hangul, as (path, number, name); with ``families``, only
     those whose file names carry one of these normalised family names."""
     found = []
+    # Files the person supplied are few and are always candidates, whatever they are named.
+    supplied = os.path.abspath(cache_dir() / "user") + os.sep
     for name, path in fonts._index_all(tuple(fonts.font_dirs())).items():
         key = re.sub(r"[\W_]", "", name.lower())
-        if families is None or any(f and f in key for f in families):
+        if (families is None or any(f and f in key for f in families)
+                or os.path.abspath(path).startswith(supplied)):
             found.extend(_file_faces(path))
     return tuple(found)
 
@@ -249,7 +252,7 @@ def _prints_as_of(path: str, number: int, identity: tuple | None) -> dict[str, P
         return {}
 
 
-def identify(samples: dict[str, Print], *, minimum: int = 4) -> list[Match]:
+def identify(samples: dict[str, Print], *, minimum: int = 4, names: frozenset[str] = frozenset()) -> list[Match]:
     """Rank installed and catalog faces by agreement with the printed samples."""
     ranked = []
     known = []
@@ -258,11 +261,15 @@ def identify(samples: dict[str, Print], *, minimum: int = 4) -> list[Match]:
         if shared >= minimum:
             known.append(Match(score, face["family"], face["weight"], "catalog", entry=face))
     best = max((m.score for m in known), default=0.)
-    # A face the catalog knows: look only for installed copies of it (reading every
-    # installed face is slow on a first edit). Otherwise compare every installed face.
-    candidates = (installed_faces(frozenset(re.sub(r"[\W_]", "", m.family.lower()) for m in known
-                                            if m.score >= best - NEAR))
-                  if best >= MATCH else installed_faces())
+    # Reading every installed face is slow on a first edit. A face the catalog knows: look
+    # only for installed copies of it. Otherwise only installed files named like the PDF's
+    # own font names ("HYSinMyeongJo-Medium"); an unnamed face is compared with the catalog.
+    if best >= MATCH:
+        families = frozenset(re.sub(r"[\W_]", "", m.family.lower()) for m in known if m.score >= best - NEAR)
+    else:
+        families = frozenset(f for f in (re.sub(r"[\W_]", "", fonts._family_and_weight(n)[0]) for n in names)
+                             if len(f) >= 4)
+    candidates = installed_faces(families)
     for path, number, name in candidates:
         if not cached_valid(path) or not fonts.visible(path):  # changed, removed or added since
             continue

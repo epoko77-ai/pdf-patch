@@ -3790,7 +3790,7 @@ def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, st
             original.close()
     if len(prints) < 4:
         return None, 0, "", "", ""
-    ranked = font_catalog.identify(prints)
+    ranked = font_catalog.identify(prints, names=frozenset(face))
     floor = max(font_catalog.MATCH, ranked[0].score - font_catalog.NEAR) if ranked else 1.
     close = [m for m in ranked if m.score >= floor]
     # The PDF names a known free family ("Dokdo-Regular"): only that family is the source
@@ -4911,6 +4911,8 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
         return None
 
     moved: set[int] = set()
+    anchored = [pymupdf.Rect(link["from"]) * forward for link in page.get_links()]
+    anchored += [a.rect * forward for a in (page.annots() or ())]
 
     def layout(*args, **kwargs):
         # 0.5.1's layout decides which paragraphs move: only those the growth reaches.
@@ -4920,7 +4922,9 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
         if base is None:
             return None
         reached = set(moved)
-        if not reached:
+        # A paragraph under a link or annotation moves only as far as 0.5.1 moved it:
+        # those areas stay where they are, and a longer move leaves them behind.
+        if not reached or any(blocks[i].box.intersects(r) for i in reached for r in anchored):
             return base
         for keep in (1., .75, .5, .25):
             plans = _layout(*args, keep_gaps=keep, **kwargs)

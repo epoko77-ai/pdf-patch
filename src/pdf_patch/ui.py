@@ -1435,11 +1435,20 @@ class Session:
 
     def _snapshot(self) -> tuple:
         # Fields and individual override dictionaries are replaced, never edited in place.
+        # A text edit's font moment is set in place when it is drawn: history keeps its own copies.
         return (self.fields.copy(), self.values.copy(), self.erase.copy(), self.overrides.copy(),
-                self.marks.copy(), self.private.copy(), self.ops.copy(), self.edits.copy())
+                self.marks.copy(), self.private.copy(), self.ops.copy(),
+                {key: replace(edit) for key, edit in self.edits.items()})
 
     def _restore(self, state: tuple) -> None:
-        self.fields, self.values, self.erase, self.overrides, self.marks, self.private, self.ops, self.edits = state
+        self.fields, self.values, self.erase, self.overrides, self.marks, self.private, self.ops, edits = state
+        self.edits = {key: replace(edit) for key, edit in edits.items()}
+
+    @staticmethod
+    def _same(state: tuple, other: tuple) -> bool:
+        # Equal edits drawn with other fonts are not the same document.
+        return state == other and all(edit.fonts_as_of == other[-1][key].fonts_as_of
+                                      for key, edit in state[-1].items())
 
     def _checkpoint(self, state: tuple) -> _Checkpoint:
         # Every preview has the same source prefix. Retain just its accepted
@@ -1464,7 +1473,7 @@ class Session:
         checkpoint = None
         try:
             yield
-            if before == self._snapshot():
+            if self._same(before, self._snapshot()):
                 return
             checkpoint = self._checkpoint(before)
             self._apply(text_edit)
@@ -2088,6 +2097,11 @@ class Session:
                     or (body.get("doc_id"), body.get("version")) != (self.doc_id, self.version)):
                 raise StaleRequest(tr("err.stale"))
             _, _, edit, kind = held
+            # The live edit (history restores copies after a failed change).
+            edit = next((e for e in self.edits.values() if e is edit), None) or next(
+                (e for e in self.edits.values() if e == edit), None)
+            if edit is None:
+                raise StaleRequest(tr("err.stale"))
             pinned, edit.fonts_as_of = edit.fonts_as_of, None  # this edit may use the new face
             target = self._past[-1]
             before = self.src

@@ -1160,3 +1160,75 @@ def test_web_build_without_fonts_refuses_a_folder_in_place_of_a_font(tmp_path):
     (tmp_path / "fonts" / ".published.json").write_text('["Dokdo-400.ttf"]')
     with pytest.raises(ValueError):
         wasm_build.build(tmp_path)
+
+
+def test_recipe_reload_then_undo_keeps_each_edits_fonts(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=2)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "신청금")  # offline: a stand-in
+    page_one = _page_pixels(session, 1)
+    first = json.loads(json.dumps(session.recipe()))
+    session.add_font(data, "Dokdo-Regular.ttf")
+    session.retry_text_edit({"doc_id": session.doc_id, "version": session.version})
+    _edit(session, 2, "신청인", "신청금")
+    session.load_recipe(first)
+    assert _page_pixels(session, 1) == page_one
+    session.history(redo=False)  # back before the reload: page 1 in Dokdo
+    undone = _page_pixels(session, 1)
+    assert undone != page_one
+    _edit(session, 2, "신청금", "신청서")
+    assert _page_pixels(session, 1) == undone  # another page's edit leaves page 1 alone
+
+
+def test_recipe_reload_right_after_a_font_retry_redraws(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=1)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "신청금")
+    page_one = _page_pixels(session, 1)
+    first = json.loads(json.dumps(session.recipe()))
+    session.add_font(data, "Dokdo-Regular.ttf")
+    session.retry_text_edit({"doc_id": session.doc_id, "version": session.version})
+    assert _page_pixels(session, 1) != page_one
+    session.load_recipe(first)
+    assert _page_pixels(session, 1) == page_one
+
+
+def test_paragraph_under_a_link_moves_as_in_0_5_1(offline):
+    doc = pymupdf.open()
+    page = doc.new_page(width=260, height=215)
+    page.insert_text((20, 40), "Notes", fontname="helv", fontsize=12)
+    page.insert_text((20, 86), "Website", fontname="helv", fontsize=12, color=(0, 0, 1))
+    box = pymupdf.Rect([w for w in page.get_text("words") if w[4] == "Website"][0][:4])
+    page.insert_link({"kind": pymupdf.LINK_URI, "from": box, "uri": "https://example.com"})
+    session = Session()
+    session.load_upload(doc.tobytes(), "link.pdf")
+    _paragraph_edit(session, "Notes", "One\nTwo\nThree")
+    with pymupdf.open(session.preview) as saved:
+        moved = pymupdf.Rect([w for w in saved[0].get_text("words") if w[4] == "Website"][0][:4])
+        link = pymupdf.Rect(saved[0].get_links()[0]["from"])
+    assert moved.y0 - box.y0 < 4  # 0.5.1's push, not the authored gap
+    assert (moved & link).height > .6 * box.height
+
+
+@pytest.mark.skipif(not Path("/System/Library/Fonts/Supplemental/Arial Italic.ttf").exists(), reason="macOS Arial")
+def test_supplied_italic_is_not_the_upright_face(offline):
+    (offline / "user").mkdir(parents=True, exist_ok=True)
+    italic = offline / "user" / "Arial_Italic-0123456789ab.ttf"
+    italic.write_bytes(Path("/System/Library/Fonts/Supplemental/Arial Italic.ttf").read_bytes())
+    idx = {italic.name.lower(): str(italic), "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")}
+    assert not fonts._primary(idx, "Arial", "sans")[1]
+    assert fonts._primary(idx, "Arial-Italic", "sans") == (str(italic), True)
+
+
+def test_identification_reads_only_installed_files_it_has_reason_to(monkeypatch):
+    asked = []
+    monkeypatch.setattr(font_catalog, "installed_faces", lambda families=None: asked.append(families) or ())
+    monkeypatch.setattr(font_catalog, "catalog", lambda: [])
+    font_catalog.identify({}, names=frozenset({"ABCDEF+HYSinMyeongJo-Medium", "T3"}))
+    assert asked and asked[-1] is not None and "hysinmyeongjo" in asked[-1]
