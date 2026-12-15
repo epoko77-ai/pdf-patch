@@ -168,16 +168,33 @@ def _family_and_weight(name: str) -> tuple[str, int | None]:
     return re.sub(r"[\W_]", "", "".join(words)), weight
 
 
+def _weighs(path: str, weight: int | None) -> bool:
+    """Whether a font file's own OS/2 weight is the requested one, whatever its name says."""
+    if not weight or path.endswith(".xz") or not path.lower().endswith((".ttf", ".otf")):
+        return True
+    try:
+        own = _face_weight(path, 0)
+    except Exception:  # noqa: BLE001 - no readable weight: the name decides
+        return True
+    return not own or abs(own - weight) < 100
+
+
 def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str, bool]:
     # A cached catalog face named for exactly this family and weight ("Jua-Regular" -> Jua-400).
     family, weight = _family_and_weight(font_name)
     if family and weight and (path := idx.get(f"{family}-{weight}.ttf")):
-        return path, True
+        from . import font_catalog
+
+        # A catalog download (supplied files carry a content tag); an installed file so
+        # named must have the weight it claims.
+        if Path(path).parent == font_catalog.cache_dir() or _weighs(path, weight):
+            return path, True
     # An installed file named for the same family and weight ("NanumGothic-Regular.ttf").
     if family and weight:
         for fname, path in idx.items():
             stem = re.sub(r"\.(ttf|otf|ttc)(\.xz)?$", "", fname)
-            if not re.fullmatch(r"[a-z0-9]+-[1-9]00", stem) and _family_and_weight(stem) == (family, weight):
+            if (not re.fullmatch(r"[a-z0-9]+-[1-9]00", stem) and _family_and_weight(stem) == (family, weight)
+                    and _weighs(path, weight)):
                 return path, True
     low = (font_name or "").lower()
     norm = low.replace(" ", "").replace("-", "").replace("regular", "")
@@ -191,13 +208,8 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
             if stem_family == family and weight and stem_weight and stem_weight != weight:
                 continue
             # The file's own weight, whatever its name says ("Gaegu-Bold (1).ttf").
-            if weight and fname.endswith((".ttf", ".otf")):
-                try:
-                    own = _face_weight(path, 0)
-                except Exception:  # noqa: BLE001 - unreadable: not this face
-                    continue
-                if own and abs(own - weight) >= 100:
-                    continue
+            if not _weighs(path, weight):
+                continue
             # A cached catalog instance is named <Family>-<weight>: only that family at that
             # weight is the same face (not "NanumGothicCoding" for "NanumGothic").
             cached = re.fullmatch(r"([a-z0-9]+)-([1-9]00)\.ttf", fname)

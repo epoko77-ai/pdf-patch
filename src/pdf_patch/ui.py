@@ -585,8 +585,10 @@ def _native_paint_style(observation, value):
     style.pop("blank_baseline", None)
     if not value or not observation.get("authored_ink"):
         return style
-    chain = fonts.resolve(style["font_name"], style["font_class"])
-    if chain.exact or not fonts.nanum_fallback(style["font_class"]):
+    with fonts.fonts_as_of(0.):  # the faces field values are drawn with (applicant.apply)
+        chain = fonts.resolve(style["font_name"], style["font_class"])
+        fallback = fonts.nanum_fallback(style["font_class"])
+    if chain.exact or not fallback:
         return style
     source_height, source_bottom, source_stem = observation["authored_ink"]
     token = observation["text"]
@@ -936,6 +938,7 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
     before: dict[str, list] = defaultdict(list)  # source words by text
     for w in source.get_text("words"):
         before[w[4]].append(pymupdf.Rect(w[:4]))
+    source_words = [r for rects in before.values() for r in rects]
     placed = report.get("placed_words")
     if placed:
         boxes = [pymupdf.Rect(x0, y0, x1, y1) for _, x0, y0, x1, y1, _ in placed]
@@ -968,8 +971,9 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
             em = min(box.width, box.height) if len(text) > 1 else box.height
             if any(max(b.x0 - a.x1, b.y0 - a.y1) > .12 * em for (_, a), (_, b) in zip(pieces, pieces[1:])):
                 return False
+            alone = not any(r.intersects(box) for r in source_words)
             if new and not any(abs(r & box) >= .5 * abs(box) for r in before.get(text, ())) and (
-                    paint.covered_later(box) or not _glyph_ink(box, text, saved, to_px, np, changed)):
+                    paint.covered_later(box) or not _glyph_ink(box, text, saved, to_px, np, changed, alone)):
                 return False
         return True
     gate = report.get("scan_gate") or {}
@@ -1045,7 +1049,7 @@ class _PaintLog:
                    for i in near)
 
 
-def _glyph_ink(box, text, saved, to_px, np, changed=None) -> bool:
+def _glyph_ink(box, text, saved, to_px, np, changed=None, alone=False) -> bool:
     """Visible new glyphs inside a planned word box: not blank, invisible, a stray rule,
     or covered by later artwork. The save must have changed the box across the height of
     the type, so print or panels already on the page cannot stand in for the word."""
@@ -1071,8 +1075,20 @@ def _glyph_ink(box, text, saved, to_px, np, changed=None) -> bool:
         return False
     # The new print spans the type's height (across the line), though a letter it shares
     # with a word printed there before ("Beta" -> "BetaX") may leave some columns alike.
-    if sum(ch.isalnum() for ch in text) > 1:
-        return extent(fresh, 1) >= .25 * h if w >= h else extent(fresh, 0) >= .25 * w
+    letters = sum(not ch.isspace() for ch in text)
+    if letters > 1:
+        if not (extent(fresh, 1) >= .25 * h if w >= h else extent(fresh, 0) >= .25 * w):
+            return False
+        if alone:
+            # A word where nothing was printed before: every letter shows new print
+            # (no white-on-white or clipped letter at either end or between).
+            along = fresh if w >= h else fresh.T
+            span = along.shape[1] / letters
+            for k in range(letters):
+                a, b = int((k + .25) * span), max(int((k + .75) * span), int((k + .25) * span) + 1)
+                if not along[:, a:b].any():
+                    return False
+        return True
     return extent(fresh, 1) >= .25 * h and extent(fresh, 0) >= .25 * w
 
 
@@ -2379,25 +2395,33 @@ class Session:
                 return applicant.apply(self.src, dst, self._operations(), enforce=True)
             return applicant.apply(self.src, dst, self._operations())
 
-        try:
-            start, cache = time.time(), font_catalog.cache_signature()
+        def settled():
+            cache = font_catalog.cache_signature()
             report = draw()
             # A face fetched part-way through the first draw: draw once more with it on hand
             # from the start, as every later redraw of this state will.
-            if font_catalog.cache_signature() != cache:
+            return draw() if font_catalog.cache_signature() != cache else report
+
+        try:
+            try:
+                report = settled()
+            except Exception:
+                # Edits not yet drawn (a new one, or a recipe's) that fail with fetched or
+                # supplied faces on hand (no room left for a wider face, say) are drawn, now
+                # and in every redraw, with the bundled and installed faces only, as in 0.5.1.
+                loose = [e for e in self.edits.values() if e.fonts_as_of is None]
+                if text_edit is not None and text_edit.fonts_as_of is None and text_edit not in loose:
+                    loose.append(text_edit)
+                if not loose:
+                    raise
+                for e in loose:
+                    e.fonts_as_of = 0.
                 try:
                     report = draw()
                 except Exception:
-                    if text_edit is None or text_edit.fonts_as_of is not None:
-                        raise
-                    # The fetched face does not suit this edit (it no longer fits, say):
-                    # draw it, now and in every redraw, with the fonts there before.
-                    text_edit.fonts_as_of = start
-                    try:
-                        report = draw()
-                    except Exception:
-                        text_edit.fonts_as_of = None
-                        raise
+                    for e in loose:
+                        e.fonts_as_of = None
+                    raise
             if text_edit is not None:
                 displayed = self._displayed_scan
                 old = (displayed[2] if displayed and previous is None and
@@ -2573,9 +2597,9 @@ class Session:
                     if not re.fullmatch(r"edit-[a-f0-9]{16}", key):
                         raise UIError(tr("err.recipeId"))
                     self.edits[key] = self._text_record(**record)
-                    # The same edit again keeps the fonts it was drawn with here.
+                    # The same edit again stays the one drawn here: its fonts, and a pending retry.
                     if key in earlier and replace(earlier[key], fonts_as_of=None) == self.edits[key]:
-                        self.edits[key].fonts_as_of = earlier[key].fonts_as_of
+                        self.edits[key] = earlier[key]
                 # Legacy recipes always painted text first, followed by the marks.
                 active = self.ops + list(self.marks) + [(k, e.kind) for k, e in self.edits.items()]
                 order = ([(item["id"], item["kind"]) for item in recipe["operations"]]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import sys
 import re
 from pathlib import Path
@@ -799,3 +800,104 @@ def test_fetched_face_that_no_longer_fits_keeps_the_earlier_fonts(offline, monke
     shown = _page_pixels(session, 1)
     _edit(session, 1, "Alpha", "Bravo")  # a later redraw repeats the accepted edit
     assert _page_pixels(session, 1)[:len(shown) // 2] == shown[:len(shown) // 2]
+
+
+def test_word_with_an_invisible_letter_is_refused(offline):
+    from pdf_patch import native_edit
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=200)
+    page.draw_rect(pymupdf.Rect(0, 0, 75, 80), color=None, fill=(0, 0, .5))
+    page.insert_text((20, 40), "Alpha", fontname="helv", fontsize=12, color=(1, 1, 1))
+    session = Session()
+    session.load_upload(doc.tobytes(), "white.pdf")
+    with pytest.raises(native_edit.EditNotApplied):
+        _edit(session, 1, "Alpha", "Alpha Fees")
+
+
+def _boxed_dokdo(pages=1):
+    data = (REALTEST / "Dokdo-Regular.ttf").read_bytes()
+    with pymupdf.open() as doc:
+        for _ in range(pages):
+            page = doc.new_page(width=420, height=200)
+            page.insert_font(fontname="DK", fontbuffer=data)
+            page.draw_rect(pymupdf.Rect(15, 20, 55, 48))
+            page.insert_text((20, 40), "신청인", fontname="DK", fontsize=16)
+            page.insert_text((20, 120), "신청인은 서류를 제출하고 기한을 지킨다", fontname="DK", fontsize=16)
+        doc.subset_fonts()
+        return doc.tobytes(), data
+
+
+def test_cached_face_that_does_not_fit_falls_back_on_every_page(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=2)
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    session = Session()
+    session.load_upload(raw, "boxes.pdf")
+    _edit(session, 1, "신청인", "Illinois")
+    _edit(session, 2, "신청인", "Illinois")  # Dokdo is cached now; it still does not fit
+    recipe = session.recipe()
+    fresh = Session()
+    fresh.load_upload(raw, "boxes.pdf")
+    fresh.load_recipe(json.loads(json.dumps(recipe)))  # cache already holds Dokdo
+
+
+def test_recipe_without_pins_replays_with_a_face_cached_since(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo()
+    old = Session()
+    old.load_upload(raw, "box.pdf")
+    _edit(old, 1, "신청인", "Illinois")  # offline: drawn with a stand-in, as 0.5.1 would
+    recipe = old.recipe()
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    font_catalog.acquire([f for f in font_catalog.catalog() if f["family"] == "Dokdo"][0])
+    _clear()
+    fresh = Session()
+    fresh.load_upload(raw, "box.pdf")
+    fresh.load_recipe(recipe)
+
+
+def test_field_sizing_ignores_faces_fetched_for_text_edits(offline, monkeypatch):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo()
+
+    def entered():
+        session = Session()
+        session.load_upload(raw, "box.pdf")
+        session.type_blank({"page": 1, "x": 80, "y": 35, "value": "홍길동",
+                            "doc_id": session.doc_id, "version": session.version})
+        return _page_pixels(session, 1)
+
+    before = entered()
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    font_catalog.acquire([f for f in font_catalog.catalog() if f["family"] == "Dokdo"][0])
+    _clear()
+    assert entered() == before
+
+
+@pytest.mark.parametrize("name", ["Gaegu.ttf", "Gaegu-Regular.ttf", "Gaegu-400.ttf"])
+def test_supplied_file_named_as_the_face_must_have_its_weight(offline, tmp_path, name):
+    bold = tmp_path / name
+    with TTFont(BUNDLED / "NanumGothic-Regular.ttf") as tt:
+        tt["OS/2"].usWeightClass = 700
+        tt.save(bold)
+    stem = name.lower().replace(".ttf", "")
+    _, found = fonts._primary({f"{stem}-0123456789ab.ttf": str(bold), f"{stem}.ttf": str(bold),
+                               "nanumgothic.ttf": str(BUNDLED / "NanumGothic-Regular.ttf")},
+                              "ABCDEF+Gaegu-Regular", "sans")
+    assert not found
+
+
+def test_web_build_without_fonts_refuses_files_it_did_not_make(tmp_path, monkeypatch):
+    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+    import wasm_build
+
+    monkeypatch.setattr(wasm_build, "artifacts", lambda download: (_ for _ in ()).throw(AssertionError("built")))
+    (tmp_path / "fonts").mkdir()
+    (tmp_path / "fonts" / "Local-400.ttf").write_bytes(b"mine")
+    with pytest.raises(ValueError):
+        wasm_build.build(tmp_path)
+    assert (tmp_path / "fonts" / "Local-400.ttf").read_bytes() == b"mine"

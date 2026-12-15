@@ -143,10 +143,18 @@ def group(name: str) -> str:
 
 
 def build(dest: Path, download: bool = False, fonts: bool = False) -> None:
-    paths = artifacts(download)
     # A Pages upload includes the whole directory, so only reuse our own site root.
     if dest.exists() and any(p.name not in {"v", "index.html", "sw.js", "fonts"} for p in dest.iterdir()):
         raise ValueError("Choose a directory dedicated to the generated Pages site")
+    # Without --fonts, fonts/ may only hold what an earlier font build published.
+    folder = dest / "fonts"
+    if not fonts and folder.is_dir():
+        manifest = folder / ".published.json"
+        made = set(json.loads(manifest.read_text())) if manifest.is_file() else set()
+        foreign = sorted(p.name for p in folder.iterdir() if p.name != manifest.name and p.name not in made)
+        if foreign:
+            raise ValueError(f"fonts/ holds files this build did not make: {', '.join(foreign[:5])}")
+    paths = artifacts(download)
     dest.mkdir(parents=True, exist_ok=True)
     published = publish_fonts(dest) if fonts else {}
     with tempfile.TemporaryDirectory(dir=dest) as temp:
