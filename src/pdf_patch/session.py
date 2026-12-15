@@ -338,6 +338,8 @@ class Entry:
     value: str
     erase: bool = False
     override: dict | None = None
+    # When this value was first drawn: later redraws use only the fonts there then.
+    fonts_as_of: float | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -625,11 +627,13 @@ def _type_scan(page: pymupdf.Page, op: TextEdit) -> dict:
 
 
 def _paint_group(op):
+    # Entries drawn with different fonts on hand are painted apart.
+    pin = op.fonts_as_of if isinstance(op, Entry) else None
     if (isinstance(op, Entry) and op.field.kind == "free" and op.field.style.get("size_pt")
             and "baseline_offset" in op.field.style
             and ("blank_stroke" in op.field.style or op.field.style.get("blank_standard"))):
-        return type(op), op.field.id
-    return type(op), None
+        return type(op), op.field.id, pin
+    return type(op), None, pin
 
 
 def _paint_native_blank(doc, field, value):
@@ -865,8 +869,9 @@ def apply(
             jpx = _stage_jpx(doc, ops)
             stencils: set[int] = set()
             active_entries: set[str] = set()
-            for (kind, weighted_field), group in groupby(ops, _paint_group):
+            for (kind, weighted_field, pin), group in groupby(ops, _paint_group):
                 if kind is Entry:
+                  with fonts.fonts_as_of(pin):
                     # Adjacent entries share a scan decode and font subset. Each
                     # field has one current value in an applicant draft.
                     fields, values, erased, overrides = [], {}, set(), {}

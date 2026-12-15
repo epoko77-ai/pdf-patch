@@ -257,6 +257,20 @@ def identify(samples: dict[str, Print], *, minimum: int = 4) -> list[Match]:
     return ranked
 
 
+def cache_signature() -> tuple:
+    """The font cache's files as they are now, to tell when a draw fetched a face."""
+    root = cache_dir()
+    found = []
+    for folder, _, names in os.walk(root):
+        for name in names:
+            try:
+                st = os.stat(os.path.join(folder, name))
+            except OSError:
+                continue
+            found.append((os.path.relpath(os.path.join(folder, name), root), st.st_mtime_ns, st.st_size))
+    return tuple(sorted(found))
+
+
 def cache_dir() -> Path:
     override = os.environ.get("PDF_PATCH_FONT_CACHE")
     if override:

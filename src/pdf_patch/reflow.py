@@ -2267,7 +2267,24 @@ def _line_glued(previous: Word, word: str) -> bool:
     core = word.rstrip(".,;:!?)]}」』’”'\"…")
     text = previous.text
     return (previous.space_after is False and bool(text) and "가" <= text[-1] <= "힣"
-            and core in _PARTICLES)
+            and core in _PARTICLES and _particle_fits(text[-1], core))
+
+
+# Particles whose form follows the syllable before them: 은/을/과 after a final
+# consonant, 는/를/와 after a vowel ("금과 은" is two words; "네이버는" is one).
+_AFTER_CONSONANT = frozenset("은 을 과 으로 이라고 이라는".split())
+_AFTER_VOWEL = frozenset("는 를 와 라고 라는".split())
+
+
+def _particle_fits(syllable: str, particle: str) -> bool:
+    final = (ord(syllable) - 0xAC00) % 28  # 0: no final consonant, 8: ㄹ
+    if particle in _AFTER_CONSONANT:
+        return final != 0 and not (particle == "으로" and final == 8)
+    if particle in _AFTER_VOWEL:
+        return final == 0
+    if particle == "로":
+        return final in (0, 8)
+    return True
 
 
 def _join_lines(lines: list[list[Word]]) -> str:
@@ -3772,10 +3789,14 @@ def _identify_face(pg, face: set[str], size: float) -> tuple[str | None, int, st
     # face, however alike another one looks ("East Sea Dokdo").
     from .fonts import _family_and_weight
 
-    named = {_family_and_weight(n)[0] for n in face} & {_family_and_weight(e["family"])[0]
-                                                       for e in font_catalog.catalog()}
+    families = {_family_and_weight(e["family"])[0] for e in font_catalog.catalog()}
+    named = [_family_and_weight(n) for n in face if _family_and_weight(n)[0] in families]
     if named:
-        close = [m for m in close if _family_and_weight(m.family)[0] in named]
+        # ...and only in the weight it names ("Gaegu-Regular" is not Gaegu Bold).
+        close = [m for m in close
+                 if any(_family_and_weight(m.family)[0] == fam and (not weight or not m.weight
+                                                                    or abs(m.weight - weight) < 100)
+                        for fam, weight in named)]
     if not close:
         return None, 0, ranked[0].family if ranked else "", "similar", ""
     # An installed face saves a download only when it is practically as good as the best match.

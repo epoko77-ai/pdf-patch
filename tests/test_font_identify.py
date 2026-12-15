@@ -147,10 +147,11 @@ def test_web_build_publishes_each_free_face_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(font_catalog, "acquire", acquire)
     (tmp_path / "fonts").mkdir()
-    (tmp_path / "fonts" / "Retired-400.ttf").write_bytes(b"old")
+    (tmp_path / "fonts" / "Retired-400.ttf").write_bytes(b"old")  # a face an earlier build published
+    (tmp_path / "fonts" / ".published.json").write_text('["Retired-400.ttf"]')
     published = build.publish_fonts(tmp_path)
     assert sorted(published) == ["GowunBatang-700.ttf", "NanumGothic-400.ttf"]
-    assert sorted(p.name for p in (tmp_path / "fonts").iterdir()) == sorted(published)
+    assert sorted(p.name for p in (tmp_path / "fonts").iterdir() if p.name != ".published.json") == sorted(published)
     assert published["NanumGothic-400.ttf"]["sha256"] == hashlib.sha256(b"Nanum Gothic").hexdigest()
 
 
@@ -565,19 +566,6 @@ def test_supplied_file_is_the_face_only_for_its_own_family(stored, exact):
     assert found is exact
 
 
-def test_word_appended_under_later_artwork_is_refused(offline):
-    from pdf_patch import native_edit
-
-    doc = pymupdf.open()
-    page = doc.new_page(width=300, height=200)
-    page.insert_text((20, 40), "Alpha", fontname="helv", fontsize=12)
-    page.draw_rect(pymupdf.Rect(52, 5, 220, 39.75), color=None, fill=(.2, .4, .8))
-    session = Session()
-    session.load_upload(doc.tobytes(), "panel.pdf")
-    with pytest.raises(native_edit.EditNotApplied):
-        _edit(session, 1, "Alpha", "Alpha Beta")
-
-
 def test_growing_paragraph_may_still_narrow_when_gaps_cannot_be_kept(offline):
     doc = pymupdf.open()
     page = doc.new_page(width=200, height=200)
@@ -597,10 +585,11 @@ def test_web_build_keeps_font_files_it_did_not_make(tmp_path):
     import wasm_build
 
     (tmp_path / "fonts").mkdir()
-    (tmp_path / "fonts" / "Local.ttf").write_bytes(b"mine")
+    for name in ("Local.ttf", "Local-400.ttf"):
+        (tmp_path / "fonts" / name).write_bytes(b"mine")
     with pytest.raises(ValueError):
         wasm_build.publish_fonts(tmp_path)
-    assert (tmp_path / "fonts" / "Local.ttf").read_bytes() == b"mine"
+    assert all((tmp_path / "fonts" / name).read_bytes() == b"mine" for name in ("Local.ttf", "Local-400.ttf"))
 
 
 def test_type3_glyph_the_word_already_prints_is_kept(offline, tmp_path):
@@ -619,3 +608,120 @@ def test_type3_glyph_the_word_already_prints_is_kept(offline, tmp_path):
         number, rect = next((p.number + 1, r) for p in d for r in p.search_for("인건비"))
     report = reflow.reflow_text(str(tmp_path / "conflict.pdf"), str(tmp_path / "out.pdf"), number, rect, "항건비")
     assert "건" not in report.get("stand_in_chars", "")
+
+
+def test_fetched_face_draws_the_edit_as_every_redraw_will(offline, tmp_path, monkeypatch):
+    # Nanum Gothic is not installed: the face the PDF names is fetched during the first edit.
+    others = tmp_path / "fonts"
+    others.mkdir()
+    for path in BUNDLED.iterdir():
+        if path.name != "NanumGothic-Regular.ttf":
+            (others / path.name).write_bytes(path.read_bytes())
+    monkeypatch.setenv("PDF_PATCH_FONT_DIRS", str(others))
+    _clear()
+    data = (BUNDLED / "NanumGothic-Regular.ttf").read_bytes()  # the catalog's pinned Nanum Gothic
+    monkeypatch.setattr(font_catalog, "download", lambda face: data)
+    text = "신청인은 서류를 기한 내에 제출하고 보고합니다"
+    with pymupdf.open() as doc:
+        for _ in range(2):
+            page = doc.new_page(width=420, height=200)
+            page.insert_font(fontname="NG", fontbuffer=fonts.subset_font(str(BUNDLED / "NanumGothic-Regular.ttf"),
+                                                                         text).buffer)
+            page.insert_text((20, 60), text, fontname="NG", fontsize=16)
+            page.insert_text((20, 120), "Alpha", fontname="helv", fontsize=12)
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "fetch.pdf")
+    assert not _edit(session, 1, "신청인은", "신청자는").get("warning")
+    page_one = _page_pixels(session, 1)
+    _edit(session, 2, "Alpha", "Bravo")
+    assert _page_pixels(session, 1) == page_one
+    _edit(session, 1, "Alpha", "Bravo")  # a later edit on the same page passes its own check
+
+
+def test_reloading_the_same_recipe_keeps_how_edits_were_drawn(offline, tmp_path, monkeypatch):
+    session = _two_page_session(tmp_path, monkeypatch, offline)
+    _edit(session, 1, "서류를", "똠방서류를")
+    page_one = _page_pixels(session, 1)
+    session.add_font((BUNDLED / "NanumGothic-Regular.ttf").read_bytes(), "NanumGothic.ttf")
+    session.load_recipe(session.recipe())
+    _edit(session, 2, "서류를", "뷁서류를")
+    assert _page_pixels(session, 1) == page_one
+
+
+def test_field_values_keep_the_fonts_they_were_drawn_with(offline):
+    face = REALTEST / "Dokdo-Regular.ttf"
+    if not face.exists():
+        pytest.skip("Dokdo fixture")
+    data = face.read_bytes()
+    with pymupdf.open() as doc:
+        for _ in range(2):
+            page = doc.new_page(width=420, height=200)
+            page.insert_font(fontname="DK", fontbuffer=data)
+            page.insert_text((20, 60), "성명", fontname="DK", fontsize=16)
+            page.insert_text((20, 120), "Alpha", fontname="helv", fontsize=12)
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "field.pdf")
+    field = session.add_free(1, 80, 55)
+    session.set_value(field["id"], "홍길동")
+    page_one = _page_pixels(session, 1)
+    session.add_font(data, "Dokdo-Regular.ttf")
+    _edit(session, 2, "Alpha", "Bravo")
+    assert _page_pixels(session, 1) == page_one
+
+
+@pytest.mark.parametrize("before, particle, joined", [
+    ("금과", "은", False), ("네이버", "는", True), ("서류", "를", True), ("같", "은", True),
+    ("서울", "로", True), ("서울", "으로", False), ("친구", "과", False),
+])
+def test_particle_joins_only_where_its_form_fits(before, particle, joined):
+    assert reflow._line_glued(_w(before), particle) is joined
+
+
+@pytest.mark.parametrize("stored, exact", [
+    ("Gaegu-Bold-0123456789ab.ttf", False),
+    ("Gaegu-Regular-0123456789ab.ttf", True),
+])
+def test_supplied_file_in_another_weight_is_not_the_face(stored, exact):
+    _, found = fonts._primary({stored.lower(): "/user/" + stored, "nanumgothic.ttf": "/f/NanumGothic.ttf"},
+                              "ABCDEF+Gaegu-Regular", "sans")
+    assert found is exact
+
+
+@pytest.mark.parametrize("panel", [(52, 5, 220, 39.75), (52, 31.5, 220, 39.75)])
+def test_word_appended_under_any_later_artwork_is_refused(offline, panel):
+    from pdf_patch import native_edit
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=200)
+    page.insert_text((20, 40), "Alpha", fontname="helv", fontsize=12)
+    page.draw_rect(pymupdf.Rect(*panel), color=None, fill=(.2, .4, .8))
+    session = Session()
+    session.load_upload(doc.tobytes(), "panel.pdf")
+    with pytest.raises(native_edit.EditNotApplied):
+        _edit(session, 1, "Alpha", "Alpha Beta")
+
+
+def test_fetched_named_face_is_drawn_as_every_redraw_will(offline, monkeypatch):
+    """A face fetched during the first draw: the accepted edit is the one later redraws repeat."""
+    face = REALTEST / "Dokdo-Regular.ttf"  # the catalog's pinned Dokdo (OFL)
+    if not face.exists():
+        pytest.skip("Dokdo fixture")
+    data = face.read_bytes()
+    monkeypatch.setattr(font_catalog, "download", lambda entry: data)
+    with pymupdf.open() as doc:
+        for _ in range(2):
+            page = doc.new_page(width=420, height=200)
+            page.insert_font(fontname="DK", fontbuffer=data)
+            page.insert_text((20, 60), "신청인은 서류를 제출하고 기한을 지킨다", fontname="DK", fontsize=16)
+            page.insert_text((20, 120), "Alpha", fontname="helv", fontsize=12)
+        doc.subset_fonts()
+        raw = doc.tobytes()
+    session = Session()
+    session.load_upload(raw, "dokdo.pdf")
+    assert not _edit(session, 1, "신청인은", "신청자는").get("warning")
+    page_one = _page_pixels(session, 1)
+    _edit(session, 2, "Alpha", "Bravo")
+    assert _page_pixels(session, 1) == page_one

@@ -933,7 +933,9 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
     import numpy as np
 
     words = [(w[4], pymupdf.Rect(w[:4])) for w in page.get_text("words")]
-    before = [(w[4], pymupdf.Rect(w[:4])) for w in source.get_text("words")]
+    before: dict[str, list] = defaultdict(list)  # source words by text
+    for w in source.get_text("words"):
+        before[w[4]].append(pymupdf.Rect(w[:4]))
     placed = report.get("placed_words")
     if placed:
         boxes = [pymupdf.Rect(x0, y0, x1, y1) for _, x0, y0, x1, y1, _ in placed]
@@ -948,6 +950,7 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
             for gx in range(int(g.x0 // cell), int(g.x1 // cell) + 1):
                 for gy in range(int(g.y0 // cell), int(g.y1 // cell) + 1):
                     grid[gx, gy].append(i)
+        paint = [(kind, pymupdf.Rect(r)) for kind, r in page.get_bboxlog()]
         found: list[list] = [[] for _ in placed]
         for t, r in words:
             c = (r.tl + r.br) / 2
@@ -965,8 +968,8 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
             em = min(box.width, box.height) if len(text) > 1 else box.height
             if any(max(b.x0 - a.x1, b.y0 - a.y1) > .12 * em for (_, a), (_, b) in zip(pieces, pieces[1:])):
                 return False
-            if new and not any(t == text and abs(r & box) >= .5 * abs(box) for t, r in before) \
-                    and not _glyph_ink(box, text, saved, to_px, np, changed):
+            if new and not any(abs(r & box) >= .5 * abs(box) for r in before.get(text, ())) and (
+                    _covered_later(paint, box) or not _glyph_ink(box, text, saved, to_px, np, changed)):
                 return False
         return True
     gate = report.get("scan_gate") or {}
@@ -1009,6 +1012,15 @@ def _appended_words_drawn(source, page, selected, area, clicked: str, added: lis
                 return False
         return True
     return False
+
+
+def _covered_later(paint, box) -> bool:
+    """Whether artwork painted after the text in ``box`` covers part of it."""
+    text = [i for i, (kind, r) in enumerate(paint) if kind.endswith("-text") and abs(r & box) > .25 * abs(r)]
+    if not text:
+        return False
+    return any(kind in ("fill-path", "fill-image", "fill-imgmask", "fill-shade") and abs(r & box) > .05 * abs(box)
+               for kind, r in paint[max(text) + 1:])
 
 
 def _glyph_ink(box, text, saved, to_px, np, changed=None) -> bool:
@@ -1225,6 +1237,8 @@ class Session:
         self.printed_scans: set[int] = set()
         self.backdrop_pages: set[int] = set()
         self.edits: dict[str, applicant.TextEdit] = {}
+        # When each field value was first drawn (see applicant.Entry.fonts_as_of).
+        self._entry_pins: dict[tuple[str, str], float] = {}
         self.marks: dict[tuple[str, str], dict] = {}
         self.ops: list[tuple[str, str]] = []  # (field ID, entry/seal/signature) in paint order
         self.resume_audit: dict | None = None
@@ -1500,6 +1514,7 @@ class Session:
                              and audit["revisions"]["post_policy_count"] else None)
         self.resumed = False
         self.edits = {}
+        self._entry_pins = {}
         self.ops = []
         self.marks, self.private, self.seal, self.publication = {}, set(), None, None
         self.detected = fields.copy()
@@ -2314,7 +2329,8 @@ class Session:
             if page and page != field.page:
                 continue
             if kind == "entry":
-                result.append(applicant.Entry(field, self.values[fid], fid in self.erase, self.overrides.get(fid)))
+                result.append(applicant.Entry(field, self.values[fid], fid in self.erase, self.overrides.get(fid),
+                                              self._entry_pins.get((fid, self.values[fid]))))
             else:
                 rec = self.marks[fid, kind]
                 result.append(applicant.Mark(field.page, rec.get("rect", field.rect), _artwork(rec)))
@@ -2336,12 +2352,20 @@ class Session:
         if not self.ops and not self.resumed:
             self._set_preview(self.src, [])
             return
+        from . import font_catalog
+
         dst = self._next_preview()
         try:
-            if self.enforce_scan_gate:
-                report = applicant.apply(self.src, dst, self._operations(), enforce=True)
-            else:
-                report = applicant.apply(self.src, dst, self._operations())
+            for attempt in range(2):
+                cache = font_catalog.cache_signature()
+                if self.enforce_scan_gate:
+                    report = applicant.apply(self.src, dst, self._operations(), enforce=True)
+                else:
+                    report = applicant.apply(self.src, dst, self._operations())
+                # A face fetched part-way through the first draw: draw once more with it on
+                # hand from the start, as every later redraw of this state will.
+                if font_catalog.cache_signature() == cache:
+                    break
             if text_edit is not None:
                 displayed = self._displayed_scan
                 old = (displayed[2] if displayed and previous is None and
@@ -2355,6 +2379,8 @@ class Session:
         for op in self.edits.values():
             if op.fonts_as_of is None:
                 op.fonts_as_of = moment
+        for fid, value in self.values.items():
+            self._entry_pins.setdefault((fid, value), moment)
         self._set_preview(dst, report)
 
     def _render_image(self, page: int, scale: float | None, original: bool) -> bytes:
@@ -2512,11 +2538,14 @@ class Session:
                         _artwork(rec)
                         self._mark_rect(field, rec.get("rect"))
                         self.marks[fid, kind] = rec
-                self.edits = {}
+                earlier, self.edits = self.edits, {}
                 for key, record in recipe.get("edits", {}).items():
                     if not re.fullmatch(r"edit-[a-f0-9]{16}", key):
                         raise UIError(tr("err.recipeId"))
                     self.edits[key] = self._text_record(**record)
+                    # The same edit again keeps the fonts it was drawn with here.
+                    if key in earlier and replace(earlier[key], fonts_as_of=None) == self.edits[key]:
+                        self.edits[key].fonts_as_of = earlier[key].fonts_as_of
                 # Legacy recipes always painted text first, followed by the marks.
                 active = self.ops + list(self.marks) + [(k, e.kind) for k, e in self.edits.items()]
                 order = ([(item["id"], item["kind"]) for item in recipe["operations"]]

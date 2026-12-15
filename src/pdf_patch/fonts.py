@@ -186,6 +186,10 @@ def _primary(idx: dict[str, str], font_name: str, font_class: str) -> tuple[str,
             # The family must open the file name: "dokdo" is not "EastSeaDokdo".
             if fname.endswith(".xz") or not fname.replace(" ", "").replace("-", "").startswith(norm):
                 continue
+            # A file that names the same family in another weight is not this face.
+            stem_family, stem_weight = _family_and_weight(re.sub(r"\.(ttf|otf|ttc)$", "", fname))
+            if stem_family == family and weight and stem_weight and stem_weight != weight:
+                continue
             # A cached catalog instance is named <Family>-<weight>: only that family at that
             # weight is the same face (not "NanumGothicCoding" for "NanumGothic").
             cached = re.fullmatch(r"([a-z0-9]+)-([1-9]00)\.ttf", fname)

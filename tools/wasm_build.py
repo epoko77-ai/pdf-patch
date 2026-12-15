@@ -107,8 +107,12 @@ def publish_fonts(dest: Path) -> dict[str, dict]:
 
     out = dest / "fonts"
     out.mkdir(exist_ok=True)
-    # Only ever replace or remove files an earlier build of this folder made.
-    foreign = [p.name for p in out.iterdir() if not re.fullmatch(r"[A-Za-z0-9]+-[1-9]00\.ttf", p.name)]
+    # Only ever replace or remove files a build of this folder made: the catalog's own
+    # file names, and those an earlier build listed in its manifest.
+    manifest = out / ".published.json"
+    made = set(json.loads(manifest.read_text())) if manifest.is_file() else set()
+    names = {font_catalog.cached_path(face).name for face in font_catalog.catalog()}
+    foreign = [p.name for p in out.iterdir() if p.name != manifest.name and p.name not in names | made]
     if foreign:
         raise ValueError(f"fonts/ holds files this build did not make: {', '.join(sorted(foreign)[:5])}")
     published = {}
@@ -122,8 +126,9 @@ def publish_fonts(dest: Path) -> dict[str, dict]:
             target.write_bytes(data)
         published[path.name] = {"size": len(data), "sha256": digest(data)}
     for stale in out.iterdir():
-        if stale.name not in published:
+        if stale.name in made and stale.name not in published:
             stale.unlink()
+    manifest.write_text(json.dumps(sorted(published)))
     return published
 
 
