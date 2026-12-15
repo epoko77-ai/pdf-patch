@@ -1537,13 +1537,19 @@ def edit_text(src: str, dst: str, page: int, rect, new_text: str, *, align: str 
     """
     if Path(src).resolve() == Path(dst).resolve() or (os.path.exists(dst) and os.path.samefile(src, dst)):
         raise ValueError("refusing to edit the input file in place")
-    # Publish only complete, incrementally saved edits, including on retries.
-    with tempfile.TemporaryDirectory(dir=Path(dst).parent) as tmp:
-        staged = os.path.join(tmp, "edit.pdf")
-        with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
-            report = edit_text_document(doc, page, rect, new_text, align=align, allow_identity=True, reflow=reflow)
-            if report.get("status") == "no_room":
-                return report
-            overlay.save_incremental(doc)
-        os.replace(staged, dst)
-    return report
+
+    def once() -> dict:
+        # Publish only complete, incrementally saved edits, including on retries.
+        with tempfile.TemporaryDirectory(dir=Path(dst).parent) as tmp:
+            staged = os.path.join(tmp, "edit.pdf")
+            with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
+                report = edit_text_document(doc, page, rect, new_text, align=align, allow_identity=True,
+                                            reflow=reflow)
+                if report.get("status") == "no_room":
+                    return report
+                overlay.save_incremental(doc)
+            os.replace(staged, dst)
+        return report
+
+    # Refused with downloaded or supplied faces on hand: as 0.5.1 would write it.
+    return fonts.released_fallback(once)

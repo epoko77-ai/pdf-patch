@@ -858,6 +858,18 @@ def apply(
     rsr: int | None = None,
 ) -> list[dict]:
     """Replay active operations in paint order and publish one complete revision."""
+    # Refused with downloaded or supplied faces on hand: as 0.5.1 would draw it.
+    return fonts.released_fallback(lambda: _apply_once(src, dst, ops, enforce=enforce, rsr=rsr))
+
+
+def _apply_once(
+    src: str | Path,
+    dst: str | Path,
+    ops: list[Entry | Mark | TextEdit],
+    *,
+    enforce: bool = False,
+    rsr: int | None = None,
+) -> list[dict]:
     if rsr is not None:
         if os.environ.get("PDF_PATCH_TEST_HOOKS") != "1":
             raise ValueError("rsr requires PDF_PATCH_TEST_HOOKS=1")
@@ -928,11 +940,14 @@ def apply(
                         overlay.write_raster_log(doc, log)
                         log.clear()
                     for op in group:
+                      # A new edit draws with every face on hand, unless the whole replay is
+                      # drawn as 0.5.1 would (fonts.released_fallback).
+                      moment = op.fonts_as_of if op.fonts_as_of is not None else fonts._FONTS_AS_OF.get()
                       if op.fonts_as_of is None:
                           op.catalog_used = []  # filled while it is first drawn
                       used = op.catalog_used if op.fonts_as_of is None else (
                           tuple(op.catalog_used) if op.catalog_used is not None else None)
-                      with fonts.fonts_as_of(op.fonts_as_of, used), _blamed(op):
+                      with fonts.fonts_as_of(moment, used), _blamed(op):
                         snapshot = None
                         if op.kind in ("edit_printed", "type_scan"):
                             source_revision = op.line_style["source_revision"] if op.line_style else scanstyle.revision_id(doc)

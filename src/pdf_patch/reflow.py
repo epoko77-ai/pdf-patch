@@ -5144,17 +5144,22 @@ def reflow_text(
         raise ValueError("refusing to edit the input file in place")
     dst_parent = Path(dst).resolve().parent
     dst_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dst_parent) as tmp:
-        staged = os.path.join(tmp, "reflow.pdf")
-        with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
-            report = edit_native_document(
-                doc, page, rect, new_text, align=align, min_scale_x=min_scale_x
-            )
-            if report.get("status") == "no_room":
-                return report
-            overlay.save_incremental(doc)
-        os.replace(staged, dst)
-    return report
+
+    def once() -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(dir=dst_parent) as tmp:
+            staged = os.path.join(tmp, "reflow.pdf")
+            with overlay.open_copy(src, staged, operation=pdfsec.OP_EDIT_TEXT) as doc:
+                report = edit_native_document(
+                    doc, page, rect, new_text, align=align, min_scale_x=min_scale_x
+                )
+                if report.get("status") == "no_room":
+                    return report
+                overlay.save_incremental(doc)
+            os.replace(staged, dst)
+        return report
+
+    # Refused with downloaded or supplied faces on hand: as 0.5.1 would write it.
+    return fonts.released_fallback(once)
 
 
 # ------------------------------------------------------------------ scan line shift models & helpers

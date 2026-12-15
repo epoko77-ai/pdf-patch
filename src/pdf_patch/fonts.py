@@ -106,17 +106,46 @@ def _used_key() -> tuple | None:
     return used if isinstance(used, tuple) else None
 
 
-def _catalog_file(path: str) -> bool:
+def _cache_name(path: str) -> str | None:
+    """A downloaded catalog file ("Dokdo-400.ttf") or a supplied one ("user/<name>-<sha>.ttf")
+    by its name in the font cache; None for any other file."""
     from .font_catalog import cache_dir
 
-    return os.path.dirname(os.path.abspath(path)) == os.path.abspath(cache_dir())
+    folder, name = os.path.split(os.path.abspath(path))
+    root = os.path.abspath(cache_dir())
+    if folder == root:
+        return name
+    if folder == os.path.join(root, "user"):
+        return "user/" + name
+    return None
 
 
 def note_catalog_use(path: str) -> None:
-    """Record that the edit being first drawn uses this downloaded catalog face."""
+    """Record that the edit being first drawn uses this downloaded or supplied face."""
     used = _CATALOG_USED.get()
-    if isinstance(used, list) and _catalog_file(path) and os.path.basename(path) not in used:
-        used.append(os.path.basename(path))
+    name = _cache_name(path) if isinstance(used, list) else None
+    if name and name not in used:
+        used.append(name)
+
+
+def released_fallback(run):
+    """Run a writer. If it refuses while downloaded or supplied faces are on hand, run it
+    again with the bundled and installed faces only, as 0.5.1 would."""
+    from .font_catalog import cache_signature
+
+    if _FONTS_AS_OF.get() is not None:
+        return run()
+    try:
+        result = run()
+    except Exception:
+        if not cache_signature():
+            raise
+        with fonts_as_of(0.):
+            return run()
+    if isinstance(result, dict) and result.get("status") == "no_room" and cache_signature():
+        with fonts_as_of(0.):
+            return run()
+    return result
 
 
 def visible(path: str) -> bool:
@@ -129,8 +158,8 @@ def visible(path: str) -> bool:
     if not os.path.abspath(path).startswith(os.path.abspath(cache_dir()) + os.sep):
         return True
     used = _CATALOG_USED.get()
-    if isinstance(used, tuple) and _catalog_file(path):
-        return os.path.basename(path) in used and os.path.isfile(path)
+    if isinstance(used, tuple) and (name := _cache_name(path)):
+        return name in used and os.path.isfile(path)
     try:
         return os.stat(path).st_mtime <= moment
     except OSError:

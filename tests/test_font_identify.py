@@ -1395,3 +1395,73 @@ def test_offline_replay_keeps_its_look_when_the_face_arrives_later(offline, monk
     monkeypatch.setattr(font_catalog, "download", lambda entry: data)  # back online
     _edit(fresh, 2, "신청인", "신청금")
     assert _page_pixels(fresh, 1) == replayed
+
+
+def _fresh_cache(monkeypatch, path):
+    monkeypatch.setenv("PDF_PATCH_FONT_CACHE", str(path))
+    _clear()
+
+
+@pytest.mark.parametrize("value", ["Illinois", "신청금"])
+def test_recipe_from_a_tab_without_the_supplied_face_replays_as_drawn(offline, monkeypatch, tmp_path, value):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=1)
+    _fresh_cache(monkeypatch, tmp_path / "tab-b")
+    other = Session()
+    other.add_font(data, "Dokdo-Regular.ttf")  # tab B has the face, from before tab A's edit
+    _fresh_cache(monkeypatch, tmp_path / "tab-a")
+    first = Session()
+    first.load_upload(raw, "boxes.pdf")
+    _edit(first, 1, "신청인", value)  # tab A has no Dokdo: a stand-in
+    drawn = _page_pixels(first, 1)
+    recipe = json.loads(json.dumps(first.recipe()))
+    _fresh_cache(monkeypatch, tmp_path / "tab-b")
+    other.load_upload(raw, "boxes.pdf")
+    other.load_recipe(recipe)
+    assert _page_pixels(other, 1) == drawn
+
+
+def test_recipe_drawn_with_a_supplied_face_replays_with_the_same_file(offline, monkeypatch, tmp_path):
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    raw, data = _boxed_dokdo(pages=1)
+    first = Session()
+    first.load_upload(raw, "boxes.pdf")
+    first.add_font(data, "Dokdo-Regular.ttf")
+    _edit(first, 1, "신청인", "신청금")
+    drawn = _page_pixels(first, 1)
+    recipe = json.loads(json.dumps(first.recipe()))
+    assert any(n.startswith("user/") for e in recipe["edits"].values() for n in e.get("catalog_used", []))
+    _fresh_cache(monkeypatch, tmp_path / "later")
+    other = Session()
+    other.add_font(data, "Dokdo-Regular.ttf")  # the same file, supplied again
+    other.load_upload(raw, "boxes.pdf")
+    other.load_recipe(recipe)
+    assert _page_pixels(other, 1) == drawn
+
+
+def test_direct_writers_fall_back_as_in_0_5_1(offline, monkeypatch, tmp_path):
+    from pdf_patch import native_edit, reflow
+    from pdf_patch.session import TextEdit, apply
+
+    if not (REALTEST / "Dokdo-Regular.ttf").exists():
+        pytest.skip("Dokdo fixture")
+    data = (REALTEST / "Dokdo-Regular.ttf").read_bytes()
+    _cache_catalog_face("Dokdo", REALTEST / "Dokdo-Regular.ttf", monkeypatch)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=420, height=200)
+        page.insert_font(fontname="DK", fontbuffer=data)
+        page.draw_rect(pymupdf.Rect(15, 20, 56, 48))
+        page.insert_text((20, 40), "신청인", fontname="DK", fontsize=16)
+        page.insert_text((20, 120), "신청인은 서류를 제출하고 기한을 지킨다", fontname="DK", fontsize=16)
+        doc.subset_fonts()
+        src = tmp_path / "src.pdf"
+        doc.save(src)
+        rect = list(pymupdf.Rect([w for w in page.get_text("words") if w[4] == "신청인"][0][:4]))
+    assert native_edit.edit_text(str(src), str(tmp_path / "a.pdf"), 1, rect, "Illinois", reflow=True).get("status") != "no_room"
+    assert reflow.reflow_text(str(src), str(tmp_path / "b.pdf"), 1, rect, "Illinois").get("status") != "no_room"
+    apply(src, tmp_path / "c.pdf", [TextEdit(page=1, rect=rect, value="Illinois", kind="edit_text", scope="word")])
+    for name in ("a.pdf", "b.pdf", "c.pdf"):
+        with pymupdf.open(tmp_path / name) as saved:
+            assert "Illinois" in saved[0].get_text()

@@ -455,7 +455,8 @@ def _name_static(font, family: str, weight: int) -> None:
 
 def ensure(names: set[str]) -> None:
     """Fetch the named catalog files that are not cached, where that is possible."""
-    missing = {n for n in names if not (cache_dir() / n).is_file()}
+    # Supplied files ("user/...") cannot be fetched: an edit drawn without one stays so.
+    missing = {n for n in names if "/" not in n and not (cache_dir() / n).is_file()}
     if not missing:
         return
     with fonts.fonts_as_of(None):
