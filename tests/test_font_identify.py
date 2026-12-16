@@ -1756,3 +1756,50 @@ def test_scan_retries_are_not_refusals(offline, monkeypatch, tmp_path):
     with pytest.raises(scan_face._RetryWeight):
         fonts.released_fallback(run, tmp_path / "a.pdf", tmp_path / "b.pdf", passthrough=scan_face.RETRIES)
     assert calls == [None]
+
+
+def test_growth_that_reaches_the_next_paragraph_keeps_their_gap(offline):
+    def lower(page):
+        page.insert_text((20, 72), "Second paragraph", fontname="helv", fontsize=12)
+
+    session = Session()
+    session.load_upload(_notes_page(lower), "push.pdf")
+    _paragraph_edit(session, "Notes", "One\nTwo\nThree\nFour")
+    with pymupdf.open(session.preview) as doc:
+        lines = sorted((ln["bbox"][1], ln["bbox"][3], "".join(s["text"] for s in ln["spans"]))
+                       for b in doc[0].get_text("dict")["blocks"] for ln in b.get("lines", ()))
+    four = next(l for l in lines if l[2] == "Four")
+    second = next(l for l in lines if l[2] == "Second paragraph")
+    assert second[0] - four[1] >= 6  # moved clear of the growth, not merely touching it
+
+
+def test_kept_gap_crosses_a_page_background(offline):
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=260)  # portrait, as a printed page
+    page.draw_rect(pymupdf.Rect(10, 10, 190, 250), color=None, fill=(1, 1, 1))
+    page.insert_text((20, 40), "Notes", fontname="helv", fontsize=12)
+    page.insert_text((20, 72), "Second paragraph", fontname="helv", fontsize=12)
+    session = Session()
+    session.load_upload(doc.tobytes(), "push.pdf")
+    _paragraph_edit(session, "Notes", "One\nTwo\nThree\nFour")
+    with pymupdf.open(session.preview) as doc:
+        lines = sorted((ln["bbox"][1], ln["bbox"][3], "".join(s["text"] for s in ln["spans"]))
+                       for b in doc[0].get_text("dict")["blocks"] for ln in b.get("lines", ()))
+    four = next(l for l in lines if l[2] == "Four")
+    second = next(l for l in lines if l[2] == "Second paragraph")
+    assert second[0] - four[1] >= 6
+
+
+def test_released_edits_keep_0_5_1_gaps(offline):
+    from pdf_patch import fonts
+
+    def lower(page):
+        page.insert_text((20, 72), "Second paragraph", fontname="helv", fontsize=12)
+
+    session = Session()
+    session.load_upload(_notes_page(lower), "push.pdf")
+    with fonts.fonts_as_of(0.):
+        assert fonts.layout_released()
+    with fonts.watching_layout() as newer:
+        _paragraph_edit(session, "Notes", "One\nTwo\nThree\nFour")
+    assert newer  # this edit used the kept gap; a failure would have been redrawn as 0.5.1

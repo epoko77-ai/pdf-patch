@@ -91,6 +91,34 @@ _CATALOG_USED: ContextVar[tuple[str, ...] | list | None] = ContextVar("catalog_u
 # Faces fetched during the draw under way: its lines were laid out without them, so they
 # stay out of it (the app draws again once a face arrives).
 _FETCHED_NOW: ContextVar[set | None] = ContextVar("fetched_now", default=None)
+# Draws that used a layout newer than 0.5.1 (kept paragraph gaps), for the 0.5.1 fallback.
+_NEWER_LAYOUT: ContextVar[list | None] = ContextVar("newer_layout", default=None)
+
+
+def layout_released() -> bool:
+    """Whether the edit being drawn is pinned to 0.5.1 (first drawn so, or a fallback)."""
+    return _FONTS_AS_OF.get() == 0.
+
+
+def note_newer_layout() -> None:
+    seen = _NEWER_LAYOUT.get()
+    if seen is not None:
+        seen.append(True)
+
+
+@contextmanager
+def watching_layout():
+    """Collect whether any draw inside used a layout newer than 0.5.1 (shared with an outer watch)."""
+    seen = _NEWER_LAYOUT.get()
+    if seen is not None:
+        yield seen
+        return
+    seen = []
+    token = _NEWER_LAYOUT.set(seen)
+    try:
+        yield seen
+    finally:
+        _NEWER_LAYOUT.reset(token)
 
 
 @contextmanager
@@ -160,8 +188,9 @@ def note_catalog_use(path: str) -> None:
 def released_fallback(run, src, dst, passthrough: tuple = ()):
     """Run a writer, ``run(path)``, into a private file and publish it at ``dst`` only once
     it is final. If the writer refuses (raises, no room, or text past its space) while
-    downloaded or supplied faces are on hand, it runs again with the bundled and installed
-    faces only, as 0.5.1 would. ``dst`` is untouched until then, and on any failure."""
+    downloaded or supplied faces are on hand, or after using a layout newer than 0.5.1
+    (kept paragraph gaps), it runs again as 0.5.1 would: bundled and installed faces only,
+    0.5.1's layout. ``dst`` is untouched until then, and on any failure."""
     import tempfile
 
     from .font_catalog import cache_signature
@@ -199,18 +228,19 @@ def released_fallback(run, src, dst, passthrough: tuple = ()):
         if _FONTS_AS_OF.get() is not None:
             result = attempt()
         else:
-            try:
-                result = settled()
-            except passthrough:
-                raise
-            except Exception:
-                if not cache_signature():
+            with watching_layout() as newer:
+                try:
+                    result = settled()
+                except passthrough:
                     raise
-                result = released()
-            else:
-                if refused(result) and cache_signature():
-                    # What 0.5.1 would have written instead.
+                except Exception:
+                    if not cache_signature() and not newer:
+                        raise
                     result = released()
+                else:
+                    if refused(result) and (cache_signature() or newer):
+                        # What 0.5.1 would have written instead.
+                        result = released()
         if os.path.exists(out):
             os.replace(out, dst)
         return result

@@ -40,7 +40,7 @@ from PIL import Image
 
 from . import fill as filler
 from . import batch, inspector, native_edit, ocr_donors, ocr_review, pdfsec, reflow, scanstyle
-from . import kformat, overlay, policy, profile, session as applicant, stamp, verify
+from . import fonts, kformat, overlay, policy, profile, session as applicant, stamp, verify
 from .assets import samples
 from . import ocr as local_ocr
 from .fields import fix_mojibake, font_class
@@ -2240,6 +2240,8 @@ class Session:
             # from the start, as every later redraw of this state will.
             return draw() if font_catalog.cache_signature() != cache else report
 
+        newer = fonts.watching_layout()
+        drawn_newer = newer.__enter__()
         try:
             try:
                 report = settled()
@@ -2275,9 +2277,10 @@ class Session:
                 try:
                     _check_saved_edit(previous or self.preview, dst, text_edit, report[-1], old)
                 except Exception:
-                    # A new edit drawn with fetched or supplied faces on hand that does not
-                    # pass: draw it, now and in every redraw, as 0.5.1 would.
-                    if text_edit.fonts_as_of is not None or not font_catalog.cache_signature():
+                    # A new edit drawn with fetched or supplied faces on hand, or with a layout
+                    # newer than 0.5.1, that does not pass: draw it, now and in every redraw,
+                    # as 0.5.1 would.
+                    if text_edit.fonts_as_of is not None or not (font_catalog.cache_signature() or drawn_newer):
                         raise
                     text_edit.fonts_as_of, text_edit.catalog_used = 0., ()
                     try:
@@ -2289,6 +2292,8 @@ class Session:
         except Exception:
             _remove_quietly(dst)
             raise
+        finally:
+            newer.__exit__(None, None, None)
         # Edits drawn now keep the fonts they were drawn with in every later redraw.
         moment = time.time()
         for op in self.edits.values():

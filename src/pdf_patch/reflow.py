@@ -4930,15 +4930,61 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
         shortfall = (max(.01, distance), axis)
         return None
 
-    def layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False, grid=False):
+    moved: dict[int, tuple] = {}  # paragraph -> (swept area, destination, bottom of what is above it)
+    # Kept gaps move text further than 0.5.1 did; only where nothing else on the page is tied
+    # to where that text was (links, annotations), and only across bare page (see layout).
+    may_keep_gaps = not slide and not fonts.layout_released() and not any(page.get_links()) and not any(
+        True for _ in (page.annots() or ()))
+
+    def layout(*args, **kwargs):
+        # 0.5.1's layout decides which paragraphs move: only those the growth reaches. Those
+        # then keep as much of their authored separation (up to 1 em) as fits, provided no
+        # other paragraph moves for it and each moves across bare page only: no rule, fill,
+        # image or shading where it was or where it goes. Otherwise exactly 0.5.1.
+        base = _layout(*args, **kwargs)
+        if base is None or not may_keep_gaps or not moved:
+            return base
+        reached = set(moved)
+        # A plain fill the text stays wholly inside (a page or column background) is bare page too.
+        fills = {tuple(round(v, 2) for v in pymupdf.Rect(d["rect"]) * forward) for d in drawings
+                 if d.get("fill") is not None and d.get("type") == "f"}
+
+        def bare(swept):
+            return not any(swept.intersects(o) and not (o.contains(swept) and tuple(round(v, 2) for v in o) in fills)
+                           for o in obstacles)
+
+        def spaced(i, dest, above):
+            # The kept gap may not leave clearly less room below the paragraph than above
+            # it: that would join it to the paragraph it now crowds.
+            below = [b.box.y0 - dest.y1 for j, b in enumerate(blocks) if j not in moved and j not in metrics
+                     and b.box.y0 >= blocks[i].box.y1 - .01 and b.box.x0 < dest.x1 and dest.x0 < b.box.x1]
+            return not below or min(below) + .01 >= .9 * (dest.y0 - above)
+        for keep in (1., .75, .5, .25):
+            plans = _layout(*args, keep_gaps=keep, **kwargs)
+            if plans is not None and set(moved) == reached and all(
+                    bare(swept) and spaced(i, dest, above) for i, (swept, dest, above) in moved.items()):
+                fonts.note_newer_layout()
+                return plans
+        return _layout(*args, **kwargs)
+
+    def _layout(horizontal_scale, font_scale, fixed_rows, *, widen=False, tight=False, keep_rows=False, grid=False,
+                keep_gaps=0.):
         plans, occupied = [], []
+        moved.clear()
         for i in sorted(range(len(blocks)), key=lambda n: blocks[n].box.y0):
             block = blocks[i]
             box = block.box
-            # Reserve a small inter-paragraph gap up to the original separation.
-            dy = max([0., *(dest.y1 - box.y0 + min(max(0., box.y0-orig.y1), .2*block.lines[0][0].size)
+            em = block.lines[0][0].size
+
+            def reserve(orig):
+                # A small inter-paragraph gap up to the original separation (0.5.1), or the kept share of it.
+                gap = max(0., box.y0-orig.y1)
+                return max(min(gap, .2*em), keep_gaps*min(gap, em))
+            dy = max([0., *(dest.y1 - box.y0 + reserve(orig)
                             for orig, dest in occupied if orig.y1 <= box.y0 + .01 and dest.y1 > box.y0
                             and dest.x0 < box.x1 and box.x0 < dest.x1)])
+            above = max([-math.inf, *(dest.y1 for orig, dest in occupied if orig.y1 <= box.y0 + .01
+                                      and dest.x0 < box.x1 and box.x0 < dest.x1)])
             if not slide and i not in metrics and dy > .01 and clips[i] is not None:
                 return blocked(dy)
             if i not in metrics and dy < .01:
@@ -5094,6 +5140,8 @@ def _plan_blocks(page, frame, replacements, fit, *, scope, word_edit=None):
                         and (b.box.x1 <= box.x0 or b.box.x0 >= box.x1)):
                     return blocked((dest & b.box).width, "width")
             occupied.append((box, dest))
+            if i not in metrics:
+                moved[i] = (swept, dest, above)
             if word_plan is not None:
                 plans.append(word_plan)
                 continue
